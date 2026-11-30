@@ -166,8 +166,15 @@ pub(super) fn temp_suffix(path: &Path) -> Result<String> {
 /// (including a dangling symbolic link) at `to`.
 pub(super) fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
     let (from, to) = (c_path(from)?, c_path(to)?);
-    // Both C strings remain alive for this synchronous Darwin call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+    // Both C strings remain alive for this synchronous call. Each fails with
+    // EEXIST rather than replace an existing `to`.
+    #[cfg(target_os = "macos")]
+    let renamed = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let renamed = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if renamed != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())

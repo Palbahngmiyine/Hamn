@@ -1,8 +1,16 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    assert_eq!(env::var("CARGO_CFG_TARGET_OS").unwrap(), "macos");
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() != "macos" {
+        // The C core, Apple frameworks and Apple's compiler runtime are
+        // macOS-only; other targets take the version as a Rust constant
+        // (control/platform reads HAMN_VERSION_STR).
+        println!("cargo:rustc-env=HAMN_VERSION_STR={}", release_version(&root));
+        println!("cargo:rerun-if-changed=version.txt");
+        println!("cargo:rerun-if-env-changed=HAMN_VERSION");
+        return;
+    }
     // Nix toolchain wrappers can replace SDKROOT after the CI shell selects it.
     // The separately preserved selection must govern both native and Rust links.
     let sdk = env::var_os("HAMN_SYSTEM_SDKROOT")
@@ -16,12 +24,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-isysroot");
         println!("cargo:rustc-link-arg={}", sdk.display());
     }
-    let version = env::var("HAMN_VERSION").unwrap_or_else(|_| {
-        std::fs::read_to_string(root.join("version.txt"))
-            .expect("release version.txt is missing")
-            .trim()
-            .to_owned()
-    });
+    let version = release_version(&root);
     let native = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("core");
     let mut make = Command::new("make");
     // Cargo's job budget; the C core has ~55 independent translation units.
@@ -72,4 +75,14 @@ fn main() {
     for key in ["HAMN_VERSION", "SDKROOT", "HAMN_SYSTEM_SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={key}");
     }
+}
+
+/// `HAMN_VERSION` when set, else the checked-in `version.txt`.
+fn release_version(root: &std::path::Path) -> String {
+    env::var("HAMN_VERSION").unwrap_or_else(|_| {
+        std::fs::read_to_string(root.join("version.txt"))
+            .expect("release version.txt is missing")
+            .trim()
+            .to_owned()
+    })
 }

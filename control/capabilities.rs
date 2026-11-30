@@ -1,8 +1,17 @@
 use crate::model::{OPERATIONS, Request};
+use crate::platform::{CURRENT, Support, support};
 use serde_json::{Value, json};
 
+/// `operations` lists every registered operation on every platform;
+/// `supportedOperations` names the ones this build's `platform` runs.
 pub fn describe() -> Value {
+    let supported: Vec<_> = OPERATIONS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| support(CURRENT, name) == Support::Supported)
+        .collect();
     json!({"operations": OPERATIONS.iter().map(|(name, mutation)| operation(name, *mutation)).collect::<Vec<_>>(),
+        "platform": CURRENT.name(), "supportedOperations": supported,
         "formats": ["json", "ndjson"], "schemaVersion": 1,
         "invocation": "hamn --headless <operation> [name] [arguments]",
         "confirmation": "Mutations require explicit targets and --yes. TUI always confirms the target and impact.",

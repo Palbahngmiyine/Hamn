@@ -1,8 +1,10 @@
 use clap::Parser;
-use std::{ffi::CString, io::IsTerminal, os::unix::ffi::OsStrExt};
+use std::io::IsTerminal;
 mod capabilities;
 mod cluster_kinds;
 mod command_input;
+// The C core's Rust side; only control/platform/macos.rs calls it.
+#[cfg(target_os = "macos")]
 mod core;
 mod docker;
 mod docker_context;
@@ -17,6 +19,7 @@ mod model;
 mod native;
 mod native_actions;
 mod native_flags;
+mod platform;
 mod preferences;
 mod query_process;
 mod resource_table;
@@ -35,23 +38,13 @@ mod tui_state;
 mod tui_theme;
 mod upgrade;
 
-unsafe extern "C" {
-    fn hamn_core_main(argc: libc::c_int, argv: *mut *mut libc::c_char) -> libc::c_int;
-}
-
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__install-support")) {
         std::process::exit(install_support::run());
     }
-    if std::env::args().nth(1).as_deref() == Some("__core-worker") {
-        std::process::exit(core::worker());
-    }
     let mode = std::env::args().nth(1).unwrap_or_default();
-    if matches!(
-        mode.as_str(),
-        "vmrun" | "port-observer" | "udp-forward" | "mount-inotify-watch" | "qcow2-extract" | "workspace-reclaim"
-    ) {
-        std::process::exit(internal());
+    if let Some(code) = platform::internal_mode(&mode) {
+        std::process::exit(code);
     }
     let args: Vec<_> = std::env::args_os().collect();
     if upgrade::is_command(&args) {
@@ -133,15 +126,4 @@ fn main() {
         .build()
         .expect("async runtime");
     std::process::exit(runtime.block_on(headless::run(request)));
-}
-
-fn internal() -> i32 {
-    // C internal modes run before any Rust background thread is created.
-    let args: Vec<CString> = std::env::args_os()
-        .map(|arg| CString::new(arg.as_bytes()).expect("NUL in process argument"))
-        .collect();
-    let mut pointers: Vec<_> = args.iter().map(|arg| arg.as_ptr().cast_mut()).collect();
-    pointers.push(std::ptr::null_mut());
-    // C borrows argv for the duration of this call and never frees it.
-    unsafe { hamn_core_main(args.len() as libc::c_int, pointers.as_mut_ptr()) }
 }

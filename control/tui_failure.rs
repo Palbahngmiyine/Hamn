@@ -54,6 +54,10 @@ pub fn summarize(failure: &Failure) -> Summary {
         | "invalidPorts" => {
             return summary(Level::Warning, sentence(message), None);
         }
+        // The platform refused the operation before running it. The message
+        // starts with the operation name ("vm start is not supported on
+        // linux-host: …"), kept lowercase as typed.
+        "unsupportedOnPlatform" => return summary(Level::Warning, message.into(), None),
         "queryTimeout" => {
             return summary(
                 Level::Error,
@@ -754,6 +758,16 @@ mod tests {
                 "Socket not found: /var/run/docker.sock",
                 Some(DOCKER_UNREACHABLE)
             )
+        );
+    }
+
+    #[test]
+    fn platform_refusal_is_a_warning_that_keeps_the_operation_name() {
+        let message = "vm start is not supported on linux-host: Hamn manages no VM on Linux; containers run on the host's Docker Engine";
+        let summary = summarize(&Failure::new("unsupportedOnPlatform", message));
+        assert_eq!(
+            (summary.level, summary.title.as_str(), summary.hint),
+            (Level::Warning, message, None)
         );
     }
 

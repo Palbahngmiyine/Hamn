@@ -1,5 +1,5 @@
 use crate::model::{Failure, Request, Result};
-use bollard::{API_DEFAULT_VERSION, Docker, query_parameters::*};
+use bollard::{Docker, query_parameters::*};
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 
@@ -88,13 +88,27 @@ async fn confirmed(docker: &Docker, id: &str) -> Result<Value> {
     Ok(json!({"Id": id, "Name": inspected["Name"], "State": state}))
 }
 
+/// A client for `endpoint`: a Docker host URI (`unix://`, `npipe://` on
+/// Windows, `tcp://`), or a bare Unix socket path, which means `unix://`
+/// (`docker_context` passes its private socket that way). Every request
+/// has a 30-second deadline.
+fn connect(endpoint: &str) -> Result<Docker> {
+    let host = if endpoint.contains("://") {
+        endpoint.to_owned()
+    } else {
+        format!("unix://{endpoint}")
+    };
+    Ok(Docker::connect_with_host(&host)
+        .map_err(failure)?
+        .with_timeout(std::time::Duration::from_secs(30)))
+}
+
 pub async fn execute(
     request: &Request,
-    socket: &str,
+    endpoint: &str,
     events: Option<&crate::stream::Events>,
 ) -> Result<Value> {
-    let docker = Docker::connect_with_unix(socket, 30, API_DEFAULT_VERSION)
-        .map_err(failure)?
+    let docker = connect(endpoint)?
         .negotiate_version()
         .await
         .map_err(failure)?;
