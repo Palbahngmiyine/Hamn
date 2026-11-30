@@ -283,14 +283,29 @@ mod tests {
         }
     }
 
+    /// A directory of this test alone, removed when dropped (also on panic).
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // bollard handles unix:// only on Unix builds.
+    #[cfg(unix)]
     #[test]
     fn absolute_paths_are_unix_sockets_even_with_a_scheme_like_part() {
-        for path in ["/nonexistent/hamn-docker/engine.sock", "/nonexistent/ctx://engine.sock"] {
-            assert_eq!(refusal(path), format!("Socket not found: {path}"));
+        let scratch = Scratch(std::env::temp_dir().join(format!("hamn-docker-connect-{}", std::process::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let root = scratch.0.to_str().expect("UTF-8 temporary directory");
+        // Neither path exists: the directory is new and empty.
+        for path in [format!("{root}/engine.sock"), format!("{root}/ctx://engine.sock")] {
+            assert_eq!(refusal(&path), format!("Socket not found: {path}"));
         }
         assert_eq!(
-            refusal("unix:///nonexistent/engine.sock"),
-            "Socket not found: /nonexistent/engine.sock"
+            refusal(&format!("unix://{root}/engine.sock")),
+            format!("Socket not found: {root}/engine.sock")
         );
     }
 
