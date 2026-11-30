@@ -1,5 +1,5 @@
 use crate::model::{Failure, Request, Result};
-use bollard::{API_DEFAULT_VERSION, Docker, query_parameters::*};
+use bollard::{Docker, query_parameters::*};
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 
@@ -88,13 +88,27 @@ async fn confirmed(docker: &Docker, id: &str) -> Result<Value> {
     Ok(json!({"Id": id, "Name": inspected["Name"], "State": state}))
 }
 
+/// A client for `endpoint`: a Docker host URI (`unix://`, `npipe://` on
+/// Windows, `tcp://`), or an absolute Unix socket path, which means
+/// `unix://` (`docker_context` passes its private socket that way). Every
+/// request has a 30-second deadline.
+fn connect(endpoint: &str) -> Result<Docker> {
+    let host = if endpoint.starts_with('/') {
+        format!("unix://{endpoint}")
+    } else {
+        endpoint.to_owned()
+    };
+    Ok(Docker::connect_with_host(&host)
+        .map_err(failure)?
+        .with_timeout(std::time::Duration::from_secs(30)))
+}
+
 pub async fn execute(
     request: &Request,
-    socket: &str,
+    endpoint: &str,
     events: Option<&crate::stream::Events>,
 ) -> Result<Value> {
-    let docker = Docker::connect_with_unix(socket, 30, API_DEFAULT_VERSION)
-        .map_err(failure)?
+    let docker = connect(endpoint)?
         .negotiate_version()
         .await
         .map_err(failure)?;
@@ -252,5 +266,72 @@ pub async fn execute(
             "invalidRequest",
             "unsupported Docker operation",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect;
+
+    fn refusal(endpoint: &str) -> String {
+        match connect(endpoint) {
+            Ok(_) => panic!("{endpoint} connected"),
+            Err(failure) => {
+                assert_eq!(failure.code, "dockerUnavailable", "{endpoint}");
+                failure.message
+            }
+        }
+    }
+
+    /// A new directory of this test alone, removed when dropped (also on
+    /// panic). Under `/tmp`, as `docker_context` uses, so the path is
+    /// absolute ASCII whatever `TMPDIR` holds.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            for attempt in 0u32.. {
+                let path = std::path::PathBuf::from(format!("/tmp/hamn-docker-connect-{}-{attempt}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    // Only a directory this call created is owned and removed.
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("{}: {error}", path.display()),
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // bollard handles unix:// only on Unix builds.
+    #[cfg(unix)]
+    #[test]
+    fn absolute_paths_are_unix_sockets_even_with_a_scheme_like_part() {
+        let scratch = Scratch::new();
+        let root = scratch.0.to_str().expect("ASCII path");
+        // Neither path exists: the directory is new and empty.
+        for path in [format!("{root}/engine.sock"), format!("{root}/ctx://engine.sock")] {
+            assert_eq!(refusal(&path), format!("Socket not found: {path}"));
+        }
+        assert_eq!(
+            refusal(&format!("unix://{root}/engine.sock")),
+            format!("Socket not found: {root}/engine.sock")
+        );
+    }
+
+    #[test]
+    fn uris_keep_their_scheme_and_the_thirty_second_deadline() {
+        let docker = connect("tcp://127.0.0.1:9").expect("building a tcp client opens no connection");
+        assert_eq!(docker.timeout(), std::time::Duration::from_secs(30));
+        assert_eq!(
+            refusal("relative/engine.sock"),
+            "URI scheme is not supported: relative/engine.sock"
+        );
     }
 }

@@ -1,0 +1,98 @@
+//! The platform layer (Requirement 1): the one place that knows which OS
+//! runs environments. Callers outside this module never reach `core::`.
+//!
+//! The platform is fixed at compile time (`cfg(target_os)`); exactly one
+//! backend module is compiled, and each backend has the same functions as
+//! the ones below. Every VM call is first checked against the pure
+//! `policy::support` table: an unsupported operation fails with
+//! `unsupportedOnPlatform` and never reaches the backend.
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+mod policy;
+#[cfg(windows)]
+mod windows;
+// Pure wsl.exe output parsing, compiled and tested on every OS (T4 fills it).
+mod wsl_parse;
+
+#[cfg(target_os = "linux")]
+use linux as backend;
+#[cfg(target_os = "macos")]
+use macos as backend;
+#[cfg(windows)]
+use windows as backend;
+
+pub use policy::{CURRENT, Support, support};
+
+use crate::model::{Request, Result};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+/// Process modes that run the C core instead of the CLI (Requirement 3.4).
+const INTERNAL_MODES: [&str; 7] = [
+    "__core-worker",
+    "vmrun",
+    "port-observer",
+    "udp-forward",
+    "mount-inotify-watch",
+    "qcow2-extract",
+    "workspace-reclaim",
+];
+
+/// `Err(unsupportedOnPlatform)` when this platform does not run the request.
+/// `service` asks first, before argument validation, so a refused operation
+/// reports the platform rather than an argument problem.
+pub fn admit(request: &Request) -> Result<()> {
+    let operation = request.operation();
+    match support(CURRENT, &operation) {
+        Support::Supported => Ok(()),
+        Support::Unsupported { reason } => Err(policy::unsupported(CURRENT, &operation, reason)),
+    }
+}
+
+/// Runs a `vm …` or `system …` request that needs no cancellation channel.
+/// Same contract as the macOS `core::call`: the result value or a failure.
+pub async fn call(request: &Request) -> Result<Value> {
+    admit(request)?;
+    backend::call(request).await
+}
+
+/// Runs a managed (mutating `vm …`, `system upgrade`) request. `cancel`
+/// reaches the backend, which waits for the operation's own outcome.
+pub async fn call_control(
+    request: &Request,
+    cancel: &CancellationToken,
+    events: Option<&crate::stream::Events>,
+) -> Result<Value> {
+    admit(request)?;
+    backend::call_control(request, cancel, events).await
+}
+
+/// The Docker Engine address for a `docker …` request without `--context`:
+/// a URI that `docker::execute` accepts (`unix://…`, `npipe://…`, `tcp://…`).
+pub async fn docker_endpoint(request: &Request) -> Result<String> {
+    backend::docker_endpoint(request).await
+}
+
+/// The release version this executable was built from; never empty.
+pub fn version() -> &'static str {
+    backend::version()
+}
+
+/// The exit code of a C internal mode named by the first argument, or `None`
+/// for any other argument. Outside macOS every such mode is refused (exit 2).
+pub fn internal_mode(mode: &str) -> Option<i32> {
+    if !INTERNAL_MODES.contains(&mode) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    return Some(macos::internal_mode(mode));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let failure = policy::unsupported(CURRENT, mode, "the C virtualization core runs only on macOS");
+        eprintln!("hamn: {}: {}", failure.code, failure.message);
+        Some(2)
+    }
+}

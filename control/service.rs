@@ -1,6 +1,6 @@
 use crate::{
-    core,
     model::{Failure, Request, Result},
+    platform,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +13,7 @@ pub async fn execute_stream(
     if request.operation() == "capabilities" {
         return Ok(crate::capabilities::describe());
     }
+    platform::admit(request)?;
     request.validate()?;
     if request.operation() == "k8s contexts list" {
         return Ok(crate::kubeconfig::contexts(&crate::kubeconfig::load(
@@ -35,21 +36,14 @@ pub async fn execute_stream(
             if request.context.is_some() {
                 return crate::docker_context::execute(request, events.as_ref()).await;
             }
-            let mut status_request = request.clone();
-            status_request.words = vec!["vm".into(), "status".into()];
-            status_request.follow = false;
-            status_request.watch = false;
-            let status = core::call(&status_request).await?;
-            let socket = status["dockerSocket"]
-                .as_str()
-                .ok_or_else(|| Failure::new("coreProtocol", "Docker socket missing"))?;
-            crate::docker::execute(request, socket, events.as_ref()).await
+            let endpoint = platform::docker_endpoint(request).await?;
+            crate::docker::execute(request, &endpoint, events.as_ref()).await
         } else if request.words.first().is_some_and(|word| word == "k8s") {
             crate::kubernetes::execute(request, events.as_ref()).await
         } else if managed {
-            core::call_control(request, cancel, events.as_ref()).await
+            platform::call_control(request, cancel, events.as_ref()).await
         } else {
-            core::call(request).await
+            platform::call(request).await
         }
     };
     if managed {

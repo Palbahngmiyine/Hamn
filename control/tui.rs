@@ -270,7 +270,7 @@ impl Job {
                     Some(invocation) => {
                         if let Some(profile) = &invocation.hamn_profile {
                             let request = Request { words: vec!["vm".into(), "status".into()], profile: Some(profile.clone()), timeout: 30, ..Default::default() };
-                            let (result, status) = tokio::join!(crate::native::query(&invocation), crate::core::call(&request));
+                            let (result, status) = tokio::join!(crate::native::query(&invocation), crate::platform::call(&request));
                             let result = result.map_err(|error| tui_state::hamn_query_failure(profile, status.as_ref().ok(), error));
                             // A status that failed is shown as that failure: neither the VM nor Docker was observed.
                             let data = status.unwrap_or_else(|error| serde_json::json!({"statusError":error.message}));

@@ -1,9 +1,9 @@
-use crate::{core, model::{Failure, Request, Result}, native::{self, Invocation}, preferences::Workspace};
+use crate::{model::{Failure, Request, Result}, native::{self, Invocation}, preferences::Workspace};
 use serde_json::{Value, json};
 
 pub async fn containers(config: Option<&str>) -> Result<Value> {
     let profile_query = Request { words: vec!["vm".into(), "list".into()], timeout: 30, ..Default::default() };
-    let profiles = core::call(&profile_query);
+    let profiles = crate::platform::call(&profile_query);
     let mut args = config.map(|path| vec!["--config".into(), path.into()]).unwrap_or_default();
     args.extend(["context".into(), "ls".into()]);
     let context_query = Invocation { workspace: Workspace::Containers, args,
