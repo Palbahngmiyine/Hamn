@@ -287,15 +287,18 @@ pub struct State {
     pub forward: Option<(crate::native::Invocation, Value)>,
     pub history: Vec<String>,
     pub history_index: Option<usize>,
-    /// The one-line message under the view. Written only through `notify`,
-    /// `warn`, `fail` and `clear_message`, which keep it, its level and
-    /// the failure behind it consistent.
+    /// The message under the view. Written only through `notify`, `warn`,
+    /// `fail` and `clear_message`, which keep it, its level, its hint and
+    /// `message_is_failure` consistent.
     pub message: String,
     pub message_level: Level,
     /// What helps next, shown after the message.
     pub message_hint: Option<&'static str>,
-    /// The failure that `message` summarizes, kept whole for the
-    /// diagnostics view (`!`): the summary never replaces the raw text.
+    /// Whether `message` is the summary of `last_error`.
+    message_is_failure: bool,
+    /// The latest failure, kept whole for the diagnostics view (`!`): the
+    /// summary never replaces the raw text. Only the next failure replaces
+    /// it, so a later message or a read that succeeds leaves it readable.
     pub last_error: Option<Failure>,
     pub detail: Option<String>,
     /// The row that `detail` is made of, when it is one.
@@ -351,6 +354,7 @@ impl State {
             message: String::new(),
             message_level: Level::Info,
             message_hint: None,
+            message_is_failure: false,
             last_error: None,
             detail: None,
             row_detail: None,
@@ -406,36 +410,32 @@ impl State {
     }
     /// Reports a result or a step that the user asked for.
     pub fn notify(&mut self, text: impl Into<String>) {
-        self.set_message(Level::Info, text.into(), None, None);
+        self.set_message(Level::Info, text.into(), None);
     }
     /// Says why a key did nothing, or which state blocks it.
     pub fn warn(&mut self, text: impl Into<String>) {
-        self.set_message(Level::Warning, text.into(), None, None);
+        self.set_message(Level::Warning, text.into(), None);
     }
     /// Shows the summary of a failure. The failure itself stays available
-    /// to the diagnostics view until another message replaces it.
+    /// to the diagnostics view until another failure replaces it.
     pub fn fail(&mut self, failure: Failure) {
         let summary = crate::tui_failure::summarize(&failure);
-        self.set_message(summary.level, summary.title, summary.hint, Some(failure));
+        self.set_message(summary.level, summary.title, summary.hint);
+        self.message_is_failure = true;
+        self.last_error = Some(failure);
     }
     /// Rows are drawn whose last refresh failed: they may no longer be true.
     pub fn showing_stale_rows(&self) -> bool {
         self.stale && self.data.as_array().is_some_and(|rows| !rows.is_empty())
     }
     pub fn clear_message(&mut self) {
-        self.set_message(Level::Info, String::new(), None, None);
+        self.set_message(Level::Info, String::new(), None);
     }
-    fn set_message(
-        &mut self,
-        level: Level,
-        text: String,
-        hint: Option<&'static str>,
-        failure: Option<Failure>,
-    ) {
+    fn set_message(&mut self, level: Level, text: String, hint: Option<&'static str>) {
         self.message = text;
         self.message_level = level;
         self.message_hint = hint;
-        self.last_error = failure;
+        self.message_is_failure = false;
     }
     pub fn hamn_environment(&self) -> bool {
         self.workspace == Workspace::Containers
@@ -1585,7 +1585,8 @@ fn title(state: &State) -> Line<'static> {
     }
     if state.loading {
         spans.push(Span::styled(" [loading]", theme::level(Level::Warning)));
-    } else if state.showing_stale_rows() {
+    } else if state.stale && state.data.is_array() {
+        // An empty list that could not be read again may be old as well.
         spans.push(Span::styled(" [stale]", theme::level(Level::Error)));
     }
     spans.push(Span::raw(" "));
@@ -1644,32 +1645,59 @@ fn wrap_words(line: Line<'static>, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The message line: an icon of its level, the message, what helps and
-/// where the details are; at most two lines.
+/// The message area: an icon of its level, the message, what helps and
+/// where the details are, in exactly two rows, so that the view above keeps
+/// its height whether a message is shown or not. What does not fit goes
+/// first: the hint, which `!` shows in full, then the end of the message,
+/// cut where it is marked with `…`. The details key always stays.
 fn message_lines(state: &State, width: u16) -> Vec<Line<'static>> {
-    if state.message.is_empty() {
-        return vec![Line::raw("")];
-    }
-    let style = theme::level(state.message_level);
-    let mut spans = vec![
-        Span::styled(format!("{} ", theme::icon(state.message_level)), style),
-        Span::styled(clean(&state.message), style),
-    ];
-    if let Some(hint) = state.message_hint {
-        spans.push(Span::styled(format!(" — {hint}"), theme::dim()));
-    }
-    if state.last_error.is_some() && state.message_level == Level::Error {
-        spans.push(Span::styled(" (! details)", theme::dim()));
-    }
-    let mut lines = wrap_words(Line::from(spans), width);
-    if lines.len() > 2 {
-        lines.truncate(2);
-        let last = &mut lines[1];
-        let text: String = last.spans.iter().map(|span| span.content.as_ref()).collect();
-        let kept: String = text.chars().take(text.chars().count().saturating_sub(2)).collect();
-        *last = Line::from(vec![Span::styled(format!("{kept} …"), style)]);
-    }
+    let mut lines = if state.message.is_empty() {
+        Vec::new()
+    } else {
+        let message = Span::styled(
+            format!("{} {}", theme::icon(state.message_level), clean(&state.message)),
+            theme::level(state.message_level),
+        );
+        let hint = state
+            .message_hint
+            .map(|hint| Span::styled(format!(" — {hint}"), theme::dim()));
+        let details = (state.message_is_failure && state.message_level == Level::Error)
+            .then(|| Span::styled(" (! details)", theme::dim()));
+        let fit = |spans: Vec<Span<'static>>| {
+            Some(wrap_words(Line::from(spans), width)).filter(|rows| rows.len() <= MESSAGE_ROWS)
+        };
+        let whole = [Some(message.clone()), hint, details.clone()];
+        let short = [Some(message.clone()), details.clone()];
+        fit(whole.into_iter().flatten().collect())
+            .or_else(|| fit(short.into_iter().flatten().collect()))
+            .unwrap_or_else(|| cut_message(message, details, width))
+    };
+    lines.resize(MESSAGE_ROWS, Line::raw(""));
     lines
+}
+
+const MESSAGE_ROWS: usize = 2;
+
+/// A message too long for the message area even without its hint: its
+/// first rows, the last one cut to leave room for `…` and the details key.
+fn cut_message(message: Span<'static>, details: Option<Span<'static>>, width: u16) -> Vec<Line<'static>> {
+    let style = message.style;
+    let mut rows = wrap_words(Line::from(message), width);
+    rows.truncate(MESSAGE_ROWS);
+    let last = rows.last_mut().expect("wrap_words returns at least one row");
+    let room = usize::from(width).saturating_sub(1 + details.as_ref().map_or(0, Span::width));
+    let mut kept = String::new();
+    'fill: for span in &last.spans {
+        for c in span.content.chars() {
+            if Line::raw(format!("{kept}{c}")).width() > room {
+                break 'fill;
+            }
+            kept.push(c);
+        }
+    }
+    let cut = Span::styled(format!("{}…", kept.trim_end()), style);
+    *last = Line::from([Some(cut), details].into_iter().flatten().collect::<Vec<_>>());
+    rows
 }
 
 pub fn draw(frame: &mut Frame, state: &State) {
@@ -1900,10 +1928,18 @@ fn operation_lines(state: &State) -> Vec<Line<'static>> {
     };
     let mut lines = Vec::new();
     if let Some(error) = &state.last_error {
+        // The whole summary first, since the message area may have cut it,
+        // then the failure as it was received.
+        let which = if state.message_is_failure { "Last" } else { "Earlier" };
         lines.push(Line::styled(
-            format!("Last error ({})", clean(&error.code)),
+            format!("{which} error ({})", clean(&error.code)),
             theme::level(Level::Error),
         ));
+        let summary = crate::tui_failure::summarize(error);
+        lines.push(Line::raw(clean(&summary.title)));
+        if let Some(hint) = summary.hint {
+            lines.push(Line::styled(hint, theme::dim()));
+        }
         lines.extend(raw(&error.message));
         lines.push(Line::raw(""));
     }
@@ -3702,8 +3738,10 @@ mod tests {
         for marker in ["GENERAL", "Commands:", "<Esc> close help", " help "] {
             assert!(text.contains(marker), "{marker}: {text}");
         }
-        containers.move_by(40);
-        assert_eq!(containers.scroll, 40);
+        // The message area always keeps two rows, which leaves one row less
+        // of help than a one-row message did.
+        containers.move_by(41);
+        assert_eq!(containers.scroll, 41);
         let text: String = render(&containers, 80).content().iter().map(|cell| cell.symbol()).collect();
         assert!(!text.contains("GENERAL") && text.contains("INTERNAL TERMINAL"), "{text}");
         // A detail that arrives replaces the help.
@@ -3937,13 +3975,140 @@ mod tests {
         let text = screen(&state);
         assert!(text.contains("Last error (cliError)") && text.contains("memcache.go:381"), "{text}");
         state.show_operation = false;
-        // Another message replaces the failure; a successful read clears both.
+        // Another message replaces the summary, and a successful read clears
+        // it; the failure itself stays for ! (see the next test).
         state.warn("Refresh before reading previous data");
-        assert!(state.last_error.is_none() && state.message_level == Level::Warning);
+        assert!(state.message_level == Level::Warning && state.message_hint.is_none());
         state.accept(Err(Failure::new("cliError", raw)));
         state.accept(Ok(serde_json::json!([])));
-        assert!(state.message.is_empty() && state.last_error.is_none() && state.message_hint.is_none());
+        assert!(state.message.is_empty() && state.message_hint.is_none());
         assert!(!screen(&state).contains("[stale]"));
+    }
+    // Rendered text of a state on a terminal of the given size.
+    fn rendered(state: &State, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, state)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+    fn kubectl_refused() -> Failure {
+        Failure::new("cliError", "kubectl exited exit status: 1: E1015 01:17:26.408480   67207 memcache.go:381] \"Couldn't get current server API group list\" err=\"dial tcp 127.0.0.1:63621: connect: connection refused\"\nThe connection to the server 127.0.0.1:63621 was refused - did you specify the right host or port?\n")
+    }
+    fn pods_view() -> State {
+        let mut state = State::new(Request::default());
+        state.workspace = Workspace::Kubernetes;
+        state.native = Some(crate::native::parse("get pods", &state).unwrap());
+        state
+    }
+    #[test]
+    fn a_failure_stays_in_details_after_other_messages_and_a_good_read() {
+        let title = "Cannot reach the Kubernetes API server at 127.0.0.1:63621: connection refused";
+        let hint = "Check that the cluster is running; e selects another context";
+        let details = |state: &mut State| {
+            state.show_operation = true;
+            let text = rendered(state, 160, 32).join("\n");
+            state.show_operation = false;
+            text
+        };
+        let mut state = pods_view();
+        state.accept(Ok(serde_json::json!([{"metadata":{"name":"api", "namespace":"work", "uid":"1"}}])));
+        state.accept(Err(kubectl_refused()));
+        // While the message line shows it, ! names it the last error and
+        // gives the whole summary before the raw text.
+        let text = details(&mut state);
+        assert!(text.contains("Last error (cliError)"), "{text}");
+        assert!(text.contains(title) && text.contains(hint), "{text}");
+        assert!(text.contains("memcache.go:381"), "{text}");
+        // A warning replaces the message line, not the failure.
+        state.warn("Refresh before reading previous data");
+        assert!(state.last_error.is_some());
+        let text = details(&mut state);
+        assert!(text.contains("Earlier error (cliError)") && !text.contains("Last error"), "{text}");
+        assert!(text.contains(title) && text.contains("memcache.go:381"), "{text}");
+        // So does a notice.
+        state.accept(Err(kubectl_refused()));
+        state.notify("Copied");
+        assert!(details(&mut state).contains("memcache.go:381"));
+        // A read that succeeds clears the message line; ! still has the
+        // failure, now as an earlier one.
+        state.accept(Err(kubectl_refused()));
+        state.accept(Ok(serde_json::json!([])));
+        assert!(state.message.is_empty());
+        let text = details(&mut state);
+        assert!(text.contains("Earlier error (cliError)") && text.contains("memcache.go:381"), "{text}");
+        // The details key is offered only while the message is the failure.
+        assert!(!rendered(&state, 160, 32).join("\n").contains("(! details)"));
+    }
+    #[test]
+    fn the_message_area_is_always_two_rows_so_the_list_does_not_move() {
+        let bottom = |state: &State| {
+            let lines = rendered(state, 100, 30);
+            lines.iter().rposition(|line| line.starts_with('└')).unwrap_or_else(|| panic!("{lines:#?}"))
+        };
+        let mut state = pods_view();
+        state.accept(Ok(serde_json::json!([{"metadata":{"name":"api", "namespace":"work", "uid":"1"}}])));
+        assert_eq!(message_lines(&state, 100).len(), 2);
+        let quiet = bottom(&state);
+        state.notify("Copied");
+        assert_eq!(message_lines(&state, 100).len(), 2);
+        assert_eq!(bottom(&state), quiet);
+        state.fail(Failure::new(
+            "cliError",
+            format!("kubectl exited exit status: 1: error: {}\n", "a long reason ".repeat(30)),
+        ));
+        assert_eq!(message_lines(&state, 100).len(), 2);
+        assert_eq!(bottom(&state), quiet);
+    }
+    #[test]
+    fn an_error_message_keeps_its_details_key_at_every_width() {
+        let text = |line: &Line| -> String { line.spans.iter().map(|span| span.content.as_ref()).collect() };
+        let long = Failure::new(
+            "cliError",
+            format!("kubectl exited exit status: 1: error: {}\n", "unexpected words ".repeat(20)),
+        );
+        let hint = "Check that the cluster is running; e selects another context";
+        for failure in [kubectl_refused(), long] {
+            for width in [20u16, 30, 45, 59, 60, 80, 100, 160] {
+                let mut state = pods_view();
+                state.fail(failure.clone());
+                let lines = message_lines(&state, width);
+                assert_eq!(lines.len(), 2, "{width}");
+                for line in &lines {
+                    assert!(line.width() <= usize::from(width), "{width}: {:?}", text(line));
+                    assert!(!text(line).chars().any(char::is_control), "{width}");
+                }
+                let joined = format!("{} {}", text(&lines[0]), text(&lines[1]));
+                assert!(text(&lines[0]).starts_with("✗ "), "{width}: {joined}");
+                assert!(joined.trim_end().ends_with("(! details)"), "{width}: {joined}");
+                // The hint is either whole or left out: ! has it in full.
+                let words: String = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(
+                    words.contains(hint) || !words.contains("Check that"),
+                    "{width}: {joined}"
+                );
+                // A title that does not fit is cut, and says so.
+                if !words.contains(&state.message) {
+                    assert!(joined.contains('…'), "{width}: {joined}");
+                }
+            }
+        }
+        // Where everything fits, the hint is shown.
+        let mut state = pods_view();
+        state.fail(kubectl_refused());
+        let lines = message_lines(&state, 160);
+        assert!(text(&lines[0]).contains(hint), "{:?}", text(&lines[0]));
+    }
+    #[test]
+    fn an_empty_list_that_failed_to_refresh_is_marked_stale() {
+        let mut state = pods_view();
+        state.accept(Ok(serde_json::json!([])));
+        assert!(!rendered(&state, 100, 30).join("\n").contains("[stale]"));
+        state.accept(Err(kubectl_refused()));
+        let text = rendered(&state, 100, 30).join("\n");
+        assert!(text.contains("[0]") && text.contains("[stale]"), "{text}");
     }
     #[test]
     fn failed_refresh_blocks_actions_and_view_switch_clears_old_rows() {

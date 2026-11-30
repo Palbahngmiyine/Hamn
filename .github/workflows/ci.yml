@@ -5,9 +5,11 @@ on:
     branches: [main]
     paths-ignore:
       - '**/*.md'
+  # Every base branch: a PR stacked on another PR's branch needs the same
+  # evidence before its base reaches main. Required checks must also be
+  # reported for documentation-only PRs, so there is no path filter.
   pull_request:
-    branches: [main]
-    # Required checks must also be reported for documentation-only PRs.
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
@@ -35,6 +37,50 @@ jobs:
         run: nix flake check --print-build-logs
       - name: Run portable source gates
         run: nix develop .#ci --command make -j1 test-portable
+
+  # On Linux, build.rs skips the macOS C core, so this links the Rust
+  # executable alone and runs the platform layer's tests on both hosted
+  # Linux architectures, with the toolchain the locked flake pins.
+  linux:
+    name: Linux ${{ matrix.arch }} build and platform tests
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: X64
+          - runner: ubuntu-24.04-arm
+            arch: ARM64
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Assert hosted Linux runner architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_OS" = Linux ]
+          [ "$RUNNER_ARCH" = "$EXPECTED_ARCH" ]
+      - name: Install Nix
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and link Hamn
+        run: nix develop .#ci --command cargo build --locked -p hamn
+      # A test filter that matches nothing still exits 0, so require that
+      # the platform tests actually ran and passed.
+      - name: Run the platform layer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/platform-tests.log"
+          nix develop .#ci --command cargo test --locked -p hamn platform:: 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
 
   # Every local macOS gate runs exactly once across these shards (see
   # `make check-ci-macos-shards`), each shard on its own machine; the
