@@ -1020,11 +1020,14 @@ int main(int argc, char **argv) {
         );
     }
 
+    // Process groups and kill(pid, 0) are Unix-only.
+    #[cfg(unix)]
     fn gone(pid: libc::pid_t) -> bool {
         (unsafe { libc::kill(pid, 0) }) == -1
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_lookup_past_its_deadline_kills_its_process_group_and_reaps_it() {
         let fixture = peer("deadline");
