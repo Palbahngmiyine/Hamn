@@ -140,7 +140,9 @@ pub const LIST_QUIET: &[&str] = &["--list", "--all", "--quiet"];
 /// exit `--list --all --quiet` (`list_after_failure`). `run` runs
 /// `wsl.exe <args>` and returns its exit status and output, or a failure
 /// when it could not run it or was interrupted (`windows::output`);
-/// `exit_failure` describes a non-zero exit.
+/// `exit_failure` describes a non-zero exit. A deadline or cancel during
+/// either run is reported as such; a quiet list that cannot be run keeps
+/// the verbose failure, like one that fails.
 pub async fn list<F, Fut>(
     mut run: F,
     exit_failure: impl Fn(&[&str], &std::process::Output) -> Failure,
@@ -154,13 +156,19 @@ where
         return parse_list_verbose(&decode(&verbose.stdout)?);
     }
     let failure = exit_failure(LIST_VERBOSE, &verbose);
-    let quiet = run(LIST_QUIET).await?;
-    let quiet = if quiet.status.success() {
-        decode(&quiet.stdout)
-    } else {
-        Err(exit_failure(LIST_QUIET, &quiet))
+    let quiet = match run(LIST_QUIET).await {
+        Ok(quiet) if quiet.status.success() => decode(&quiet.stdout),
+        Ok(quiet) => Err(exit_failure(LIST_QUIET, &quiet)),
+        Err(error) if interrupted(&error) => return Err(error),
+        Err(error) => Err(error),
     };
     list_after_failure(failure, quiet)
+}
+
+/// Whether `run` stopped at the deadline or on cancel (`windows::interrupted`)
+/// rather than failing to run `wsl.exe`.
+fn interrupted(failure: &Failure) -> bool {
+    matches!(failure.code.as_str(), "timeout" | "cancelled" | "outcomeUnknown")
 }
 
 /// The line `vm start`'s holder prints inside the distribution once its
@@ -169,34 +177,65 @@ pub const HOLDER_READY: &str = "hamn-holding";
 
 /// The `/bin/sh -c` script of `vm start`'s holder, with shell builtins only
 /// apart from `sleep`. `/bin/sh` (which WSL's own init uses for `[boot]
-/// command`) finds `sleep` on the distribution's PATH, so a distribution
-/// without `/bin/sleep` (NixOS-WSL) works too.
+/// command`) runs the first executable `sleep` file in the distribution's
+/// PATH, so a distribution without `/bin/sleep` (NixOS-WSL) works too. It
+/// runs that file by its path, never a `sleep` the shell runs itself (a
+/// ksh93 builtin), whose process never becomes `sleep`.
 ///
-/// The marker proves `sleep` runs: the shell starts `sleep` in the
-/// background and prints the marker only after `/proc/<pid>/stat` shows
-/// that child as a live `sleep`, so after its `exec` (before it, the child
-/// is still the shell). A `sleep` that cannot `exec` ends or turns zombie,
-/// and the shell exits 126 without the marker; a child that never changes
-/// within the bounded number of reads exits 125. Then the shell sends its
-/// own output to `/dev/null`, so nothing is written to the pipe after Hamn
-/// stops reading it, and waits for `sleep`. A HUP, INT or TERM to the shell,
-/// or its exit, kills `sleep` (`trap`), so `sleep` does not outlive the
-/// holder; a SIGKILL to the shell cannot be trapped.
+/// The marker proves that file's `sleep` runs and no `exec` that could
+/// fail is left: the shell starts it in the background and prints the
+/// marker only once `/proc/<pid>/stat` shows the child as a live `sleep`
+/// and `/proc/<pid>/exe` is that file (`test -ef`, which dash, bash and
+/// busybox ash have; POSIX added it only in 2024). If the file is a script,
+/// comm is `sleep` from the script's start while `exe` is its `#!`
+/// interpreter, and the script's own `exec` may still fail, so the marker
+/// waits until `exe` is neither (exit 124 if no `#!` interpreter can be
+/// read). A `sleep` that cannot `exec` ends or turns zombie and the shell
+/// exits 126; no `sleep` on PATH, 127; a child that never gets there within
+/// the bounded number of reads, 125. Then the shell sends its own output to
+/// `/dev/null`, so nothing is written to the pipe after Hamn stops reading
+/// it, and waits for `sleep`.
+///
+/// A HUP, INT or TERM ends the shell (129, 130, 143) at any point, and its
+/// exit kills the last background child (`$!`, set as soon as it is
+/// forked), so `sleep` does not outlive the holder; a SIGKILL to the shell
+/// cannot be trapped. The variables the script uses are emptied first, so
+/// none comes from the environment.
 ///
 /// The script holds no `"` or `\`: `wsl.exe` splits its `--exec` command
 /// line with `CommandLineToArgvW` (microsoft/WSL `WslClient.cpp`), where
-/// those two are the only special characters inside a quoted argument.
+/// those two are the only special characters inside a quoted argument. So
+/// expansions are unquoted: `set -f` stops globbing and `IFS=:` splits
+/// only where a path cannot hold a separator.
 pub fn holder_script() -> String {
     [
-        "trap 'kill $pid 2>/dev/null' HUP INT TERM EXIT",
-        "command -v sleep >/dev/null || exit 127",
-        "sleep 2147483647 </dev/null >/dev/null 2>&1 &",
+        "pid= tries= comm= state= dir= sleep= interp= arg=",
+        "hamn_stop() { case $! in 0|*[!0-9]*) ;; ?*) kill $! 2>/dev/null ;; esac; }",
+        "trap hamn_stop EXIT",
+        "trap 'exit 129' HUP",
+        "trap 'exit 130' INT",
+        "trap 'exit 143' TERM",
+        "set -f",
+        "IFS=:",
+        "for dir in $PATH; do",
+        "  case $dir in /*) [ -f $dir/sleep ] && [ -x $dir/sleep ] && sleep=$dir/sleep && break ;; esac",
+        "done",
+        "case $sleep in '') exit 127 ;; esac",
+        "$sleep 2147483647 </dev/null >/dev/null 2>&1 &",
         "pid=$!",
         "tries=0",
         "while :; do",
-        "  read -r _ comm state _ 2>/dev/null </proc/$pid/stat || exit 126",
+        "  IFS=' ' read -r _ comm state _ 2>/dev/null </proc/$pid/stat || exit 126",
         "  case $state in Z|X) exit 126 ;; esac",
-        "  case $comm in '(sleep)') break ;; esac",
+        "  case $comm in '(sleep)')",
+        "    [ /proc/$pid/exe -ef $sleep ] && break",
+        "    case $interp in '')",
+        "      IFS=' ' read -r interp arg _ 2>/dev/null <$sleep",
+        "      case $interp in '#!') interp=$arg ;; '#!'*) interp=${interp#'#!'} ;; *) interp= ;; esac",
+        "      case $interp in /*) ;; *) exit 124 ;; esac ;;",
+        "    esac",
+        "    [ /proc/$pid/exe -ef $interp ] || break ;;",
+        "  esac",
         "  tries=$((tries + 1))",
         "  [ $tries -lt 100000 ] || exit 125",
         "done",
@@ -771,8 +810,8 @@ mod tests {
 
         /// The `sleep` on the holder's PATH.
         enum Sleep {
-            /// A file with this content; `{dir}` in it is replaced with the
-            /// holder's directory.
+            /// A file with this content; it finds the holder's directory in
+            /// `$HAMN_TEST_DIR`.
             Script(&'static str),
             /// A symbolic link to the real `/bin/sleep`.
             Real,
@@ -803,7 +842,7 @@ mod tests {
                 let fake = dir.join("sleep");
                 match sleep {
                     Sleep::Script(content) => {
-                        std::fs::write(&fake, content.replace("{dir}", dir.to_str().unwrap())).unwrap();
+                        std::fs::write(&fake, content).unwrap();
                         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
                     }
                     Sleep::Real => std::os::unix::fs::symlink("/bin/sleep", &fake).unwrap(),
@@ -889,31 +928,23 @@ mod tests {
                 members
             }
 
-            /// The pid the fake `sleep` recorded before it became `/bin/sleep`.
+            /// The live `sleep` in the holder's group.
             fn sleep_pid(&self) -> i32 {
                 let end = Instant::now() + DEADLINE;
                 loop {
-                    if let Some(pid) = std::fs::read_to_string(self.dir.join("sleep.pid"))
-                        .ok()
-                        .and_then(|text| text.trim().parse().ok())
-                    {
+                    if let Some((pid, _)) = self.members().into_iter().find(|(_, comm)| comm == "sleep") {
                         return pid;
                     }
-                    assert!(Instant::now() < end, "fake sleep recorded no pid");
+                    assert!(Instant::now() < end, "no sleep in the holder's group: {:?}", self.members());
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }
 
         impl Drop for Holder {
+            /// Signals only the holder's own group, and only while its
+            /// leader is unreaped, so the group id is still the holder's.
             fn drop(&mut self) {
-                if let Some(pid) = std::fs::read_to_string(self.dir.join("sleep.pid"))
-                    .ok()
-                    .and_then(|text| text.trim().parse::<i32>().ok())
-                {
-                    // SAFETY: kill(2) on a pid this test's fake recorded.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
                 if !self.reaped {
                     self.kill_group();
                     let _ = self.child.wait();
@@ -940,11 +971,11 @@ mod tests {
 
         /// A `sleep` that a PATH lookup finds but whose `exec` fails.
         const BROKEN_SLEEP: &str = "#!/nonexistent/interpreter\n";
-        /// A `sleep` that records its pid and becomes the real one.
-        const WRAPPED_SLEEP: &str = "#!/bin/sh\necho $$ > {dir}/sleep.pid\nexec /bin/sleep \"$@\"\n";
+        /// A wrapper `sleep` that becomes the real one.
+        const WRAPPED_SLEEP: &str = "#!/bin/sh\nexec /bin/sleep \"$@\"\n";
         /// A wrapper `sleep` that waits on a FIFO nobody opens, so it stays
         /// the script; its final `exec` would fail.
-        const GATED_SLEEP: &str = "#!/bin/sh\nread -r _ < {dir}/gate\nexec /nonexistent/sleep \"$@\"\n";
+        const GATED_SLEEP: &str = "#!/bin/sh\nread -r _ < \"$HAMN_TEST_DIR/gate\"\nexec /nonexistent/sleep \"$@\"\n";
 
         #[test]
         fn holder_prints_no_marker_when_sleep_cannot_exec() {

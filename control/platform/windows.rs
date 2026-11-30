@@ -128,10 +128,10 @@ async fn wait_until_running(
 }
 
 /// Waits until the holder's shell reports, inside the distribution, that
-/// its `sleep` runs (after `exec`; see `wsl_parse::holder_script`): a
-/// holder that fails there (no `sleep`, a `sleep` that cannot `exec`, or a
-/// distribution that cannot start) is seen here, not after Hamn reported
-/// success on a `Running` that belongs to another process.
+/// its `sleep` runs (after every `exec`; see `wsl_parse::holder_script`): a
+/// holder that fails there (no `sleep`, a `sleep` that cannot `exec`, a
+/// signal, or a distribution that cannot start) is seen here, not after
+/// Hamn reported success on a `Running` that belongs to another process.
 async fn wait_for_holder(
     name: &str,
     holder: &mut Child,
@@ -306,6 +306,7 @@ fn unavailable(problem: String) -> Failure {
     )
 }
 
+/// A deadline or cancel; `wsl_parse::interrupted` recognizes these codes.
 fn interrupted(managed: bool, what: &str) -> Failure {
     let code = match (managed, what) {
         (true, _) => "outcomeUnknown",
