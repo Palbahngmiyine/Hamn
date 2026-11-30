@@ -315,9 +315,14 @@ pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, _: Lookup) ->
     std::fs::metadata(directory.join(name))
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
-/// Windows has no execute bit: a file named as `lookup` would try.
+/// Windows has no execute bit: a file named as `lookup` would try. Go's
+/// search skips an empty PATH entry instead of reading the current
+/// directory; this check skips it for both lookups.
 #[cfg(not(unix))]
 pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, lookup: Lookup) -> bool {
+    if directory.as_os_str().is_empty() {
+        return false;
+    }
     let names = match lookup {
         Lookup::RustSpawn => rust_spawn_names(name),
         Lookup::GoLookPath => go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref()),
