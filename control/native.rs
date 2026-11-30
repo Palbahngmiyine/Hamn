@@ -307,17 +307,33 @@ fn kube_short_output(args: &[String]) -> bool {
     }
     false
 }
-/// Whether `metadata` is a file a PATH lookup would run: any execute bit on
-/// Unix. Windows has no execute bit, so any file counts there (PATHEXT is not
-/// consulted).
-pub(crate) fn runnable_file(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
+/// Whether a PATH lookup of command `name` in `directory` finds a program:
+/// a file `name` with any execute bit on Unix.
+#[cfg(unix)]
+pub(crate) fn runnable_in(directory: &std::path::Path, name: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
-    let runnable = metadata.permissions().mode() & 0o111 != 0;
-    #[cfg(not(unix))]
-    let runnable = true;
-    metadata.is_file() && runnable
+    std::fs::metadata(directory.join(name))
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+/// Windows has no execute bit: a file named by [`windows_program_names`].
+#[cfg(not(unix))]
+pub(crate) fn runnable_in(directory: &std::path::Path, name: &str) -> bool {
+    let pathext = std::env::var("PATHEXT").ok();
+    windows_program_names(name, pathext.as_deref())
+        .iter()
+        .any(|file| std::fs::metadata(directory.join(file)).is_ok_and(|m| m.is_file()))
+}
+/// The file names a Windows PATH lookup tries for command `name`: `name`
+/// plus each extension in `pathext` (`;`-separated; `.COM;.EXE;.BAT;.CMD`
+/// when unset), never the bare name.
+#[cfg_attr(unix, allow(dead_code))]
+fn windows_program_names(name: &str, pathext: Option<&str>) -> Vec<String> {
+    pathext
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| format!("{name}{extension}"))
+        .collect()
 }
 pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) -> bool {
     let Some(index) = index else {
@@ -427,9 +443,7 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
         }
         // kubectl also accepts literal hyphens for plugin subcommands.
         for name in [candidate.clone(), candidate.replace('_', "-")] {
-            if std::env::split_paths(&path)
-                .any(|dir| std::fs::metadata(dir.join(&name)).is_ok_and(|m| runnable_file(&m)))
-            {
+            if std::env::split_paths(&path).any(|dir| runnable_in(&dir, &name)) {
                 return true;
             }
         }
@@ -790,6 +804,18 @@ pub async fn query(invocation: &Invocation) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_program_names_follow_pathext_and_never_the_bare_name() {
+        assert_eq!(
+            windows_program_names("kubectl-pods", Some(".EXE;;.CMD")),
+            ["kubectl-pods.EXE", "kubectl-pods.CMD"]
+        );
+        assert_eq!(
+            windows_program_names("docker", None),
+            ["docker.COM", "docker.EXE", "docker.BAT", "docker.CMD"]
+        );
+        assert!(windows_program_names("docker", Some("")).is_empty());
+    }
     #[test]
     fn only_daemon_connection_failures_count_as_an_unreachable_docker() {
         // Docker CLI 29.8.1 output for a missing socket and for a socket that

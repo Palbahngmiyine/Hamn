@@ -1953,10 +1953,8 @@ fn label_tone(row: &Value) -> theme::Tone {
 pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &str) {
     let dependency = |name: &str| {
         std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|directory| {
-                std::fs::metadata(directory.join(name))
-                    .is_ok_and(|metadata| crate::native::runnable_file(&metadata))
-            })
+            std::env::split_paths(&path)
+                .any(|directory| crate::native::runnable_in(&directory, name))
         })
     };
     let found = |name: &str| {
