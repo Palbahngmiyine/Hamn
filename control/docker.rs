@@ -428,12 +428,16 @@ mod tests {
             assert!(failure.message.contains(&endpoint), "{}", failure.message);
         }
 
-        /// `unix://` for a socket file in `scratch` that nothing listens on
-        /// any more: connecting to it is refused.
+        /// `unix://` for a path in `scratch` that exists but is a regular
+        /// file, so connecting to it fails (`ENOTSOCK` on macOS,
+        /// `ECONNREFUSED` on Linux). A socket whose listener was closed is
+        /// not used: a child that another test forks while the listener is
+        /// open holds a copy of it until `exec`, and a connection made then
+        /// succeeds and is cut off, which is not a failed connection.
         #[cfg(unix)]
-        fn stale_socket(scratch: &super::Scratch) -> String {
-            let path = scratch.0.join("stale.sock");
-            drop(std::os::unix::net::UnixListener::bind(&path).expect("bind socket"));
+        fn not_a_socket(scratch: &super::Scratch, name: &str) -> String {
+            let path = scratch.0.join(name);
+            std::fs::write(&path, b"").expect("create file");
             format!("unix://{}", path.display())
         }
 
@@ -445,9 +449,9 @@ mod tests {
         // This one fails at the first request, after the client was built.
         #[cfg(unix)]
         #[tokio::test]
-        async fn refused_connections_are_unreachable_and_name_the_endpoint() {
+        async fn failed_connections_are_unreachable_and_name_the_endpoint() {
             let scratch = super::Scratch::new();
-            let endpoint = stale_socket(&scratch);
+            let endpoint = not_a_socket(&scratch, "engine.sock");
             let failure = unreached(&endpoint, true).await;
             assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
             assert!(
@@ -470,7 +474,7 @@ mod tests {
                     format!("Socket not found: {}", missing.display())
                 )
             );
-            let failure = unreached(&stale_socket(&scratch), false).await;
+            let failure = unreached(&not_a_socket(&scratch, "file.sock"), false).await;
             assert_eq!(failure.code, "dockerUnavailable", "{}", failure.message);
         }
 
@@ -497,14 +501,16 @@ mod tests {
         }
 
         /// A fake Engine on a new socket in `scratch`: it answers one
-        /// connection with each of `bodies` as JSON, in order, then stops
-        /// listening, so the next connection is refused. It stops before it
-        /// writes the last answer, so the client cannot connect in between.
+        /// connection with each of `bodies` as JSON, in order, then closes
+        /// its listener and puts a regular file at the socket's path (as
+        /// `not_a_socket`), so the next connection fails. It does both before
+        /// it writes the last answer, so the client cannot connect in between.
         #[cfg(unix)]
         fn engine(scratch: &super::Scratch, bodies: &'static [&'static str]) -> String {
             use std::io::{BufRead, Write};
             let path = scratch.0.join("engine.sock");
             let mut listener = Some(std::os::unix::net::UnixListener::bind(&path).expect("bind"));
+            let endpoint = format!("unix://{}", path.display());
             std::thread::spawn(move || {
                 for (index, body) in bodies.iter().enumerate() {
                     let (stream, _) = listener
@@ -514,6 +520,9 @@ mod tests {
                         .expect("accept");
                     if index + 1 == bodies.len() {
                         listener = None;
+                        let file = path.with_extension("file");
+                        std::fs::write(&file, b"").expect("create file");
+                        std::fs::rename(&file, &path).expect("replace socket");
                     }
                     let mut reader = std::io::BufReader::new(&stream);
                     let mut line = String::new();
@@ -528,7 +537,7 @@ mod tests {
                     .expect("answer");
                 }
             });
-            format!("unix://{}", path.display())
+            endpoint
         }
 
         #[cfg(unix)]
@@ -545,16 +554,16 @@ mod tests {
             }
         }
 
-        // The Engine answered `/version`, then its listener closed.
+        // The Engine answered `/version`, then could no longer be connected to.
         #[cfg(unix)]
         #[tokio::test]
-        async fn a_refused_request_after_first_contact_is_unreachable() {
+        async fn a_failed_connection_after_first_contact_is_unreachable() {
             let list = request(&["docker", "containers", "list"], None);
             let scratch = super::Scratch::new();
             let endpoint = engine(&scratch, &[VERSION]);
             let failure = super::super::run(&list, &endpoint, None, true)
                 .await
-                .expect_err("listener closed");
+                .expect_err("connection failed");
             assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
             assert!(
                 failure.message.starts_with(&unreachable_message(&endpoint)),
@@ -565,21 +574,21 @@ mod tests {
             let endpoint = engine(&scratch, &[VERSION]);
             let failure = super::super::run(&list, &endpoint, None, false)
                 .await
-                .expect_err("listener closed");
+                .expect_err("connection failed");
             assert_eq!(failure.code, "dockerUnavailable", "{}", failure.message);
         }
 
-        // A refused connection sent nothing, so the mutation did not happen.
-        // Without naming, the code stays the earlier `outcomeUnknown`.
+        // A connection that failed sent nothing, so the mutation did not
+        // happen. Without naming, the code stays the earlier `outcomeUnknown`.
         #[cfg(unix)]
         #[tokio::test]
-        async fn a_refused_mutation_was_not_sent_and_is_unreachable() {
+        async fn a_mutation_whose_connection_failed_was_not_sent_and_is_unreachable() {
             let stop = request(&["docker", "containers", "stop"], Some("web"));
             let scratch = super::Scratch::new();
             let endpoint = engine(&scratch, &[VERSION, INSPECTED]);
             let failure = super::super::run(&stop, &endpoint, None, true)
                 .await
-                .expect_err("listener closed");
+                .expect_err("connection failed");
             assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
             assert!(
                 failure.message.starts_with(&unreachable_message(&endpoint)),
@@ -590,7 +599,7 @@ mod tests {
             let endpoint = engine(&scratch, &[VERSION, INSPECTED]);
             let failure = super::super::run(&stop, &endpoint, None, false)
                 .await
-                .expect_err("listener closed");
+                .expect_err("connection failed");
             assert_eq!(failure.code, "outcomeUnknown", "{}", failure.message);
         }
 
