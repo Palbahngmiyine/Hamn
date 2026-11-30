@@ -113,8 +113,10 @@ const NAME_UNREACHABLE_ENDPOINT: bool = !cfg!(target_os = "macos");
 /// missing Unix socket, or a refused or failed transport connection, after
 /// which the request was never sent (so a mutation is not `outcomeUnknown`).
 /// A timeout is never `dockerUnreachable`, on the first `/version` request
-/// included: it cannot tell an absent Engine from a stalled one. Every other
-/// error, a timeout included, is `otherwise(error)`, so a read keeps
+/// included: it cannot tell an absent Engine from a stalled one. That holds
+/// for the client's 30-second deadline and for an operating system connect
+/// that timed out first (`timed_out`), both what dropped packets give. Every
+/// other error, a timeout included, is `otherwise(error)`, so a read keeps
 /// `dockerUnavailable` and a mutation keeps `outcomeUnknown`.
 fn classify(
     endpoint: &str,
@@ -124,7 +126,7 @@ fn classify(
 ) -> Failure {
     let unreached = match &error {
         bollard::errors::Error::SocketNotFoundError(_) => true,
-        bollard::errors::Error::HyperLegacyError { err } => err.is_connect(),
+        bollard::errors::Error::HyperLegacyError { err } => err.is_connect() && !timed_out(&error),
         _ => false,
     };
     if name_unreachable_endpoint && unreached {
@@ -149,6 +151,22 @@ async fn reach(endpoint: &str, name_unreachable_endpoint: bool) -> Result<Docker
         .negotiate_version()
         .await
         .map_err(failure)
+}
+
+/// Whether an error in `error`'s source chain, `error` included, is an I/O
+/// error of kind `TimedOut`, such as a TCP connect's `ETIMEDOUT`.
+fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// The innermost error of `error`'s source chain, such as the operating
@@ -642,6 +660,45 @@ mod tests {
                     );
                 }
             }
+        }
+
+        /// An error whose source is `cause`, as the HTTP client wraps the
+        /// operating system's error of a failed connect.
+        #[derive(Debug)]
+        struct Wrapped(std::io::Error);
+
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("client error (Connect)")
+            }
+        }
+
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        // A TCP connect the kernel gave up on is a timeout, at any depth of
+        // the chain; a refused or other failed connect is not.
+        #[test]
+        fn a_connect_that_timed_out_is_a_timeout() {
+            use super::super::timed_out;
+            use std::io::{Error, ErrorKind};
+            let timed_out_connect = || Error::from(ErrorKind::TimedOut);
+            assert!(timed_out(&timed_out_connect()));
+            assert!(timed_out(&Wrapped(timed_out_connect())));
+            assert!(timed_out(&Wrapped(Error::other(Wrapped(
+                timed_out_connect()
+            )))));
+            for kind in [
+                ErrorKind::ConnectionRefused,
+                ErrorKind::NotFound,
+                ErrorKind::Other,
+            ] {
+                assert!(!timed_out(&Wrapped(Error::from(kind))), "{kind:?}");
+            }
+            assert!(!timed_out(&bollard::errors::Error::RequestTimeoutError));
         }
 
         #[tokio::test]
