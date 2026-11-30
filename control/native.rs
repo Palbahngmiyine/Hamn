@@ -4,6 +4,7 @@ use crate::{
     tui_state::{State, split_command},
 };
 use serde_json::Value;
+use std::{ffi::OsStr, path::PathBuf};
 use tokio::io::AsyncReadExt;
 
 // Connection and authentication options must survive both command parsing and
@@ -316,8 +317,9 @@ pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, _: Lookup) ->
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 /// Windows has no execute bit: a file named as `lookup` would try. Go's
-/// search skips an empty PATH entry instead of reading the current
-/// directory; this check skips it for both lookups.
+/// and Rust's searches skip an empty PATH entry instead of reading the
+/// current directory; this check skips it for both lookups. Go's separate
+/// current-directory step is in `go_lookpath_directories`.
 #[cfg(not(unix))]
 pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, lookup: Lookup) -> bool {
     if directory.as_os_str().is_empty() {
@@ -330,6 +332,69 @@ pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, lookup: Looku
     names
         .iter()
         .any(|file| std::fs::metadata(directory.join(file)).is_ok_and(|m| m.is_file()))
+}
+/// The directories kubectl's plugin search (Go's `exec.LookPath`) tries.
+/// On Windows Go first tries the current directory unless the variable
+/// `NoDefaultCurrentDirectoryInExePath` exists (Go 1.27
+/// `os/exec/lp_windows.go`), and kubectl accepts that match (`exec.ErrDot`,
+/// `kubectl/pkg/cmd/skiplookerr_go119.go`). On Unix an empty PATH entry is
+/// the current directory instead.
+fn go_lookpath_directories(path: Option<&OsStr>, current_directory_first: bool) -> Vec<PathBuf> {
+    current_directory_first
+        .then(|| PathBuf::from("."))
+        .into_iter()
+        .chain(path.into_iter().flat_map(std::env::split_paths))
+        .collect()
+}
+/// The directories Hamn's own `Command::new` searches: PATH on Unix. On
+/// Windows Rust's std (`std/src/sys/process/windows.rs` `search_paths`)
+/// first tries Hamn's directory, the system directory and the Windows
+/// directory; its other step, a child PATH, Hamn never sets.
+fn rust_spawn_directories(
+    application: Option<PathBuf>,
+    system: [Option<PathBuf>; 2],
+    path: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    application
+        .into_iter()
+        .chain(system.into_iter().flatten())
+        .chain(path.into_iter().flat_map(std::env::split_paths))
+        .collect()
+}
+/// Whether Hamn's `Command::new(name)` would find a program.
+pub(crate) fn spawn_finds(name: &str) -> bool {
+    #[cfg(unix)]
+    let (application, system) = (None, [None, None]);
+    #[cfg(not(unix))]
+    let (application, system) = (
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(PathBuf::from)),
+        windows_directories(),
+    );
+    rust_spawn_directories(application, system, std::env::var_os("PATH").as_deref())
+        .iter()
+        .any(|directory| runnable_in(directory, name, Lookup::RustSpawn))
+}
+/// `GetSystemDirectoryW` and `GetWindowsDirectoryW`, read as std reads them.
+#[cfg(not(unix))]
+fn windows_directories() -> [Option<PathBuf>; 2] {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let read = |call: unsafe extern "system" fn(*mut u16, u32) -> u32| {
+        // 32767 UTF-16 units is the longest Windows path, plus the NUL.
+        let mut buffer = vec![0u16; 32768];
+        // SAFETY: the call writes at most `buffer.len()` units into it.
+        let length = unsafe { call(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        // 0 is a failure; a length not below the size is the size needed.
+        (length != 0 && length < buffer.len())
+            .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])))
+    };
+    [read(GetSystemDirectoryW), read(GetWindowsDirectoryW)]
 }
 /// Which program will search PATH for the name. Unix search is the same for
 /// both; on Windows they add different extensions.
@@ -476,9 +541,10 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
     {
         return false;
     }
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
+    let directories = go_lookpath_directories(
+        std::env::var_os("PATH").as_deref(),
+        cfg!(not(unix)) && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none(),
+    );
     let mut candidate = String::from("kubectl");
     for part in &args[index..] {
         if part.starts_with('-') || part.contains('/') {
@@ -493,7 +559,9 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
         }
         // kubectl also accepts literal hyphens for plugin subcommands.
         for name in [candidate.clone(), candidate.replace('_', "-")] {
-            if std::env::split_paths(&path).any(|dir| runnable_in(&dir, &name, Lookup::GoLookPath))
+            if directories
+                .iter()
+                .any(|dir| runnable_in(dir, &name, Lookup::GoLookPath))
             {
                 return true;
             }
@@ -859,6 +927,39 @@ mod tests {
     fn windows_rust_spawn_adds_exe_only_to_a_name_without_an_extension() {
         assert_eq!(rust_spawn_names("docker"), ["docker.exe"]);
         assert_eq!(rust_spawn_names("docker.cmd"), ["docker.cmd"]);
+    }
+    #[test]
+    fn windows_plugin_search_tries_the_current_directory_before_path() {
+        let path = std::env::join_paths(["/a", "/b"]).unwrap();
+        let dirs = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            go_lookpath_directories(Some(&path), true),
+            dirs(&[".", "/a", "/b"])
+        );
+        assert_eq!(
+            go_lookpath_directories(Some(&path), false),
+            dirs(&["/a", "/b"])
+        );
+        // Go checks the current directory even when PATH is unset.
+        assert_eq!(go_lookpath_directories(None, true), dirs(&["."]));
+        assert!(go_lookpath_directories(None, false).is_empty());
+    }
+    #[test]
+    fn windows_spawn_search_tries_hamn_and_system_directories_before_path() {
+        let path = std::env::join_paths(["/p"]).unwrap();
+        let dirs = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            rust_spawn_directories(
+                Some("/hamn".into()),
+                [Some("/system32".into()), Some("/windows".into())],
+                Some(&path),
+            ),
+            dirs(&["/hamn", "/system32", "/windows", "/p"])
+        );
+        assert_eq!(
+            rust_spawn_directories(None, [None, Some("/windows".into())], None),
+            dirs(&["/windows"])
+        );
     }
     #[test]
     fn windows_go_lookpath_follows_pathext_like_kubectl() {

@@ -1951,25 +1951,8 @@ fn label_tone(row: &Value) -> theme::Tone {
 }
 
 pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &str) {
-    let dependency = |name: &str| {
-        // On Windows, Hamn's Command::new searches its own directory before PATH.
-        #[cfg(not(unix))]
-        if std::env::current_exe().is_ok_and(|exe| {
-            exe.parent().is_some_and(|directory| {
-                crate::native::runnable_in(directory, name, crate::native::Lookup::RustSpawn)
-            })
-        }) {
-            return true;
-        }
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path)
-                .any(|directory| {
-                    crate::native::runnable_in(&directory, name, crate::native::Lookup::RustSpawn)
-                })
-        })
-    };
     let found = |name: &str| {
-        if dependency(name) {
+        if crate::native::spawn_finds(name) {
             Span::styled("found", theme::level(Level::Info))
         } else {
             Span::styled("missing", theme::level(Level::Error))
