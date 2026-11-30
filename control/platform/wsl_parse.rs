@@ -117,15 +117,21 @@ fn is_header(line: &str) -> bool {
 /// it runs `sleep`.
 pub const HOLDER_READY: &str = "hamn-holding";
 
-/// Whether the holder's output so far holds the marker, whether WSL relayed
-/// it as UTF-8 or UTF-16LE.
+/// Whether the holder's output so far holds the marker as a whole line,
+/// ended by a newline, whether WSL relayed it as UTF-8 or UTF-16LE. Output
+/// read so far may end inside a character or a line, so a decoding failure
+/// here only means "not yet"; the caller decodes the final output itself.
 pub fn holder_ready(output: &[u8]) -> bool {
     let text = decode(output).ok().or_else(|| {
         // A read may stop inside a UTF-16 code unit: drop the odd byte.
         let even = &output[..output.len() - output.len() % 2];
         decode(even).ok()
     });
-    text.is_some_and(|text| text.lines().any(|line| line.trim_end_matches(['\r', '\0']) == HOLDER_READY))
+    text.is_some_and(|text| {
+        // Only lines a newline ended: the rest may still grow.
+        let complete = text.rsplit_once('\n').map_or("", |(complete, _)| complete);
+        complete.lines().any(|line| line.trim_end_matches(['\r', '\0']) == HOLDER_READY)
+    })
 }
 
 fn parse_row(line: &str) -> Result<Distro> {
@@ -440,6 +446,11 @@ mod tests {
         assert!(holder_ready(&split));
         assert!(!holder_ready(b""));
         assert!(!holder_ready(b"hamn-hold"));
+        // A read that stops right after the marker's text is not yet a line.
+        assert!(!holder_ready(b"hamn-holding"));
+        assert!(!holder_ready(b"hamn-holding-error"));
+        assert!(!holder_ready(b"hamn-holding-error\n"));
+        assert!(holder_ready(b"notice\nhamn-holding\n"));
         assert!(!holder_ready(b"sh: sleep: not found\n"));
     }
 

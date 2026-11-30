@@ -27,8 +27,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const START_POLL: Duration = Duration::from_millis(250);
 /// The most characters of `wsl.exe`'s own message a failure quotes.
 const DETAIL_CHARS: usize = 300;
-/// The most holder output read while looking for its marker.
-const HOLDER_OUTPUT_LIMIT: usize = 4096;
+/// The most holder output read while looking for its ready line; the
+/// holder's shell prints only that line, so more means something else ran.
+const HOLDER_OUTPUT_LIMIT: usize = 64 * 1024;
 
 pub(super) async fn call(request: &Request) -> Result<Value> {
     let operation = request.operation();
@@ -149,28 +150,44 @@ async fn wait_for_holder(
             read = stdout.read(&mut chunk) => read,
         };
         match read {
-            Ok(count) if count > 0 && seen.len() < HOLDER_OUTPUT_LIMIT => {
+            Ok(count) if count > 0 => {
                 seen.extend_from_slice(&chunk[..count]);
                 if wsl_parse::holder_ready(&seen) {
                     return Ok(());
                 }
+                if seen.len() > HOLDER_OUTPUT_LIMIT {
+                    return Err(unavailable(format!(
+                        "the wsl.exe holding {name} open printed {} bytes without its ready line",
+                        seen.len()
+                    )));
+                }
             }
-            // End of output, an error, or output that is not the marker.
+            // End of output or a read error: the holder is ending. Output
+            // that cannot be decoded is `coreProtocol` (Requirement 5.5).
             _ => {
-                let status = tokio::time::timeout_at(deadline, holder.wait())
-                    .await
-                    .map_err(|_| interrupted(true, "deadline exceeded"))?;
-                return Err(holder_exited(name, status));
+                let printed = wsl_parse::decode(&seen)?;
+                let status = tokio::select! {
+                    _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
+                    _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
+                    status = holder.wait() => status,
+                };
+                let printed: String = printed.trim().chars().take(DETAIL_CHARS).collect();
+                return Err(unavailable(format!("{}: {printed}", holder_exited_text(name, status))));
             }
         }
     }
 }
 
 fn holder_exited(name: &str, status: std::io::Result<std::process::ExitStatus>) -> Failure {
-    let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
     unavailable(format!(
-        "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"
+        "{}; run wsl --distribution {name} to see WSL's own message",
+        holder_exited_text(name, status)
     ))
+}
+
+fn holder_exited_text(name: &str, status: std::io::Result<std::process::ExitStatus>) -> String {
+    let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
+    format!("the wsl.exe holding {name} open exited ({status})")
 }
 
 /// The detached process that keeps one instance of `name` open. `/bin/sh`
