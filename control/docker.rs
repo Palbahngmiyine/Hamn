@@ -92,15 +92,61 @@ async fn confirmed(docker: &Docker, id: &str) -> Result<Value> {
 /// Windows, `tcp://`), or an absolute Unix socket path, which means
 /// `unix://` (`docker_context` passes its private socket that way). Every
 /// request has a 30-second deadline.
-fn connect(endpoint: &str) -> Result<Docker> {
+fn connect(endpoint: &str) -> std::result::Result<Docker, bollard::errors::Error> {
     let host = if endpoint.starts_with('/') {
         format!("unix://{endpoint}")
     } else {
         endpoint.to_owned()
     };
-    Ok(Docker::connect_with_host(&host)
-        .map_err(failure)?
-        .with_timeout(std::time::Duration::from_secs(30)))
+    Ok(Docker::connect_with_host(&host)?.with_timeout(std::time::Duration::from_secs(30)))
+}
+
+/// Whether an Engine that cannot be connected to is reported as
+/// `dockerUnreachable` naming the endpoint (Requirements 4.2, 5.7). macOS
+/// keeps `dockerUnavailable`, its code before the platform layer
+/// (Requirement 2).
+const NAME_UNREACHABLE_ENDPOINT: bool = !cfg!(target_os = "macos");
+
+/// A client for `endpoint` (as `connect`) that has negotiated the API version
+/// with the Engine. With `name_unreachable_endpoint`, a failure to connect at
+/// all, a missing Unix socket or a refused or failed transport connection, is
+/// `dockerUnreachable` with `endpoint` as given in its message. Every other
+/// failure keeps `failure`'s code, a timeout included: it cannot tell an
+/// absent Engine from one that accepted the connection and then stalled.
+async fn reach(endpoint: &str, name_unreachable_endpoint: bool) -> Result<Docker> {
+    let unreached = |error: bollard::errors::Error| {
+        let not_connected = match &error {
+            bollard::errors::Error::SocketNotFoundError(_) => true,
+            bollard::errors::Error::HyperLegacyError { err } => err.is_connect(),
+            _ => false,
+        };
+        if name_unreachable_endpoint && not_connected {
+            Failure::new(
+                "dockerUnreachable",
+                format!(
+                    "cannot reach the Docker Engine at {endpoint}: {}",
+                    root_cause(&error)
+                ),
+            )
+        } else {
+            failure(error)
+        }
+    };
+    connect(endpoint)
+        .map_err(unreached)?
+        .negotiate_version()
+        .await
+        .map_err(unreached)
+}
+
+/// The innermost error of `error`'s source chain, such as the operating
+/// system's "Connection refused" under the HTTP client's "client error".
+fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
 }
 
 pub async fn execute(
@@ -108,10 +154,7 @@ pub async fn execute(
     endpoint: &str,
     events: Option<&crate::stream::Events>,
 ) -> Result<Value> {
-    let docker = connect(endpoint)?
-        .negotiate_version()
-        .await
-        .map_err(failure)?;
+    let docker = reach(endpoint, NAME_UNREACHABLE_ENDPOINT).await?;
     match request.operation().as_str() {
         "docker containers list" => {
             return value(
@@ -271,10 +314,10 @@ pub async fn execute(
 
 #[cfg(test)]
 mod tests {
-    use super::connect;
+    use super::{connect, failure};
 
     fn refusal(endpoint: &str) -> String {
-        match connect(endpoint) {
+        match connect(endpoint).map_err(failure) {
             Ok(_) => panic!("{endpoint} connected"),
             Err(failure) => {
                 assert_eq!(failure.code, "dockerUnavailable", "{endpoint}");
@@ -323,6 +366,119 @@ mod tests {
             refusal(&format!("unix://{root}/engine.sock")),
             format!("Socket not found: {root}/engine.sock")
         );
+    }
+
+    // Under `platform` so the hosted Linux job's `platform::` filter runs it.
+    mod platform {
+        use super::super::reach;
+
+        /// The failure of a first contact with `endpoint`, which must fail.
+        async fn unreached(
+            endpoint: &str,
+            name_unreachable_endpoint: bool,
+        ) -> crate::model::Failure {
+            match reach(endpoint, name_unreachable_endpoint).await {
+                Ok(_) => panic!("{endpoint} answered"),
+                Err(failure) => failure,
+            }
+        }
+
+        #[tokio::test]
+        async fn docker_unreachable_names_the_endpoint() {
+            #[cfg(unix)]
+            let (_scratch, endpoint) = {
+                let scratch = super::Scratch::new();
+                // The directory is new and empty: no socket was ever opened there.
+                let endpoint = format!("unix://{}/engine.sock", scratch.0.display());
+                (scratch, endpoint)
+            };
+            #[cfg(windows)]
+            let endpoint = format!("npipe:////./pipe/hamn-never-opened-{}", std::process::id());
+            let failure = unreached(&endpoint, true).await;
+            assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
+            assert!(failure.message.contains(&endpoint), "{}", failure.message);
+        }
+
+        /// A TCP endpoint on a loopback port that was just closed.
+        fn closed_tcp_endpoint() -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("bound address").port();
+            format!("tcp://127.0.0.1:{port}")
+        }
+
+        // These fail at the first request, after the client was built.
+        #[tokio::test]
+        async fn refused_connections_are_unreachable_and_name_the_endpoint() {
+            #[cfg(unix)]
+            let scratch = super::Scratch::new();
+            let mut endpoints = vec![closed_tcp_endpoint()];
+            #[cfg(unix)]
+            {
+                // A socket file that nothing listens on any more.
+                let path = scratch.0.join("stale.sock");
+                drop(std::os::unix::net::UnixListener::bind(&path).expect("bind socket"));
+                endpoints.push(format!("unix://{}", path.display()));
+            }
+            for endpoint in endpoints {
+                let failure = unreached(&endpoint, true).await;
+                assert_eq!(
+                    failure.code, "dockerUnreachable",
+                    "{endpoint}: {}",
+                    failure.message
+                );
+                assert!(
+                    failure
+                        .message
+                        .starts_with(&format!("cannot reach the Docker Engine at {endpoint}: "))
+                        && failure.message.contains("refused"),
+                    "{}",
+                    failure.message
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn without_naming_an_unreached_engine_keeps_docker_unavailable() {
+            let scratch = super::Scratch::new();
+            let missing = scratch.0.join("engine.sock");
+            let failure = unreached(&format!("unix://{}", missing.display()), false).await;
+            assert_eq!(
+                (failure.code.as_str(), failure.message),
+                (
+                    "dockerUnavailable",
+                    format!("Socket not found: {}", missing.display())
+                )
+            );
+            let failure = unreached(&closed_tcp_endpoint(), false).await;
+            assert_eq!(failure.code, "dockerUnavailable", "{}", failure.message);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn only_macos_keeps_docker_unavailable_for_an_unreached_engine() {
+            let scratch = super::Scratch::new();
+            let endpoint = format!("unix://{}/engine.sock", scratch.0.display());
+            let failure = unreached(&endpoint, super::super::NAME_UNREACHABLE_ENDPOINT).await;
+            let expected = if cfg!(target_os = "macos") {
+                "dockerUnavailable"
+            } else {
+                "dockerUnreachable"
+            };
+            assert_eq!(failure.code, expected, "{}", failure.message);
+        }
+
+        #[tokio::test]
+        async fn an_endpoint_that_cannot_be_parsed_is_not_unreachable() {
+            let failure = unreached("relative/engine.sock", true).await;
+            assert_eq!(
+                (failure.code.as_str(), failure.message.as_str()),
+                (
+                    "dockerUnavailable",
+                    "URI scheme is not supported: relative/engine.sock"
+                )
+            );
+        }
     }
 
     #[test]
