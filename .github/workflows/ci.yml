@@ -82,6 +82,64 @@ jobs:
           nix develop .#ci --command cargo test --locked -p hamn platform:: 2>&1 | tee "$log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
 
+  # Windows has no Nix, so the runner's preinstalled rustup installs the
+  # toolchain rust-toolchain.toml pins (rustup checks its digests). build.rs
+  # skips the macOS C core, so this links the Rust executable alone with
+  # MSVC and runs the platform layer's tests on both hosted architectures.
+  windows:
+    name: Windows ${{ matrix.arch }} build and platform tests
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: X64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Assert hosted Windows runner architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_OS" = Windows ]
+          [ "$RUNNER_ARCH" = "$EXPECTED_ARCH" ]
+      # An emulated x64 toolchain on the Arm runner would build x64 and
+      # prove nothing about Arm64, so require the native host and the
+      # pinned version.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          channel="$(tr -d '\r' <rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')"
+          [ -n "$channel" ]
+          rustc -vV | tr -d '\r' | tee "$RUNNER_TEMP/rustc.txt"
+          grep -qx "host: $EXPECTED_TARGET" "$RUNNER_TEMP/rustc.txt"
+          grep -qx "release: $channel" "$RUNNER_TEMP/rustc.txt"
+      - name: Build and link Hamn
+        run: cargo build --locked -p hamn
+      # A test filter that matches nothing still exits 0, so require that
+      # the platform tests actually ran and passed.
+      - name: Run the platform layer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/platform-tests.log"
+          cargo test --locked -p hamn platform:: 2>&1 | tee "$log"
+          tr -d '\r' <"$log" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed'
+
   # Every local macOS gate runs exactly once across these shards (see
   # `make check-ci-macos-shards`), each shard on its own machine; the
   # Makefile decides which gates of a shard may run side by side. PRs build
