@@ -112,20 +112,19 @@ const NAME_UNREACHABLE_ENDPOINT: bool = !cfg!(target_os = "macos");
 /// reached is `dockerUnreachable` with `endpoint` as given in its message: a
 /// missing Unix socket, or a refused or failed transport connection, after
 /// which the request was never sent (so a mutation is not `outcomeUnknown`).
-/// A timeout counts only on `first_contact`, the `/version` request: it
-/// cannot tell an absent Engine from a stalled one, and after that the Engine
-/// was reached. Every other error is `otherwise(error)`.
+/// A timeout is never `dockerUnreachable`, on the first `/version` request
+/// included: it cannot tell an absent Engine from a stalled one. Every other
+/// error, a timeout included, is `otherwise(error)`, so a read keeps
+/// `dockerUnavailable` and a mutation keeps `outcomeUnknown`.
 fn classify(
     endpoint: &str,
     name_unreachable_endpoint: bool,
-    first_contact: bool,
     error: bollard::errors::Error,
     otherwise: fn(bollard::errors::Error) -> Failure,
 ) -> Failure {
     let unreached = match &error {
         bollard::errors::Error::SocketNotFoundError(_) => true,
         bollard::errors::Error::HyperLegacyError { err } => err.is_connect(),
-        bollard::errors::Error::RequestTimeoutError => first_contact,
         _ => false,
     };
     if name_unreachable_endpoint && unreached {
@@ -142,14 +141,14 @@ fn classify(
 }
 
 /// A client for `endpoint` (as `connect`) that has negotiated the API version
-/// with the Engine; a failure is classified as a first contact.
+/// with the Engine; a failure is classified as a read.
 async fn reach(endpoint: &str, name_unreachable_endpoint: bool) -> Result<Docker> {
-    let first_contact = |error| classify(endpoint, name_unreachable_endpoint, true, error, failure);
+    let failure = |error| classify(endpoint, name_unreachable_endpoint, error, failure);
     connect(endpoint)
-        .map_err(first_contact)?
+        .map_err(failure)?
         .negotiate_version()
         .await
-        .map_err(first_contact)
+        .map_err(failure)
 }
 
 /// The innermost error of `error`'s source chain, such as the operating
@@ -181,16 +180,9 @@ async fn run(
     // These shadow the functions of the same names, which they fall back to,
     // so every request below reports an unreached Engine the same way.
     // `confirmation_failure` stays as it is: the mutation was already accepted.
-    let failure = |error| classify(endpoint, name_unreachable_endpoint, false, error, failure);
-    let mutation_failure = |error| {
-        classify(
-            endpoint,
-            name_unreachable_endpoint,
-            false,
-            error,
-            mutation_failure,
-        )
-    };
+    let failure = |error| classify(endpoint, name_unreachable_endpoint, error, failure);
+    let mutation_failure =
+        |error| classify(endpoint, name_unreachable_endpoint, error, mutation_failure);
     let docker = reach(endpoint, name_unreachable_endpoint).await?;
     match request.operation().as_str() {
         "docker containers list" => {
@@ -485,26 +477,23 @@ mod tests {
         // A socket whose listener never accepts: the kernel completes the
         // connection, and the `/version` answer never comes. The paused
         // clock jumps to the 30-second deadline once nothing else can run.
+        // A timeout cannot tell an absent Engine from a stalled one, so it
+        // is never `dockerUnreachable`, on first contact included.
         #[cfg(unix)]
         #[tokio::test(start_paused = true)]
-        async fn a_first_contact_that_times_out_is_unreachable() {
+        async fn a_first_contact_that_times_out_stays_docker_unavailable() {
             let scratch = super::Scratch::new();
             let path = scratch.0.join("silent.sock");
             let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
             let endpoint = format!("unix://{}", path.display());
-            let failure = unreached(&endpoint, true).await;
-            assert_eq!(
-                (failure.code.as_str(), failure.message),
-                (
-                    "dockerUnreachable",
-                    format!("{}Timeout error", unreachable_message(&endpoint))
-                )
-            );
-            let failure = unreached(&endpoint, false).await;
-            assert_eq!(
-                (failure.code.as_str(), failure.message.as_str()),
-                ("dockerUnavailable", "Timeout error")
-            );
+            for name_unreachable_endpoint in [true, false] {
+                let failure = unreached(&endpoint, name_unreachable_endpoint).await;
+                assert_eq!(
+                    (failure.code.as_str(), failure.message.as_str()),
+                    ("dockerUnavailable", "Timeout error"),
+                    "naming: {name_unreachable_endpoint}"
+                );
+            }
         }
 
         /// A fake Engine on a new socket in `scratch`: it answers one
@@ -617,6 +606,33 @@ mod tests {
                 "dockerUnreachable"
             };
             assert_eq!(failure.code, expected, "{}", failure.message);
+        }
+
+        // A timeout after the request was sent keeps the code it had before
+        // `classify`: a read is `dockerUnavailable`, and a mutation that may
+        // already have been applied is `outcomeUnknown`.
+        #[test]
+        fn a_timeout_is_never_unreachable() {
+            use super::super::{classify, failure, mutation_failure};
+            let endpoint = "tcp://192.0.2.1:2375";
+            for name_unreachable_endpoint in [true, false] {
+                for (otherwise, code) in [
+                    (failure as fn(_) -> _, "dockerUnavailable"),
+                    (mutation_failure, "outcomeUnknown"),
+                ] {
+                    let failure = classify(
+                        endpoint,
+                        name_unreachable_endpoint,
+                        bollard::errors::Error::RequestTimeoutError,
+                        otherwise,
+                    );
+                    assert_eq!(
+                        (failure.code.as_str(), failure.message.as_str()),
+                        (code, "Timeout error"),
+                        "naming: {name_unreachable_endpoint}"
+                    );
+                }
+            }
         }
 
         #[tokio::test]
