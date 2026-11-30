@@ -1,33 +1,174 @@
-//! Parsing of `wsl.exe` output (Requirement 5.5): pure functions compiled
-//! and tested on every OS. Empty until T4.
+//! The pure decisions of the Windows backend (Requirement 5): decoding and
+//! parsing `wsl.exe` output (5.5), the distribution lookup (5.2), the
+//! refusals (5.1, 5.4) and the Docker endpoint (5.7). Compiled and tested on
+//! every OS; `windows.rs` only runs `wsl.exe` and calls these.
+// Outside Windows only the tests call these functions.
+#![cfg_attr(not(windows), allow(dead_code))]
 
+use super::policy::Platform;
 use crate::model::{Failure, Request, Result};
+use serde_json::{Value, json};
+use std::ffi::OsStr;
+
+/// The most characters of raw output a `coreProtocol` failure quotes.
+const QUOTE_CHARS: usize = 120;
+
+/// Docker's own default on Windows (bollard `DEFAULT_NAMED_PIPE`).
+const DEFAULT_DOCKER_HOST: &str = "npipe:////./pipe/docker_engine";
 
 /// One row of `wsl.exe --list --verbose`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Distro {
+    /// As WSL printed it, inner spaces kept.
     pub name: String,
+    /// As WSL printed it, such as `Running` or `Stopped`.
     pub state: String,
+    /// The WSL version, 1 or 2.
     pub version: u8,
+    /// Marked `*`: the distribution `wsl.exe` runs without `--distribution`.
     pub default: bool,
 }
 
 impl Distro {
+    /// Hamn targets WSL 2 distributions only (Requirement 5.1).
     pub fn targetable(&self) -> bool {
-        todo!()
+        self.version == 2
+    }
+
+    pub fn running(&self) -> bool {
+        self.state == "Running"
+    }
+
+    /// The `vm list` and `vm status` row: the TUI's Hamn row (`name`,
+    /// `state`, lowercase as on macOS) plus what only WSL has.
+    pub fn row(&self) -> Value {
+        json!({
+            "name": self.name,
+            "state": self.state.to_lowercase(),
+            "platform": Platform::Wsl.name(),
+            "wslVersion": self.version,
+            "default": self.default,
+            "targetable": self.targetable(),
+        })
     }
 }
 
-pub fn decode(_bytes: &[u8]) -> Result<String> {
-    Err(Failure::new("notImplemented", "T4"))
+/// `wsl.exe` output as text. A leading `FF FE` or any NUL byte means
+/// UTF-16LE (UTF-8 text holds no NUL; UTF-16LE of ASCII text holds one in
+/// every other byte); otherwise UTF-8, with or without its BOM. Anything
+/// else is `coreProtocol` quoting the start of the raw output.
+pub fn decode(bytes: &[u8]) -> Result<String> {
+    if let Some(units) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16le(units, bytes);
+    }
+    if bytes.contains(&0) {
+        return utf16le(bytes, bytes);
+    }
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    String::from_utf8(text.to_vec())
+        .map_err(|_| protocol("output is neither UTF-16LE nor UTF-8", &String::from_utf8_lossy(bytes)))
 }
 
-pub fn parse_list_verbose(_text: &str) -> Result<Vec<Distro>> {
-    Err(Failure::new("notImplemented", "T4"))
+fn utf16le(units: &[u8], raw: &[u8]) -> Result<String> {
+    let quoted = || String::from_utf8_lossy(raw).replace('\0', "");
+    if units.len() % 2 != 0 {
+        return Err(protocol("UTF-16LE output has an odd number of bytes", &quoted()));
+    }
+    let units: Vec<u16> = units
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units).map_err(|_| protocol("UTF-16LE output is not valid UTF-16", &quoted()))
 }
 
-pub fn check_start(_request: &Request) -> Result<()> {
-    Err(Failure::new("notImplemented", "T4"))
+/// The distributions of `wsl.exe --list --verbose` text, in its order.
+///
+/// The first non-blank line is the column header and is skipped unread
+/// (Windows may localize it). Each other line is an optional `*`, then
+/// NAME, STATE and VERSION. It is read from the right: VERSION is the last
+/// word and STATE the one before it, so a NAME with spaces is kept (no
+/// Microsoft WSL page rules spaces out). A row without all three columns,
+/// or with a version other than 1 or 2, is `coreProtocol`.
+pub fn parse_list_verbose(text: &str) -> Result<Vec<Distro>> {
+    let mut lines = text
+        .lines()
+        .map(|line| line.trim_end_matches(['\r', '\0']))
+        .filter(|line| !line.trim().is_empty());
+    if lines.next().is_none() {
+        return Err(protocol("list printed no header", text));
+    }
+    lines.map(parse_row).collect()
+}
+
+fn parse_row(line: &str) -> Result<Distro> {
+    let malformed = || protocol("list row lacks NAME, STATE and VERSION", line);
+    let (default, rest) = match line.strip_prefix('*') {
+        Some(rest) => (true, rest),
+        None => (false, line),
+    };
+    let (rest, version) = rest.trim().rsplit_once(char::is_whitespace).ok_or_else(malformed)?;
+    let (name, state) = rest.trim_end().rsplit_once(char::is_whitespace).ok_or_else(malformed)?;
+    let name = name.trim();
+    let version = version.parse::<u8>().map_err(|_| malformed())?;
+    if name.is_empty() || !matches!(version, 1 | 2) {
+        return Err(malformed());
+    }
+    Ok(Distro { name: name.into(), state: state.into(), version, default })
+}
+
+/// The distribution named exactly `name`, or `profileUnavailable`.
+pub fn find<'a>(distros: &'a [Distro], name: &str) -> Result<&'a Distro> {
+    distros.iter().find(|distro| distro.name == name).ok_or_else(|| {
+        Failure::new(
+            "profileUnavailable",
+            format!("no WSL distribution is named {name}; list them with: hamn --headless vm list"),
+        )
+    })
+}
+
+/// `invalidRequest` for a WSL 1 distribution, which `vm start` and
+/// `vm stop` do not target.
+pub fn check_targetable(distro: &Distro) -> Result<()> {
+    if distro.targetable() {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "invalidRequest",
+        format!(
+            "{} is a WSL 1 distribution and Hamn targets only WSL 2; convert it with: wsl --set-version {} 2",
+            distro.name, distro.name
+        ),
+    ))
+}
+
+/// `invalidRequest` when `vm start` carries VM resources (Requirement 5.4):
+/// WSL 2 has one resource limit for every distribution, in `.wslconfig`.
+pub fn check_start(request: &Request) -> Result<()> {
+    if request.cpu.is_none() && request.memory.is_none() && request.disk.is_none() {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "invalidRequest",
+        "--cpu, --memory and --disk do not apply to a WSL distribution: WSL 2 sets one limit for all distributions in %UserProfile%\\.wslconfig",
+    ))
+}
+
+/// `DOCKER_HOST` when set and non-empty, else the default named pipe
+/// (Requirement 5.7). A non-UTF-8 value is refused, not replaced.
+pub fn docker_endpoint(docker_host: Option<&OsStr>) -> Result<String> {
+    match docker_host {
+        None => Ok(DEFAULT_DOCKER_HOST.to_owned()),
+        Some(value) if value.is_empty() => Ok(DEFAULT_DOCKER_HOST.to_owned()),
+        Some(value) => value
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::new("invalidRequest", "DOCKER_HOST is not valid UTF-8")),
+    }
+}
+
+fn protocol(problem: &str, raw: &str) -> Failure {
+    let quoted: String = raw.chars().take(QUOTE_CHARS).collect();
+    Failure::new("coreProtocol", format!("wsl.exe {problem}: {quoted:?}"))
 }
 
 #[cfg(test)]
@@ -129,5 +270,121 @@ mod tests {
         let error = check_start(&request).unwrap_err();
         assert_eq!(error.code, "invalidRequest");
         assert!(error.message.contains(".wslconfig"), "{}", error.message);
+    }
+
+    // Beyond the acceptance tests: the other branches of each decision.
+
+    #[test]
+    fn decodes_utf8_with_bom() {
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(LIST.as_bytes());
+        assert_eq!(decode(&bytes).unwrap(), LIST);
+    }
+
+    #[test]
+    fn decodes_empty_output_as_empty_text() {
+        assert_eq!(decode(b"").unwrap(), "");
+        assert_eq!(decode(&[0xFF, 0xFE]).unwrap(), "");
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_quoting_the_output() {
+        let error = decode(b"NAME \xC3\x28 bad").unwrap_err();
+        assert_eq!(error.code, "coreProtocol");
+        assert!(error.message.contains("NAME"), "{}", error.message);
+    }
+
+    #[test]
+    fn rejects_odd_length_utf16_without_bom() {
+        let mut bytes = utf16le("NAME");
+        bytes.push(b'x');
+        assert_eq!(decode(&bytes).unwrap_err().code, "coreProtocol");
+    }
+
+    #[test]
+    fn rejects_an_unpaired_utf16_surrogate() {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(0xD800u16.to_le_bytes());
+        assert_eq!(decode(&bytes).unwrap_err().code, "coreProtocol");
+    }
+
+    #[test]
+    fn protocol_quote_is_bounded() {
+        let long = format!("NAME\n{}", "x".repeat(10_000));
+        let message = parse_list_verbose(&long).unwrap_err().message;
+        assert!(message.len() < 400, "{} bytes", message.len());
+    }
+
+    #[test]
+    fn parses_decoded_utf16_output() {
+        let distros = parse_list_verbose(&decode(&utf16le(LIST)).unwrap()).unwrap();
+        assert_eq!(distros.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Ubuntu", "Debian"]);
+    }
+
+    #[test]
+    fn output_without_header_is_protocol_error() {
+        assert_eq!(parse_list_verbose("").unwrap_err().code, "coreProtocol");
+        assert_eq!(parse_list_verbose(" \r\n\n").unwrap_err().code, "coreProtocol");
+    }
+
+    #[test]
+    fn row_without_version_or_with_unknown_version_is_protocol_error() {
+        for row in ["* Ubuntu    Running", "  Ubuntu    Running    3", "  Ubuntu    Running    x", "*    Running    2"] {
+            let text = format!("  NAME      STATE           VERSION\n{row}\n");
+            assert_eq!(parse_list_verbose(&text).unwrap_err().code, "coreProtocol", "{row}");
+        }
+    }
+
+    #[test]
+    fn dotted_names_parse_like_any_other() {
+        let distros = parse_list_verbose("  NAME            STATE      VERSION\n  Ubuntu-24.04    Stopped    2\n").unwrap();
+        assert_eq!(distros[0].name, "Ubuntu-24.04");
+    }
+
+    #[test]
+    fn find_names_the_missing_distribution() {
+        let distros = parse_list_verbose(LIST).unwrap();
+        assert_eq!(find(&distros, "Debian").unwrap().name, "Debian");
+        let error = find(&distros, "ubuntu").unwrap_err();
+        assert_eq!(error.code, "profileUnavailable");
+        assert!(error.message.contains("ubuntu"), "{}", error.message);
+    }
+
+    #[test]
+    fn row_has_the_tui_shape_and_wsl_fields() {
+        let distros = parse_list_verbose(LIST).unwrap();
+        assert_eq!(
+            distros[0].row(),
+            json!({"name": "Ubuntu", "state": "running", "platform": "windows-wsl",
+                "wslVersion": 2, "default": true, "targetable": true})
+        );
+        assert!(distros[0].running());
+        assert!(!distros[1].running());
+    }
+
+    #[test]
+    fn start_and_stop_refuse_wsl1_distributions() {
+        let distros = parse_list_verbose("  NAME      STATE      VERSION\n  Legacy    Stopped    1\n  Debian    Stopped    2\n").unwrap();
+        let error = check_targetable(&distros[0]).unwrap_err();
+        assert_eq!(error.code, "invalidRequest");
+        assert!(error.message.contains("wsl --set-version Legacy 2"), "{}", error.message);
+        assert!(check_targetable(&distros[1]).is_ok());
+    }
+
+    #[test]
+    fn start_without_resources_is_admitted_and_each_resource_is_refused() {
+        let plain = Request { words: vec!["vm".into(), "start".into()], ..Default::default() };
+        assert!(check_start(&plain).is_ok());
+        let memory = Request { memory: Some(4096), ..plain.clone() };
+        let disk = Request { disk: Some(64), ..plain.clone() };
+        assert_eq!(check_start(&memory).unwrap_err().code, "invalidRequest");
+        assert_eq!(check_start(&disk).unwrap_err().code, "invalidRequest");
+    }
+
+    #[test]
+    fn windows_endpoint_prefers_docker_host_and_ignores_empty() {
+        assert_eq!(docker_endpoint(Some(OsStr::new("tcp://127.0.0.1:2375"))).unwrap(), "tcp://127.0.0.1:2375");
+        assert_eq!(docker_endpoint(None).unwrap(), "npipe:////./pipe/docker_engine");
+        assert_eq!(docker_endpoint(Some(OsStr::new(""))).unwrap(), "npipe:////./pipe/docker_engine");
     }
 }
