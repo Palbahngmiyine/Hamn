@@ -218,8 +218,12 @@ fn client_text(code: &str, message: &str) -> (Source, String) {
 }
 
 fn recognize(source: Source, text: &str) -> Option<(String, Option<&'static str>)> {
-    if let Some(rest) = after(text, "The connection to the server ") {
-        let host = rest.split(" was refused").next().unwrap_or(rest);
+    // Only the whole sentence names the cause: a line that merely begins
+    // like it keeps its own words.
+    if let Some((host, _)) = after(text, "The connection to the server ")
+        .and_then(|rest| rest.lines().next())
+        .and_then(|line| line.split_once(" was refused"))
+    {
         return Some((
             format!("Cannot reach the Kubernetes API server at {host}: connection refused"),
             Some(KUBE_UNREACHABLE),
@@ -916,5 +920,23 @@ mod tests {
             .title,
             "kubectl: panic"
         );
+    }
+
+    // kubectl's sentence names the cause after the server: "was refused".
+    // A line that only begins like it is not that sentence, so it keeps its
+    // own words and no cause is put in its place. This wording is made up
+    // for the test; it is not recorded from kubectl.
+    #[test]
+    fn the_connection_prefix_alone_is_not_taken_as_a_refusal() {
+        let summary = summarize(&cli(
+            "kubectl",
+            "exit status: 1",
+            "The connection to the server 127.0.0.1:6443 could not be negotiated\n",
+        ));
+        assert_eq!(
+            summary.title,
+            "kubectl: The connection to the server 127.0.0.1:6443 could not be negotiated"
+        );
+        assert_eq!(summary.hint, None);
     }
 }
