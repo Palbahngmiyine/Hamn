@@ -226,20 +226,7 @@ async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) 
 /// `[]` (`wsl_parse::list_after_failure`). A deadline or `cancel` during
 /// either list is reported as such, never as the verbose failure.
 async fn list(deadline: Instant, cancel: Option<&CancellationToken>) -> Result<Vec<wsl_parse::Distro>> {
-    const VERBOSE: &[&str] = &["--list", "--verbose"];
-    const QUIET: &[&str] = &["--list", "--all", "--quiet"];
-    let verbose = output(VERBOSE, deadline, cancel).await?;
-    if verbose.status.success() {
-        return wsl_parse::parse_list_verbose(&wsl_parse::decode(&verbose.stdout)?);
-    }
-    let failure = exit_failure(VERBOSE, &verbose);
-    let quiet = output(QUIET, deadline, cancel).await?;
-    let quiet = if quiet.status.success() {
-        wsl_parse::decode(&quiet.stdout)
-    } else {
-        Err(exit_failure(QUIET, &quiet))
-    };
-    wsl_parse::list_after_failure(failure, quiet)
+    wsl_parse::list(|args| output(args, deadline, cancel), exit_failure).await
 }
 
 /// `wsl.exe <args>`'s decoded standard output; a non-zero exit is
