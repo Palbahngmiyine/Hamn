@@ -17,34 +17,53 @@
 //!   steps before the updater runs.
 //! - `upgrade ...`: manifest, check, acquisition and automatic-check
 //!   operations; see `upgrade`.
+#[cfg(unix)]
 mod archive;
+#[cfg(unix)]
 mod download;
+#[cfg(unix)]
 mod files;
+#[cfg(unix)]
 mod generation;
+#[cfg(unix)]
 mod interrupt;
+#[cfg(unix)]
 mod journal;
+#[cfg(unix)]
 mod locks;
+#[cfg(unix)]
 mod manifest;
+#[cfg(unix)]
 mod progress;
+#[cfg(unix)]
 mod receipt;
+#[cfg(unix)]
 mod retention;
+#[cfg(unix)]
 mod update;
+#[cfg(unix)]
 mod upgrade;
 
+#[cfg(unix)]
 use std::{io::Write, path::Path};
+#[cfg(unix)]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// An error whose reason was already handed to the caller (for example the
 /// updater's `<name>.reason` file); `run` exits non-zero without printing it.
+#[cfg(unix)]
 #[derive(Debug)]
 struct ReportedError(String);
+#[cfg(unix)]
 impl std::fmt::Display for ReportedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
+#[cfg(unix)]
 impl std::error::Error for ReportedError {}
 
+#[cfg(unix)]
 fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
         Ok(())
@@ -54,10 +73,12 @@ fn require(condition: bool, message: &str) -> Result<()> {
 }
 
 /// One diagnostic line on stderr; a closed stream is not an error.
+#[cfg(unix)]
 fn diagnostic(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
+#[cfg(unix)]
 pub fn run() -> i32 {
     let args = std::env::args_os()
         .skip(2)
@@ -89,8 +110,22 @@ pub fn run() -> i32 {
     }
 }
 
+/// Outside Unix there is no managed installation to publish, update or prune
+/// (`system upgrade` and `system uninstall` are unsupported there), so the
+/// private installer mode is refused like the C internal modes: one
+/// `unsupportedOnPlatform` line on stderr and exit 2.
+#[cfg(not(unix))]
+pub fn run() -> i32 {
+    eprintln!(
+        "hamn: unsupportedOnPlatform: __install-support is not supported on {}: the installer manages only Unix installations",
+        crate::platform::CURRENT.name()
+    );
+    2
+}
+
 /// Collects after a committed installation and reports what happened;
 /// failure only defers cleanup.
+#[cfg(unix)]
 fn collect_reporting(transaction: &locks::Transaction, keep: &[&str]) -> Result<()> {
     let collection = retention::collect(transaction, keep)?;
     for name in collection.removed {
@@ -103,6 +138,7 @@ fn collect_reporting(transaction: &locks::Transaction, keep: &[&str]) -> Result<
 }
 
 /// `install HAMN_BINARY BINDIR DATADIR` (`make install`).
+#[cfg(unix)]
 fn install(args: &[String]) -> i32 {
     let [source, bindir, datadir] = args else {
         diagnostic("usage: hamn __install-support install HAMN_BINARY BINDIR DATADIR");
@@ -140,6 +176,7 @@ fn install(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(unix)]
 fn dispatch(args: &[String]) -> Result<()> {
     let values: Vec<&str> = args.iter().map(String::as_str).collect();
     match values.as_slice() {
@@ -191,7 +228,7 @@ fn dispatch(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod test_support {
     use std::{
         path::PathBuf,
