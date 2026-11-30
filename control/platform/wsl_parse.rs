@@ -114,26 +114,66 @@ fn is_header(line: &str) -> bool {
 }
 
 /// What `vm list` is when `wsl.exe --list --verbose` exited non-zero with
-/// `verbose`, given `quiet`, the decoded output of `wsl.exe --list --all
-/// --quiet` (or why it failed).
+/// `verbose`, given `quiet`: the decoded output of a successful `wsl.exe
+/// --list --all --quiet`, or why it failed.
+///
+/// With no distribution registered, `--verbose` fails with
+/// `WSL_E_DEFAULT_DISTRO_NOT_FOUND` and only a localized sentence, while
+/// `--quiet` skips that check and prints nothing (microsoft/WSL
+/// `src/windows/common/WslClient.cpp` at f753835, `ListDistributionsHelper`:
+/// the throw at line 717 for `--verbose`, the one at line 786 only under
+/// `if (!options.quiet)`; both after `EnumerateDistributions`, so a service
+/// failure fails both lists). So only an empty successful quiet list makes
+/// `[]`; a name, or a failed quiet list, keeps `verbose`.
 pub fn list_after_failure(verbose: Failure, quiet: Result<String>) -> Result<Vec<Distro>> {
-    let _ = quiet;
-    Err(verbose)
+    match quiet {
+        Ok(text) if text.lines().all(|line| line.trim_matches(['\r', '\0', ' ', '\t']).is_empty()) => Ok(Vec::new()),
+        _ => Err(verbose),
+    }
 }
 
-/// The line `vm start`'s holder prints inside the distribution right before
-/// it runs `sleep`.
+/// The line `vm start`'s holder prints inside the distribution once its
+/// `sleep` is running.
 pub const HOLDER_READY: &str = "hamn-holding";
 
-/// The `/bin/sh -c` script of `vm start`'s holder. `/bin/sh` (which WSL's
-/// own init uses for `[boot] command`) finds `sleep` on the distribution's
-/// PATH, so a distribution without `/bin/sleep` (NixOS-WSL) works too. The
-/// shell prints the marker and then gives `sleep` no output, so nothing is
-/// written to the pipe after Hamn stops reading it.
+/// The `/bin/sh -c` script of `vm start`'s holder, with shell builtins only
+/// apart from `sleep`. `/bin/sh` (which WSL's own init uses for `[boot]
+/// command`) finds `sleep` on the distribution's PATH, so a distribution
+/// without `/bin/sleep` (NixOS-WSL) works too.
+///
+/// The marker proves `sleep` runs: the shell starts `sleep` in the
+/// background and prints the marker only after `/proc/<pid>/stat` shows
+/// that child as a live `sleep`, so after its `exec` (before it, the child
+/// is still the shell). A `sleep` that cannot `exec` ends or turns zombie,
+/// and the shell exits 126 without the marker; a child that never changes
+/// within the bounded number of reads exits 125. Then the shell sends its
+/// own output to `/dev/null`, so nothing is written to the pipe after Hamn
+/// stops reading it, and waits for `sleep`. A HUP, INT or TERM to the shell,
+/// or its exit, kills `sleep` (`trap`), so `sleep` does not outlive the
+/// holder; a SIGKILL to the shell cannot be trapped.
+///
+/// The script holds no `"` or `\`: `wsl.exe` splits its `--exec` command
+/// line with `CommandLineToArgvW` (microsoft/WSL `WslClient.cpp`), where
+/// those two are the only special characters inside a quoted argument.
 pub fn holder_script() -> String {
-    format!(
-        "command -v sleep >/dev/null || exit 127; echo {HOLDER_READY}; exec sleep 2147483647 </dev/null >/dev/null 2>&1"
-    )
+    [
+        "trap 'kill $pid 2>/dev/null' HUP INT TERM EXIT",
+        "command -v sleep >/dev/null || exit 127",
+        "sleep 2147483647 </dev/null >/dev/null 2>&1 &",
+        "pid=$!",
+        "tries=0",
+        "while :; do",
+        "  read -r _ comm state _ 2>/dev/null </proc/$pid/stat || exit 126",
+        "  case $state in Z|X) exit 126 ;; esac",
+        "  case $comm in '(sleep)') break ;; esac",
+        "  tries=$((tries + 1))",
+        "  [ $tries -lt 100000 ] || exit 125",
+        "done",
+        &format!("echo {HOLDER_READY}"),
+        "exec </dev/null >/dev/null 2>&1",
+        "wait $pid",
+    ]
+    .join("\n")
 }
 
 /// Whether the holder's output so far holds the marker as a whole line,
@@ -497,6 +537,20 @@ mod tests {
         let quiet = Err(Failure::new("coreProtocol", "quiet output is not text"));
         let error = list_after_failure(verbose_failure(), quiet).unwrap_err();
         assert_eq!((error.code, error.message), (verbose_failure().code, verbose_failure().message));
+    }
+
+    #[test]
+    fn holder_script_survives_windows_argument_quoting() {
+        let script = holder_script();
+        assert!(!script.contains(['"', '\\']), "{script}");
+        assert!(script.contains(&format!("echo {HOLDER_READY}\n")), "{script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn holder_script_is_valid_sh() {
+        let status = std::process::Command::new("/bin/sh").args(["-n", "-c", &holder_script()]).status().unwrap();
+        assert!(status.success());
     }
 
     /// `validate` itself, on the platform whose profiles are WSL names.

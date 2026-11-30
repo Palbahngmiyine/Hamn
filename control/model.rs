@@ -481,13 +481,14 @@ impl Request {
 /// (microsoft/WSL `LxssUserSession.cpp`, `s_ValidateDistroName`:
 /// `^[a-zA-Z0-9._-]{1,N}$`); the whole name `.` or `..` is still refused.
 fn profile_name_ok(name: &str, allow_dot: bool) -> bool {
-    let _ = allow_dot;
     !name.is_empty()
         && name.len() < 64
         && name != "cache"
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || (allow_dot && c == b'.')
+        })
 }
 
 pub fn envelope(request: &Request, id: &str, result: Result<Value>) -> Value {

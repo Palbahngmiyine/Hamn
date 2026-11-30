@@ -128,7 +128,8 @@ async fn wait_until_running(
 }
 
 /// Waits until the holder's shell reports, inside the distribution, that
-/// `sleep` is about to run: a holder that fails there (no `sleep`, or a
+/// its `sleep` runs (after `exec`; see `wsl_parse::holder_script`): a
+/// holder that fails there (no `sleep`, a `sleep` that cannot `exec`, or a
 /// distribution that cannot start) is seen here, not after Hamn reported
 /// success on a `Running` that belongs to another process.
 async fn wait_for_holder(
@@ -220,14 +221,46 @@ async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) 
     Ok(wsl_parse::find(&distros, name)?.row())
 }
 
+/// The registered distributions. With none, `--list --verbose` fails with
+/// only a localized sentence; then an empty `--list --all --quiet` makes
+/// `[]` (`wsl_parse::list_after_failure`). A deadline or `cancel` during
+/// either list is reported as such, never as the verbose failure.
 async fn list(deadline: Instant, cancel: Option<&CancellationToken>) -> Result<Vec<wsl_parse::Distro>> {
-    wsl_parse::parse_list_verbose(&run(&["--list", "--verbose"], deadline, cancel).await?)
+    const VERBOSE: &[&str] = &["--list", "--verbose"];
+    const QUIET: &[&str] = &["--list", "--all", "--quiet"];
+    let verbose = output(VERBOSE, deadline, cancel).await?;
+    if verbose.status.success() {
+        return wsl_parse::parse_list_verbose(&wsl_parse::decode(&verbose.stdout)?);
+    }
+    let failure = exit_failure(VERBOSE, &verbose);
+    let quiet = output(QUIET, deadline, cancel).await?;
+    let quiet = if quiet.status.success() {
+        wsl_parse::decode(&quiet.stdout)
+    } else {
+        Err(exit_failure(QUIET, &quiet))
+    };
+    wsl_parse::list_after_failure(failure, quiet)
 }
 
-/// `wsl.exe <args>`'s decoded standard output. A child still running at
-/// the deadline or on `cancel` is killed (`kill_on_drop`). Only managed
-/// operations pass `cancel`, so its presence selects `outcomeUnknown`.
+/// `wsl.exe <args>`'s decoded standard output; a non-zero exit is
+/// `platformUnavailable` quoting `wsl.exe`'s message.
 async fn run(args: &[&str], deadline: Instant, cancel: Option<&CancellationToken>) -> Result<String> {
+    let output = output(args, deadline, cancel).await?;
+    if !output.status.success() {
+        return Err(exit_failure(args, &output));
+    }
+    wsl_parse::decode(&output.stdout)
+}
+
+/// `wsl.exe <args>`'s exit status and output, whatever the status. A child
+/// still running at the deadline or on `cancel` is killed (`kill_on_drop`).
+/// Only managed operations pass `cancel`, so its presence selects
+/// `outcomeUnknown`.
+async fn output(
+    args: &[&str],
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+) -> Result<std::process::Output> {
     let mut command = Command::new("wsl.exe");
     command
         .args(args)
@@ -245,27 +278,24 @@ async fn run(args: &[&str], deadline: Instant, cancel: Option<&CancellationToken
             None => std::future::pending().await,
         }
     };
-    let output = tokio::select! {
+    tokio::select! {
         output = child.wait_with_output() => output
-            .map_err(|error| unavailable(format!("wsl.exe {} failed: {error}", args.join(" "))))?,
-        _ = tokio::time::sleep_until(deadline) => return Err(interrupted(cancel.is_some(), "deadline exceeded")),
-        _ = cancelled => return Err(interrupted(true, "cancelled")),
-    };
-    if !output.status.success() {
-        // wsl.exe may write its message to either stream, in either encoding.
-        let message = [&output.stderr, &output.stdout]
-            .into_iter()
-            .map(|bytes| wsl_parse::decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).replace('\0', "")))
-            .find(|text| !text.trim().is_empty())
-            .unwrap_or_default();
-        let message: String = message.trim().chars().take(DETAIL_CHARS).collect();
-        return Err(unavailable(format!(
-            "wsl.exe {} exited with {}: {message}",
-            args.join(" "),
-            output.status
-        )));
+            .map_err(|error| unavailable(format!("wsl.exe {} failed: {error}", args.join(" ")))),
+        _ = tokio::time::sleep_until(deadline) => Err(interrupted(cancel.is_some(), "deadline exceeded")),
+        _ = cancelled => Err(interrupted(true, "cancelled")),
     }
-    wsl_parse::decode(&output.stdout)
+}
+
+/// `platformUnavailable` for a `wsl.exe <args>` that exited non-zero.
+fn exit_failure(args: &[&str], output: &std::process::Output) -> Failure {
+    // wsl.exe may write its message to either stream, in either encoding.
+    let message = [&output.stderr, &output.stdout]
+        .into_iter()
+        .map(|bytes| wsl_parse::decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).replace('\0', "")))
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    let message: String = message.trim().chars().take(DETAIL_CHARS).collect();
+    unavailable(format!("wsl.exe {} exited with {}: {message}", args.join(" "), output.status))
 }
 
 fn deadline(request: &Request) -> Instant {
