@@ -107,36 +107,49 @@ fn connect(endpoint: &str) -> std::result::Result<Docker, bollard::errors::Error
 /// (Requirement 2).
 const NAME_UNREACHABLE_ENDPOINT: bool = !cfg!(target_os = "macos");
 
-/// A client for `endpoint` (as `connect`) that has negotiated the API version
-/// with the Engine. With `name_unreachable_endpoint`, a failure to connect at
-/// all, a missing Unix socket or a refused or failed transport connection, is
-/// `dockerUnreachable` with `endpoint` as given in its message. Every other
-/// failure keeps `failure`'s code, a timeout included: it cannot tell an
-/// absent Engine from one that accepted the connection and then stalled.
-async fn reach(endpoint: &str, name_unreachable_endpoint: bool) -> Result<Docker> {
-    let unreached = |error: bollard::errors::Error| {
-        let not_connected = match &error {
-            bollard::errors::Error::SocketNotFoundError(_) => true,
-            bollard::errors::Error::HyperLegacyError { err } => err.is_connect(),
-            _ => false,
-        };
-        if name_unreachable_endpoint && not_connected {
-            Failure::new(
-                "dockerUnreachable",
-                format!(
-                    "cannot reach the Docker Engine at {endpoint}: {}",
-                    root_cause(&error)
-                ),
-            )
-        } else {
-            failure(error)
-        }
+/// The failure of a request to the Engine at `endpoint`. With
+/// `name_unreachable_endpoint`, an `error` that means the Engine was not
+/// reached is `dockerUnreachable` with `endpoint` as given in its message: a
+/// missing Unix socket, or a refused or failed transport connection, after
+/// which the request was never sent (so a mutation is not `outcomeUnknown`).
+/// A timeout counts only on `first_contact`, the `/version` request: it
+/// cannot tell an absent Engine from a stalled one, and after that the Engine
+/// was reached. Every other error is `otherwise(error)`.
+fn classify(
+    endpoint: &str,
+    name_unreachable_endpoint: bool,
+    first_contact: bool,
+    error: bollard::errors::Error,
+    otherwise: fn(bollard::errors::Error) -> Failure,
+) -> Failure {
+    let unreached = match &error {
+        bollard::errors::Error::SocketNotFoundError(_) => true,
+        bollard::errors::Error::HyperLegacyError { err } => err.is_connect(),
+        bollard::errors::Error::RequestTimeoutError => first_contact,
+        _ => false,
     };
+    if name_unreachable_endpoint && unreached {
+        Failure::new(
+            "dockerUnreachable",
+            format!(
+                "cannot reach the Docker Engine at {endpoint}: {}",
+                root_cause(&error)
+            ),
+        )
+    } else {
+        otherwise(error)
+    }
+}
+
+/// A client for `endpoint` (as `connect`) that has negotiated the API version
+/// with the Engine; a failure is classified as a first contact.
+async fn reach(endpoint: &str, name_unreachable_endpoint: bool) -> Result<Docker> {
+    let first_contact = |error| classify(endpoint, name_unreachable_endpoint, true, error, failure);
     connect(endpoint)
-        .map_err(unreached)?
+        .map_err(first_contact)?
         .negotiate_version()
         .await
-        .map_err(unreached)
+        .map_err(first_contact)
 }
 
 /// The innermost error of `error`'s source chain, such as the operating
@@ -154,7 +167,31 @@ pub async fn execute(
     endpoint: &str,
     events: Option<&crate::stream::Events>,
 ) -> Result<Value> {
-    let docker = reach(endpoint, NAME_UNREACHABLE_ENDPOINT).await?;
+    run(request, endpoint, events, NAME_UNREACHABLE_ENDPOINT).await
+}
+
+/// `execute`, with the platform's choice of how an unreached Engine is
+/// reported passed in so that both choices are testable on any OS.
+async fn run(
+    request: &Request,
+    endpoint: &str,
+    events: Option<&crate::stream::Events>,
+    name_unreachable_endpoint: bool,
+) -> Result<Value> {
+    // These shadow the functions of the same names, which they fall back to,
+    // so every request below reports an unreached Engine the same way.
+    // `confirmation_failure` stays as it is: the mutation was already accepted.
+    let failure = |error| classify(endpoint, name_unreachable_endpoint, false, error, failure);
+    let mutation_failure = |error| {
+        classify(
+            endpoint,
+            name_unreachable_endpoint,
+            false,
+            error,
+            mutation_failure,
+        )
+    };
+    let docker = reach(endpoint, name_unreachable_endpoint).await?;
     match request.operation().as_str() {
         "docker containers list" => {
             return value(
@@ -399,42 +436,33 @@ mod tests {
             assert!(failure.message.contains(&endpoint), "{}", failure.message);
         }
 
-        /// A TCP endpoint on a loopback port that was just closed.
-        fn closed_tcp_endpoint() -> String {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-            let port = listener.local_addr().expect("bound address").port();
-            format!("tcp://127.0.0.1:{port}")
+        /// `unix://` for a socket file in `scratch` that nothing listens on
+        /// any more: connecting to it is refused.
+        #[cfg(unix)]
+        fn stale_socket(scratch: &super::Scratch) -> String {
+            let path = scratch.0.join("stale.sock");
+            drop(std::os::unix::net::UnixListener::bind(&path).expect("bind socket"));
+            format!("unix://{}", path.display())
         }
 
-        // These fail at the first request, after the client was built.
+        #[cfg(unix)]
+        fn unreachable_message(endpoint: &str) -> String {
+            format!("cannot reach the Docker Engine at {endpoint}: ")
+        }
+
+        // This one fails at the first request, after the client was built.
+        #[cfg(unix)]
         #[tokio::test]
         async fn refused_connections_are_unreachable_and_name_the_endpoint() {
-            #[cfg(unix)]
             let scratch = super::Scratch::new();
-            let mut endpoints = vec![closed_tcp_endpoint()];
-            #[cfg(unix)]
-            {
-                // A socket file that nothing listens on any more.
-                let path = scratch.0.join("stale.sock");
-                drop(std::os::unix::net::UnixListener::bind(&path).expect("bind socket"));
-                endpoints.push(format!("unix://{}", path.display()));
-            }
-            for endpoint in endpoints {
-                let failure = unreached(&endpoint, true).await;
-                assert_eq!(
-                    failure.code, "dockerUnreachable",
-                    "{endpoint}: {}",
-                    failure.message
-                );
-                assert!(
-                    failure
-                        .message
-                        .starts_with(&format!("cannot reach the Docker Engine at {endpoint}: "))
-                        && failure.message.contains("refused"),
-                    "{}",
-                    failure.message
-                );
-            }
+            let endpoint = stale_socket(&scratch);
+            let failure = unreached(&endpoint, true).await;
+            assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
+            assert!(
+                failure.message.starts_with(&unreachable_message(&endpoint)),
+                "{}",
+                failure.message
+            );
         }
 
         #[cfg(unix)]
@@ -450,8 +478,131 @@ mod tests {
                     format!("Socket not found: {}", missing.display())
                 )
             );
-            let failure = unreached(&closed_tcp_endpoint(), false).await;
+            let failure = unreached(&stale_socket(&scratch), false).await;
             assert_eq!(failure.code, "dockerUnavailable", "{}", failure.message);
+        }
+
+        // A socket whose listener never accepts: the kernel completes the
+        // connection, and the `/version` answer never comes. The paused
+        // clock jumps to the 30-second deadline once nothing else can run.
+        #[cfg(unix)]
+        #[tokio::test(start_paused = true)]
+        async fn a_first_contact_that_times_out_is_unreachable() {
+            let scratch = super::Scratch::new();
+            let path = scratch.0.join("silent.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
+            let endpoint = format!("unix://{}", path.display());
+            let failure = unreached(&endpoint, true).await;
+            assert_eq!(
+                (failure.code.as_str(), failure.message),
+                (
+                    "dockerUnreachable",
+                    format!("{}Timeout error", unreachable_message(&endpoint))
+                )
+            );
+            let failure = unreached(&endpoint, false).await;
+            assert_eq!(
+                (failure.code.as_str(), failure.message.as_str()),
+                ("dockerUnavailable", "Timeout error")
+            );
+        }
+
+        /// A fake Engine on a new socket in `scratch`: it answers one
+        /// connection with each of `bodies` as JSON, in order, then stops
+        /// listening, so the next connection is refused. It stops before it
+        /// writes the last answer, so the client cannot connect in between.
+        #[cfg(unix)]
+        fn engine(scratch: &super::Scratch, bodies: &'static [&'static str]) -> String {
+            use std::io::{BufRead, Write};
+            let path = scratch.0.join("engine.sock");
+            let mut listener = Some(std::os::unix::net::UnixListener::bind(&path).expect("bind"));
+            std::thread::spawn(move || {
+                for (index, body) in bodies.iter().enumerate() {
+                    let (stream, _) = listener
+                        .as_ref()
+                        .expect("listening")
+                        .accept()
+                        .expect("accept");
+                    if index + 1 == bodies.len() {
+                        listener = None;
+                    }
+                    let mut reader = std::io::BufReader::new(&stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).expect("read request") > 2 {
+                        line.clear();
+                    }
+                    write!(
+                        &stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .expect("answer");
+                }
+            });
+            format!("unix://{}", path.display())
+        }
+
+        #[cfg(unix)]
+        const VERSION: &str = r#"{"ApiVersion":"1.47","Version":"27.0.0"}"#;
+        #[cfg(unix)]
+        const INSPECTED: &str = r#"{"Id":"0123","Name":"/web","State":{"Status":"running"}}"#;
+
+        #[cfg(unix)]
+        fn request(words: &[&str], name: Option<&str>) -> crate::model::Request {
+            crate::model::Request {
+                words: words.iter().map(|word| (*word).to_owned()).collect(),
+                name: name.map(str::to_owned),
+                ..Default::default()
+            }
+        }
+
+        // The Engine answered `/version`, then its listener closed.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_refused_request_after_first_contact_is_unreachable() {
+            let list = request(&["docker", "containers", "list"], None);
+            let scratch = super::Scratch::new();
+            let endpoint = engine(&scratch, &[VERSION]);
+            let failure = super::super::run(&list, &endpoint, None, true)
+                .await
+                .expect_err("listener closed");
+            assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
+            assert!(
+                failure.message.starts_with(&unreachable_message(&endpoint)),
+                "{}",
+                failure.message
+            );
+            let scratch = super::Scratch::new();
+            let endpoint = engine(&scratch, &[VERSION]);
+            let failure = super::super::run(&list, &endpoint, None, false)
+                .await
+                .expect_err("listener closed");
+            assert_eq!(failure.code, "dockerUnavailable", "{}", failure.message);
+        }
+
+        // A refused connection sent nothing, so the mutation did not happen.
+        // Without naming, the code stays the earlier `outcomeUnknown`.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_refused_mutation_was_not_sent_and_is_unreachable() {
+            let stop = request(&["docker", "containers", "stop"], Some("web"));
+            let scratch = super::Scratch::new();
+            let endpoint = engine(&scratch, &[VERSION, INSPECTED]);
+            let failure = super::super::run(&stop, &endpoint, None, true)
+                .await
+                .expect_err("listener closed");
+            assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
+            assert!(
+                failure.message.starts_with(&unreachable_message(&endpoint)),
+                "{}",
+                failure.message
+            );
+            let scratch = super::Scratch::new();
+            let endpoint = engine(&scratch, &[VERSION, INSPECTED]);
+            let failure = super::super::run(&stop, &endpoint, None, false)
+                .await
+                .expect_err("listener closed");
+            assert_eq!(failure.code, "outcomeUnknown", "{}", failure.message);
         }
 
         #[cfg(unix)]
