@@ -87,9 +87,8 @@ fn utf16le(units: &[u8], raw: &[u8]) -> Result<String> {
 
 /// The distributions of `wsl.exe --list --verbose` text, in its order.
 ///
-/// The first non-blank line is the column header. Its words are not
-/// compared, but a line that looks like a row (a leading `*`, or a number
-/// last) is not a header, so truncated output is not read as an empty list.
+/// The first non-blank line must be the column header `NAME STATE
+/// VERSION`, so truncated output is not read as an empty list.
 /// Each other line is an optional `*`, then NAME, STATE and VERSION. It is
 /// read from the right: VERSION is the last word and STATE the one before
 /// it (WSL prints each state as one English word), so a NAME with spaces is
@@ -109,9 +108,24 @@ pub fn parse_list_verbose(text: &str) -> Result<Vec<Distro>> {
     lines.map(parse_row).collect()
 }
 
+/// WSL prints the header from unlocalized constants (`WSL_LIST_HEADER_*`).
 fn is_header(line: &str) -> bool {
-    let last = line.split_whitespace().next_back().unwrap_or("");
-    !line.starts_with('*') && line.split_whitespace().count() >= 3 && last.parse::<u64>().is_err()
+    line.split_whitespace().eq(["NAME", "STATE", "VERSION"])
+}
+
+/// The line `vm start`'s holder prints inside the distribution right before
+/// it runs `sleep`.
+pub const HOLDER_READY: &str = "hamn-holding";
+
+/// Whether the holder's output so far holds the marker, whether WSL relayed
+/// it as UTF-8 or UTF-16LE.
+pub fn holder_ready(output: &[u8]) -> bool {
+    let text = decode(output).ok().or_else(|| {
+        // A read may stop inside a UTF-16 code unit: drop the odd byte.
+        let even = &output[..output.len() - output.len() % 2];
+        decode(even).ok()
+    });
+    text.is_some_and(|text| text.lines().any(|line| line.trim_end_matches(['\r', '\0']) == HOLDER_READY))
 }
 
 fn parse_row(line: &str) -> Result<Distro> {
@@ -407,9 +421,26 @@ mod tests {
 
     #[test]
     fn a_lone_row_is_not_taken_for_the_header() {
-        for text in ["* Ubuntu    Running         2\n", "  Ubuntu    Running         2\n", "* Ubuntu\n"] {
+        for text in [
+            "* Ubuntu    Running         2\n",
+            "  Ubuntu    Running         2\n",
+            "* Ubuntu\n",
+            "  Ubuntu    Running    x\n",
+        ] {
             assert_eq!(parse_list_verbose(text).unwrap_err().code, "coreProtocol", "{text}");
         }
+    }
+
+    #[test]
+    fn holder_ready_needs_the_whole_marker_line_in_either_encoding() {
+        assert!(holder_ready(b"hamn-holding\n"));
+        assert!(holder_ready(&utf16le("hamn-holding\r\n")));
+        let mut split = utf16le("hamn-holding\n");
+        split.push(b'x');
+        assert!(holder_ready(&split));
+        assert!(!holder_ready(b""));
+        assert!(!holder_ready(b"hamn-hold"));
+        assert!(!holder_ready(b"sh: sleep: not found\n"));
     }
 
     #[test]

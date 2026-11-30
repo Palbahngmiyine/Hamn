@@ -16,6 +16,7 @@ use crate::model::{Failure, Request, Result};
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const START_POLL: Duration = Duration::from_millis(250);
 /// The most characters of `wsl.exe`'s own message a failure quotes.
 const DETAIL_CHARS: usize = 300;
+/// The most holder output read while looking for its marker.
+const HOLDER_OUTPUT_LIMIT: usize = 4096;
 
 pub(super) async fn call(request: &Request) -> Result<Value> {
     let operation = request.operation();
@@ -100,6 +103,7 @@ async fn wait_until_running(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    wait_for_holder(name, holder, deadline, cancel).await?;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
@@ -122,6 +126,46 @@ async fn wait_until_running(
     }
 }
 
+/// Waits until the holder's shell reports, inside the distribution, that
+/// `sleep` is about to run: a holder that fails there (no `sleep`, or a
+/// distribution that cannot start) is seen here, not after Hamn reported
+/// success on a `Running` that belongs to another process.
+async fn wait_for_holder(
+    name: &str,
+    holder: &mut Child,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut stdout = holder
+        .stdout
+        .take()
+        .ok_or_else(|| holder_exited(name, Err(std::io::Error::other("no stdout pipe"))))?;
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let read = tokio::select! {
+            _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
+            _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
+            read = stdout.read(&mut chunk) => read,
+        };
+        match read {
+            Ok(count) if count > 0 && seen.len() < HOLDER_OUTPUT_LIMIT => {
+                seen.extend_from_slice(&chunk[..count]);
+                if wsl_parse::holder_ready(&seen) {
+                    return Ok(());
+                }
+            }
+            // End of output, an error, or output that is not the marker.
+            _ => {
+                let status = tokio::time::timeout_at(deadline, holder.wait())
+                    .await
+                    .map_err(|_| interrupted(true, "deadline exceeded"))?;
+                return Err(holder_exited(name, status));
+            }
+        }
+    }
+}
+
 fn holder_exited(name: &str, status: std::io::Result<std::process::ExitStatus>) -> Failure {
     let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
     unavailable(format!(
@@ -130,14 +174,20 @@ fn holder_exited(name: &str, status: std::io::Result<std::process::ExitStatus>) 
 }
 
 /// The detached process that keeps one instance of `name` open. `/bin/sh`
-/// finds `sleep` on the distribution's PATH, so a distribution without
-/// `/bin/sleep` (NixOS-WSL) works too.
+/// (which WSL's own init uses for `[boot] command`) finds `sleep` on the
+/// distribution's PATH, so a distribution without `/bin/sleep` (NixOS-WSL)
+/// works too. The shell prints the marker and then gives `sleep` no
+/// output, so nothing is written to the pipe after Hamn stops reading it.
 fn hold(name: &str) -> Result<Child> {
+    let script = format!(
+        "command -v sleep >/dev/null || exit 127; echo {}; exec sleep 2147483647 </dev/null >/dev/null 2>&1",
+        wsl_parse::HOLDER_READY
+    );
     let mut command = Command::new("wsl.exe");
     command
-        .args(["--distribution", name, "--exec", "/bin/sh", "-c", "exec sleep 2147483647"])
+        .args(["--distribution", name, "--exec", "/bin/sh", "-c", &script])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
     command.spawn().map_err(|error| unavailable(format!("cannot run wsl.exe: {error}")))
