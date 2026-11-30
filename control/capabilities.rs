@@ -3,7 +3,9 @@ use crate::platform::{CURRENT, Support, support};
 use serde_json::{Value, json};
 
 /// `operations` lists every registered operation on every platform;
-/// `supportedOperations` names the ones this build's `platform` runs.
+/// `supportedOperations` names the ones this build's `platform` runs, always
+/// a subset of the `operations` names so each has a schema there. The
+/// `capabilities` listing itself is in neither, as before.
 pub fn describe() -> Value {
     let supported: Vec<_> = OPERATIONS
         .iter()

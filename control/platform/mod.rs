@@ -42,7 +42,9 @@ const INTERNAL_MODES: [&str; 7] = [
 ];
 
 /// `Err(unsupportedOnPlatform)` when this platform does not run the request.
-fn admit(request: &Request) -> Result<()> {
+/// `service` asks first, before argument validation, so a refused operation
+/// reports the platform rather than an argument problem.
+pub fn admit(request: &Request) -> Result<()> {
     let operation = request.operation();
     match support(CURRENT, &operation) {
         Support::Supported => Ok(()),
@@ -90,7 +92,7 @@ pub fn internal_mode(mode: &str) -> Option<i32> {
     #[cfg(not(target_os = "macos"))]
     {
         let failure = policy::unsupported(CURRENT, mode, "the C virtualization core runs only on macOS");
-        eprintln!("hamn: {}", failure.message);
+        eprintln!("hamn: {}: {}", failure.code, failure.message);
         Some(2)
     }
 }

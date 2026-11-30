@@ -13,6 +13,7 @@ pub async fn execute_stream(
     if request.operation() == "capabilities" {
         return Ok(crate::capabilities::describe());
     }
+    platform::admit(request)?;
     request.validate()?;
     if request.operation() == "k8s contexts list" {
         return Ok(crate::kubeconfig::contexts(&crate::kubeconfig::load(

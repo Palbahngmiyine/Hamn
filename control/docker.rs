@@ -89,14 +89,14 @@ async fn confirmed(docker: &Docker, id: &str) -> Result<Value> {
 }
 
 /// A client for `endpoint`: a Docker host URI (`unix://`, `npipe://` on
-/// Windows, `tcp://`), or a bare Unix socket path, which means `unix://`
-/// (`docker_context` passes its private socket that way). Every request
-/// has a 30-second deadline.
+/// Windows, `tcp://`), or an absolute Unix socket path, which means
+/// `unix://` (`docker_context` passes its private socket that way). Every
+/// request has a 30-second deadline.
 fn connect(endpoint: &str) -> Result<Docker> {
-    let host = if endpoint.contains("://") {
-        endpoint.to_owned()
-    } else {
+    let host = if endpoint.starts_with('/') {
         format!("unix://{endpoint}")
+    } else {
+        endpoint.to_owned()
     };
     Ok(Docker::connect_with_host(&host)
         .map_err(failure)?
@@ -266,5 +266,41 @@ pub async fn execute(
             "invalidRequest",
             "unsupported Docker operation",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect;
+
+    fn refusal(endpoint: &str) -> String {
+        match connect(endpoint) {
+            Ok(_) => panic!("{endpoint} connected"),
+            Err(failure) => {
+                assert_eq!(failure.code, "dockerUnavailable", "{endpoint}");
+                failure.message
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_paths_are_unix_sockets_even_with_a_scheme_like_part() {
+        for path in ["/nonexistent/hamn-docker/engine.sock", "/nonexistent/ctx://engine.sock"] {
+            assert_eq!(refusal(path), format!("Socket not found: {path}"));
+        }
+        assert_eq!(
+            refusal("unix:///nonexistent/engine.sock"),
+            "Socket not found: /nonexistent/engine.sock"
+        );
+    }
+
+    #[test]
+    fn uris_keep_their_scheme_and_the_thirty_second_deadline() {
+        let docker = connect("tcp://127.0.0.1:9").expect("building a tcp client opens no connection");
+        assert_eq!(docker.timeout(), std::time::Duration::from_secs(30));
+        assert_eq!(
+            refusal("relative/engine.sock"),
+            "URI scheme is not supported: relative/engine.sock"
+        );
     }
 }

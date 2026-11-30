@@ -6,7 +6,9 @@ fn main() {
         // The C core, Apple frameworks and Apple's compiler runtime are
         // macOS-only; other targets take the version as a Rust constant
         // (control/platform reads HAMN_VERSION_STR).
-        println!("cargo:rustc-env=HAMN_VERSION_STR={}", release_version(&root));
+        let version = release_version(&root);
+        assert!(!version.is_empty(), "HAMN_VERSION or version.txt must name a version");
+        println!("cargo:rustc-env=HAMN_VERSION_STR={version}");
         println!("cargo:rerun-if-changed=version.txt");
         println!("cargo:rerun-if-env-changed=HAMN_VERSION");
         return;
