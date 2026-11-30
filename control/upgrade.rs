@@ -1,8 +1,9 @@
 //! The human `hamn upgrade` command and post-TUI cached notices. Mutations use the same
 //! service/worker contract as headless operations; this module never installs.
 use crate::model::{Failure, Request};
+use std::ffi::OsString;
+#[cfg(unix)]
 use std::{
-    ffi::OsString,
     fs::{self, OpenOptions},
     io::{IsTerminal, Write},
     os::fd::AsRawFd,
@@ -84,10 +85,16 @@ pub fn run_cli(args: &[OsString]) -> i32 {
         let cancel = tokio_util::sync::CancellationToken::new();
         let signal = cancel.clone();
         let listener = tokio::spawn(async move {
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("signal handler");
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            #[cfg(unix)]
+            {
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("signal handler");
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            }
+            // Windows has no SIGTERM; Ctrl+C is its only interrupt here.
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
             signal.cancel();
         });
         let result = crate::service::execute_stream(&request, &cancel, None).await;
@@ -141,6 +148,7 @@ fn check_summary(value: &serde_json::Value) -> String {
     }
 }
 
+#[cfg(unix)]
 fn stable(value: &str) -> Option<[u32; 3]> {
     let mut result = [0; 3];
     let parts: Vec<_> = value
@@ -163,6 +171,7 @@ fn stable(value: &str) -> Option<[u32; 3]> {
     Some(result)
 }
 
+#[cfg(unix)]
 fn owned_regular(path: &Path, private: bool, limit: u64) -> Option<fs::Metadata> {
     let info = fs::symlink_metadata(path).ok()?;
     (info.is_file()
@@ -174,6 +183,7 @@ fn owned_regular(path: &Path, private: bool, limit: u64) -> Option<fs::Metadata>
         .then_some(info)
 }
 
+#[cfg(unix)]
 fn read_private(path: &Path) -> Option<serde_json::Value> {
     let expected = owned_regular(path, true, 4096)?;
     let file = OpenOptions::new()
@@ -219,6 +229,7 @@ fn read_private(path: &Path) -> Option<serde_json::Value> {
     Some(value)
 }
 
+#[cfg(unix)]
 fn managed_helper() -> Option<(PathBuf, PathBuf)> {
     let executable = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let invocation = std::env::args_os().next()?;
@@ -254,6 +265,7 @@ fn managed_helper() -> Option<(PathBuf, PathBuf)> {
 
 /// Call only after a successful TUI exit, after its terminal guard is restored.
 /// All errors are ignored: cached notices must not change the original result.
+#[cfg(unix)]
 pub fn after_tui() {
     if !std::io::stdout().is_terminal()
         || !std::io::stderr().is_terminal()
@@ -384,6 +396,12 @@ pub fn after_tui() {
     }
 }
 
+/// Outside Unix there is no managed installation, so there is no cached
+/// update notice to show and no checker to schedule.
+#[cfg(not(unix))]
+pub fn after_tui() {}
+
+#[cfg(unix)]
 fn checker_command(executable: &Path, home: &Path, manifest: &str, current: &str) -> Command {
     let mut command = Command::new(executable);
     command
@@ -401,7 +419,7 @@ fn checker_command(executable: &Path, home: &Path, manifest: &str, current: &str
     command
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::stable;
     #[test]
