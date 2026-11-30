@@ -17,6 +17,7 @@ fn exists(path: &Path) -> bool {
 }
 
 /// Sets the BSD file flags of `path` (for example `UF_IMMUTABLE`).
+#[cfg(target_os = "macos")]
 fn set_flags(path: &Path, flags: libc::c_uint) {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::chflags(c.as_ptr(), flags) }, 0, "{path:?}");
@@ -51,8 +52,12 @@ impl Drop for Home {
             if info.file_type().is_symlink() {
                 return;
             }
-            let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-            unsafe { libc::chflags(c.as_ptr(), 0) };
+            // Only macOS tests set BSD file flags (see `set_flags`).
+            #[cfg(target_os = "macos")]
+            {
+                let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                unsafe { libc::chflags(c.as_ptr(), 0) };
+            }
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
             if info.is_dir() {
                 for child in fs::read_dir(path).into_iter().flatten().flatten() {
@@ -604,6 +609,8 @@ fn a_raw_base_with_unexpected_content_stays() {
     }
 }
 
+// `UF_IMMUTABLE` is a BSD file flag; Linux has no `chflags`.
+#[cfg(target_os = "macos")]
 #[test]
 fn an_interrupted_raw_erase_leaves_no_half_bundle_and_the_next_run_finishes() {
     let home = Home::new();
