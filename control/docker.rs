@@ -283,8 +283,25 @@ mod tests {
         }
     }
 
-    /// A directory of this test alone, removed when dropped (also on panic).
+    /// A new directory of this test alone, removed when dropped (also on
+    /// panic). Under `/tmp`, as `docker_context` uses, so the path is
+    /// absolute ASCII whatever `TMPDIR` holds.
     struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            for attempt in 0u32.. {
+                let path = std::path::PathBuf::from(format!("/tmp/hamn-docker-connect-{}-{attempt}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    // Only a directory this call created is owned and removed.
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("{}: {error}", path.display()),
+                }
+            }
+            unreachable!()
+        }
+    }
 
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -296,9 +313,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn absolute_paths_are_unix_sockets_even_with_a_scheme_like_part() {
-        let scratch = Scratch(std::env::temp_dir().join(format!("hamn-docker-connect-{}", std::process::id())));
-        std::fs::create_dir(&scratch.0).unwrap();
-        let root = scratch.0.to_str().expect("UTF-8 temporary directory");
+        let scratch = Scratch::new();
+        let root = scratch.0.to_str().expect("ASCII path");
         // Neither path exists: the directory is new and empty.
         for path in [format!("{root}/engine.sock"), format!("{root}/ctx://engine.sock")] {
             assert_eq!(refusal(&path), format!("Socket not found: {path}"));
