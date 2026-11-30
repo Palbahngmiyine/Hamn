@@ -113,9 +113,28 @@ fn is_header(line: &str) -> bool {
     line.split_whitespace().eq(["NAME", "STATE", "VERSION"])
 }
 
+/// What `vm list` is when `wsl.exe --list --verbose` exited non-zero with
+/// `verbose`, given `quiet`, the decoded output of `wsl.exe --list --all
+/// --quiet` (or why it failed).
+pub fn list_after_failure(verbose: Failure, quiet: Result<String>) -> Result<Vec<Distro>> {
+    let _ = quiet;
+    Err(verbose)
+}
+
 /// The line `vm start`'s holder prints inside the distribution right before
 /// it runs `sleep`.
 pub const HOLDER_READY: &str = "hamn-holding";
+
+/// The `/bin/sh -c` script of `vm start`'s holder. `/bin/sh` (which WSL's
+/// own init uses for `[boot] command`) finds `sleep` on the distribution's
+/// PATH, so a distribution without `/bin/sleep` (NixOS-WSL) works too. The
+/// shell prints the marker and then gives `sleep` no output, so nothing is
+/// written to the pipe after Hamn stops reading it.
+pub fn holder_script() -> String {
+    format!(
+        "command -v sleep >/dev/null || exit 127; echo {HOLDER_READY}; exec sleep 2147483647 </dev/null >/dev/null 2>&1"
+    )
+}
 
 /// Whether the holder's output so far holds the marker as a whole line,
 /// ended by a newline, whether WSL relayed it as UTF-8 or UTF-16LE. Output
@@ -452,6 +471,212 @@ mod tests {
         assert!(!holder_ready(b"hamn-holding-error\n"));
         assert!(holder_ready(b"notice\nhamn-holding\n"));
         assert!(!holder_ready(b"sh: sleep: not found\n"));
+    }
+
+    fn verbose_failure() -> Failure {
+        Failure::new("platformUnavailable", "wsl.exe --list --verbose exited with exit code: 0xffffffff: localized")
+    }
+
+    #[test]
+    fn zero_distributions_list_as_empty() {
+        for quiet in [String::new(), "\r\n".into(), " \n\r\n".into(), decode(&utf16le("\r\n")).unwrap()] {
+            assert_eq!(list_after_failure(verbose_failure(), Ok(quiet.clone())).unwrap(), [], "{quiet:?}");
+        }
+    }
+
+    #[test]
+    fn listed_names_keep_the_verbose_failure() {
+        for quiet in ["Ubuntu\r\n", "\r\nUbuntu-24.04", "Arch Linux\n"] {
+            let error = list_after_failure(verbose_failure(), Ok(quiet.into())).unwrap_err();
+            assert_eq!((error.code, error.message), (verbose_failure().code, verbose_failure().message), "{quiet:?}");
+        }
+    }
+
+    #[test]
+    fn failed_quiet_list_keeps_the_verbose_failure() {
+        let quiet = Err(Failure::new("coreProtocol", "quiet output is not text"));
+        let error = list_after_failure(verbose_failure(), quiet).unwrap_err();
+        assert_eq!((error.code, error.message), (verbose_failure().code, verbose_failure().message));
+    }
+
+    /// `validate` itself, on the platform whose profiles are WSL names.
+    #[cfg(windows)]
+    #[test]
+    fn windows_requests_accept_dotted_distribution_names() {
+        use clap::Parser;
+        for words in [&["vm", "status"][..], &["vm", "start", "--yes"], &["vm", "stop", "--yes"]] {
+            let mut arguments = vec!["hamn", "--headless"];
+            arguments.extend(words);
+            arguments.extend(["--profile", "Ubuntu-24.04"]);
+            let request = Request::try_parse_from(arguments.clone()).unwrap();
+            assert!(request.validate().is_ok(), "{arguments:?}: {:?}", request.validate());
+            let dotdot = arguments.iter().map(|word| if *word == "Ubuntu-24.04" { ".." } else { *word });
+            let request = Request::try_parse_from(dotdot).unwrap();
+            assert!(request.validate().is_err(), "{words:?} with ..");
+        }
+    }
+
+    /// The holder script itself, run by a real `/bin/sh` with a PATH that
+    /// holds only a fake `sleep`, so any other external command fails.
+    #[cfg(target_os = "linux")]
+    mod holder {
+        use super::super::{HOLDER_READY, holder_script};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+        use std::time::{Duration, Instant};
+
+        const DEADLINE: Duration = Duration::from_secs(10);
+
+        /// The holder shell and its own PATH directory. Dropping it, after a
+        /// pass or a failure, kills the shell and the `sleep` it recorded and
+        /// removes the directory.
+        struct Holder {
+            dir: PathBuf,
+            child: Child,
+            lines: Receiver<String>,
+        }
+
+        impl Holder {
+            /// `sleep` is the fake's file content; `{dir}` in it is replaced
+            /// with this holder's directory.
+            fn start(test: &str, sleep: &str) -> Holder {
+                let dir = std::env::temp_dir().join(format!("hamn-holder-{test}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let fake = dir.join("sleep");
+                std::fs::write(&fake, sleep.replace("{dir}", dir.to_str().unwrap())).unwrap();
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", &holder_script()])
+                    .env_clear()
+                    .env("PATH", &dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let stdout = child.stdout.take().unwrap();
+                let (sender, lines) = channel();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+                        if sender.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Holder { dir, child, lines }
+            }
+
+            /// Every line the holder printed until its output closed.
+            fn output(&self) -> Vec<String> {
+                let end = Instant::now() + DEADLINE;
+                let mut lines = Vec::new();
+                loop {
+                    match self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                        Ok(line) => lines.push(line),
+                        Err(RecvTimeoutError::Disconnected) => return lines,
+                        Err(RecvTimeoutError::Timeout) => panic!("holder output still open after {DEADLINE:?}: {lines:?}"),
+                    }
+                }
+            }
+
+            fn exit(&mut self) -> ExitStatus {
+                let end = Instant::now() + DEADLINE;
+                loop {
+                    if let Some(status) = self.child.try_wait().unwrap() {
+                        return status;
+                    }
+                    assert!(Instant::now() < end, "holder still running after {DEADLINE:?}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            /// The pid the fake `sleep` recorded before it became `/bin/sleep`.
+            fn sleep_pid(&self) -> i32 {
+                let end = Instant::now() + DEADLINE;
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(self.dir.join("sleep.pid"))
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok())
+                    {
+                        return pid;
+                    }
+                    assert!(Instant::now() < end, "fake sleep recorded no pid");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                if let Some(pid) = std::fs::read_to_string(self.dir.join("sleep.pid"))
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    // SAFETY: kill(2) on a pid this test's fake recorded.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// `(comm) state` of a live process, or `None` once it is gone
+        /// or a zombie.
+        fn live_comm(pid: i32) -> Option<String> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (comm, rest) = stat.split_once(") ")?;
+            let comm = comm.split_once(" (")?.1;
+            (!rest.starts_with(['Z', 'X'])).then(|| comm.to_owned())
+        }
+
+        /// A `sleep` that a PATH lookup finds but whose `exec` fails.
+        const BROKEN_SLEEP: &str = "#!/nonexistent/interpreter\n";
+        /// A `sleep` that records its pid and becomes the real one.
+        const RECORDING_SLEEP: &str = "#!/bin/sh\necho $$ > {dir}/sleep.pid\nexec /bin/sleep \"$@\"\n";
+
+        #[test]
+        fn holder_prints_no_marker_when_sleep_cannot_exec() {
+            let mut holder = Holder::start("broken", BROKEN_SLEEP);
+            let lines = holder.output();
+            assert!(!lines.iter().any(|line| line == HOLDER_READY), "{lines:?}");
+            assert!(!holder.exit().success());
+        }
+
+        #[test]
+        fn holder_marker_means_sleep_is_running() {
+            let mut holder = Holder::start("running", RECORDING_SLEEP);
+            assert_eq!(holder.output(), [HOLDER_READY]);
+            let pid = holder.sleep_pid();
+            let end = Instant::now() + DEADLINE;
+            while live_comm(pid).as_deref() != Some("sleep") {
+                assert!(Instant::now() < end, "pid {pid} is {:?}, not sleep", live_comm(pid));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(holder.child.try_wait().unwrap().is_none(), "holder ended while sleep runs");
+        }
+
+        #[test]
+        fn holder_ends_its_sleep_when_terminated() {
+            for (name, signal) in [("term", libc::SIGTERM), ("hup", libc::SIGHUP)] {
+                let mut holder = Holder::start(name, RECORDING_SLEEP);
+                assert_eq!(holder.output(), [HOLDER_READY], "{name}");
+                let pid = holder.sleep_pid();
+                let shell = i32::try_from(holder.child.id()).unwrap();
+                // SAFETY: kill(2) on the holder shell this test started.
+                assert_eq!(unsafe { libc::kill(shell, signal) }, 0, "{name}");
+                holder.exit();
+                let end = Instant::now() + DEADLINE;
+                while live_comm(pid).is_some() {
+                    assert!(Instant::now() < end, "{name}: sleep {pid} outlived its holder");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     #[test]

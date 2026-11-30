@@ -399,13 +399,7 @@ impl Request {
             }
         }
         if let Some(profile) = &self.profile {
-            if profile.is_empty()
-                || profile.len() >= 64
-                || profile == "cache"
-                || !profile
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-            {
+            if !profile_name_ok(profile, cfg!(windows)) {
                 return Err(invalid("invalid profile name"));
             }
         }
@@ -481,6 +475,21 @@ impl Request {
     }
 }
 
+/// Whether `name` may be a `--profile`: 1 to 63 ASCII letters, digits, `-`
+/// and `_`, and not `cache`. With `allow_dot` (Windows, where a profile
+/// names a WSL distribution) `.` is allowed too, as WSL allows it
+/// (microsoft/WSL `LxssUserSession.cpp`, `s_ValidateDistroName`:
+/// `^[a-zA-Z0-9._-]{1,N}$`); the whole name `.` or `..` is still refused.
+fn profile_name_ok(name: &str, allow_dot: bool) -> bool {
+    let _ = allow_dot;
+    !name.is_empty()
+        && name.len() < 64
+        && name != "cache"
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
 pub fn envelope(request: &Request, id: &str, result: Result<Value>) -> Value {
     let (data, error) = match result {
         Ok(data) => (data, Value::Null),
@@ -518,6 +527,27 @@ mod tests {
         assert!(r.validate().is_ok());
         r.profile = Some("../escape".into());
         assert!(r.validate().is_err());
+    }
+    #[test]
+    fn wsl_profile_accepts_dotted_distribution_names() {
+        assert!(profile_name_ok("Ubuntu-24.04", true));
+        assert!(profile_name_ok("a.b_c-D9", true));
+    }
+    #[test]
+    fn profile_rejects_dot_and_dotdot_names() {
+        for allow_dot in [false, true] {
+            for name in [".", "..", "", "cache", "../escape", "a/b", "a\\b", "a b"] {
+                assert!(!profile_name_ok(name, allow_dot), "{name:?} allow_dot={allow_dot}");
+            }
+        }
+    }
+    #[test]
+    fn macos_profile_rule_still_rejects_dotted_names() {
+        assert!(!profile_name_ok("Ubuntu-24.04", false));
+        assert!(profile_name_ok("Ubuntu-24_04", false));
+        assert!(profile_name_ok(&"a".repeat(63), false));
+        assert!(!profile_name_ok(&"a".repeat(64), false));
+        assert!(!profile_name_ok(&"a".repeat(64), true));
     }
     fn rejection(arguments: &[&str]) -> String {
         let mut request = Request::try_parse_from(arguments).unwrap();

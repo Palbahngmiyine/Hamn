@@ -190,16 +190,10 @@ fn holder_exited_text(name: &str, status: std::io::Result<std::process::ExitStat
     format!("the wsl.exe holding {name} open exited ({status})")
 }
 
-/// The detached process that keeps one instance of `name` open. `/bin/sh`
-/// (which WSL's own init uses for `[boot] command`) finds `sleep` on the
-/// distribution's PATH, so a distribution without `/bin/sleep` (NixOS-WSL)
-/// works too. The shell prints the marker and then gives `sleep` no
-/// output, so nothing is written to the pipe after Hamn stops reading it.
+/// The detached process that keeps one instance of `name` open, running
+/// `wsl_parse::holder_script`.
 fn hold(name: &str) -> Result<Child> {
-    let script = format!(
-        "command -v sleep >/dev/null || exit 127; echo {}; exec sleep 2147483647 </dev/null >/dev/null 2>&1",
-        wsl_parse::HOLDER_READY
-    );
+    let script = wsl_parse::holder_script();
     let mut command = Command::new("wsl.exe");
     command
         .args(["--distribution", name, "--exec", "/bin/sh", "-c", &script])
