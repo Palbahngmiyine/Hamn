@@ -7,13 +7,14 @@ use ratatui::{
     layout::{Constraint, Layout},
     widgets::Paragraph,
 };
+use std::{collections::VecDeque, io};
+#[cfg(unix)]
 use std::{
-    collections::VecDeque,
-    io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::Stdio,
     sync::Arc,
 };
+#[cfg(unix)]
 use tokio::{io::unix::AsyncFd, sync::mpsc};
 
 const INPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -28,14 +29,26 @@ pub struct Session {
     pub invocation: Invocation,
     pub parser: vt100::Parser<Replies>,
     pub exit: Option<i32>,
+    #[cfg(unix)]
     child: tokio::process::Child,
+    #[cfg(unix)]
     pid: libc::pid_t,
+    #[cfg(unix)]
     exited: tokio::signal::unix::Signal,
+    #[cfg(unix)]
     armed: bool,
+    #[cfg(unix)]
     master: Arc<AsyncFd<OwnedFd>>,
+    #[cfg(unix)]
     output: mpsc::Receiver<io::Result<Vec<u8>>>,
+    #[cfg(unix)]
     reader: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
     ended: bool,
+    // Without a Unix PTY no session can exist: `start` fails and every
+    // PTY method is statically unreachable. ConPTY support is later work.
+    #[cfg(not(unix))]
+    never: std::convert::Infallible,
     input: VecDeque<u8>,
     input_closed: bool,
     input_error: Option<String>,
@@ -56,6 +69,18 @@ impl Session {
         };
         Self::spawn(command, invocation, width, height)
     }
+    /// Fails with `Unsupported`: the embedded terminal needs a Unix PTY.
+    #[cfg(not(unix))]
+    fn spawn(_: tokio::process::Command, _: Invocation, _: u16, _: u16) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the embedded terminal is not supported on {}: it needs a Unix PTY",
+                crate::platform::CURRENT.name()
+            ),
+        ))
+    }
+    #[cfg(unix)]
     fn spawn(
         mut command: tokio::process::Command,
         invocation: Invocation,
@@ -171,6 +196,7 @@ impl Session {
             input_error: None,
         })
     }
+    #[cfg(unix)]
     pub async fn next(&mut self) -> io::Result<Event> {
         let pending_input = !self.input.is_empty() && !self.input_closed;
         tokio::select! {
@@ -194,6 +220,7 @@ impl Session {
             else => std::future::pending().await,
         }
     }
+    #[cfg(unix)]
     fn close_input(&mut self, reason: &str) {
         if !self.input.is_empty() {
             self.input_error = Some(format!(
@@ -238,6 +265,7 @@ impl Session {
         self.parser.screen_mut().set_scrollback(0);
         self.write(bytes)
     }
+    #[cfg(unix)]
     pub fn interrupt_input(&mut self) -> io::Result<()> {
         let pending = self.input.len();
         self.input.clear();
@@ -257,6 +285,7 @@ impl Session {
         }
         signal
     }
+    #[cfg(unix)]
     pub fn resize(&mut self, width: u16, height: u16) -> io::Result<()> {
         let (rows, cols) = (height.saturating_sub(3).max(1), width.max(1));
         let size = libc::winsize {
@@ -271,6 +300,7 @@ impl Session {
         self.parser.screen_mut().set_size(rows, cols);
         Ok(())
     }
+    #[cfg(unix)]
     pub fn signal(&mut self, signal: i32) -> io::Result<()> {
         if self.armed && unsafe { libc::kill(-self.pid, signal) } < 0 {
             let error = io::Error::last_os_error();
@@ -503,8 +533,25 @@ fn session_summary(invocation: &Invocation) -> String {
     }
     short(&label, 159)
 }
+// No session exists without a Unix PTY (`never`), so these cannot be called.
+#[cfg(not(unix))]
+impl Session {
+    pub async fn next(&mut self) -> io::Result<Event> {
+        match self.never {}
+    }
+    pub fn interrupt_input(&mut self) -> io::Result<()> {
+        match self.never {}
+    }
+    pub fn resize(&mut self, _width: u16, _height: u16) -> io::Result<()> {
+        match self.never {}
+    }
+    pub fn signal(&mut self, _signal: i32) -> io::Result<()> {
+        match self.never {}
+    }
+}
 // Each poll writes at most one bounded chunk. Queue advancement occurs in the
 // same poll as write(), so cancelling next() cannot replay or lose written bytes.
+#[cfg(unix)]
 async fn flush_input(master: &AsyncFd<OwnedFd>, queue: &mut VecDeque<u8>) -> io::Result<()> {
     let mut ready = master.writable().await?;
     let result = ready.try_io(|fd| {
@@ -530,6 +577,7 @@ async fn flush_input(master: &AsyncFd<OwnedFd>, queue: &mut VecDeque<u8>) -> io:
 
 // Keep the leader unreaped until its owned process group has been stopped;
 // otherwise a reused PID could refer to an unrelated process during cleanup.
+#[cfg(unix)]
 fn has_exited(pid: libc::pid_t) -> io::Result<bool> {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -551,6 +599,7 @@ fn has_exited(pid: libc::pid_t) -> io::Result<bool> {
         return Ok(unsafe { info.si_pid() } == pid);
     }
 }
+#[cfg(unix)]
 fn kill_owned_group(pid: libc::pid_t) -> io::Result<()> {
     // The unreaped direct child reserves this PID/PGID throughout both calls.
     if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
@@ -583,6 +632,7 @@ fn kill_owned_group(pid: libc::pid_t) -> io::Result<()> {
         Err(error)
     }
 }
+#[cfg(unix)]
 async fn wait_owned(
     child: &mut tokio::process::Child,
     pid: libc::pid_t,
@@ -597,6 +647,7 @@ async fn wait_owned(
     kill_owned_group(pid)?;
     child.wait().await
 }
+#[cfg(unix)]
 impl Drop for Session {
     fn drop(&mut self) {
         self.reader.abort();
@@ -696,6 +747,7 @@ mod tests {
         }
     }
     #[tokio::test]
+    #[cfg(unix)]
     async fn scrollback_exposes_history_without_consuming_live_cli_keys() {
         let invocation =
             crate::native::parse("version", &crate::tui_state::State::new(Default::default()))
@@ -760,6 +812,7 @@ mod tests {
         .unwrap();
     }
     #[tokio::test]
+    #[cfg(unix)]
     async fn real_pty_preserves_input_resize_stderr_and_exit_status() {
         let state = crate::tui_state::State::new(Default::default());
         let invocation = crate::native::parse("version", &state).unwrap();
@@ -802,6 +855,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "terminal_input_tests.rs"]
 mod input_tests;

@@ -1,11 +1,25 @@
 //! Unlinked, private command input: no named body file survives cancellation.
-use std::{fs::{File, OpenOptions}, io::{self, Seek, SeekFrom, Write}, os::fd::AsRawFd};
+use std::{fs::File, io};
+#[cfg(unix)]
+use std::{fs::OpenOptions, io::{Seek, SeekFrom, Write}, os::fd::AsRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+
+/// Fails with `Unsupported`: a child inherits an unnamed file only through
+/// a Unix descriptor (`/dev/fd/N`).
+#[cfg(not(unix))]
+pub fn attach(_: &mut tokio::process::Command, _: &[u8]) -> io::Result<(File, String)> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+        "unnamed command input is not supported on {}: it needs Unix descriptor inheritance",
+        crate::platform::CURRENT.name()
+    )))
+}
 
 /// Makes `body` readable by `command`'s child at the returned `/dev/fd/N`
 /// path, from its start. The file is unlinked before `body` is written, and
 /// only this child inherits its descriptor. Keep the returned file open until
 /// the child has started.
+#[cfg(unix)]
 pub fn attach(command: &mut tokio::process::Command, body: &[u8]) -> io::Result<(File, String)> {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -23,7 +37,7 @@ pub fn attach(command: &mut tokio::process::Command, body: &[u8]) -> io::Result<
     Ok((file, format!("/dev/fd/{fd}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[tokio::test]

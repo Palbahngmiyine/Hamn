@@ -1,10 +1,16 @@
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    fs, io,
     path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,8 +95,39 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid or unsafe ~/.hamn/tui.json; choose a default workspace to replace it")
 }
 pub fn path() -> io::Result<PathBuf> {
-    Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(invalid)?).join(".hamn/tui.json"))
+    // A Windows console often sets only USERPROFILE.
+    let home = std::env::var_os("HOME").or_else(|| {
+        cfg!(not(unix))
+            .then(|| std::env::var_os("USERPROFILE"))
+            .flatten()
+    });
+    Ok(PathBuf::from(home.ok_or_else(invalid)?).join(".hamn/tui.json"))
 }
+// The owner, mode, link-count and no-follow checks below are Unix-only. Rather
+// than read or write the file without them, every access fails elsewhere.
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "TUI preferences are not supported on {}: their safety checks need Unix file ownership",
+            crate::platform::CURRENT.name()
+        ),
+    )
+}
+#[cfg(not(unix))]
+fn update_lock(_: &Path) -> io::Result<UpdateLock> {
+    Err(unsupported())
+}
+#[cfg(not(unix))]
+fn load_document(_: &Path) -> io::Result<Option<Preferences>> {
+    Err(unsupported())
+}
+#[cfg(not(unix))]
+fn save_document(_: &Path, _: &Preferences) -> io::Result<()> {
+    Err(unsupported())
+}
+#[cfg(unix)]
 fn directory(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir()
@@ -107,6 +144,7 @@ fn directory(path: &Path) -> io::Result<()> {
 struct UpdateLock {
     _file: fs::File,
 }
+#[cfg(unix)]
 impl Drop for UpdateLock {
     fn drop(&mut self) {
         // Another thread may fork a PTY child while this descriptor is open.
@@ -126,6 +164,7 @@ impl Drop for UpdateLock {
         }
     }
 }
+#[cfg(unix)]
 fn update_lock(path: &Path) -> io::Result<UpdateLock> {
     let parent = path.parent().ok_or_else(invalid)?;
     match fs::DirBuilder::new().mode(0o700).create(parent) {
@@ -167,6 +206,7 @@ fn update_lock(path: &Path) -> io::Result<UpdateLock> {
     }
     Ok(UpdateLock { _file: file })
 }
+#[cfg(unix)]
 fn load_document(path: &Path) -> io::Result<Option<Preferences>> {
     let parent = path.parent().ok_or_else(invalid)?;
     match directory(parent) {
@@ -211,6 +251,7 @@ fn load_document(path: &Path) -> io::Result<Option<Preferences>> {
     }
     Ok(Some(value))
 }
+#[cfg(unix)]
 fn save_document(path: &Path, preferences: &Preferences) -> io::Result<()> {
     let parent = path.parent().ok_or_else(invalid)?;
     match fs::DirBuilder::new().mode(0o700).create(parent) {
@@ -304,7 +345,7 @@ fn remember_target_locked(
     save_document(path, &value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};

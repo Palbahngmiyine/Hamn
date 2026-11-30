@@ -7,6 +7,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 struct ProcessGroup(i32);
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if self.0 > 0 {
@@ -24,6 +25,39 @@ impl Drop for ProcessGroup {
             }
         }
     }
+}
+
+/// Starts the plugin as the leader of a new process group that the returned
+/// `ProcessGroup` kills and reaps on drop.
+#[cfg(unix)]
+fn spawn_owned(
+    command: &mut tokio::process::Command,
+) -> Result<(tokio::process::Child, ProcessGroup)> {
+    command.process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|_| failure("cannot start authentication plugin"))?;
+    let group = ProcessGroup(child.id().unwrap() as i32);
+    Ok((child, group))
+}
+
+// Never constructed without Unix: `spawn_owned` fails first.
+#[cfg(not(unix))]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {}
+}
+
+/// Fails with `unsupportedOnPlatform` before starting anything: without a
+/// process group a cancelled plugin's helpers could not be stopped.
+#[cfg(not(unix))]
+fn spawn_owned(_: &mut tokio::process::Command) -> Result<(tokio::process::Child, ProcessGroup)> {
+    Err(Failure::new(
+        "unsupportedOnPlatform",
+        format!(
+            "Kubernetes exec credential plugins are not supported on {}: they need an owned process group",
+            crate::platform::CURRENT.name()
+        ),
+    ))
 }
 
 fn failure(message: &str) -> Failure {
@@ -94,11 +128,7 @@ pub async fn resolve(config: &mut Config) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false); // ProcessGroup owns cancellation and reaping.
-    command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|_| failure("cannot start authentication plugin"))?;
-    let mut group = ProcessGroup(child.id().unwrap() as i32);
+    let (mut child, mut group) = spawn_owned(&mut command)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (stdout, _, status) =
