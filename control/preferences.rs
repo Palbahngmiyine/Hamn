@@ -95,7 +95,13 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid or unsafe ~/.hamn/tui.json; choose a default workspace to replace it")
 }
 pub fn path() -> io::Result<PathBuf> {
-    Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(invalid)?).join(".hamn/tui.json"))
+    // A Windows console often sets only USERPROFILE.
+    let home = std::env::var_os("HOME").or_else(|| {
+        cfg!(not(unix))
+            .then(|| std::env::var_os("USERPROFILE"))
+            .flatten()
+    });
+    Ok(PathBuf::from(home.ok_or_else(invalid)?).join(".hamn/tui.json"))
 }
 // The owner, mode, link-count and no-follow checks below are Unix-only. Rather
 // than read or write the file without them, every access fails elsewhere.

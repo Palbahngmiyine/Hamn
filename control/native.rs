@@ -310,29 +310,74 @@ fn kube_short_output(args: &[String]) -> bool {
 /// Whether a PATH lookup of command `name` in `directory` finds a program:
 /// a file `name` with any execute bit on Unix.
 #[cfg(unix)]
-pub(crate) fn runnable_in(directory: &std::path::Path, name: &str) -> bool {
+pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, _: Lookup) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(directory.join(name))
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
-/// Windows has no execute bit: a file named by [`windows_program_names`].
+/// Windows has no execute bit: a file named as `lookup` would try.
 #[cfg(not(unix))]
-pub(crate) fn runnable_in(directory: &std::path::Path, name: &str) -> bool {
-    let pathext = std::env::var("PATHEXT").ok();
-    windows_program_names(name, pathext.as_deref())
+pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, lookup: Lookup) -> bool {
+    let names = match lookup {
+        Lookup::RustSpawn => rust_spawn_names(name),
+        Lookup::GoLookPath => go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref()),
+    };
+    names
         .iter()
         .any(|file| std::fs::metadata(directory.join(file)).is_ok_and(|m| m.is_file()))
 }
-/// The file names a Windows PATH lookup tries for command `name`: `name`
-/// plus each extension in `pathext` (`;`-separated; `.COM;.EXE;.BAT;.CMD`
-/// when unset), never the bare name.
+/// Which program will search PATH for the name. Unix search is the same for
+/// both; on Windows they add different extensions.
+#[derive(Clone, Copy)]
+pub(crate) enum Lookup {
+    /// Hamn's own `Command::new`: `.exe` is added to a name without one.
+    RustSpawn,
+    /// kubectl's plugin search, Go's `exec.LookPath`: PATHEXT.
+    GoLookPath,
+}
 #[cfg_attr(unix, allow(dead_code))]
-fn windows_program_names(name: &str, pathext: Option<&str>) -> Vec<String> {
-    pathext
-        .unwrap_or(".COM;.EXE;.BAT;.CMD")
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(|extension| format!("{name}{extension}"))
+fn has_extension(name: &str) -> bool {
+    std::path::Path::new(name).extension().is_some()
+}
+#[cfg_attr(unix, allow(dead_code))]
+fn rust_spawn_names(name: &str) -> Vec<String> {
+    vec![if has_extension(name) {
+        name.into()
+    } else {
+        format!("{name}.exe")
+    }]
+}
+/// The names Go's `exec.LookPath` tries on Windows: a name that has an
+/// extension as it is first, then the name plus each PATHEXT extension
+/// (`;`-separated, a missing leading dot added). An unset or empty PATHEXT
+/// means `.com;.exe;.bat;.cmd`; one with no extensions means the bare name.
+#[cfg_attr(unix, allow(dead_code))]
+fn go_lookpath_names(name: &str, pathext: Option<&str>) -> Vec<String> {
+    let extensions: Vec<String> = match pathext.filter(|value| !value.is_empty()) {
+        None => [".com", ".exe", ".bat", ".cmd"].map(String::from).to_vec(),
+        Some(value) => value
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| {
+                let extension = extension.to_lowercase();
+                if extension.starts_with('.') {
+                    extension
+                } else {
+                    format!(".{extension}")
+                }
+            })
+            .collect(),
+    };
+    if extensions.is_empty() {
+        return vec![name.into()];
+    }
+    let bare = has_extension(name).then(|| name.to_string());
+    bare.into_iter()
+        .chain(
+            extensions
+                .iter()
+                .map(|extension| format!("{name}{extension}")),
+        )
         .collect()
 }
 pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) -> bool {
@@ -443,7 +488,8 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
         }
         // kubectl also accepts literal hyphens for plugin subcommands.
         for name in [candidate.clone(), candidate.replace('_', "-")] {
-            if std::env::split_paths(&path).any(|dir| runnable_in(&dir, &name)) {
+            if std::env::split_paths(&path).any(|dir| runnable_in(&dir, &name, Lookup::GoLookPath))
+            {
                 return true;
             }
         }
@@ -805,16 +851,32 @@ pub async fn query(invocation: &Invocation) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
-    fn windows_program_names_follow_pathext_and_never_the_bare_name() {
+    fn windows_rust_spawn_adds_exe_only_to_a_name_without_an_extension() {
+        assert_eq!(rust_spawn_names("docker"), ["docker.exe"]);
+        assert_eq!(rust_spawn_names("docker.cmd"), ["docker.cmd"]);
+    }
+    #[test]
+    fn windows_go_lookpath_follows_pathext_like_kubectl() {
+        let defaults = [
+            "kubectl-pods.com",
+            "kubectl-pods.exe",
+            "kubectl-pods.bat",
+            "kubectl-pods.cmd",
+        ];
+        assert_eq!(go_lookpath_names("kubectl-pods", None), defaults);
+        assert_eq!(go_lookpath_names("kubectl-pods", Some("")), defaults);
         assert_eq!(
-            windows_program_names("kubectl-pods", Some(".EXE;;.CMD")),
-            ["kubectl-pods.EXE", "kubectl-pods.CMD"]
+            go_lookpath_names("kubectl-pods", Some(".EXE;;CMD")),
+            ["kubectl-pods.exe", "kubectl-pods.cmd"]
         );
         assert_eq!(
-            windows_program_names("docker", None),
-            ["docker.COM", "docker.EXE", "docker.BAT", "docker.CMD"]
+            go_lookpath_names("kubectl-pods", Some(";")),
+            ["kubectl-pods"]
         );
-        assert!(windows_program_names("docker", Some("")).is_empty());
+        assert_eq!(
+            go_lookpath_names("kubectl-pods-inspect.exe", Some(".EXE")),
+            ["kubectl-pods-inspect.exe", "kubectl-pods-inspect.exe.exe"]
+        );
     }
     #[test]
     fn only_daemon_connection_failures_count_as_an_unreachable_docker() {

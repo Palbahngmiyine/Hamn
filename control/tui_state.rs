@@ -1954,7 +1954,9 @@ pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &s
     let dependency = |name: &str| {
         std::env::var_os("PATH").is_some_and(|path| {
             std::env::split_paths(&path)
-                .any(|directory| crate::native::runnable_in(&directory, name))
+                .any(|directory| {
+                    crate::native::runnable_in(&directory, name, crate::native::Lookup::RustSpawn)
+                })
         })
     };
     let found = |name: &str| {
