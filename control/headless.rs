@@ -9,9 +9,13 @@ pub async fn run(request: Request) -> i32 {
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
     let listener = tokio::spawn(async move {
+        // A closing Windows console is the counterpart of SIGTERM.
+        #[cfg(unix)]
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .expect("signal handler");
+        #[cfg(windows)]
+        let mut terminate = tokio::signal::windows::ctrl_close().expect("signal handler");
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
         signal.cancel();
     });

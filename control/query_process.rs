@@ -4,21 +4,29 @@
 //! the group and reap its leader. Deliberately detached sessions are not owned.
 //! A cleanup failure that no caller receives (on drop) goes to stderr, or is
 //! held for the TUI while it draws on the terminal ([`hold_reports`]).
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     io,
-    process::{ExitStatus, Stdio},
+    process::ExitStatus,
     sync::{Mutex, MutexGuard, PoisonError},
 };
-use tokio::{
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    signal::unix::{Signal, SignalKind},
-};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+#[cfg(unix)]
+use tokio::signal::unix::{Signal, SignalKind};
 
 pub struct QueryProcess {
     child: Child,
+    #[cfg(unix)]
     pid: libc::pid_t,
+    #[cfg(unix)]
     exited: Signal,
+    #[cfg(unix)]
     armed: bool,
+    // Without Unix process groups no query can be owned: spawning fails and
+    // `wait` is statically unreachable. Job Objects are later work.
+    #[cfg(not(unix))]
+    never: std::convert::Infallible,
 }
 
 impl QueryProcess {
@@ -35,7 +43,28 @@ impl QueryProcess {
         let stdin = process.child.stdin.take().expect("query stdin is piped");
         Ok((process, stdin, stdout, stderr))
     }
+}
 
+/// Fails with `Unsupported`: owning a query's helpers needs a process group.
+#[cfg(not(unix))]
+impl QueryProcess {
+    fn spawn_with_input(_: Command, _: bool) -> io::Result<(Self, ChildStdout, ChildStderr)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "CLI queries are not supported on {}: they need an owned process group",
+                crate::platform::CURRENT.name()
+            ),
+        ))
+    }
+
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self.never {}
+    }
+}
+
+#[cfg(unix)]
+impl QueryProcess {
     fn spawn_with_input(
         mut command: Command,
         piped: bool,
@@ -170,6 +199,7 @@ impl QueryProcess {
 /// alone holds nothing else to stop. Any other member, such as one that
 /// cannot be signalled, keeps the EPERM: a real permission failure is never
 /// hidden. Every other error stays as it is.
+#[cfg(unix)]
 fn group_gone(
     error: io::Error,
     await_exit: impl FnOnce() -> io::Result<()>,
@@ -219,6 +249,7 @@ pub fn release_reports() -> Vec<String> {
     held_reports().take().unwrap_or_default()
 }
 
+#[cfg(unix)]
 fn report(message: String) {
     match held_reports().as_mut() {
         Some(held) => held.push(message),
@@ -226,6 +257,7 @@ fn report(message: String) {
     }
 }
 
+#[cfg(unix)]
 impl Drop for QueryProcess {
     fn drop(&mut self) {
         if !self.armed {
@@ -249,7 +281,7 @@ impl Drop for QueryProcess {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
