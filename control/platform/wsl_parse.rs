@@ -39,6 +39,10 @@ impl Distro {
         self.state == "Running"
     }
 
+    pub fn stopped(&self) -> bool {
+        self.state == "Stopped"
+    }
+
     /// The `vm list` and `vm status` row: the TUI's Hamn row (`name`,
     /// `state`, lowercase as on macOS) plus what only WSL has.
     pub fn row(&self) -> Value {
@@ -83,21 +87,31 @@ fn utf16le(units: &[u8], raw: &[u8]) -> Result<String> {
 
 /// The distributions of `wsl.exe --list --verbose` text, in its order.
 ///
-/// The first non-blank line is the column header and is skipped unread
-/// (Windows may localize it). Each other line is an optional `*`, then
-/// NAME, STATE and VERSION. It is read from the right: VERSION is the last
-/// word and STATE the one before it, so a NAME with spaces is kept (no
-/// Microsoft WSL page rules spaces out). A row without all three columns,
-/// or with a version other than 1 or 2, is `coreProtocol`.
+/// The first non-blank line is the column header. Its words are not
+/// compared, but a line that looks like a row (a leading `*`, or a number
+/// last) is not a header, so truncated output is not read as an empty list.
+/// Each other line is an optional `*`, then NAME, STATE and VERSION. It is
+/// read from the right: VERSION is the last word and STATE the one before
+/// it (WSL prints each state as one English word), so a NAME with spaces is
+/// kept: no Microsoft WSL page rules spaces out, although WSL's own
+/// validation does. A row without all three columns, or with a version
+/// other than 1 or 2, is `coreProtocol`.
 pub fn parse_list_verbose(text: &str) -> Result<Vec<Distro>> {
     let mut lines = text
         .lines()
         .map(|line| line.trim_end_matches(['\r', '\0']))
         .filter(|line| !line.trim().is_empty());
-    if lines.next().is_none() {
-        return Err(protocol("list printed no header", text));
+    match lines.next() {
+        None => return Err(protocol("list printed no header", text)),
+        Some(header) if !is_header(header) => return Err(protocol("list printed no header", header)),
+        Some(_) => {}
     }
     lines.map(parse_row).collect()
+}
+
+fn is_header(line: &str) -> bool {
+    let last = line.split_whitespace().next_back().unwrap_or("");
+    !line.starts_with('*') && line.split_whitespace().count() >= 3 && last.parse::<u64>().is_err()
 }
 
 fn parse_row(line: &str) -> Result<Distro> {
@@ -116,9 +130,11 @@ fn parse_row(line: &str) -> Result<Distro> {
     Ok(Distro { name: name.into(), state: state.into(), version, default })
 }
 
-/// The distribution named exactly `name`, or `profileUnavailable`.
+/// The distribution named `name` ignoring ASCII case, as WSL compares
+/// names (WSL accepts only ASCII letters, digits, `.`, `_` and `-`), or
+/// `profileUnavailable`.
 pub fn find<'a>(distros: &'a [Distro], name: &str) -> Result<&'a Distro> {
-    distros.iter().find(|distro| distro.name == name).ok_or_else(|| {
+    distros.iter().find(|distro| distro.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
         Failure::new(
             "profileUnavailable",
             format!("no WSL distribution is named {name}; list them with: hamn --headless vm list"),
@@ -345,9 +361,10 @@ mod tests {
     fn find_names_the_missing_distribution() {
         let distros = parse_list_verbose(LIST).unwrap();
         assert_eq!(find(&distros, "Debian").unwrap().name, "Debian");
-        let error = find(&distros, "ubuntu").unwrap_err();
+        assert_eq!(find(&distros, "ubuntu").unwrap().name, "Ubuntu");
+        let error = find(&distros, "Fedora").unwrap_err();
         assert_eq!(error.code, "profileUnavailable");
-        assert!(error.message.contains("ubuntu"), "{}", error.message);
+        assert!(error.message.contains("Fedora"), "{}", error.message);
     }
 
     #[test]
@@ -386,5 +403,20 @@ mod tests {
         assert_eq!(docker_endpoint(Some(OsStr::new("tcp://127.0.0.1:2375"))).unwrap(), "tcp://127.0.0.1:2375");
         assert_eq!(docker_endpoint(None).unwrap(), "npipe:////./pipe/docker_engine");
         assert_eq!(docker_endpoint(Some(OsStr::new(""))).unwrap(), "npipe:////./pipe/docker_engine");
+    }
+
+    #[test]
+    fn a_lone_row_is_not_taken_for_the_header() {
+        for text in ["* Ubuntu    Running         2\n", "  Ubuntu    Running         2\n", "* Ubuntu\n"] {
+            assert_eq!(parse_list_verbose(text).unwrap_err().code, "coreProtocol", "{text}");
+        }
+    }
+
+    #[test]
+    fn transitional_states_are_neither_running_nor_stopped() {
+        let distros = parse_list_verbose("  NAME      STATE           VERSION\n  Ubuntu    Exporting       2\n").unwrap();
+        assert!(!distros[0].running());
+        assert!(!distros[0].stopped());
+        assert_eq!(distros[0].row()["state"], "exporting");
     }
 }

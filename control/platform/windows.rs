@@ -74,18 +74,16 @@ pub(super) fn version() -> &'static str {
 /// means editing the global `.wslconfig`, which this spec rules out, so
 /// `vm start` holds one instance open instead: a detached `wsl.exe` running
 /// `sleep` that outlives Hamn. `vm stop` (`--terminate`) ends it with the
-/// distribution. A distribution already `Running` gets no second holder,
-/// so repeated starts do not pile holders up; one running only because of
-/// another process stays as long as that process does.
+/// distribution. A holder is started even when the distribution is already
+/// `Running`, since that may be only another shell that will close; so each
+/// `vm start` adds one idle holder until the next `vm stop`.
 async fn start(request: &Request, deadline: Instant, cancel: &CancellationToken) -> Result<Value> {
     wsl_parse::check_start(request)?;
-    let name = profile(request)?;
     let distros = list(deadline, Some(cancel)).await?;
-    let distro = wsl_parse::find(&distros, name)?;
+    let distro = wsl_parse::find(&distros, profile(request)?)?;
     wsl_parse::check_targetable(distro)?;
-    if distro.running() {
-        return Ok(distro.row());
-    }
+    // WSL's own spelling: Hamn's lookup ignores case, as WSL's does.
+    let name = distro.name.as_str();
     let mut holder = hold(name)?;
     let outcome = wait_until_running(name, &mut holder, deadline, cancel).await;
     if outcome.is_err() {
@@ -106,28 +104,38 @@ async fn wait_until_running(
         tokio::select! {
             _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
             _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
-            status = holder.wait() => {
-                let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
-                return Err(unavailable(format!(
-                    "wsl.exe exited ({status}) before {name} was running; run wsl --distribution {name} to see WSL's own message"
-                )));
-            }
+            status = holder.wait() => return Err(holder_exited(name, status)),
             _ = tokio::time::sleep(START_POLL) => {}
         }
         let distros = list(deadline, Some(cancel)).await?;
         let distro = wsl_parse::find(&distros, name)?;
-        if distro.running() {
-            return Ok(distro.row());
+        if !distro.running() {
+            continue;
         }
+        // `Running` may still be the holder's instance just before WSL
+        // notices it ended: succeed only while the holder is alive.
+        return match holder.try_wait() {
+            Ok(None) => Ok(distro.row()),
+            Ok(Some(status)) => Err(holder_exited(name, Ok(status))),
+            Err(error) => Err(holder_exited(name, Err(error))),
+        };
     }
 }
 
-/// The detached process that keeps one instance of `name` open.
-/// `/bin/sleep` exists in GNU coreutils and BusyBox distributions alike.
+fn holder_exited(name: &str, status: std::io::Result<std::process::ExitStatus>) -> Failure {
+    let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
+    unavailable(format!(
+        "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"
+    ))
+}
+
+/// The detached process that keeps one instance of `name` open. `/bin/sh`
+/// finds `sleep` on the distribution's PATH, so a distribution without
+/// `/bin/sleep` (NixOS-WSL) works too.
 fn hold(name: &str) -> Result<Child> {
     let mut command = Command::new("wsl.exe");
     command
-        .args(["--distribution", name, "--exec", "/bin/sleep", "2147483647"])
+        .args(["--distribution", name, "--exec", "/bin/sh", "-c", "exec sleep 2147483647"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -136,12 +144,14 @@ fn hold(name: &str) -> Result<Child> {
 }
 
 /// Stops only this distribution (`wsl.exe --terminate`), never `--shutdown`.
+/// Only `Stopped` skips `--terminate`; a transitional state such as
+/// `Exporting` is terminated like `Running`.
 async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) -> Result<Value> {
-    let name = profile(request)?;
     let distros = list(deadline, Some(cancel)).await?;
-    let distro = wsl_parse::find(&distros, name)?;
+    let distro = wsl_parse::find(&distros, profile(request)?)?;
     wsl_parse::check_targetable(distro)?;
-    if !distro.running() {
+    let name = distro.name.as_str();
+    if distro.stopped() {
         return Ok(distro.row());
     }
     run(&["--terminate", name], deadline, Some(cancel)).await?;
