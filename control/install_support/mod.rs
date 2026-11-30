@@ -116,9 +116,13 @@ pub fn run() -> i32 {
 /// `unsupportedOnPlatform` line on stderr and exit 2.
 #[cfg(not(unix))]
 pub fn run() -> i32 {
-    eprintln!(
-        "hamn: unsupportedOnPlatform: __install-support is not supported on {}: the installer manages only Unix installations",
-        crate::platform::CURRENT.name()
+    // A closed stderr must not turn the refusal into a panic exit.
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "hamn: unsupportedOnPlatform: __install-support is not supported on {}: the installer manages only Unix installations\n",
+            crate::platform::CURRENT.name()
+        ),
     );
     2
 }
