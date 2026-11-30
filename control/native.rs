@@ -307,8 +307,19 @@ fn kube_short_output(args: &[String]) -> bool {
     }
     false
 }
-pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) -> bool {
+/// Whether `metadata` is a file a PATH lookup would run: any execute bit on
+/// Unix. Windows has no execute bit, so any file counts there (PATHEXT is not
+/// consulted).
+pub(crate) fn runnable_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    let runnable = metadata.permissions().mode() & 0o111 != 0;
+    #[cfg(not(unix))]
+    let runnable = true;
+    metadata.is_file() && runnable
+}
+pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) -> bool {
     let Some(index) = index else {
         return false;
     };
@@ -416,10 +427,9 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
         }
         // kubectl also accepts literal hyphens for plugin subcommands.
         for name in [candidate.clone(), candidate.replace('_', "-")] {
-            if std::env::split_paths(&path).any(|dir| {
-                std::fs::metadata(dir.join(&name))
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            }) {
+            if std::env::split_paths(&path)
+                .any(|dir| std::fs::metadata(dir.join(&name)).is_ok_and(|m| runnable_file(&m)))
+            {
                 return true;
             }
         }

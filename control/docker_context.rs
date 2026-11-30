@@ -8,23 +8,45 @@
 //! stderr, for example an unknown context. The code is `outcomeUnknown` only
 //! for a mutation whose transport had already relayed Engine response bytes;
 //! before that, version negotiation cannot have finished and nothing was sent.
+//!
+//! Without Unix sockets (Windows), `execute` fails with `unsupportedOnPlatform`
+//! before starting any CLI process.
 use crate::model::{Failure, Request, Result};
+#[cfg(unix)]
 use futures_util::{StreamExt, stream::FuturesUnordered};
+#[cfg(unix)]
 use std::{
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(unix)]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
 };
 
+#[cfg(not(unix))]
+pub async fn execute(
+    _request: &Request,
+    _events: Option<&crate::stream::Events>,
+) -> Result<serde_json::Value> {
+    Err(Failure::new(
+        "unsupportedOnPlatform",
+        format!(
+            "explicit Docker contexts are not supported on {}: the bridge needs a Unix socket",
+            crate::platform::CURRENT.name()
+        ),
+    ))
+}
+
+#[cfg(unix)]
 struct PrivateSocket {
     directory: PathBuf,
     path: PathBuf,
 }
+#[cfg(unix)]
 impl PrivateSocket {
     fn create() -> io::Result<(Self, UnixListener)> {
         let mut random = [0u8; 16];
@@ -42,6 +64,7 @@ impl PrivateSocket {
         Ok((owner, listener))
     }
 }
+#[cfg(unix)]
 impl Drop for PrivateSocket {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -51,6 +74,7 @@ impl Drop for PrivateSocket {
 
 /// Relays one Engine client connection through one CLI transport process and
 /// sets `responded` once any byte from the CLI reaches the client.
+#[cfg(unix)]
 async fn bridge(
     mut stream: UnixStream,
     context: &str,
@@ -127,6 +151,7 @@ async fn bridge(
     }
 }
 
+#[cfg(unix)]
 pub async fn execute(
     request: &Request,
     events: Option<&crate::stream::Events>,

@@ -769,6 +769,25 @@ impl Menu {
     }
 }
 
+/// Stops this process until it is continued, as a shell's job control
+/// expects after Ctrl-Z. Windows has no job control: nothing happens there.
+fn stop_for_job_control() {
+    #[cfg(unix)]
+    unsafe {
+        libc::raise(libc::SIGSTOP);
+    }
+}
+
+/// A Windows console never asks the TUI to suspend.
+#[cfg(windows)]
+struct NoSuspend;
+#[cfg(windows)]
+impl NoSuspend {
+    async fn recv(&mut self) -> Option<()> {
+        std::future::pending().await
+    }
+}
+
 pub async fn run(request: Request) -> std::io::Result<()> {
     let preferences_path = preferences::path()?;
     let mut settings_error = String::new();
@@ -837,10 +856,20 @@ pub async fn run(request: Request) -> std::io::Result<()> {
     }
     let mut events = EventStream::new();
     let mut refresh = tokio::time::interval(std::time::Duration::from_millis(250));
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
     let mut suspend =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGTSTP))?;
+    // A closing console stands in for SIGTERM; there is no job control.
+    #[cfg(windows)]
+    let (mut terminate, mut interrupt, mut suspend) = (
+        tokio::signal::windows::ctrl_close()?,
+        tokio::signal::windows::ctrl_c()?,
+        NoSuspend,
+    );
     let mut draw_error = None;
     loop {
         // Every change of the Kubernetes context or kubeconfig passes here
@@ -940,7 +969,7 @@ pub async fn run(request: Request) -> std::io::Result<()> {
             },
             _ = suspend.recv() => {
                 ratatui::restore();
-                unsafe { libc::raise(libc::SIGSTOP); }
+                stop_for_job_control();
                 terminal = ratatui::init();
             }
             Some((generation, finished, result)) = responses.recv() => {
@@ -1089,7 +1118,7 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('z') {
                     ratatui::restore();
-                    unsafe { libc::raise(libc::SIGSTOP); }
+                    stop_for_job_control();
                     terminal = ratatui::init();
                     continue;
                 }
@@ -1384,6 +1413,7 @@ mod tests {
         assert!(current_target(&state).is_none());
     }
     #[test]
+    #[cfg(unix)]
     #[ignore = "requires an isolated PTY and gate from `hamn-dev test tui`"]
     fn resize_and_key_readiness_survive_the_same_poll_batch() {
         use std::{

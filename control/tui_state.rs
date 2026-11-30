@@ -1952,12 +1952,10 @@ fn label_tone(row: &Value) -> theme::Tone {
 
 pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &str) {
     let dependency = |name: &str| {
-        use std::os::unix::fs::PermissionsExt;
         std::env::var_os("PATH").is_some_and(|path| {
             std::env::split_paths(&path).any(|directory| {
-                std::fs::metadata(directory.join(name)).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
+                std::fs::metadata(directory.join(name))
+                    .is_ok_and(|metadata| crate::native::runnable_file(&metadata))
             })
         })
     };
