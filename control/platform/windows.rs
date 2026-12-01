@@ -113,10 +113,15 @@ async fn wait_until_running(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
-            _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
-            _ = tokio::time::sleep(START_POLL) => {}
+        let interruption = tokio::select! {
+            _ = cancel.cancelled() => Some(interrupted(true, "cancelled")),
+            _ = tokio::time::sleep_until(deadline) => Some(interrupted(true, "deadline exceeded")),
+            _ = tokio::time::sleep(START_POLL) => None,
+        };
+        if let Some(interruption) = interruption {
+            // A holder that already exited is the known cause.
+            let exit = holder.try_wait().ok().flatten();
+            return Err(wsl_parse::start_interrupted(name, exit, interruption));
         }
         let distros = list(deadline, Some(cancel)).await?;
         // After the list, so a `Running` it shows is judged against a

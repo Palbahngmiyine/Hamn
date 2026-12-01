@@ -278,12 +278,27 @@ pub fn probe_result(name: &str, output: &std::process::Output) -> Result<()> {
 /// ever judged here: a holder that ends after it is not seen.
 pub fn start_step(name: &str, distros: &[Distro], holder: Option<std::process::ExitStatus>) -> Result<Option<Value>> {
     if let Some(status) = holder {
-        return Err(unavailable(format!(
-            "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"
-        )));
+        return Err(holder_exited(name, status));
     }
     let distro = find(distros, name)?;
     Ok(distro.running().then(|| distro.row()))
+}
+
+/// What `vm start` of `name` reports when the deadline or `cancel`
+/// (`interruption`) arrives while it waits, given the holder's exit status
+/// then (`None` while it runs): an exited holder is the known cause and is
+/// reported as `start_step` would, else the interruption as it was.
+pub fn start_interrupted(name: &str, holder: Option<std::process::ExitStatus>, interruption: Failure) -> Failure {
+    match holder {
+        Some(status) => holder_exited(name, status),
+        None => interruption,
+    }
+}
+
+fn holder_exited(name: &str, status: std::process::ExitStatus) -> Failure {
+    unavailable(format!(
+        "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"
+    ))
 }
 
 /// The most characters of `wsl.exe`'s own message a failure quotes.
@@ -708,6 +723,22 @@ mod tests {
     fn start_step_names_a_distribution_that_left_the_list() {
         let error = start_step("Fedora", &dotted("Running"), None).unwrap_err();
         assert_eq!(error.code, "profileUnavailable");
+    }
+
+    /// Finding 2 of the `1f1d7b4..a501513` review: a holder that exited
+    /// just before the deadline was reported as `outcomeUnknown`, hiding
+    /// its exit status.
+    #[test]
+    fn an_exited_holder_outranks_the_deadline() {
+        let status = exited(1, b"").status;
+        let deadline = || Failure::new("outcomeUnknown", "wsl.exe deadline exceeded");
+        let error = start_interrupted(DOTTED, Some(status), deadline());
+        assert_eq!(error.code, "platformUnavailable");
+        assert!(error.message.contains(DOTTED), "{}", error.message);
+        assert!(error.message.contains(&status.to_string()), "{}", error.message);
+        // A holder still running keeps the interruption as it was.
+        let error = start_interrupted(DOTTED, None, deadline());
+        assert_eq!((error.code, error.message), (deadline().code, deadline().message));
     }
 
     #[test]
