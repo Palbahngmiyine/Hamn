@@ -11,12 +11,12 @@
 //! does not wrap in a timeout, so they also stop at the request's timeout
 //! or when `cancel` fires, with `outcomeUnknown`.
 
-use super::{CURRENT, policy, wsl_parse};
+use super::wsl_parse::{self, DETAIL_CHARS, unavailable};
+use super::{CURRENT, policy};
 use crate::model::{Failure, Request, Result};
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -25,11 +25,6 @@ use tokio_util::sync::CancellationToken;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How often `vm start` reads the list while it waits for `Running`.
 const START_POLL: Duration = Duration::from_millis(250);
-/// The most characters of `wsl.exe`'s own message a failure quotes.
-const DETAIL_CHARS: usize = 300;
-/// The most holder output read while looking for its ready line; the
-/// holder's shell prints only that line, so more means something else ran.
-const HOLDER_OUTPUT_LIMIT: usize = 64 * 1024;
 
 pub(super) async fn call(request: &Request) -> Result<Value> {
     let operation = request.operation();
@@ -76,11 +71,23 @@ pub(super) fn version() -> &'static str {
 /// (Microsoft, wsl-config, "The 8 second rule for configuration changes";
 /// `[general] instanceIdleTimeout`, default 15000 ms). Changing that limit
 /// means editing the global `.wslconfig`, which this spec rules out, so
-/// `vm start` holds one instance open instead: a detached `wsl.exe` running
-/// `sleep` that outlives Hamn. `vm stop` (`--terminate`) ends it with the
-/// distribution. A holder is started even when the distribution is already
-/// `Running`, since that may be only another shell that will close; so each
-/// `vm start` adds one idle holder until the next `vm stop`.
+/// `vm start` holds one instance open instead (design.md C5, D-6), judged
+/// only on the host:
+///
+/// 1. The probe, `wsl.exe --exec sleep 0` (`wsl_parse::probe_args`), must
+///    exit 0: the distribution starts and its PATH has a `sleep` that runs.
+/// 2. The holder, `wsl.exe --exec sleep <seconds>`
+///    (`wsl_parse::holder_args`), is started detached with no pipes.
+/// 3. Every `START_POLL`, the list and then the holder's exit status decide
+///    (`wsl_parse::start_step`): an exited holder fails, `Running` with a
+///    live holder succeeds, anything else waits.
+///
+/// A failure, the deadline or `cancel` kills the holder; on success it is
+/// dropped without being killed and keeps running. A holder that ends after
+/// the success is not noticed. A holder is started even when the
+/// distribution is already `Running`, since that may be only another shell
+/// that will close; so each `vm start` adds one idle holder until the next
+/// `vm stop` (`--terminate`) ends them all with the distribution.
 async fn start(request: &Request, deadline: Instant, cancel: &CancellationToken) -> Result<Value> {
     wsl_parse::check_start(request)?;
     let distros = list(deadline, Some(cancel)).await?;
@@ -88,13 +95,14 @@ async fn start(request: &Request, deadline: Instant, cancel: &CancellationToken)
     wsl_parse::check_targetable(distro)?;
     // WSL's own spelling: Hamn's lookup ignores case, as WSL's does.
     let name = distro.name.as_str();
+    let probe = output(&wsl_parse::probe_args(name), deadline, Some(cancel)).await?;
+    wsl_parse::probe_result(name, &probe)?;
     let mut holder = hold(name)?;
     let outcome = wait_until_running(name, &mut holder, deadline, cancel).await;
     if outcome.is_err() {
         // The start did not finish: do not leave a holder keeping it alive.
         let _ = holder.start_kill();
     }
-    // On success the holder is dropped without being killed and keeps running.
     outcome
 }
 
@@ -104,102 +112,32 @@ async fn wait_until_running(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    wait_for_holder(name, holder, deadline, cancel).await?;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
             _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
-            status = holder.wait() => return Err(holder_exited(name, status)),
             _ = tokio::time::sleep(START_POLL) => {}
         }
         let distros = list(deadline, Some(cancel)).await?;
-        let distro = wsl_parse::find(&distros, name)?;
-        if !distro.running() {
-            continue;
-        }
-        // `Running` may still be the holder's instance just before WSL
-        // notices it ended: succeed only while the holder is alive.
-        return match holder.try_wait() {
-            Ok(None) => Ok(distro.row()),
-            Ok(Some(status)) => Err(holder_exited(name, Ok(status))),
-            Err(error) => Err(holder_exited(name, Err(error))),
-        };
-    }
-}
-
-/// Waits until the holder's shell reports, inside the distribution, that
-/// its `sleep` runs (after every `exec`; see `wsl_parse::holder_script`): a
-/// holder that fails there (no `sleep`, a `sleep` that cannot `exec`, a
-/// signal, or a distribution that cannot start) is seen here, not after
-/// Hamn reported success on a `Running` that belongs to another process.
-async fn wait_for_holder(
-    name: &str,
-    holder: &mut Child,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let mut stdout = holder
-        .stdout
-        .take()
-        .ok_or_else(|| holder_exited(name, Err(std::io::Error::other("no stdout pipe"))))?;
-    let mut seen = Vec::new();
-    let mut chunk = [0u8; 256];
-    loop {
-        let read = tokio::select! {
-            _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
-            _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
-            read = stdout.read(&mut chunk) => read,
-        };
-        match read {
-            Ok(count) if count > 0 => {
-                seen.extend_from_slice(&chunk[..count]);
-                if wsl_parse::holder_ready(&seen) {
-                    return Ok(());
-                }
-                if seen.len() > HOLDER_OUTPUT_LIMIT {
-                    return Err(unavailable(format!(
-                        "the wsl.exe holding {name} open printed {} bytes without its ready line",
-                        seen.len()
-                    )));
-                }
-            }
-            // End of output or a read error: the holder is ending. Output
-            // that cannot be decoded is `coreProtocol` (Requirement 5.5).
-            _ => {
-                let printed = wsl_parse::decode(&seen)?;
-                let status = tokio::select! {
-                    _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
-                    _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
-                    status = holder.wait() => status,
-                };
-                let printed: String = printed.trim().chars().take(DETAIL_CHARS).collect();
-                return Err(unavailable(format!("{}: {printed}", holder_exited_text(name, status))));
-            }
+        // After the list, so a `Running` it shows is judged against a
+        // holder status no older than it.
+        let exit = holder
+            .try_wait()
+            .map_err(|error| unavailable(format!("cannot check the wsl.exe holding {name} open: {error}")))?;
+        if let Some(row) = wsl_parse::start_step(name, &distros, exit)? {
+            return Ok(row);
         }
     }
 }
 
-fn holder_exited(name: &str, status: std::io::Result<std::process::ExitStatus>) -> Failure {
-    unavailable(format!(
-        "{}; run wsl --distribution {name} to see WSL's own message",
-        holder_exited_text(name, status)
-    ))
-}
-
-fn holder_exited_text(name: &str, status: std::io::Result<std::process::ExitStatus>) -> String {
-    let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
-    format!("the wsl.exe holding {name} open exited ({status})")
-}
-
-/// The detached process that keeps one instance of `name` open, running
-/// `wsl_parse::holder_script`.
+/// The detached `wsl.exe` that keeps one instance of `name` open, with no
+/// pipes: nothing it prints is read.
 fn hold(name: &str) -> Result<Child> {
-    let script = wsl_parse::holder_script();
     let mut command = Command::new("wsl.exe");
     command
-        .args(["--distribution", name, "--exec", "/bin/sh", "-c", &script])
+        .args(wsl_parse::holder_args(name))
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
     command.spawn().map_err(|error| unavailable(format!("cannot run wsl.exe: {error}")))
@@ -296,14 +234,6 @@ fn profile(request: &Request) -> Result<&str> {
         .profile
         .as_deref()
         .ok_or_else(|| Failure::new("invalidRequest", "an explicit --profile naming the WSL distribution is required"))
-}
-
-/// Requirement 5.6: `wsl.exe` missing or failing, with what a person can do.
-fn unavailable(problem: String) -> Failure {
-    Failure::new(
-        "platformUnavailable",
-        format!("{problem}. Check that WSL works with: wsl --status (install it with: wsl --install)"),
-    )
 }
 
 /// A deadline or cancel; `wsl_parse::interrupted` recognizes these codes.

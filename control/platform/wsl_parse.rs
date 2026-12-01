@@ -171,98 +171,6 @@ fn interrupted(failure: &Failure) -> bool {
     matches!(failure.code.as_str(), "timeout" | "cancelled" | "outcomeUnknown")
 }
 
-/// The line `vm start`'s holder prints inside the distribution once its
-/// `sleep` is running.
-pub const HOLDER_READY: &str = "hamn-holding";
-
-/// The `/bin/sh -c` script of `vm start`'s holder, with shell builtins only
-/// apart from `sleep`. `/bin/sh` (which WSL's own init uses for `[boot]
-/// command`) runs the first executable `sleep` file in the distribution's
-/// PATH, so a distribution without `/bin/sleep` (NixOS-WSL) works too. It
-/// runs that file by its path, never a `sleep` the shell runs itself (a
-/// ksh93 builtin), whose process never becomes `sleep`.
-///
-/// The marker proves that file's `sleep` runs and no `exec` that could
-/// fail is left: the shell starts it in the background and prints the
-/// marker only once `/proc/<pid>/stat` shows the child as a live `sleep`
-/// and `/proc/<pid>/exe` is that file (`test -ef`, which dash, bash and
-/// busybox ash have; POSIX added it only in 2024). If the file is a script,
-/// comm is `sleep` from the script's start while `exe` is its `#!`
-/// interpreter, and the script's own `exec` may still fail, so the marker
-/// waits until `exe` is neither (exit 124 if no `#!` interpreter can be
-/// read). A `sleep` that cannot `exec` ends or turns zombie and the shell
-/// exits 126; no `sleep` on PATH, 127; a child that never gets there within
-/// the bounded number of reads, 125. Then the shell sends its own output to
-/// `/dev/null`, so nothing is written to the pipe after Hamn stops reading
-/// it, and waits for `sleep`.
-///
-/// A HUP, INT or TERM ends the shell (129, 130, 143) at any point, and its
-/// exit kills the last background child (`$!`, set as soon as it is
-/// forked), so `sleep` does not outlive the holder; a SIGKILL to the shell
-/// cannot be trapped. The variables the script uses are emptied first, so
-/// none comes from the environment.
-///
-/// The script holds no `"` or `\`: `wsl.exe` splits its `--exec` command
-/// line with `CommandLineToArgvW` (microsoft/WSL `WslClient.cpp`), where
-/// those two are the only special characters inside a quoted argument. So
-/// expansions are unquoted: `set -f` stops globbing and `IFS=:` splits
-/// only where a path cannot hold a separator.
-pub fn holder_script() -> String {
-    [
-        "pid= tries= comm= state= dir= sleep= interp= arg=",
-        "hamn_stop() { case $! in 0|*[!0-9]*) ;; ?*) kill $! 2>/dev/null ;; esac; }",
-        "trap hamn_stop EXIT",
-        "trap 'exit 129' HUP",
-        "trap 'exit 130' INT",
-        "trap 'exit 143' TERM",
-        "set -f",
-        "IFS=:",
-        "for dir in $PATH; do",
-        "  case $dir in /*) [ -f $dir/sleep ] && [ -x $dir/sleep ] && sleep=$dir/sleep && break ;; esac",
-        "done",
-        "case $sleep in '') exit 127 ;; esac",
-        "$sleep 2147483647 </dev/null >/dev/null 2>&1 &",
-        "pid=$!",
-        "tries=0",
-        "while :; do",
-        "  IFS=' ' read -r _ comm state _ 2>/dev/null </proc/$pid/stat || exit 126",
-        "  case $state in Z|X) exit 126 ;; esac",
-        "  case $comm in '(sleep)')",
-        "    [ /proc/$pid/exe -ef $sleep ] && break",
-        "    case $interp in '')",
-        "      IFS=' ' read -r interp arg _ 2>/dev/null <$sleep",
-        "      case $interp in '#!') interp=$arg ;; '#!'*) interp=${interp#'#!'} ;; *) interp= ;; esac",
-        "      case $interp in /*) ;; *) exit 124 ;; esac ;;",
-        "    esac",
-        "    [ /proc/$pid/exe -ef $interp ] || break ;;",
-        "  esac",
-        "  tries=$((tries + 1))",
-        "  [ $tries -lt 100000 ] || exit 125",
-        "done",
-        &format!("echo {HOLDER_READY}"),
-        "exec </dev/null >/dev/null 2>&1",
-        "wait $pid",
-    ]
-    .join("\n")
-}
-
-/// Whether the holder's output so far holds the marker as a whole line,
-/// ended by a newline, whether WSL relayed it as UTF-8 or UTF-16LE. Output
-/// read so far may end inside a character or a line, so a decoding failure
-/// here only means "not yet"; the caller decodes the final output itself.
-pub fn holder_ready(output: &[u8]) -> bool {
-    let text = decode(output).ok().or_else(|| {
-        // A read may stop inside a UTF-16 code unit: drop the odd byte.
-        let even = &output[..output.len() - output.len() % 2];
-        decode(even).ok()
-    });
-    text.is_some_and(|text| {
-        // Only lines a newline ended: the rest may still grow.
-        let complete = text.rsplit_once('\n').map_or("", |(complete, _)| complete);
-        complete.lines().any(|line| line.trim_end_matches(['\r', '\0']) == HOLDER_READY)
-    })
-}
-
 fn parse_row(line: &str) -> Result<Distro> {
     let malformed = || protocol("list row lacks NAME, STATE and VERSION", line);
     let (default, rest) = match line.strip_prefix('*') {
@@ -318,26 +226,75 @@ pub fn check_start(request: &Request) -> Result<()> {
     ))
 }
 
-/// `vm start`'s probe: `wsl.exe` arguments that run the distribution's
-/// `sleep 0` without a shell.
-pub fn probe_args(_name: &str) -> [&str; 5] {
-    unimplemented!("probe_args")
+/// How long the holder's `sleep` runs, in seconds: the largest 32-bit
+/// signed integer, which POSIX `sleep` and busybox accept (GNU `infinity`
+/// is not portable).
+const HOLDER_SECONDS: &str = "2147483647";
+
+/// `vm start`'s probe: `wsl.exe` arguments that run `sleep 0` in `name`.
+/// `--exec` runs the file without a shell, found on the distribution's PATH
+/// with `execvpe` (microsoft/WSL f753835 `src/linux/init/init.cpp:777,881`),
+/// so a zero exit means that `sleep` runs there; the run also starts the
+/// distribution.
+pub fn probe_args(name: &str) -> [&str; 5] {
+    ["--distribution", name, "--exec", "sleep", "0"]
 }
 
-/// `vm start`'s holder: `wsl.exe` arguments that run the distribution's
-/// `sleep` without a shell.
-pub fn holder_args(_name: &str) -> [&str; 5] {
-    unimplemented!("holder_args")
+/// `vm start`'s holder: `wsl.exe` arguments that run that same `sleep` in
+/// `name` for `HOLDER_SECONDS`, keeping one instance of it open. Nothing in
+/// the distribution interprets a script.
+pub fn holder_args(name: &str) -> [&str; 5] {
+    ["--distribution", name, "--exec", "sleep", HOLDER_SECONDS]
 }
 
-/// Whether the probe of `name` admits the start.
-pub fn probe_result(_name: &str, _output: &std::process::Output) -> Result<()> {
-    unimplemented!("probe_result")
+/// Whether the probe's exit admits the start of `name`. A non-zero exit is
+/// `platformUnavailable` quoting what `wsl.exe` printed (the first
+/// non-blank stream, stderr first, at most `DETAIL_CHARS` characters);
+/// output that cannot be decoded is `coreProtocol` (Requirement 5.5).
+pub fn probe_result(name: &str, output: &std::process::Output) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut printed = String::new();
+    for bytes in [&output.stderr, &output.stdout] {
+        let text = decode(bytes)?;
+        if printed.trim().is_empty() {
+            printed = text;
+        }
+    }
+    let printed: String = printed.trim().chars().take(DETAIL_CHARS).collect();
+    Err(unavailable(format!(
+        "wsl.exe {} exited with {}: {printed}",
+        probe_args(name).join(" "),
+        output.status
+    )))
 }
 
-/// One poll of `vm start`: keep polling, succeed with a row, or fail.
-pub fn start_step(_name: &str, _distros: &[Distro], _holder: Option<std::process::ExitStatus>) -> Result<Option<Value>> {
-    unimplemented!("start_step")
+/// One poll of `vm start` for `name`, given the list read last and then the
+/// holder's exit status (`None` while it runs): `Ok(None)` keeps polling,
+/// `Ok(Some(row))` is success. An exited holder fails even when the list
+/// shows `Running`, since that may be its own instance before WSL notices;
+/// so the caller must sample the holder after the list. Success is only
+/// ever judged here: a holder that ends after it is not seen.
+pub fn start_step(name: &str, distros: &[Distro], holder: Option<std::process::ExitStatus>) -> Result<Option<Value>> {
+    if let Some(status) = holder {
+        return Err(unavailable(format!(
+            "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"
+        )));
+    }
+    let distro = find(distros, name)?;
+    Ok(distro.running().then(|| distro.row()))
+}
+
+/// The most characters of `wsl.exe`'s own message a failure quotes.
+pub const DETAIL_CHARS: usize = 300;
+
+/// Requirement 5.6: `wsl.exe` missing or failing, with what a person can do.
+pub fn unavailable(problem: String) -> Failure {
+    Failure::new(
+        "platformUnavailable",
+        format!("{problem}. Check that WSL works with: wsl --status (install it with: wsl --install)"),
+    )
 }
 
 /// `DOCKER_HOST` when set and non-empty, else the default named pipe
@@ -587,24 +544,6 @@ mod tests {
             assert_eq!(parse_list_verbose(text).unwrap_err().code, "coreProtocol", "{text}");
         }
     }
-
-    #[test]
-    fn holder_ready_needs_the_whole_marker_line_in_either_encoding() {
-        assert!(holder_ready(b"hamn-holding\n"));
-        assert!(holder_ready(&utf16le("hamn-holding\r\n")));
-        let mut split = utf16le("hamn-holding\n");
-        split.push(b'x');
-        assert!(holder_ready(&split));
-        assert!(!holder_ready(b""));
-        assert!(!holder_ready(b"hamn-hold"));
-        // A read that stops right after the marker's text is not yet a line.
-        assert!(!holder_ready(b"hamn-holding"));
-        assert!(!holder_ready(b"hamn-holding-error"));
-        assert!(!holder_ready(b"hamn-holding-error\n"));
-        assert!(holder_ready(b"notice\nhamn-holding\n"));
-        assert!(!holder_ready(b"sh: sleep: not found\n"));
-    }
-
     fn verbose_failure() -> Failure {
         Failure::new("platformUnavailable", "wsl.exe --list --verbose exited with exit code: 0xffffffff: localized")
     }
@@ -679,124 +618,6 @@ mod tests {
         }
     }
 
-    /// The holder script with `line` put just before (or just after) the
-    /// one line that starts `sleep` in the background, so a test can signal
-    /// the holder at that point.
-    #[cfg(unix)]
-    fn holder_script_with(line: &str, after_background: bool) -> String {
-        let script = holder_script();
-        let lines: Vec<&str> = script.lines().collect();
-        let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].trim_end().ends_with(" &")).collect();
-        assert_eq!(at.len(), 1, "{script}");
-        let at = at[0] + usize::from(after_background);
-        let mut spliced: Vec<&str> = lines[..at].to_vec();
-        spliced.push(line);
-        spliced.extend(&lines[at..]);
-        spliced.join("\n")
-    }
-
-    /// Runs `script` with `/bin/sh` in a new process group, PATH `path`
-    /// and only the variables in `env`; its exit status and output.
-    #[cfg(unix)]
-    fn run_sh(script: &str, path: &std::path::Path, env: &[(&str, String)]) -> (std::process::ExitStatus, String) {
-        use std::io::Read;
-        use std::os::unix::process::CommandExt;
-        use std::time::{Duration, Instant};
-        let mut shell = std::process::Command::new("/bin/sh")
-            .args(["-c", script])
-            .env_clear()
-            .env("PATH", path)
-            .envs(env.iter().map(|(name, value)| (name, value)))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let end = Instant::now() + Duration::from_secs(30);
-        let status = loop {
-            if let Some(status) = shell.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= end {
-                let _ = shell.kill();
-                let _ = shell.wait();
-                panic!("holder still running after 30 s");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let mut output = String::new();
-        shell.stdout.take().unwrap().read_to_string(&mut output).unwrap();
-        (status, output)
-    }
-
-    /// A fresh directory for one test; the caller removes it.
-    #[cfg(unix)]
-    fn test_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("hamn-holder-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Finding 1 of the `ea2bbef` review: the holder's EXIT trap killed the
-    /// process an inherited `pid` variable named. Here no `sleep` is found,
-    /// so the holder ends before starting anything; the victim, this test's
-    /// own child, must not get its TERM (it would exit 9).
-    #[cfg(unix)]
-    #[test]
-    fn holder_ignores_inherited_variables() {
-        let dir = test_dir("inherited");
-        let mut victim = std::process::Command::new("/bin/sh")
-            .args(["-c", "trap 'exit 9' TERM; read -r line; exit 0"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let env: Vec<(&str, String)> = ["pid", "tries", "comm", "state", "dir", "interp", "arg"]
-            .into_iter()
-            .map(|name| (name, victim.id().to_string()))
-            .chain([("sleep", "/bin/sleep".to_owned())])
-            .collect();
-        let (status, output) = run_sh(&holder_script(), &dir, &env);
-        drop(victim.stdin.take());
-        let victim = victim.wait().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(status.code(), Some(127), "no sleep on PATH: {output:?}");
-        assert_eq!(victim.code(), Some(0), "the inherited pid was signalled: {victim}");
-    }
-
-    /// Finding 4 of the `ea2bbef` review: a TERM or HUP after the traps
-    /// are set but before `sleep` starts was ignored and the holder went on.
-    #[cfg(unix)]
-    #[test]
-    fn holder_ends_on_a_signal_before_sleep_starts() {
-        for (name, signal) in [("TERM", 15), ("HUP", 1)] {
-            let dir = test_dir(&format!("early-{name}"));
-            let fake = dir.join("sleep");
-            std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-            let script = holder_script_with(&format!("kill -s {name} $$"), false);
-            let (status, output) = run_sh(&script, &dir, &[]);
-            let _ = std::fs::remove_dir_all(&dir);
-            assert!(!output.lines().any(|line| line == HOLDER_READY), "{name}: {output:?}");
-            assert_eq!(status.code(), Some(128 + signal), "{name}: {status}");
-        }
-    }
-
-    #[test]
-    fn holder_script_survives_windows_argument_quoting() {
-        let script = holder_script();
-        assert!(!script.contains(['"', '\\']), "{script}");
-        assert!(script.contains(&format!("echo {HOLDER_READY}\n")), "{script}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn holder_script_is_valid_sh() {
-        let status = std::process::Command::new("/bin/sh").args(["-n", "-c", &holder_script()]).status().unwrap();
-        assert!(status.success());
-    }
-
     /// `validate` itself, on the platform whose profiles are WSL names.
     #[cfg(windows)]
     #[test]
@@ -811,302 +632,6 @@ mod tests {
             let dotdot = arguments.iter().map(|word| if *word == "Ubuntu-24.04" { ".." } else { *word });
             let request = Request::try_parse_from(dotdot).unwrap();
             assert!(request.validate().is_err(), "{words:?} with ..");
-        }
-    }
-
-    /// The holder script itself, run by a real shell with a PATH that holds
-    /// only a fake `sleep`, so any other external command fails.
-    #[cfg(target_os = "linux")]
-    mod holder {
-        use super::super::{HOLDER_READY, holder_script};
-        use super::holder_script_with;
-        use std::io::{BufRead, BufReader};
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::process::CommandExt;
-        use std::path::PathBuf;
-        use std::process::{Child, Command, ExitStatus, Stdio};
-        use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-        use std::time::{Duration, Instant};
-
-        const DEADLINE: Duration = Duration::from_secs(30);
-
-        /// The `sleep` on the holder's PATH.
-        enum Sleep {
-            /// A file with this content; it finds the holder's directory in
-            /// `$HAMN_TEST_DIR`.
-            Script(&'static str),
-            /// A symbolic link to the real `/bin/sleep`.
-            Real,
-        }
-
-        /// The holder shell, in its own process group, and its own PATH
-        /// directory. Dropping it, after a pass or a failure, kills what is
-        /// left of the group and removes the directory.
-        struct Holder {
-            dir: PathBuf,
-            child: Child,
-            shell: i32,
-            lines: Receiver<String>,
-            reaped: bool,
-        }
-
-        impl Holder {
-            fn start(name: &str, sleep: Sleep) -> Holder {
-                Holder::start_with(name, sleep, "/bin/sh", &[], &holder_script())
-            }
-
-            /// `script` run by `shell` with PATH and `HAMN_TEST_DIR` set to
-            /// the holder's directory, plus `env`.
-            fn start_with(name: &str, sleep: Sleep, shell: &str, env: &[(&str, &str)], script: &str) -> Holder {
-                let dir = std::env::temp_dir().join(format!("hamn-holder-{name}-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir).unwrap();
-                let fake = dir.join("sleep");
-                match sleep {
-                    Sleep::Script(content) => {
-                        std::fs::write(&fake, content).unwrap();
-                        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-                    }
-                    Sleep::Real => std::os::unix::fs::symlink("/bin/sleep", &fake).unwrap(),
-                }
-                let mut child = Command::new(shell)
-                    .args(["-c", script])
-                    .env_clear()
-                    .env("PATH", &dir)
-                    .env("HAMN_TEST_DIR", &dir)
-                    .envs(env.iter().copied())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn()
-                    .unwrap();
-                let shell = i32::try_from(child.id()).unwrap();
-                let stdout = child.stdout.take().unwrap();
-                let (sender, lines) = channel();
-                std::thread::spawn(move || {
-                    for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
-                        if sender.send(line).is_err() {
-                            break;
-                        }
-                    }
-                });
-                Holder { dir, child, shell, lines, reaped: false }
-            }
-
-            /// Every line the holder printed until its output closed.
-            fn output(&self) -> Vec<String> {
-                let end = Instant::now() + DEADLINE;
-                let mut lines = Vec::new();
-                loop {
-                    match self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                        Ok(line) => lines.push(line),
-                        Err(RecvTimeoutError::Disconnected) => return lines,
-                        Err(RecvTimeoutError::Timeout) => panic!("holder output still open after {DEADLINE:?}: {lines:?}"),
-                    }
-                }
-            }
-
-            /// Waits until the shell has exited, without reaping it: until
-            /// `status`, its pid (the group's id) cannot be reused.
-            fn exited(&self) {
-                let end = Instant::now() + DEADLINE;
-                while stat(self.shell).is_some_and(|(_, state, _)| state != 'Z') {
-                    assert!(Instant::now() < end, "holder still running after {DEADLINE:?}");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-
-            /// Kills what is left of the group, then reaps the shell.
-            fn status(&mut self) -> ExitStatus {
-                self.exited();
-                self.kill_group();
-                self.reaped = true;
-                self.child.wait().unwrap()
-            }
-
-            fn kill_group(&self) {
-                // SAFETY: killpg(2) on the group of the shell this test
-                // started and has not reaped, so the id is still its own.
-                // An exiting leader may give EPERM; nothing is left to do.
-                unsafe { libc::killpg(self.shell, libc::SIGKILL) };
-            }
-
-            /// The live processes in the holder's group, apart from the shell.
-            fn members(&self) -> Vec<(i32, String)> {
-                let mut members = Vec::new();
-                for entry in std::fs::read_dir("/proc").unwrap().map_while(std::result::Result::ok) {
-                    let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
-                        continue;
-                    };
-                    if let Some((comm, state, group)) = stat(pid)
-                        && pid != self.shell
-                        && group == self.shell
-                        && !matches!(state, 'Z' | 'X')
-                    {
-                        members.push((pid, comm));
-                    }
-                }
-                members
-            }
-
-            /// The live `sleep` in the holder's group.
-            fn sleep_pid(&self) -> i32 {
-                let end = Instant::now() + DEADLINE;
-                loop {
-                    if let Some((pid, _)) = self.members().into_iter().find(|(_, comm)| comm == "sleep") {
-                        return pid;
-                    }
-                    assert!(Instant::now() < end, "no sleep in the holder's group: {:?}", self.members());
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-
-        impl Drop for Holder {
-            /// Signals only the holder's own group, and only while its
-            /// leader is unreaped, so the group id is still the holder's.
-            fn drop(&mut self) {
-                if !self.reaped {
-                    self.kill_group();
-                    let _ = self.child.wait();
-                }
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-
-        /// `(comm, state, process group)` of `pid` from `/proc/<pid>/stat`.
-        fn stat(pid: i32) -> Option<(String, char, i32)> {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let (head, rest) = stat.rsplit_once(") ")?;
-            let comm = head.split_once(" (")?.1.to_owned();
-            let mut fields = rest.split(' ');
-            let state = fields.next()?.chars().next()?;
-            let group = fields.nth(1)?.parse().ok()?;
-            Some((comm, state, group))
-        }
-
-        /// `comm` of a live process, or `None` once it is gone or a zombie.
-        fn live_comm(pid: i32) -> Option<String> {
-            stat(pid).filter(|(_, state, _)| !matches!(state, 'Z' | 'X')).map(|(comm, _, _)| comm)
-        }
-
-        /// A `sleep` that a PATH lookup finds but whose `exec` fails.
-        const BROKEN_SLEEP: &str = "#!/nonexistent/interpreter\n";
-        /// A wrapper `sleep` that becomes the real one.
-        const WRAPPED_SLEEP: &str = "#!/bin/sh\nexec /bin/sleep \"$@\"\n";
-        /// A wrapper `sleep` that waits on a FIFO nobody opens, so it stays
-        /// the script; its final `exec` would fail.
-        const GATED_SLEEP: &str = "#!/bin/sh\nread -r _ < \"$HAMN_TEST_DIR/gate\"\nexec /nonexistent/sleep \"$@\"\n";
-
-        #[test]
-        fn holder_prints_no_marker_when_sleep_cannot_exec() {
-            let mut holder = Holder::start("broken", Sleep::Script(BROKEN_SLEEP));
-            let lines = holder.output();
-            assert!(!lines.iter().any(|line| line == HOLDER_READY), "{lines:?}");
-            assert!(!holder.status().success());
-        }
-
-        fn assert_sleep_runs(holder: &mut Holder) {
-            assert_eq!(holder.output(), [HOLDER_READY]);
-            let pid = holder.sleep_pid();
-            let end = Instant::now() + DEADLINE;
-            while live_comm(pid).as_deref() != Some("sleep") {
-                assert!(Instant::now() < end, "pid {pid} is {:?}, not sleep", live_comm(pid));
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(holder.child.try_wait().unwrap().is_none(), "holder ended while sleep runs");
-        }
-
-        #[test]
-        fn holder_marker_means_sleep_is_running() {
-            assert_sleep_runs(&mut Holder::start("running", Sleep::Script(WRAPPED_SLEEP)));
-        }
-
-        /// Finding 6 of the `ea2bbef` review: the fake `sleep` broke on a
-        /// directory with a space, as under a `TMPDIR` with one.
-        #[test]
-        fn holder_tests_work_in_a_directory_with_a_space() {
-            assert_sleep_runs(&mut Holder::start("with space", Sleep::Script(WRAPPED_SLEEP)));
-        }
-
-        /// Finding 2 of the `ea2bbef` review: a wrapper script named `sleep`
-        /// has comm `sleep` from its start, before its own `exec`, which may
-        /// still fail. The marker must wait for that `exec`.
-        #[test]
-        fn holder_marker_waits_for_a_wrapper_to_exec_its_sleep() {
-            let mut holder = Holder::start("gated", Sleep::Script(GATED_SLEEP));
-            let gate = std::ffi::CString::new(holder.dir.join("gate").to_str().unwrap()).unwrap();
-            // SAFETY: mkfifo(3) on a path in this test's own directory.
-            assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
-            let lines = holder.output();
-            assert!(!lines.iter().any(|line| line == HOLDER_READY), "{lines:?}");
-            assert!(!holder.status().success());
-        }
-
-        /// Finding 3 of the `ea2bbef` review: when the shell runs `sleep`
-        /// itself (a builtin, as in ksh93, or here a function bash imports),
-        /// its child never becomes `sleep` and the holder failed. Hamn's
-        /// holder must run the `sleep` file on PATH.
-        #[test]
-        fn holder_runs_the_sleep_file_rather_than_the_shell_s_own() {
-            let function = [("BASH_FUNC_sleep%%", "() { /bin/sleep \"$@\"; :; }")];
-            let holder = Holder::start_with("function", Sleep::Real, "/bin/bash", &function, &holder_script());
-            assert_eq!(holder.output(), [HOLDER_READY]);
-            assert!(holder.members().iter().any(|(_, comm)| comm == "sleep"), "{:?}", holder.members());
-        }
-
-        #[test]
-        fn holder_ends_its_sleep_when_terminated() {
-            for (name, signal) in [("term", libc::SIGTERM), ("hup", libc::SIGHUP)] {
-                let holder = Holder::start(name, Sleep::Script(WRAPPED_SLEEP));
-                assert_eq!(holder.output(), [HOLDER_READY], "{name}");
-                let pid = holder.sleep_pid();
-                // SAFETY: kill(2) on the holder shell this test started.
-                assert_eq!(unsafe { libc::kill(holder.shell, signal) }, 0, "{name}");
-                holder.exited();
-                let end = Instant::now() + DEADLINE;
-                while live_comm(pid).is_some() {
-                    assert!(Instant::now() < end, "{name}: sleep {pid} outlived its holder");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-
-        /// Finding 4 of the `ea2bbef` review, between starting `sleep` and
-        /// recording its pid: the holder must end and take `sleep` with it.
-        #[test]
-        fn holder_leaves_no_sleep_when_signalled_as_sleep_starts() {
-            for (name, signal) in [("TERM", 15), ("HUP", 1)] {
-                let script = holder_script_with(&format!("kill -s {name} $$"), true);
-                let mut holder = Holder::start_with(&format!("starting-{name}"), Sleep::Real, "/bin/sh", &[], &script);
-                holder.exited();
-                let end = Instant::now() + DEADLINE;
-                while !holder.members().is_empty() {
-                    assert!(Instant::now() < end, "{name}: left behind {:?}", holder.members());
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                assert_eq!(holder.status().code(), Some(128 + signal), "{name}");
-            }
-        }
-
-        /// Finding 5 of the `ea2bbef` review: cleanup killed whatever pid a
-        /// file named, which after the process ended may be another one's.
-        /// Here the file names this test's own victim, as a reused pid would.
-        #[test]
-        fn dropping_a_holder_spares_processes_outside_it() {
-            let holder = Holder::start("spares", Sleep::Script(BROKEN_SLEEP));
-            holder.output();
-            let mut victim = Command::new("/bin/sh")
-                .args(["-c", "trap 'exit 9' TERM; read -r line; exit 0"])
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            std::fs::write(holder.dir.join("sleep.pid"), victim.id().to_string()).unwrap();
-            drop(holder);
-            drop(victim.stdin.take());
-            let victim = victim.wait().unwrap();
-            assert_eq!(victim.code(), Some(0), "the holder's cleanup signalled {victim}");
         }
     }
 
