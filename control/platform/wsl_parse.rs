@@ -318,6 +318,28 @@ pub fn check_start(request: &Request) -> Result<()> {
     ))
 }
 
+/// `vm start`'s probe: `wsl.exe` arguments that run the distribution's
+/// `sleep 0` without a shell.
+pub fn probe_args(_name: &str) -> [&str; 5] {
+    unimplemented!("probe_args")
+}
+
+/// `vm start`'s holder: `wsl.exe` arguments that run the distribution's
+/// `sleep` without a shell.
+pub fn holder_args(_name: &str) -> [&str; 5] {
+    unimplemented!("holder_args")
+}
+
+/// Whether the probe of `name` admits the start.
+pub fn probe_result(_name: &str, _output: &std::process::Output) -> Result<()> {
+    unimplemented!("probe_result")
+}
+
+/// One poll of `vm start`: keep polling, succeed with a row, or fail.
+pub fn start_step(_name: &str, _distros: &[Distro], _holder: Option<std::process::ExitStatus>) -> Result<Option<Value>> {
+    unimplemented!("start_step")
+}
+
 /// `DOCKER_HOST` when set and non-empty, else the default named pipe
 /// (Requirement 5.7). A non-UTF-8 value is refused, not replaced.
 pub fn docker_endpoint(docker_host: Option<&OsStr>) -> Result<String> {
@@ -1086,6 +1108,81 @@ mod tests {
             let victim = victim.wait().unwrap();
             assert_eq!(victim.code(), Some(0), "the holder's cleanup signalled {victim}");
         }
+    }
+
+    // T4 redesign (design.md C5, D-6): the host-side holder.
+
+    const DOTTED: &str = "Ubuntu-24.04";
+
+    fn dotted(state: &str) -> Vec<Distro> {
+        parse_list_verbose(&format!("  NAME            STATE      VERSION\n* {DOTTED}    {state}    2\n")).unwrap()
+    }
+
+    #[test]
+    fn holder_runs_sleep_directly_without_a_shell() {
+        let args = holder_args(DOTTED);
+        assert_eq!(args, ["--distribution", "Ubuntu-24.04", "--exec", "sleep", "2147483647"]);
+        assert!(!args.iter().any(|arg| *arg == "/bin/sh" || *arg == "-c"), "{args:?}");
+    }
+
+    #[test]
+    fn probe_runs_sleep_zero_directly() {
+        assert_eq!(probe_args(DOTTED), ["--distribution", "Ubuntu-24.04", "--exec", "sleep", "0"]);
+    }
+
+    #[test]
+    fn failed_probe_quotes_wsl_output() {
+        let mut said = vec![0xFF, 0xFE];
+        said.extend(utf16le("execvpe(sleep) failed: No such file or directory\r\n"));
+        let error = probe_result(DOTTED, &exited(1, &said)).unwrap_err();
+        assert_eq!(error.code, "platformUnavailable");
+        assert!(error.message.contains(DOTTED), "{}", error.message);
+        assert!(error.message.contains("execvpe(sleep) failed: No such file or directory"), "{}", error.message);
+        // The quote is bounded.
+        let long = utf16le(&"x".repeat(10_000));
+        let error = probe_result(DOTTED, &exited(1, &long)).unwrap_err();
+        assert_eq!(error.code, "platformUnavailable");
+        assert!(error.message.len() < 1_000, "{} bytes", error.message.len());
+        // Output that cannot be decoded.
+        let error = probe_result(DOTTED, &exited(1, b"bad \xC3\x28 output")).unwrap_err();
+        assert_eq!(error.code, "coreProtocol");
+    }
+
+    #[test]
+    fn start_keeps_polling_until_running() {
+        for state in ["Stopped", "Installing"] {
+            assert_eq!(start_step(DOTTED, &dotted(state), None).unwrap(), None, "{state}");
+        }
+    }
+
+    #[test]
+    fn start_succeeds_only_while_the_holder_lives() {
+        let distros = dotted("Running");
+        assert_eq!(start_step(DOTTED, &distros, None).unwrap(), Some(distros[0].row()));
+    }
+
+    #[test]
+    fn start_fails_when_the_holder_exited() {
+        let status = exited(1, b"").status;
+        for state in ["Running", "Stopped"] {
+            let error = start_step(DOTTED, &dotted(state), Some(status)).unwrap_err();
+            assert_eq!(error.code, "platformUnavailable", "{state}");
+            assert!(error.message.contains(DOTTED), "{state}: {}", error.message);
+            assert!(error.message.contains(&status.to_string()), "{state}: {}", error.message);
+        }
+    }
+
+    // Beyond the redesign's acceptance tests: the other branches.
+
+    #[test]
+    fn successful_probe_admits_the_start() {
+        assert!(probe_result(DOTTED, &exited(0, b"")).is_ok());
+    }
+
+    #[test]
+    fn start_step_names_a_distribution_that_left_the_list() {
+        let error = start_step("Fedora", &dotted("Running"), None).unwrap_err();
+        assert_eq!(error.code, "profileUnavailable");
     }
 
     #[test]
