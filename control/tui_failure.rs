@@ -112,7 +112,9 @@ pub fn summarize(failure: &Failure) -> Summary {
             Some("The change may have been applied; inspect the target before retrying")
         }
         "kubernetesUnavailable" => Some(KUBE_UNREACHABLE),
-        "dockerUnavailable" => Some(DOCKER_UNREACHABLE),
+        // dockerUnreachable here is the API client's (Linux, Windows); the
+        // CLI's carries "docker exited" and was summarized above.
+        "dockerUnavailable" | "dockerUnreachable" => Some(DOCKER_UNREACHABLE),
         _ => None,
     };
     let headline = meaningful_lines(&text)
@@ -760,6 +762,21 @@ mod tests {
             (summarize(&other).title.as_str(), summarize(&other).hint),
             (
                 "Socket not found: /var/run/docker.sock",
+                Some(DOCKER_UNREACHABLE)
+            )
+        );
+    }
+
+    #[test]
+    fn unreachable_engine_names_the_endpoint_with_the_docker_hint() {
+        // The message docker::reach makes off macOS.
+        let message = "cannot reach the Docker Engine at unix:///var/run/docker.sock: Socket not found: /var/run/docker.sock";
+        let summary = summarize(&Failure::new("dockerUnreachable", message));
+        assert_eq!(
+            (summary.level, summary.title.as_str(), summary.hint),
+            (
+                Level::Error,
+                "Cannot reach the Docker Engine at unix:///var/run/docker.sock: Socket not found: /var/run/docker.sock",
                 Some(DOCKER_UNREACHABLE)
             )
         );
