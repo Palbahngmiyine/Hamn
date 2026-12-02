@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.2 (2026-12-02)
+
+## What's Changed
+* fix(tui): keep failures readable and the message area steady by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/106
+* feat(control): add the platform layer and route macOS through it by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/108
+* ci: land the Linux CI jobs and the Linux backend on main by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/114
+* fix(control): compile the terminal and process layer for Windows (T3a) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/111
+* fix(control): compile the installer and upgrade layers for Windows (T3b) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/115
+* ci: build Hamn and run the platform tests on Windows x64 and Arm64 (T5W) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/116
+* feat(docker): name the endpoint when the Engine cannot be reached off macOS (T2b) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/112
+* feat(platform): list, start and stop WSL 2 distributions on Windows (T4) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/117
+
+
+**Full Changelog**: https://github.com/Palbahngmiyine/Hamn/compare/v0.4.1...v0.4.2
+
 ## 0.4.1 (2026-11-04)
 
 ## What's Changed
