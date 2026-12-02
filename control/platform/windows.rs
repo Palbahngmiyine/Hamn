@@ -17,7 +17,7 @@ use crate::model::{Failure, Request, Result};
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -123,13 +123,10 @@ async fn wait_until_running(
             let exit = holder.try_wait().ok().flatten();
             return Err(wsl_parse::start_interrupted(name, exit, interruption));
         }
-        let distros = list(deadline, Some(cancel)).await?;
-        // After the list, so a `Running` it shows is judged against a
-        // holder status no older than it.
-        let exit = holder
-            .try_wait()
-            .map_err(|error| unavailable(format!("cannot check the wsl.exe holding {name} open: {error}")))?;
-        if let Some(row) = wsl_parse::start_step(name, &distros, exit)? {
+        // A failed list (a deadline or cancel inside it too) still reports a
+        // holder that has exited; see `wsl_parse::start_poll`.
+        let polled = wsl_parse::start_poll(name, list(deadline, Some(cancel)), || holder.try_wait()).await;
+        if let Some(row) = polled? {
             return Ok(row);
         }
     }
@@ -138,9 +135,8 @@ async fn wait_until_running(
 /// The detached `wsl.exe` that keeps one instance of `name` open, with no
 /// pipes: nothing it prints is read.
 fn hold(name: &str) -> Result<Child> {
-    let mut command = Command::new("wsl.exe");
+    let mut command = wsl_parse::wsl_command("wsl.exe", &wsl_parse::holder_args(name));
     command
-        .args(wsl_parse::holder_args(name))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -183,7 +179,9 @@ async fn run(args: &[&str], deadline: Instant, cancel: Option<&CancellationToken
 }
 
 /// `wsl.exe <args>`'s exit status and output, whatever the status. A child
-/// still running at the deadline or on `cancel` is killed (`kill_on_drop`).
+/// still running at the deadline or on `cancel` is killed (`kill_on_drop`),
+/// and so is one whose either stream passes `wsl_parse::OUTPUT_LIMIT`
+/// (`platformUnavailable`). `wsl_parse::wsl_command` asks it for UTF-8.
 /// Only managed operations pass `cancel`, so its presence selects
 /// `outcomeUnknown`.
 async fn output(
@@ -191,29 +189,41 @@ async fn output(
     deadline: Instant,
     cancel: Option<&CancellationToken>,
 ) -> Result<std::process::Output> {
-    let mut command = Command::new("wsl.exe");
+    let mut command = wsl_parse::wsl_command("wsl.exe", args);
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|error| unavailable(format!("cannot run wsl.exe: {error}")))?;
+    let (stdout, stderr) = child.stdout.take().zip(child.stderr.take()).ok_or_else(|| unavailable("wsl.exe has no output pipes".into()))?;
     let cancelled = async {
         match cancel {
             Some(cancel) => cancel.cancelled().await,
             None => std::future::pending().await,
         }
     };
-    tokio::select! {
-        output = child.wait_with_output() => output
-            .map_err(|error| unavailable(format!("wsl.exe {} failed: {error}", args.join(" ")))),
+    let finished = async {
+        let (stdout, stderr) = wsl_parse::collect_output(stdout, stderr, wsl_parse::OUTPUT_LIMIT).await?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| unavailable(format!("wsl.exe {} failed: {error}", args.join(" "))))?;
+        Ok::<_, Failure>(std::process::Output { status, stdout, stderr })
+    };
+    let result = tokio::select! {
+        result = finished => result,
         _ = tokio::time::sleep_until(deadline) => Err(interrupted(cancel.is_some(), "deadline exceeded")),
         _ = cancelled => Err(interrupted(true, "cancelled")),
+    };
+    if result.is_err() {
+        // Over the limit, or interrupted: end the child now, not at drop.
+        let _ = child.start_kill();
     }
+    result
 }
 
 /// `platformUnavailable` for a `wsl.exe <args>` that exited non-zero.

@@ -296,39 +296,78 @@ pub fn start_interrupted(name: &str, holder: Option<std::process::ExitStatus>, i
 }
 
 /// One poll of `vm start`: `list` reads the distributions, then `holder`
-/// samples the holder's exit status (`try_wait`), and `start_step` decides.
+/// samples the holder's exit status (`try_wait`, `None` while it runs), and
+/// `start_step` decides. The holder is sampled after the list, so a
+/// `Running` the list shows is judged against a status no older than it.
+///
+/// A list that fails (a deadline or cancel included) while the holder has
+/// already exited is reported as the holder's exit, as `start_interrupted`
+/// does; otherwise the list's own failure stands, also when the holder
+/// cannot be checked.
 pub async fn start_poll<L, H>(name: &str, list: L, holder: H) -> Result<Option<Value>>
 where
     L: std::future::Future<Output = Result<Vec<Distro>>>,
     H: FnOnce() -> std::io::Result<Option<std::process::ExitStatus>>,
 {
-    let distros = list.await?;
-    let exit = holder().map_err(|error| unavailable(format!("cannot check the wsl.exe holding {name} open: {error}")))?;
-    start_step(name, &distros, exit)
+    let listed = list.await;
+    let exit = holder();
+    match (listed, exit) {
+        (Ok(distros), Ok(exit)) => start_step(name, &distros, exit),
+        (Ok(_), Err(error)) => Err(unavailable(format!("cannot check the wsl.exe holding {name} open: {error}"))),
+        (Err(failure), Ok(exit)) => Err(start_interrupted(name, exit, failure)),
+        (Err(failure), Err(_)) => Err(failure),
+    }
 }
 
-/// The most bytes of each of `wsl.exe`'s output streams that is kept.
+/// The most bytes of each of `wsl.exe`'s output streams that is kept. A
+/// list of hundreds of distributions or any message it prints is a few
+/// kilobytes; 1 MiB leaves it room and bounds Hamn's memory.
 pub const OUTPUT_LIMIT: usize = 1 << 20;
 
-/// Both streams of a `wsl.exe` run, each read to its end.
-pub async fn collect_output<O, E>(stdout: O, stderr: E, _limit: usize) -> Result<(Vec<u8>, Vec<u8>)>
+/// Both streams of a `wsl.exe` run, each read to its end. A stream that
+/// goes past `limit` bytes fails the run with `platformUnavailable` naming
+/// the limit and the bytes read, without reading on; the other stream is
+/// dropped with it, so the caller can end the child.
+pub async fn collect_output<O, E>(stdout: O, stderr: E, limit: usize) -> Result<(Vec<u8>, Vec<u8>)>
 where
     O: tokio::io::AsyncRead + Unpin,
     E: tokio::io::AsyncRead + Unpin,
 {
-    use tokio::io::AsyncReadExt;
-    async fn read_all<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await.map_err(|error| unavailable(format!("cannot read wsl.exe output: {error}")))?;
-        Ok(bytes)
-    }
-    tokio::try_join!(read_all(stdout), read_all(stderr))
+    tokio::try_join!(read_bounded("standard output", stdout, limit), read_bounded("standard error", stderr, limit))
 }
 
-/// `wsl.exe`'s command: `program` (`wsl.exe`) with `args`.
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(stream: &str, mut reader: R, limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|error| unavailable(format!("cannot read wsl.exe {stream}: {error}")))?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() > limit {
+            return Err(unavailable(format!(
+                "wsl.exe {stream} is longer than the {limit}-byte limit ({} bytes read)",
+                bytes.len()
+            )));
+        }
+    }
+}
+
+/// `wsl.exe`'s command: `program` with `args`, asked for UTF-8 output.
+/// `WSL_UTF8=1` makes `wsl.exe` set its CRT encoding to `_O_U8TEXT` rather
+/// than `_O_U16TEXT` (microsoft/WSL f753835
+/// `src/windows/common/WslClient.cpp:1865-1872`), so text with no ASCII
+/// byte, such as a Korean message, has no NUL for `decode` to find. A
+/// `wsl.exe` that predates the variable still prints UTF-16LE, which
+/// `decode` reads as before.
 pub fn wsl_command(program: impl AsRef<OsStr>, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    command.args(args);
+    command.args(args).env("WSL_UTF8", "1");
     command
 }
 
