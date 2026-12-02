@@ -295,6 +295,43 @@ pub fn start_interrupted(name: &str, holder: Option<std::process::ExitStatus>, i
     }
 }
 
+/// One poll of `vm start`: `list` reads the distributions, then `holder`
+/// samples the holder's exit status (`try_wait`), and `start_step` decides.
+pub async fn start_poll<L, H>(name: &str, list: L, holder: H) -> Result<Option<Value>>
+where
+    L: std::future::Future<Output = Result<Vec<Distro>>>,
+    H: FnOnce() -> std::io::Result<Option<std::process::ExitStatus>>,
+{
+    let distros = list.await?;
+    let exit = holder().map_err(|error| unavailable(format!("cannot check the wsl.exe holding {name} open: {error}")))?;
+    start_step(name, &distros, exit)
+}
+
+/// The most bytes of each of `wsl.exe`'s output streams that is kept.
+pub const OUTPUT_LIMIT: usize = 1 << 20;
+
+/// Both streams of a `wsl.exe` run, each read to its end.
+pub async fn collect_output<O, E>(stdout: O, stderr: E, _limit: usize) -> Result<(Vec<u8>, Vec<u8>)>
+where
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    async fn read_all<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.map_err(|error| unavailable(format!("cannot read wsl.exe output: {error}")))?;
+        Ok(bytes)
+    }
+    tokio::try_join!(read_all(stdout), read_all(stderr))
+}
+
+/// `wsl.exe`'s command: `program` (`wsl.exe`) with `args`.
+pub fn wsl_command(program: impl AsRef<OsStr>, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    command
+}
+
 fn holder_exited(name: &str, status: std::process::ExitStatus) -> Failure {
     unavailable(format!(
         "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"
@@ -739,6 +776,110 @@ mod tests {
         // A holder still running keeps the interruption as it was.
         let error = start_interrupted(DOTTED, None, deadline());
         assert_eq!((error.code, error.message), (deadline().code, deadline().message));
+    }
+
+    // The `34fc644` review's three findings.
+
+    /// (a) A list that fails (deadline, cancel or otherwise) while the
+    /// holder has already exited is reported as the holder's exit.
+    #[tokio::test]
+    async fn an_exited_holder_outranks_a_failed_list() {
+        let status = exited(1, b"").status;
+        for code in ["outcomeUnknown", "cancelled", "timeout", "platformUnavailable"] {
+            let list = async move { Err(Failure::new(code, "wsl.exe deadline exceeded")) };
+            let error = start_poll(DOTTED, list, || Ok(Some(status))).await.unwrap_err();
+            assert_eq!(error.code, "platformUnavailable", "{code}");
+            assert!(error.message.contains(DOTTED), "{code}: {}", error.message);
+            assert!(error.message.contains(&status.to_string()), "{code}: {}", error.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_list_with_a_live_holder_keeps_its_failure() {
+        let list = async { Err(Failure::new("outcomeUnknown", "wsl.exe deadline exceeded")) };
+        let error = start_poll(DOTTED, list, || Ok(None)).await.unwrap_err();
+        assert_eq!((error.code.as_str(), error.message.as_str()), ("outcomeUnknown", "wsl.exe deadline exceeded"));
+        // The holder cannot be checked: the list's failure is the cause.
+        let list = async { Err(Failure::new("cancelled", "wsl.exe cancelled")) };
+        let unreadable = || Err(std::io::Error::other("gone"));
+        assert_eq!(start_poll(DOTTED, list, unreadable).await.unwrap_err().code, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn start_poll_samples_the_holder_after_the_list() {
+        let listed = std::cell::Cell::new(false);
+        let list = async {
+            listed.set(true);
+            Ok(dotted("Running"))
+        };
+        let row = start_poll(DOTTED, list, || {
+            assert!(listed.get(), "holder sampled before the list finished");
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert_eq!(row, Some(dotted("Running")[0].row()));
+        let unreadable = start_poll(DOTTED, async { Ok(dotted("Running")) }, || Err(std::io::Error::other("gone"))).await;
+        assert_eq!(unreadable.unwrap_err().code, "platformUnavailable");
+    }
+
+    /// (b) A stream longer than the limit fails the run, quoting both.
+    #[tokio::test]
+    async fn output_over_the_limit_is_platform_unavailable() {
+        let big = vec![b'x'; 100];
+        let error = collect_output(&big[..], &b""[..], 64).await.unwrap_err();
+        assert_eq!(error.code, "platformUnavailable");
+        assert!(error.message.contains("64") && error.message.contains("100"), "{}", error.message);
+        let error = collect_output(&b""[..], &big[..], 64).await.unwrap_err();
+        assert_eq!(error.code, "platformUnavailable");
+    }
+
+    #[tokio::test]
+    async fn output_up_to_the_limit_is_kept() {
+        let exact = vec![b'x'; 64];
+        let (out, err) = collect_output(&exact[..], &b"err"[..], 64).await.unwrap();
+        assert_eq!((out, err), (exact, b"err".to_vec()));
+    }
+
+    /// A child that never stops writing is read only up to the limit.
+    #[tokio::test]
+    async fn an_endless_stream_stops_at_the_limit() {
+        let endless = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            collect_output(tokio::io::repeat(b'x'), tokio::io::empty(), 4096),
+        )
+        .await
+        .expect("reading did not stop");
+        assert_eq!(endless.unwrap_err().code, "platformUnavailable");
+        let (_keep, quiet) = tokio::io::duplex(8);
+        let both = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            collect_output(quiet, tokio::io::repeat(b'x'), 4096),
+        )
+        .await
+        .expect("reading did not stop while stdout was silent");
+        assert_eq!(both.unwrap_err().code, "platformUnavailable");
+    }
+
+    #[test]
+    fn the_limit_is_far_above_a_list() {
+        assert!(OUTPUT_LIMIT >= 1 << 20, "{OUTPUT_LIMIT}");
+    }
+
+    /// (c) Every `wsl.exe` run asks for UTF-8 output (`WSL_UTF8=1`), seen
+    /// by the child itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wsl_is_asked_for_utf8_output() {
+        let command = wsl_command("/bin/sh", &["-c", "printf %s \"$WSL_UTF8\""]).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&command.stdout), "1");
+        assert_eq!(wsl_command("wsl.exe", &["--list"]).as_std().get_program(), "wsl.exe");
+    }
+
+    #[test]
+    fn decodes_korean_utf8_that_holds_no_nul() {
+        let text = "배포판을 찾을 수 없습니다.\r\n";
+        assert_eq!(decode(text.as_bytes()).unwrap(), text);
     }
 
     #[test]
