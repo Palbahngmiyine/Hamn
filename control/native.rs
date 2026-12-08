@@ -958,7 +958,6 @@ mod tests {
             let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
             let root = std::env::temp_dir()
                 .join(format!("hamn-native-{}-{nanos}-{name}", std::process::id()));
-            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
             std::fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -973,28 +972,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    /// A program this platform's PATH search can run as `name`.
+    /// An executable `name`. Unix only: what Windows runs depends on the
+    /// caller's PATHEXT, which the `go_lookpath_names` tests cover.
+    #[cfg(unix)]
     fn program(directory: &std::path::Path, name: &str) {
-        // Windows search tries only PATHEXT's extensions, which vary and
-        // may include one that cannot name a file.
-        let names = if cfg!(unix) {
-            vec![name.to_string()]
-        } else {
-            go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref())
-        };
-        let file = names
-            .iter()
-            .map(|name| directory.join(name))
-            .find(|file| std::fs::write(file, "").is_ok())
-            .unwrap();
-        #[cfg(not(unix))]
-        let _ = file;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let file = directory.join(name);
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    #[cfg(unix)]
     #[test]
     fn plugin_lookup_tries_only_kubectl_underscore_names() {
         let scratch = Scratch::new("underscore-names");
@@ -1006,6 +993,7 @@ mod tests {
         program(&underscore, "kubectl-pods-web_api");
         assert!(plugin_on_path(&[underscore], &args, false));
     }
+    #[cfg(unix)]
     #[test]
     fn plugin_lookup_keeps_user_underscores() {
         let scratch = Scratch::new("user-underscores");
