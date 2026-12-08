@@ -953,10 +953,12 @@ mod tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new(name: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("hamn-native-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
+            // `create_dir` fails on an existing path, so a run never takes
+            // over or removes a directory it did not make.
+            let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("hamn-native-{}-{nanos}-{name}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
             Self(root)
         }
         fn directory(&self, name: &str) -> PathBuf {
@@ -972,10 +974,11 @@ mod tests {
     }
     /// A program this platform's PATH search can run as `name`.
     fn program(directory: &std::path::Path, name: &str) {
+        // Windows search tries only PATHEXT's extensions, which vary.
         let file = directory.join(if cfg!(unix) {
             name.to_string()
         } else {
-            format!("{name}.exe")
+            go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref()).remove(0)
         });
         std::fs::write(&file, "").unwrap();
         #[cfg(unix)]
