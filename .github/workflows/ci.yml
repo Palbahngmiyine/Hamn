@@ -140,7 +140,7 @@ jobs:
           log="$RUNNER_TEMP/platform-tests.log"
           cargo test --locked -p hamn -- platform:: windows_ 2>&1 | tee "$log"
           tr -d '\r' <"$log" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed'
-          tr -d '\r' <"$log" | grep -Eq '^test .*windows_ci_runs_windows_tests \.\.\. ok$'
+          tr -d '\r' <"$log" | grep -Eq '^test platform::windows::tests::windows_ci_runs_windows_tests \.\.\. ok$'
 
   # Every local macOS gate runs exactly once across these shards (see
   # `make check-ci-macos-shards`), each shard on its own machine; the
