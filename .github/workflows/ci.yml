@@ -131,14 +131,16 @@ jobs:
       - name: Build and link Hamn
         run: cargo build --locked -p hamn
       # A test filter that matches nothing still exits 0, so require that
-      # the platform tests actually ran and passed.
-      - name: Run the platform layer tests
+      # tests actually ran and passed, and that the Windows-only test named
+      # below was among them.
+      - name: Run the platform layer and Windows tests
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/platform-tests.log"
-          cargo test --locked -p hamn platform:: 2>&1 | tee "$log"
+          cargo test --locked -p hamn -- platform:: windows_ 2>&1 | tee "$log"
           tr -d '\r' <"$log" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed'
+          tr -d '\r' <"$log" | grep -Eq '^test .*windows_ci_runs_windows_tests \.\.\. ok$'
 
   # Every local macOS gate runs exactly once across these shards (see
   # `make check-ci-macos-shards`), each shard on its own machine; the
