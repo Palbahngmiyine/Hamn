@@ -958,6 +958,7 @@ mod tests {
             let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
             let root = std::env::temp_dir()
                 .join(format!("hamn-native-{}-{nanos}-{name}", std::process::id()));
+            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
             std::fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -974,13 +975,20 @@ mod tests {
     }
     /// A program this platform's PATH search can run as `name`.
     fn program(directory: &std::path::Path, name: &str) {
-        // Windows search tries only PATHEXT's extensions, which vary.
-        let file = directory.join(if cfg!(unix) {
-            name.to_string()
+        // Windows search tries only PATHEXT's extensions, which vary and
+        // may include one that cannot name a file.
+        let names = if cfg!(unix) {
+            vec![name.to_string()]
         } else {
-            go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref()).remove(0)
-        });
-        std::fs::write(&file, "").unwrap();
+            go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref())
+        };
+        let file = names
+            .iter()
+            .map(|name| directory.join(name))
+            .find(|file| std::fs::write(file, "").is_ok())
+            .unwrap();
+        #[cfg(not(unix))]
+        let _ = file;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
