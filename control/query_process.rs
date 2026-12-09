@@ -287,6 +287,15 @@ pub fn release_reports() -> Vec<String> {
     held_reports().take().unwrap_or_default()
 }
 
+/// Serializes the tests that switch holding on and off: the held list is
+/// process-wide, so two such tests running at once would see each other's
+/// reports and releases.
+#[cfg(test)]
+pub(crate) fn reports_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(any(unix, windows))]
 fn report(message: String) {
     match held_reports().as_mut() {
@@ -481,6 +490,7 @@ mod tests {
     /// released, the rest are handed back and nothing more is held.
     #[test]
     fn held_cleanup_failures_wait_for_the_screen() {
+        let _serial = reports_test_lock();
         hold_reports();
         report("first".into());
         report("second".into());

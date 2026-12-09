@@ -313,6 +313,41 @@ mod windows_tests {
         );
     }
 
+    /// While the TUI holds reports, a failure to end the plugin's job is held
+    /// for it once, not written over its screen: the group's drop routes it,
+    /// and the job's own drop (which writes to stderr) then stays silent.
+    #[tokio::test]
+    async fn windows_job_cleanup_failure_is_held_while_reports_are_held() {
+        use crate::query_process::{
+            hold_reports, release_reports, reports_test_lock, take_reports,
+        };
+        /// Stops holding even when an assertion fails, so other tests in
+        /// this binary write their reports to stderr as usual.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                release_reports();
+            }
+        }
+
+        let _serial = reports_test_lock();
+        let mut command = tokio::process::Command::new("cmd");
+        command.args(["/c", "exit 0"]);
+        let (mut child, mut group) = spawn_owned(command).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        group.0.break_job_handle().unwrap();
+
+        hold_reports();
+        let _release = Release;
+        drop(group);
+        let held = take_reports();
+        let ours = held
+            .iter()
+            .filter(|message| message.starts_with("cannot terminate authentication plugin job: "))
+            .count();
+        assert_eq!(ours, 1, "held reports: {held:?}");
+    }
+
     /// The `(pid, image)` of every process that descends from `root`,
     /// however many shells lie between (`start` and batch files add some).
     fn descendants(root: u32) -> Vec<(u32, String)> {

@@ -275,6 +275,16 @@ mod job {
             check(unsafe { IsProcessInJob(process, self.job.as_raw_handle(), &mut inside) })?;
             Ok(inside != 0)
         }
+
+        /// Makes the next `terminate` fail at once: the job handle becomes a
+        /// valid handle of the wrong type (the leader's process), so
+        /// `TerminateJobObject` rejects it. Closing the real job here ends any
+        /// member left, so call it only after the leader has been waited for.
+        #[cfg(test)]
+        pub fn break_job_handle(&mut self) -> io::Result<()> {
+            self.job = self.leader.try_clone()?;
+            Ok(())
+        }
     }
 
     impl Drop for Job {
