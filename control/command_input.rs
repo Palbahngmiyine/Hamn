@@ -30,7 +30,8 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(not(windows))]
 pub type InputFile = File;
 #[cfg(windows)]
-pub use windows_input::attach;
+#[allow(unused_imports, reason = "callers infer the type; the name is part of the contract")]
+pub use windows_input::{InputFile, attach};
 
 /// Name prefix of every Windows input file.
 #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows attach names files"))]
@@ -48,10 +49,12 @@ fn input_name(pid: u32, sequence: u64, nonce: u64) -> String {
 fn input_name_owner_pid(name: &str) -> Option<u32> {
     let mut parts = name.strip_prefix(NAME_PREFIX)?.split('-');
     let (pid, sequence, nonce) = (parts.next()?, parts.next()?, parts.next()?);
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // Canonical decimal only: `input_name` never writes leading zeros.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
     let well_formed = parts.next().is_none()
         && digits(pid)
         && digits(sequence)
+        && sequence.parse::<u64>().is_ok()
         && nonce.len() == 16
         && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     if well_formed { pid.parse().ok() } else { None }
@@ -105,7 +108,7 @@ mod windows_input {
         sync::atomic::{AtomicU64, Ordering},
     };
     use windows_sys::Win32::{
-        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT},
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0},
         Security::{
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -160,11 +163,12 @@ mod windows_input {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             };
-            // Declared after `file`, so a failed write closes the handle
-            // before this guard deletes the half-written file.
             let input = InputFile { path };
-            io::Write::write_all(&mut file, body)?;
+            // Close before any early return: `input` drops first otherwise,
+            // and a share-mode-0 handle would block deleting the file.
+            let written = io::Write::write_all(&mut file, body);
             drop(file);
+            written?;
             let text = input.path.to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "the temp directory path is not Unicode")
             })?;
@@ -192,7 +196,11 @@ mod windows_input {
             Ok(entries) => entries,
             Err(error) => return eprintln!("could not list {} for stale command input: {error}", dir.display()),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => { eprintln!("could not read an entry of {}: {error}", dir.display()); continue }
+            };
             let name = entry.file_name();
             let Some(pid) = name.to_str().filter(|n| n.starts_with(NAME_PREFIX)).and_then(input_name_owner_pid)
             else { continue };
@@ -218,7 +226,7 @@ mod windows_input {
         // SAFETY: `handle` is a new handle this function owns.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         // SAFETY: the handle is valid for the call.
-        unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) != WAIT_OBJECT_0 }
     }
 
     /// Creates `path` (it must not exist) with a protected DACL that allows
@@ -405,16 +413,23 @@ mod windows_input {
             let mut child = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
             let dead = child.id();
             child.wait().unwrap();
+            drop(child); // last handle: the pid is now unknown to OpenProcess
             let stale = dir.0.join(input_name(dead, 0, 1));
             let mine = dir.0.join(input_name(std::process::id(), 9999, 2));
             let foreign = dir.0.join(".hamn-input-not-ours");
-            for path in [&stale, &mine, &foreign] {
+            // A running process other than ours owns this one.
+            let mut live = std::process::Command::new("cmd").args(["/c", "more"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let live_file = dir.0.join(input_name(live.id(), 0, 3));
+            for path in [&stale, &mine, &foreign, &live_file] {
                 std::fs::write(path, b"x").unwrap();
             }
             let (input, path) = attach_in(&dir.0, b"y").unwrap();
             assert!(!stale.exists(), "a dead owner's file must be swept");
             assert!(mine.exists(), "this process's other file must stay");
             assert!(foreign.exists(), "a name outside the pattern must stay");
+            assert!(live_file.exists(), "a running owner's file must stay");
+            live.kill().unwrap();
+            live.wait().unwrap();
             assert!(Path::new(&path).exists());
             drop(input);
         }
@@ -446,6 +461,9 @@ mod name_tests {
         assert_eq!(input_name_owner_pid(&input_name(u32::MAX, u64::MAX, 0)), Some(u32::MAX));
         for foreign in [
             "", ".hamn-input-", ".hamn-input-12", ".hamn-input-12-3",
+            ".hamn-input-07-3-0123456789abcdef",         // leading zero
+            ".hamn-input-7-003-0123456789abcdef",
+            ".hamn-input-1-18446744073709551616-0123456789abcdef", // seq overflows u64
             ".hamn-input-12-3-0123456789abcdef-x",   // extra field
             ".hamn-input-x-3-0123456789abcdef",      // pid not a number
             ".hamn-input--3-0123456789abcdef",       // empty pid
