@@ -310,9 +310,9 @@ mod windows_tests {
         );
     }
 
-    /// Processes named `image` (case-insensitive) that descend from `root`,
+    /// The `(pid, image)` of every process that descends from `root`,
     /// however many shells lie between (`start` and batch files add some).
-    fn descendants_named(root: u32, image: &str) -> Vec<u32> {
+    fn descendants(root: u32) -> Vec<(u32, String)> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         assert!(!snapshot.is_null() && snapshot as isize != -1);
         // SAFETY: a valid handle that nothing else owns.
@@ -340,10 +340,8 @@ mod windows_tests {
             }
         }
         all.into_iter()
-            .filter(|(pid, _, name)| {
-                *pid != root && family.contains(pid) && name.eq_ignore_ascii_case(image)
-            })
-            .map(|(pid, _, _)| pid)
+            .filter(|(pid, _, _)| *pid != root && family.contains(pid))
+            .map(|(pid, _, name)| (pid, name))
             .collect()
     }
 
@@ -374,11 +372,19 @@ mod windows_tests {
             };
             let end = Instant::now() + DEADLINE;
             let helpers = loop {
-                let helpers = descendants_named(pid, "ping.exe");
+                let family = descendants(pid);
+                let helpers: Vec<u32> = family
+                    .iter()
+                    .filter(|(_, name)| name.eq_ignore_ascii_case("ping.exe"))
+                    .map(|&(pid, _)| pid)
+                    .collect();
                 if helpers.len() >= 2 {
                     break helpers;
                 }
-                assert!(Instant::now() < end, "the plugin started {helpers:?}");
+                assert!(
+                    Instant::now() < end,
+                    "the plugin (pid {pid}) started {family:?}"
+                );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
             let mut handles: Vec<OwnedHandle> = helpers.into_iter().map(open).collect();
