@@ -105,7 +105,7 @@ fn coord(columns: u16, rows: u16) -> COORD {
 struct AttributeList(Vec<usize>);
 
 impl AttributeList {
-    fn new(pseudoconsole: &HPCON) -> io::Result<Self> {
+    fn new(pseudoconsole: HPCON) -> io::Result<Self> {
         let mut bytes = 0;
         // The first call only reports the size and "fails" with
         // ERROR_INSUFFICIENT_BUFFER.
@@ -118,7 +118,8 @@ impl AttributeList {
                 list.raw(),
                 0,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                ptr::from_ref(pseudoconsole).cast(),
+                // The attribute's value is the HPCON itself, not its address.
+                pseudoconsole as *const c_void,
                 mem::size_of::<HPCON>(),
                 ptr::null_mut(),
                 ptr::null(),
@@ -204,7 +205,7 @@ impl Conpty {
         // The pseudoconsole holds its own copies of its two ends.
         drop((input_read, output_write));
 
-        let mut attributes = AttributeList::new(&raw)?;
+        let mut attributes = AttributeList::new(raw)?;
         let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
         startup.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = attributes.raw();
@@ -326,13 +327,17 @@ mod windows_tests {
         let mut seen = String::new();
         let found = timeout(DEADLINE, async {
             while !seen.contains(needle) {
-                let chunk = console.next_output().await?.ok()?;
-                seen.push_str(&String::from_utf8_lossy(&chunk));
+                match console.next_output().await {
+                    Some(Ok(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+                    Some(Err(error)) => return format!("read error: {error}"),
+                    None => return "output ended".into(),
+                }
             }
-            Some(())
+            String::new()
         })
         .await;
-        assert!(matches!(found, Ok(Some(()))), "no {needle:?} in {seen:?}");
+        let why = found.unwrap_or_else(|_| "deadline".into());
+        assert!(why.is_empty(), "no {needle:?} in {seen:?}: {why}");
         seen
     }
 
