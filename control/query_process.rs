@@ -371,7 +371,7 @@ mod windows_tests {
     #[tokio::test]
     async fn windows_query_reads_output_and_exit_status() {
         let (mut process, mut stdout, _stderr) =
-            QueryProcess::spawn(cmd("echo hi & exit 3")).unwrap();
+            QueryProcess::spawn(cmd("echo hi& exit 3")).unwrap();
         let mut output = String::new();
         stdout.read_to_string(&mut output).await.unwrap();
         assert_eq!(output, "hi\r\n");
