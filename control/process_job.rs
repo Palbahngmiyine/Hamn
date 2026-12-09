@@ -118,7 +118,9 @@ mod job {
             .ok_or_else(|| io::Error::other("new child has no process handle"))?;
         // SAFETY: the Child owns the handle while this borrow is used.
         let job = Job::adopt(unsafe { BorrowedHandle::borrow_raw(raw) })?;
-        resume(pid)?;
+        // Closing the job handle alone kills the child, as before `adopt`;
+        // `Drop` must not also terminate and wait.
+        resume(pid).inspect_err(|_| job.terminated.store(true, Ordering::Relaxed))?;
         Ok(job)
     }
 

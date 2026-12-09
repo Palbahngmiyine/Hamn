@@ -111,8 +111,12 @@ impl AttributeList {
         // ERROR_INSUFFICIENT_BUFFER.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes) };
         // `usize` storage keeps the list aligned.
-        let mut list = Self(vec![0; bytes.div_ceil(mem::size_of::<usize>())]);
-        check(unsafe { InitializeProcThreadAttributeList(list.raw(), 1, 0, &mut bytes) })?;
+        let mut storage = vec![0usize; bytes.div_ceil(mem::size_of::<usize>())];
+        check(unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut bytes)
+        })?;
+        // Only an initialized list may be deleted, so the guard starts here.
+        let mut list = Self(storage);
         let set = unsafe {
             UpdateProcThreadAttribute(
                 list.raw(),
@@ -125,10 +129,7 @@ impl AttributeList {
                 ptr::null(),
             )
         };
-        if let Err(error) = check(set) {
-            unsafe { DeleteProcThreadAttributeList(list.raw()) };
-            return Err(error);
-        }
+        check(set)?;
         Ok(list)
     }
 
@@ -143,18 +144,21 @@ impl Drop for AttributeList {
     }
 }
 
-/// Owns a pseudoconsole until `Conpty` takes it, so a failed `spawn` closes it.
-struct Pseudoconsole(Option<HPCON>);
+/// Owns a pseudoconsole and the read end of its output until `Conpty` takes
+/// them, so a failed `spawn` closes both, the pipe first: `ClosePseudoConsole`
+/// must not run while an open output pipe is unread.
+struct Pseudoconsole(Option<(HPCON, OwnedHandle)>);
 
 impl Pseudoconsole {
-    fn take(&mut self) -> HPCON {
+    fn take(&mut self) -> (HPCON, OwnedHandle) {
         self.0.take().expect("pseudoconsole is taken once")
     }
 }
 
 impl Drop for Pseudoconsole {
     fn drop(&mut self) {
-        if let Some(handle) = self.0 {
+        if let Some((handle, output)) = self.0.take() {
+            drop(output);
             unsafe { ClosePseudoConsole(handle) };
         }
     }
@@ -201,7 +205,7 @@ impl Conpty {
                 &mut raw,
             )
         })?;
-        let mut pseudoconsole = Pseudoconsole(Some(raw));
+        let mut pseudoconsole = Pseudoconsole(Some((raw, output_read)));
         // The pseudoconsole holds its own copies of its two ends.
         drop((input_read, output_write));
 
@@ -242,12 +246,13 @@ impl Conpty {
         }
 
         let (queue, output) = mpsc::channel(OUTPUT_QUEUE);
+        let (console, output_read) = pseudoconsole.take();
         let pipe = File::from(output_read);
         let reader = std::thread::Builder::new()
             .name("conpty-output".into())
             .spawn(move || read_output(pipe, queue))?;
         Ok(Self {
-            pseudoconsole: Some(pseudoconsole.take()),
+            pseudoconsole: Some(console),
             input: Some(File::from(input_write)),
             output: Some(output),
             reader: Some(reader),
@@ -353,6 +358,15 @@ mod windows_tests {
             .await
             .unwrap();
         code.unwrap()
+    }
+
+    #[test]
+    fn windows_conpty_spawn_failures_return_errors_and_leave_nothing_behind() {
+        assert!(Conpty::spawn("cmd /c echo \0", 80, 24).is_err());
+        // CreateProcessW fails after the pseudoconsole exists.
+        for _ in 0..3 {
+            assert!(Conpty::spawn("hamn-no-such-program-t3c6a", 80, 24).is_err());
+        }
     }
 
     #[tokio::test]
