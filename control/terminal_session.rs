@@ -661,8 +661,19 @@ impl Session {
     /// that is not found is `NotFound`, as `Command::new` reports it, and
     /// nothing runs.
     pub fn start(invocation: Invocation, width: u16, height: u16) -> io::Result<Self> {
+        Self::start_with(invocation, width, height, crate::native::rust_spawn_path)
+    }
+
+    /// [`Session::start`] with the program search given: `resolve` maps the
+    /// program name to its path, or `None` when it is not found.
+    fn start_with(
+        invocation: Invocation,
+        width: u16,
+        height: u16,
+        resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
+    ) -> io::Result<Self> {
         let program = invocation.program();
-        let found = crate::native::rust_spawn_path(program).ok_or_else(|| {
+        let found = resolve(program).ok_or_else(|| {
             // ERROR_FILE_NOT_FOUND, what CreateProcessW reports.
             io::Error::from_raw_os_error(2)
         })?;
@@ -1263,12 +1274,106 @@ mod windows_tests {
         session.exit.is_some() && session.ended
     }
 
+    /// A Kubernetes invocation; its program is `kubectl`.
+    fn kubectl(args: &[&str]) -> Invocation {
+        Invocation {
+            workspace: crate::preferences::Workspace::Kubernetes,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            target: String::new(),
+            resource: None,
+            hamn_profile: None,
+            reset_selection: false,
+            body: None,
+        }
+    }
+
+    /// A fresh directory under the temporary directory, removed on drop.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("hamn-session-{name}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Through `Session::start`'s own path: `cmd.exe` copied as `kubectl.exe`
+    /// and found by the given search; no kubectl is installed.
     #[tokio::test]
     async fn windows_session_runs_an_invocation_and_reports_exit() {
-        let mut session = session("cmd.exe", "cmd /c echo session-marker & exit 7");
+        let scratch = Scratch::new("kubectl");
+        let kubectl_exe = scratch.0.join("kubectl.exe");
+        std::fs::copy(system("cmd.exe"), &kubectl_exe).unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let mut session = Session::start_with(kubectl(&["/c", "echo hi& exit 7"]), 80, 24, |name| {
+            asked.lock().unwrap().push(name.to_string());
+            Some(kubectl_exe.clone())
+        })
+        .unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["kubectl"]);
         run_until(&mut session, "exit and end", finished).await;
         assert_eq!(session.exit, Some(7));
-        assert!(session.parser.screen().contents().contains("session-marker"));
+        assert!(session.parser.screen().contents().contains("hi"), "{:?}", session.parser.screen().contents());
+    }
+
+    /// A program the search does not find is `NotFound`, and no session (the
+    /// only owner of a pseudoconsole and its job) exists.
+    #[tokio::test]
+    async fn windows_session_start_reports_a_missing_program() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let result = Session::start_with(kubectl(&["/c", "exit 0"]), 80, 24, |name| {
+            asked.lock().unwrap().push(name.to_string());
+            None
+        });
+        let error = result.err().expect("a missing program does not start");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.raw_os_error(), Some(2));
+        assert_eq!(*asked.lock().unwrap(), ["kubectl"]);
+    }
+
+    /// The child exits while a write is blocked (a reader that never reads
+    /// stands in for the console input): the queue behind that write is
+    /// reported at the exit, before the write returns; the write's own chunk
+    /// is counted when it returns.
+    #[tokio::test]
+    async fn windows_session_exit_reports_queued_input_at_once() {
+        let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
+        let (reader, writer) = std::io::pipe().unwrap();
+        let console_input = session
+            .windows
+            .writer
+            .replace(std::fs::File::from(std::os::windows::io::OwnedHandle::from(writer)));
+        let total = 1024 * 1024;
+        session.input(&vec![b'x'; total]).unwrap();
+        session.signal(libc::SIGTERM).unwrap();
+        run_until(&mut session, "exit", |s| s.exit.is_some()).await;
+        assert!(session.windows.writing.is_some(), "the write was not blocked");
+        let in_flight = session.windows.in_flight;
+        assert_eq!(in_flight, 8192);
+        let queued = total - in_flight;
+        let error = session.input_error.clone().unwrap_or_default();
+        assert!(
+            error.contains(&format!("CLI exited: {queued} queued input bytes were not delivered")),
+            "{error:?}"
+        );
+        assert!(session.input.is_empty() && session.input_closed);
+        // The reader goes away: the blocked write fails and counts its chunk.
+        drop(reader);
+        run_until(&mut session, "the write's return", |s| s.windows.writing.is_none()).await;
+        let error = session.input_error.clone().unwrap();
+        assert!(error.contains(&format!("{in_flight} queued input bytes were not delivered")), "{error}");
+        assert_eq!(session.windows.in_flight, 0);
+        drop(console_input);
     }
 
     /// `ping -n 30` runs about 29 s; only Ctrl-C ends it within the deadline,
