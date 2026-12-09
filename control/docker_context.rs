@@ -94,9 +94,14 @@ async fn bridge(
         crate::query_process::QueryProcess::spawn_piped(command)?;
     let (mut read, mut write) = tokio::io::split(stream);
     {
-        let to_daemon = async {
+        let to_daemon = async move {
             tokio::io::copy(&mut read, &mut input).await?;
-            input.shutdown().await
+            input.shutdown().await?;
+            // tokio's `ChildStdin::shutdown` closes nothing (tokio 1.53.1
+            // `io/blocking.rs:178`, `process/unix/mod.rs:314`): the CLI sees
+            // the end of its input only once the handle is dropped.
+            drop(input);
+            Ok::<_, io::Error>(())
         };
         let from_daemon = async {
             let mut buffer = vec![0u8; 8192];
@@ -250,7 +255,6 @@ mod pipe {
     use super::{MAX_CONNECTIONS, bridge};
     use futures_util::{StreamExt, stream::FuturesUnordered};
     use std::{
-        hash::{BuildHasher, RandomState},
         io, mem,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr,
@@ -287,10 +291,12 @@ mod pipe {
         /// process already holds the name, creation fails (closed), and the
         /// DACL keeps other users from connecting or adding instances.
         pub(super) fn create() -> io::Result<(Self, NamedPipeServer)> {
-            // `RandomState` keys come from the OS generator; std is the only
-            // generator this crate's Windows features reach.
-            let keys = RandomState::new();
-            let token = format!("{:016x}{:016x}", keys.hash_one(0u8), keys.hash_one(1u8));
+            let mut random = [0u8; 16];
+            // SAFETY: the buffer holds the 16 bytes asked for.
+            if unsafe { rtl_gen_random(random.as_mut_ptr(), random.len() as u32) } == 0 {
+                return Err(io::Error::other("RtlGenRandom failed"));
+            }
+            let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
             Self::create_named(format!(
                 r"\\.\pipe\hamn-docker-{}-{token}",
                 std::process::id()
@@ -350,11 +356,51 @@ mod pipe {
                 connected = listening.connect(), if connections.len() < MAX_CONNECTIONS => {
                     connected?;
                     let stream = mem::replace(&mut listening, pipe.instance(false)?);
-                    connections.push(bridge(stream, transport(), responded));
+                    connections.push(relay_connection(stream, transport(), responded));
                 }
                 Some(result) = connections.next(), if !connections.is_empty() => result?,
             }
         }
+    }
+
+    /// One connected instance. Dropped before its relay succeeded (cancelled,
+    /// past the deadline, or failed), it disconnects the client: mio's drop
+    /// cancels reads but keeps a queued write (mio 1.2.3
+    /// `sys/windows/named_pipe.rs:695`), which would hold the instance open
+    /// for as long as the client neither reads nor closes. A relay that
+    /// succeeded leaves that write to finish, so the response tail arrives.
+    struct Connection {
+        pipe: NamedPipeServer,
+        relayed: bool,
+    }
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            if !self.relayed {
+                let _ = self.pipe.disconnect();
+            }
+        }
+    }
+
+    async fn relay_connection(
+        pipe: NamedPipeServer,
+        command: Command,
+        responded: &AtomicBool,
+    ) -> io::Result<()> {
+        let mut connection = Connection {
+            pipe,
+            relayed: false,
+        };
+        let result = bridge(&mut connection.pipe, command, responded).await;
+        connection.relayed = result.is_ok();
+        result
+    }
+
+    // `RtlGenRandom`, the OS generator, under its export name. The windows-sys
+    // features this crate enables have no generator.
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        #[link_name = "SystemFunction036"]
+        fn rtl_gen_random(buffer: *mut u8, length: u32) -> u8;
     }
 
     /// `O:<user>D:P(A;;FA;;;<user>)`: the current user owns the pipe and is
