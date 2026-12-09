@@ -618,7 +618,9 @@ fn windows_command_line(program: &str, args: &[String]) -> io::Result<String> {
 ///   failure of that close is an error from `next`.
 /// - Input is written by one blocking task at a time, one chunk of at most
 ///   8 KiB; a chunk counts as queued until the write returns. A failed write
-///   closes the input and reports every queued byte as not delivered.
+///   closes the input and reports every queued byte as not delivered. At the
+///   exit the queue behind a write in progress is reported at once, and the
+///   chunk in that write when it returns.
 /// - `signal(SIGINT)` puts `0x03` before the queued input: the console turns
 ///   it into Ctrl-C for its processes unless the child turned processed
 ///   input off. A chunk already being written is not recalled. With the
@@ -751,13 +753,12 @@ impl Session {
                 let code = result?? as i32;
                 self.exit = Some(code);
                 self.end_tree();
-                // A write in progress is counted when it returns, which the
-                // close above makes prompt: what it wrote was delivered.
-                if self.windows.writing.is_none() {
-                    self.close_input("CLI exited");
-                } else {
-                    self.input_closed = true;
-                }
+                // The queue is reported now, even if the session closes
+                // before a write in progress returns. That write's chunk is
+                // counted when it returns: what it wrote was delivered.
+                let in_flight = std::mem::take(&mut self.windows.in_flight);
+                self.close_input("CLI exited");
+                self.windows.in_flight = in_flight;
                 Ok(Event::Exited(code))
             },
             result = join(&mut self.windows.writing), if self.windows.writing.is_some() => {
