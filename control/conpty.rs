@@ -403,9 +403,48 @@ mod windows_tests {
     /// pseudoconsole does not reach it and only the job can end it.
     const TREE: &str = "cmd /c start \"\" ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1";
 
+    struct Member {
+        pid: u32,
+        image: String,
+        handle: OwnedHandle,
+    }
+
+    impl Member {
+        fn open(pid: u32) -> Self {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                QueryFullProcessImageNameW,
+            };
+            let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+            let raw = unsafe { OpenProcess(access, 0, pid) };
+            assert!(!raw.is_null(), "cannot open member {pid}");
+            let handle = owned(raw);
+            let mut name = [0u16; 512];
+            let mut len = name.len() as u32;
+            let image = match unsafe {
+                QueryFullProcessImageNameW(handle.as_raw_handle(), 0, name.as_mut_ptr(), &mut len)
+            } {
+                0 => "?".to_string(),
+                _ => String::from_utf16_lossy(&name[..len as usize])
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("?")
+                    .to_ascii_lowercase(),
+            };
+            Self { pid, image, handle }
+        }
+
+        fn has_exited(&self, wait_ms: u32) -> bool {
+            unsafe { WaitForSingleObject(self.handle.as_raw_handle(), wait_ms) == WAIT_OBJECT_0 }
+        }
+
+        fn describe(&self) -> String {
+            format!("{}:{}", self.image, self.pid)
+        }
+    }
+
     /// Waits until the job holds the whole tree and opens each member.
-    async fn tree_members(console: &Conpty) -> Vec<OwnedHandle> {
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    async fn tree_members(console: &Conpty) -> Vec<Member> {
         let start = std::time::Instant::now();
         let members = loop {
             let members = console.job.members().unwrap();
@@ -415,27 +454,20 @@ mod windows_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert!(members.len() >= 3, "members: {members:?}");
-        members
-            .iter()
-            .map(|&pid| {
-                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-                assert!(!raw.is_null(), "cannot open member {pid}");
-                owned(raw)
-            })
-            .collect()
-    }
-
-    fn has_exited(handle: &OwnedHandle, wait_ms: u32) -> bool {
-        unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_ms) == WAIT_OBJECT_0 }
+        members.into_iter().map(Member::open).collect()
     }
 
     #[tokio::test]
     async fn windows_conpty_close_ends_process_tree() {
         let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
-        let handles = tree_members(&console).await;
+        let members = tree_members(&console).await;
         console.close().unwrap();
-        for handle in handles {
-            assert!(has_exited(&handle, DEADLINE.as_millis() as u32));
+        for member in members {
+            assert!(
+                member.has_exited(DEADLINE.as_millis() as u32),
+                "{} outlived close",
+                member.describe()
+            );
         }
     }
 
@@ -445,27 +477,20 @@ mod windows_tests {
     #[tokio::test]
     async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
         let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
-        let handles = tree_members(&console).await;
+        let members = tree_members(&console).await;
+        let all: Vec<_> = members.iter().map(Member::describe).collect();
         let pseudoconsole = console.pseudoconsole.take().unwrap();
         // The reader drains the pipe, so this cannot block on unread output.
         unsafe { ClosePseudoConsole(pseudoconsole) };
-        // The leader and the member on the pseudoconsole end with it.
         console.wait().unwrap();
-        let deadline = std::time::Instant::now() + DEADLINE;
-        let alive = loop {
-            let alive: Vec<_> = handles.iter().filter(|h| !has_exited(h, 0)).collect();
-            if alive.len() <= 1 || std::time::Instant::now() > deadline {
-                break alive.len();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(
-            alive, 1,
-            "only the own-console member should outlive the pseudoconsole"
-        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let alive: Vec<_> = members
+            .iter()
+            .filter(|m| !m.has_exited(0))
+            .map(Member::describe)
+            .collect();
+        eprintln!("DIAG all={all:?} alive={alive:?}");
+        assert!(alive.is_empty(), "DIAG all={all:?} alive={alive:?}");
         console.close().unwrap();
-        for handle in &handles {
-            assert!(has_exited(handle, DEADLINE.as_millis() as u32));
-        }
     }
 }
