@@ -235,14 +235,16 @@ impl Session {
         #[cfg(windows)]
         {
             self.windows.in_flight = 0;
+            self.windows.dropped_at_exit = 0;
         }
         self.input_closed = true;
     }
     /// Input bytes accepted and not yet known to be delivered: the queue, and
-    /// on Windows the chunk a blocking write holds.
+    /// on Windows the chunk a blocking write holds and the queue already
+    /// reported at the exit while that write ran.
     fn queued(&self) -> usize {
         #[cfg(windows)]
-        return self.input.len() + self.windows.in_flight;
+        return self.input.len() + self.windows.in_flight + self.windows.dropped_at_exit;
         #[cfg(not(windows))]
         self.input.len()
     }
@@ -619,8 +621,8 @@ fn windows_command_line(program: &str, args: &[String]) -> io::Result<String> {
 /// - Input is written by one blocking task at a time, one chunk of at most
 ///   8 KiB; a chunk counts as queued until the write returns. A failed write
 ///   closes the input and reports every queued byte as not delivered. At the
-///   exit the queue behind a write in progress is reported at once, and the
-///   chunk in that write when it returns.
+///   exit the queue behind a write in progress is reported at once; if that
+///   write then fails, its report counts its chunk and that queue together.
 /// - `signal(SIGINT)` puts `0x03` before the queued input: the console turns
 ///   it into Ctrl-C for its processes unless the child turned processed
 ///   input off. A chunk already being written is not recalled. With the
@@ -641,6 +643,10 @@ struct WindowsTerminal {
     writer: Option<std::fs::File>,
     writing: Option<tokio::task::JoinHandle<(std::fs::File, io::Result<()>)>>,
     in_flight: usize,
+    /// The queue dropped and reported at the exit while a write ran; a later
+    /// report of that write's failure includes it, so the last report holds
+    /// every byte not delivered.
+    dropped_at_exit: usize,
     closing: Option<tokio::task::JoinHandle<io::Result<()>>>,
     body: Option<crate::command_input::InputFile>,
 }
@@ -731,6 +737,7 @@ impl Session {
                 writer,
                 writing: None,
                 in_flight: 0,
+                dropped_at_exit: 0,
                 closing: None,
                 body,
             },
@@ -757,8 +764,12 @@ impl Session {
                 // before a write in progress returns. That write's chunk is
                 // counted when it returns: what it wrote was delivered.
                 let in_flight = std::mem::take(&mut self.windows.in_flight);
+                let dropped = self.input.len();
                 self.close_input("CLI exited");
                 self.windows.in_flight = in_flight;
+                if in_flight != 0 {
+                    self.windows.dropped_at_exit = dropped;
+                }
                 Ok(Event::Exited(code))
             },
             result = join(&mut self.windows.writing), if self.windows.writing.is_some() => {
@@ -1344,8 +1355,8 @@ mod windows_tests {
 
     /// The child exits while a write is blocked (a reader that never reads
     /// stands in for the console input): the queue behind that write is
-    /// reported at the exit, before the write returns; the write's own chunk
-    /// is counted when it returns.
+    /// reported at the exit, before the write returns; when that write fails,
+    /// its report counts its own chunk and that queue together.
     #[tokio::test]
     async fn windows_session_exit_reports_queued_input_at_once() {
         let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
@@ -1368,12 +1379,17 @@ mod windows_tests {
             "{error:?}"
         );
         assert!(session.input.is_empty() && session.input_closed);
-        // The reader goes away: the blocked write fails and counts its chunk.
+        // The reader goes away: the blocked write fails, and its report keeps
+        // the queue reported at the exit.
         drop(reader);
         run_until(&mut session, "the write's return", |s| s.windows.writing.is_none()).await;
         let error = session.input_error.clone().unwrap();
-        assert!(error.contains(&format!("{in_flight} queued input bytes were not delivered")), "{error}");
-        assert_eq!(session.windows.in_flight, 0);
+        assert!(
+            error.contains("PTY write failed")
+                && error.contains(&format!("{total} queued input bytes were not delivered")),
+            "{error}"
+        );
+        assert_eq!((session.windows.in_flight, session.windows.dropped_at_exit), (0, 0));
         drop(console_input);
     }
 
