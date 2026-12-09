@@ -147,19 +147,31 @@ impl Drop for AttributeList {
 /// Owns a pseudoconsole and the read end of its output until `Conpty` takes
 /// them, so a failed `spawn` closes both, the pipe first: `ClosePseudoConsole`
 /// must not run while an open output pipe is unread.
-struct Pseudoconsole(Option<(HPCON, OwnedHandle)>);
+struct Pseudoconsole {
+    console: Option<HPCON>,
+    output: Option<OwnedHandle>,
+}
 
 impl Pseudoconsole {
-    fn take(&mut self) -> (HPCON, OwnedHandle) {
-        self.0.take().expect("pseudoconsole is taken once")
+    /// The output pipe moves out first so the console stays guarded while
+    /// the reader thread (which can fail to start) is created.
+    fn take_output(&mut self) -> OwnedHandle {
+        self.output.take().expect("the output pipe is taken once")
+    }
+
+    /// Hands the console to its owner; nothing fails after this.
+    fn release(&mut self) -> HPCON {
+        self.console
+            .take()
+            .expect("the pseudoconsole is released once")
     }
 }
 
 impl Drop for Pseudoconsole {
     fn drop(&mut self) {
-        if let Some((handle, output)) = self.0.take() {
-            drop(output);
-            unsafe { ClosePseudoConsole(handle) };
+        drop(self.output.take());
+        if let Some(console) = self.console.take() {
+            unsafe { ClosePseudoConsole(console) };
         }
     }
 }
@@ -205,7 +217,10 @@ impl Conpty {
                 &mut raw,
             )
         })?;
-        let mut pseudoconsole = Pseudoconsole(Some((raw, output_read)));
+        let mut pseudoconsole = Pseudoconsole {
+            console: Some(raw),
+            output: Some(output_read),
+        };
         // The pseudoconsole holds its own copies of its two ends.
         drop((input_read, output_write));
 
@@ -246,13 +261,12 @@ impl Conpty {
         }
 
         let (queue, output) = mpsc::channel(OUTPUT_QUEUE);
-        let (console, output_read) = pseudoconsole.take();
-        let pipe = File::from(output_read);
+        let pipe = File::from(pseudoconsole.take_output());
         let reader = std::thread::Builder::new()
             .name("conpty-output".into())
             .spawn(move || read_output(pipe, queue))?;
         Ok(Self {
-            pseudoconsole: Some(console),
+            pseudoconsole: Some(pseudoconsole.release()),
             input: Some(File::from(input_write)),
             output: Some(output),
             reader: Some(reader),
@@ -496,7 +510,7 @@ mod windows_tests {
         let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
         let members = tree_members(&console).await;
         let pseudoconsole = console.pseudoconsole.take().unwrap();
-        // The reader drains the pipe, so this cannot block on unread output.
+        // Nothing reads the output here; the queue holds far more than this tree writes.
         unsafe { ClosePseudoConsole(pseudoconsole) };
         let wait = DEADLINE.as_millis() as u32;
         assert!(member(&members, "cmd.exe").has_exited(wait));
