@@ -240,13 +240,16 @@ mod windows_tests {
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
-        Foundation::WAIT_OBJECT_0,
+        Foundation::{FILETIME, WAIT_OBJECT_0},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
             },
-            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            Threading::{
+                GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            },
         },
     };
 
@@ -345,14 +348,41 @@ mod windows_tests {
             .collect()
     }
 
-    fn open(pid: u32) -> OwnedHandle {
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        assert!(!raw.is_null(), "cannot open process {pid}");
-        unsafe { OwnedHandle::from_raw_handle(raw) }
+    /// A handle that can be waited on and asked for its creation time.
+    fn open(pid: u32) -> Option<OwnedHandle> {
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        // SAFETY: a valid handle that nothing else owns.
+        (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn created(process: &OwnedHandle) -> u64 {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = unsafe {
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert_ne!(ok, 0, "cannot read a process's creation time");
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
     }
 
     /// Dropping the pending future while the plugin runs two long `ping`s
-    /// must end the plugin and both, before the drop returns control.
+    /// must end the plugin before the drop returns, and its helpers soon
+    /// after (the job does not wait for descendants).
     #[tokio::test]
     async fn windows_exec_auth_cancel_ends_the_plugin_tree() {
         let plugin = Plugin::new(
@@ -363,17 +393,23 @@ mod windows_tests {
         let (leader_tx, leader_rx) = tokio::sync::oneshot::channel();
         let mut pending = Box::pin(resolve_started(&mut config, |pid| {
             // The leader's handle also keeps its PID from being reused.
-            leader_tx.send((pid, open(pid))).unwrap();
+            leader_tx
+                .send((pid, open(pid).expect("the new plugin")))
+                .unwrap();
         }));
         let watched = async {
             let (pid, leader) = leader_rx.await.unwrap();
+            let leader_created = created(&leader);
             let end = Instant::now() + DEADLINE;
             let helpers = loop {
                 let family = descendants(pid);
-                let helpers: Vec<u32> = family
+                // A `ping` is the plugin's own only if it was created after
+                // the plugin: an unrelated one may name a recycled parent PID.
+                let helpers: Vec<OwnedHandle> = family
                     .iter()
                     .filter(|(_, name)| name.eq_ignore_ascii_case("ping.exe"))
-                    .map(|&(pid, _)| pid)
+                    .filter_map(|&(pid, _)| open(pid))
+                    .filter(|helper| created(helper) >= leader_created)
                     .collect();
                 if helpers.len() >= 2 {
                     break helpers;
@@ -384,21 +420,22 @@ mod windows_tests {
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
-            let mut handles: Vec<OwnedHandle> = helpers.into_iter().map(open).collect();
-            handles.push(leader);
-            handles
+            (leader, helpers)
         };
-        let handles = tokio::select! {
-            handles = watched => handles,
+        let (leader, helpers) = tokio::select! {
+            watched = watched => watched,
             result = &mut pending => panic!("the plugin finished: {result:?}"),
         };
         drop(pending);
-        for handle in &handles {
-            let waited = unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) };
-            assert_eq!(
-                waited, WAIT_OBJECT_0,
-                "a plugin process outlived the cancel"
-            );
+        // The drop waited for the plugin: it has exited without any further wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(leader.as_raw_handle(), 0) },
+            WAIT_OBJECT_0,
+            "the drop returned before the plugin exited"
+        );
+        for helper in &helpers {
+            let waited = unsafe { WaitForSingleObject(helper.as_raw_handle(), 10_000) };
+            assert_eq!(waited, WAIT_OBJECT_0, "a helper outlived the cancel");
         }
     }
 }
