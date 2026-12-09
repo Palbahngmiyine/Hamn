@@ -466,7 +466,10 @@ mod pipe {
     #[cfg(test)]
     mod windows_tests {
         use super::*;
-        use std::time::{Duration, Instant};
+        use std::{
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::windows::named_pipe::{ClientOptions, NamedPipeClient},
@@ -478,34 +481,102 @@ mod pipe {
                 Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
                 DACL_SECURITY_INFORMATION, EqualSid, GetAce,
             },
-            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            System::{
+                Pipes::PeekNamedPipe,
+                Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            },
         };
 
         /// `ACCESS_ALLOWED_ACE_TYPE` (winnt.h); its windows-sys feature is not enabled.
         const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+        /// How long an observable cleanup may take.
         const DEADLINE: Duration = Duration::from_secs(10);
+        /// How long a PowerShell transport may take to start on a CI runner.
+        const START_DEADLINE: Duration = Duration::from_secs(60);
+        /// tokio's default `ServerOptions::out_buffer_size`.
+        const OUT_BUFFER: u32 = 65536;
 
         fn test_name(case: &str) -> String {
             format!(r"\\.\pipe\hamn-docker-test-{case}-{}", std::process::id())
         }
 
+        /// A transport that runs `script` in PowerShell.
+        fn powershell(script: &str) -> impl Fn() -> Command {
+            use base64::Engine;
+            let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+            move || {
+                let mut command = Command::new("powershell");
+                command.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+                command
+            }
+        }
+
         /// Runs `client` while `server` relays; the server must not end first.
         async fn with_server<T>(
-            server: impl Future<Output = io::Result<std::convert::Infallible>>,
+            server: &mut (impl Future<Output = io::Result<std::convert::Infallible>> + Unpin),
             client: impl Future<Output = T>,
         ) -> T {
             tokio::select! {
                 Err(error) = server => panic!("the relay ended: {error}"),
-                result = tokio::time::timeout(Duration::from_secs(60), client) => result.expect("client finished in time"),
+                result = tokio::time::timeout(START_DEADLINE, client) => result.expect("client finished in time"),
             }
         }
 
-        async fn read_to_end(mut client: NamedPipeClient) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            client
-                .read_to_end(&mut bytes)
-                .await
-                .expect("read relayed bytes");
+        /// Waits, letting the runtime run, until `done` holds or `DEADLINE` passes.
+        async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + DEADLINE;
+            while !done() {
+                assert!(Instant::now() < deadline, "{what} within {DEADLINE:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn read_line(client: &mut NamedPipeClient) -> String {
+            let mut line = Vec::new();
+            while !line.ends_with(b"\n") {
+                let mut byte = [0u8; 1];
+                assert_eq!(
+                    client.read(&mut byte).await.unwrap(),
+                    1,
+                    "transport output ended"
+                );
+                line.push(byte[0]);
+            }
+            String::from_utf8(line).unwrap()
+        }
+
+        fn open_process(pid: u32) -> OwnedHandle {
+            // SAFETY: plain call; the result is checked.
+            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(
+                !raw.is_null(),
+                "open process {pid}: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: a new handle this test owns.
+            unsafe { OwnedHandle::from_raw_handle(raw) }
+        }
+
+        fn exited(process: &OwnedHandle) -> bool {
+            // SAFETY: the handle is open.
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        }
+
+        fn available(client: &NamedPipeClient) -> u32 {
+            let mut bytes = 0;
+            // SAFETY: the client handle is open; only the byte count is asked for.
+            check(unsafe {
+                PeekNamedPipe(
+                    client.as_raw_handle(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut bytes,
+                    ptr::null_mut(),
+                )
+            })
+            .unwrap();
             bytes
         }
 
@@ -581,14 +652,15 @@ mod pipe {
         async fn windows_context_bridge_relays_engine_bytes() {
             let (pipe, listening) = PrivatePipe::create_named(test_name("relay")).unwrap();
             let responded = AtomicBool::new(false);
-            // Reads one line and echoes it, like a one-exchange Engine.
+            // Reads one line and echoes it, like a one-exchange Engine. `/d`
+            // skips the user's `AutoRun`, which could print first.
             let echo = || {
                 let mut command = Command::new("cmd");
-                command.args(["/v:on", "/c", "set /p line=& echo !line!"]);
+                command.args(["/d", "/v:on", "/c", "set /p line=& echo !line!"]);
                 command
             };
-            let server = serve(&pipe, listening, echo, &responded);
-            let replies = with_server(server, async {
+            let mut server = Box::pin(serve(&pipe, listening, echo, &responded));
+            let replies = with_server(&mut server, async {
                 let mut replies = Vec::new();
                 for line in ["ping", "pong"] {
                     let mut client = ClientOptions::new().open(&pipe.name).expect("connect");
@@ -596,96 +668,95 @@ mod pipe {
                         .write_all(format!("{line}\r\n").as_bytes())
                         .await
                         .unwrap();
-                    replies.push(read_to_end(client).await);
+                    let mut bytes = Vec::new();
+                    client
+                        .read_to_end(&mut bytes)
+                        .await
+                        .expect("read relayed bytes");
+                    replies.push(bytes);
                 }
                 replies
             })
             .await;
             assert_eq!(replies, [b"ping\r\n".to_vec(), b"pong\r\n".to_vec()]);
-            assert!(responded.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(responded.load(Ordering::Relaxed));
         }
 
-        /// Dropping the relay mid-connection ends the transport and its child,
-        /// and the pipe name is gone once the client lets go.
+        /// A client that closes its connection ends that connection's
+        /// transport: the CLI gets the end of its input, as `dial-stdio`
+        /// needs to finish. Before the fix its stdin stayed open.
+        #[tokio::test]
+        async fn windows_context_closed_connection_ends_its_transport() {
+            let (pipe, listening) = PrivatePipe::create_named(test_name("closed")).unwrap();
+            let responded = AtomicBool::new(false);
+            // Prints its PID, then exits only at the end of its input.
+            let transport = powershell(
+                "[Console]::Out.Write(\"$PID`n\"); [Console]::Out.Flush(); \
+                 [Console]::In.ReadToEnd() | Out-Null",
+            );
+            let mut server = Box::pin(serve(&pipe, listening, transport, &responded));
+            with_server(&mut server, async {
+                let mut client = ClientOptions::new().open(&pipe.name).expect("connect");
+                let process = open_process(read_line(&mut client).await.trim().parse().unwrap());
+                drop(client);
+                eventually("the transport exits", || exited(&process)).await;
+            })
+            .await;
+        }
+
+        /// Cancelling the relay while the client has stopped reading (so a
+        /// write to it is queued) ends the transport and its child, cuts the
+        /// client off although it still holds its handle, and the name is gone
+        /// once the client lets go.
         #[tokio::test]
         async fn windows_context_cancel_removes_pipe_and_processes() {
             let (pipe, listening) = PrivatePipe::create_named(test_name("cancel")).unwrap();
             let responded = AtomicBool::new(false);
-            // Prints its own PID and a child's, then lingers.
-            let script = "$c = Start-Process -FilePath cmd -ArgumentList '/c','ping -n 120 127.0.0.1 >NUL' \
-                          -NoNewWindow -PassThru; [Console]::Out.Write(\"$PID $($c.Id)`n\"); \
-                          [Console]::Out.Flush(); Start-Sleep -Seconds 120";
-            let encoded = {
-                use base64::Engine;
-                let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                base64::engine::general_purpose::STANDARD.encode(utf16)
-            };
-            let lingering = || {
-                let mut command = Command::new("powershell");
-                command.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
-                command
-            };
-            let server = Box::pin(serve(&pipe, listening, lingering, &responded));
-            let mut client = ClientOptions::new().open(&pipe.name).expect("connect");
-            let (server, line) = {
-                let mut server = server;
-                let line = tokio::select! {
-                    Err(error) = &mut server => panic!("the relay ended: {error}"),
-                    line = tokio::time::timeout(Duration::from_secs(60), async {
-                        let mut line = Vec::new();
-                        while !line.ends_with(b"\n") {
-                            let mut byte = [0u8; 1];
-                            assert_eq!(client.read(&mut byte).await.unwrap(), 1, "transport output ended");
-                            line.push(byte[0]);
-                        }
-                        line
-                    }) => line.expect("transport started in time"),
-                };
-                (server, line)
-            };
-            let pids: Vec<u32> = String::from_utf8(line)
-                .unwrap()
-                .split_whitespace()
-                .map(|p| p.parse().unwrap())
-                .collect();
-            assert_eq!(pids.len(), 2, "transport and child PIDs");
-            let handles: Vec<OwnedHandle> = pids
-                .iter()
-                .map(|&pid| {
-                    // SAFETY: plain call; the result is checked.
-                    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-                    assert!(
-                        !raw.is_null(),
-                        "open process {pid}: {}",
-                        io::Error::last_os_error()
-                    );
-                    // SAFETY: a new handle this test owns.
-                    unsafe { OwnedHandle::from_raw_handle(raw) }
+            // Prints its own PID and a child's, then writes until it blocks.
+            let transport = powershell(
+                "$c = Start-Process -FilePath cmd -ArgumentList '/d','/c','ping -n 120 127.0.0.1 >NUL' \
+                 -NoNewWindow -PassThru; [Console]::Out.Write(\"$PID $($c.Id)`n\"); \
+                 [Console]::Out.Flush(); $x = 'x' * 65536; while ($true) { [Console]::Out.Write($x) }",
+            );
+            let mut server = Box::pin(serve(&pipe, listening, transport, &responded));
+            let (mut client, processes) = with_server(&mut server, async {
+                let mut client = ClientOptions::new().open(&pipe.name).expect("connect");
+                let line = read_line(&mut client).await;
+                let processes: Vec<OwnedHandle> = line
+                    .split_whitespace()
+                    .map(|pid| open_process(pid.parse().unwrap()))
+                    .collect();
+                assert_eq!(processes.len(), 2, "transport and child PIDs: {line}");
+                // The pipe's buffer toward the client is full, so the relay's
+                // next write is queued, not done.
+                eventually("the client's buffer fills", || {
+                    available(&client) >= OUT_BUFFER
                 })
-                .collect();
+                .await;
+                (client, processes)
+            })
+            .await;
 
             drop(server);
-            let deadline = Instant::now() + DEADLINE;
-            for (pid, handle) in pids.iter().zip(&handles) {
-                let left = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u32;
-                // SAFETY: the handle is open.
-                let waited = unsafe { WaitForSingleObject(handle.as_raw_handle(), left) };
-                assert_eq!(
-                    waited, WAIT_OBJECT_0,
-                    "process {pid} still runs after cancel"
-                );
+            for process in &processes {
+                eventually("a relay process exits after cancel", || exited(process)).await;
             }
-            drop(client);
-            let error = ClientOptions::new()
-                .open(&pipe.name)
-                .expect_err("the pipe is gone");
-            assert_eq!(
-                error.raw_os_error(),
-                Some(ERROR_FILE_NOT_FOUND as i32),
-                "{error}"
+            let mut cut_off = false;
+            for _ in 0..2 {
+                // The first write may still fit the pipe's inbound buffer.
+                cut_off |= client.write_all(&[0u8; 1]).await.is_err();
+            }
+            assert!(
+                cut_off,
+                "the cancelled relay still holds the client's instance"
             );
+            drop(client);
+            eventually("the pipe name is gone", || {
+                ClientOptions::new()
+                    .open(&pipe.name)
+                    .is_err_and(|error| error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
+            })
+            .await;
         }
     }
 }
