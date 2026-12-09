@@ -94,12 +94,19 @@ async fn bridge(
         crate::query_process::QueryProcess::spawn_piped(command)?;
     let (mut read, mut write) = tokio::io::split(stream);
     {
+        // tokio's `ChildStdin::shutdown` closes nothing (tokio 1.53.1
+        // `io/blocking.rs:178`, `process/unix/mod.rs:314`). Unix keeps its
+        // existing behavior: the input stays open until the bridge ends. A
+        // named pipe has no half-close, so on Windows the end of input means
+        // the client closed: drop the handle so the CLI sees it and exits.
+        #[cfg(unix)]
+        let to_daemon = async {
+            tokio::io::copy(&mut read, &mut input).await?;
+            input.shutdown().await
+        };
+        #[cfg(windows)]
         let to_daemon = async move {
             tokio::io::copy(&mut read, &mut input).await?;
-            input.shutdown().await?;
-            // tokio's `ChildStdin::shutdown` closes nothing (tokio 1.53.1
-            // `io/blocking.rs:178`, `process/unix/mod.rs:314`): the CLI sees
-            // the end of its input only once the handle is dropped.
             drop(input);
             Ok::<_, io::Error>(())
         };
@@ -569,7 +576,10 @@ mod pipe {
             }
         }
 
-        /// Waits, letting the runtime run, until `done` holds or `DEADLINE` passes.
+        /// Waits, letting the runtime run, until `done` holds or `DEADLINE`
+        /// passes. Only for states with no OS event to wait on (a pipe name's
+        /// absence, a buffer's fill): `done` decides, the delay only spaces
+        /// out the checks.
         async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
             let deadline = Instant::now() + DEADLINE;
             while !done() {
@@ -604,9 +614,17 @@ mod pipe {
             unsafe { OwnedHandle::from_raw_handle(raw) }
         }
 
-        fn exited(process: &OwnedHandle) -> bool {
-            // SAFETY: the handle is open.
-            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        /// Waits for `process` to exit, at most `DEADLINE`, on a blocking
+        /// thread so the runtime keeps relaying meanwhile.
+        async fn exits(what: &str, process: &OwnedHandle) {
+            let raw = process.as_raw_handle() as usize;
+            let waited = tokio::task::spawn_blocking(move || {
+                // SAFETY: the caller keeps the handle open across this await.
+                unsafe { WaitForSingleObject(raw as _, DEADLINE.as_millis() as u32) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(waited, WAIT_OBJECT_0, "{what} within {DEADLINE:?}");
         }
 
         fn available(client: &NamedPipeClient) -> u32 {
@@ -745,7 +763,7 @@ mod pipe {
                 let mut client = ClientOptions::new().open(&pipe.name).expect("connect");
                 let process = open_process(read_line(&mut client).await.trim().parse().unwrap());
                 drop(client);
-                eventually("the transport exits", || exited(&process)).await;
+                exits("the transport exits", &process).await;
             })
             .await;
         }
@@ -785,13 +803,18 @@ mod pipe {
 
             drop(server);
             for process in &processes {
-                eventually("a relay process exits after cancel", || exited(process)).await;
+                exits("a relay process exits after cancel", process).await;
             }
-            let mut cut_off = false;
-            for _ in 0..2 {
-                // The first write may still fit the pipe's inbound buffer.
-                cut_off |= client.write_all(&[0u8; 1]).await.is_err();
-            }
+            let cut_off = tokio::time::timeout(DEADLINE, async {
+                let mut cut_off = false;
+                for _ in 0..2 {
+                    // The first write may still fit the pipe's inbound buffer.
+                    cut_off |= client.write_all(&[0u8; 1]).await.is_err();
+                }
+                cut_off
+            })
+            .await
+            .expect("writes to a cancelled relay settle in time");
             assert!(
                 cut_off,
                 "the cancelled relay still holds the client's instance"
