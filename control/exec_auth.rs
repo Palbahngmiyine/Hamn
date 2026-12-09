@@ -343,6 +343,7 @@ mod windows_tests {
             .args([
                 "--exact",
                 CLEANUP_SCENARIO_TEST,
+                "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -374,8 +375,9 @@ mod windows_tests {
         }
     }
 
-    /// The scenario itself; does nothing unless run by the test above.
+    /// The scenario itself, run only by the test above (`--ignored`).
     #[tokio::test]
+    #[ignore = "run in a child process by windows_job_cleanup_failure_is_held_while_reports_are_held"]
     async fn windows_job_cleanup_failure_scenario_in_child() {
         use crate::query_process::{
             hold_reports, release_reports, reports_test_lock, take_reports,
@@ -403,11 +405,13 @@ mod windows_tests {
         let _release = Release;
         drop(group);
         let held = take_reports();
-        let ours = held
-            .iter()
-            .filter(|message| message.starts_with("cannot terminate authentication plugin job: "))
-            .count();
-        assert_eq!(ours, 1, "held reports: {held:?}");
+        // This child runs no other test, so the list holds nothing else: one
+        // entry means the job's own drop did not report the failure again.
+        assert_eq!(held.len(), 1, "held reports: {held:?}");
+        assert!(
+            held[0].starts_with("cannot terminate authentication plugin job: "),
+            "held reports: {held:?}"
+        );
         println!("{CLEANUP_SCENARIO_DONE}");
     }
 
