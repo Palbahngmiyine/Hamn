@@ -6,7 +6,30 @@ use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// Owns the plugin and everything it starts; dropping it ends them all and
+/// waits for the plugin. On Windows that is a Job Object (its `Drop` does the
+/// work); on Unix a process group the `Drop` below kills and reaps.
+#[cfg(unix)]
 struct ProcessGroup(i32);
+#[cfg(windows)]
+struct ProcessGroup(
+    #[allow(dead_code, reason = "held only for the job's `Drop`")] crate::process_job::Job,
+);
+#[cfg(not(any(unix, windows)))]
+struct ProcessGroup;
+
+impl ProcessGroup {
+    /// Gives up ownership after a plugin that finished normally. Unix leaves
+    /// anything the plugin deliberately detached running; a Job Object cannot
+    /// let go of its members, so Windows ends any leftover helper.
+    fn release(&mut self) {
+        #[cfg(unix)]
+        {
+            self.0 = 0;
+        }
+    }
+}
+
 #[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
@@ -31,7 +54,7 @@ impl Drop for ProcessGroup {
 /// `ProcessGroup` kills and reaps on drop.
 #[cfg(unix)]
 fn spawn_owned(
-    command: &mut tokio::process::Command,
+    mut command: tokio::process::Command,
 ) -> Result<(tokio::process::Child, ProcessGroup)> {
     command.process_group(0);
     let child = command
@@ -41,16 +64,19 @@ fn spawn_owned(
     Ok((child, group))
 }
 
-// Never constructed without Unix: `spawn_owned` fails first.
-#[cfg(not(unix))]
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {}
+/// Starts the plugin inside a Job Object that the returned `ProcessGroup`
+/// ends on drop. The plugin runs no code before it is in the job.
+#[cfg(windows)]
+fn spawn_owned(command: tokio::process::Command) -> Result<(tokio::process::Child, ProcessGroup)> {
+    let (child, job) = crate::process_job::spawn(command)
+        .map_err(|_| failure("cannot start authentication plugin"))?;
+    Ok((child, ProcessGroup(job)))
 }
 
 /// Fails with `unsupportedOnPlatform` before starting anything: without a
-/// process group a cancelled plugin's helpers could not be stopped.
-#[cfg(not(unix))]
-fn spawn_owned(_: &mut tokio::process::Command) -> Result<(tokio::process::Child, ProcessGroup)> {
+/// process group or job a cancelled plugin's helpers could not be stopped.
+#[cfg(not(any(unix, windows)))]
+fn spawn_owned(_: tokio::process::Command) -> Result<(tokio::process::Child, ProcessGroup)> {
     Err(Failure::new(
         "unsupportedOnPlatform",
         format!(
@@ -78,6 +104,12 @@ async fn bounded(reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>
 }
 
 pub async fn resolve(config: &mut Config) -> Result<()> {
+    resolve_started(config, |_| ()).await
+}
+
+/// `resolve`, calling `started` with the plugin's PID once it is running: the
+/// seam a test uses to watch the plugin's process tree while it is pending.
+async fn resolve_started(config: &mut Config, started: impl FnOnce(u32)) -> Result<()> {
     if config.auth_info.auth_provider.is_some() {
         return Err(failure(
             "legacy auth-provider configuration is unsupported; use exec credentials",
@@ -128,7 +160,8 @@ pub async fn resolve(config: &mut Config) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false); // ProcessGroup owns cancellation and reaping.
-    let (mut child, mut group) = spawn_owned(&mut command)?;
+    let (mut child, mut group) = spawn_owned(command)?;
+    started(child.id().unwrap());
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (stdout, _, status) =
@@ -191,8 +224,162 @@ pub async fn resolve(config: &mut Config) -> Result<()> {
         config.auth_info.client_key_data =
             Some(base64::engine::general_purpose::STANDARD.encode(key).into());
     }
-    group.0 = 0;
+    group.release();
     // Each operation (including each watch snapshot) resolves fresh credentials.
     // Never hand a blocking exec subprocess back to the async HTTP client.
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        },
+    };
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    /// A private directory holding one `.cmd` plugin, removed on every exit.
+    struct Plugin(PathBuf);
+
+    impl Plugin {
+        fn new(name: &str, script: &str) -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("hamn-exec-auth-{name}-{}", std::process::id()));
+            fs::create_dir_all(&directory).unwrap();
+            let plugin = Self(directory);
+            fs::write(plugin.path(), format!("@echo off\r\n{script}\r\n")).unwrap();
+            plugin
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("plugin.cmd")
+        }
+
+        fn config(&self) -> Config {
+            let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+            config.auth_info.exec = Some(kube::config::ExecConfig {
+                api_version: Some("client.authentication.k8s.io/v1".into()),
+                command: Some(self.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            });
+            config
+        }
+    }
+
+    impl Drop for Plugin {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CREDENTIAL: &str = r#"echo {"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"plugin-token"}}"#;
+
+    #[tokio::test]
+    async fn windows_exec_auth_reads_credential_from_plugin() {
+        let plugin = Plugin::new("credential", CREDENTIAL);
+        let mut config = plugin.config();
+        resolve(&mut config).await.unwrap();
+        assert!(config.auth_info.exec.is_none());
+        // The token is a secret type; its serialization is the way to read it.
+        let auth = serde_json::to_value(&config.auth_info).unwrap();
+        assert_eq!(auth["token"], "plugin-token");
+    }
+
+    #[tokio::test]
+    async fn windows_exec_auth_failed_plugin_reports_failure() {
+        let plugin = Plugin::new("failing", "exit 1");
+        let failure = resolve(&mut plugin.config()).await.unwrap_err();
+        assert_eq!(failure.code, "authenticationFailed");
+        assert_eq!(
+            failure.message,
+            "authentication plugin failed; authenticate outside Hamn"
+        );
+    }
+
+    /// Direct children of `parent` named `image` (case-insensitive).
+    fn children_named(parent: u32, image: &str) -> Vec<u32> {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        assert!(!snapshot.is_null() && snapshot as isize != -1);
+        // SAFETY: a valid handle that nothing else owns.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = Vec::new();
+        let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+        while more {
+            let length = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+            if entry.th32ParentProcessID == parent && name.eq_ignore_ascii_case(image) {
+                found.push(entry.th32ProcessID);
+            }
+            more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+        }
+        found
+    }
+
+    fn open(pid: u32) -> OwnedHandle {
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!raw.is_null(), "cannot open process {pid}");
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    }
+
+    /// Dropping the pending future while the plugin runs two long `ping`s
+    /// must end the plugin and both, before the drop returns control.
+    #[tokio::test]
+    async fn windows_exec_auth_cancel_ends_the_plugin_tree() {
+        let plugin = Plugin::new(
+            "cancel",
+            "start /b ping -n 60 127.0.0.1 >nul\r\nping -n 60 127.0.0.1 >nul",
+        );
+        let mut config = plugin.config();
+        let (leader_tx, leader_rx) = tokio::sync::oneshot::channel();
+        let mut pending = Box::pin(resolve_started(&mut config, |pid| {
+            // The leader's handle also keeps its PID from being reused.
+            leader_tx.send(open(pid)).unwrap();
+        }));
+        let watched = async {
+            let leader = leader_rx.await.unwrap();
+            let pid = unsafe {
+                windows_sys::Win32::System::Threading::GetProcessId(leader.as_raw_handle())
+            };
+            let end = Instant::now() + DEADLINE;
+            let helpers = loop {
+                let helpers = children_named(pid, "ping.exe");
+                if helpers.len() >= 2 {
+                    break helpers;
+                }
+                assert!(Instant::now() < end, "the plugin started {helpers:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let mut handles: Vec<OwnedHandle> = helpers.into_iter().map(open).collect();
+            handles.push(leader);
+            handles
+        };
+        let handles = tokio::select! {
+            handles = watched => handles,
+            result = &mut pending => panic!("the plugin finished: {result:?}"),
+        };
+        drop(pending);
+        for handle in &handles {
+            let waited = unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) };
+            assert_eq!(
+                waited, WAIT_OBJECT_0,
+                "a plugin process outlived the cancel"
+            );
+        }
+    }
 }
