@@ -487,8 +487,10 @@ mod windows_tests {
     }
 
     /// Sensitivity of the test above, observed without touching product code:
-    /// once closing the pseudoconsole has ended the leader and the member on
-    /// it, the own-console member is still running, so only the job ends it.
+    /// once closing the pseudoconsole has ended the leader, the own-console
+    /// member is still running, so only the job ends it. Members on the
+    /// pseudoconsole are not asserted: `choice.exe` was still alive 10 s after
+    /// the close on hosted Windows ARM64.
     #[tokio::test]
     async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
         let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
@@ -498,7 +500,6 @@ mod windows_tests {
         unsafe { ClosePseudoConsole(pseudoconsole) };
         let wait = DEADLINE.as_millis() as u32;
         assert!(member(&members, "cmd.exe").has_exited(wait));
-        assert!(member(&members, "choice.exe").has_exited(wait));
         let own = member(&members, "ping.exe");
         assert!(
             !own.has_exited(0),
