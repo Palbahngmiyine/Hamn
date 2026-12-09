@@ -738,15 +738,15 @@ impl Session {
             },
             result = join(&mut self.windows.exit_wait), if self.windows.exit_wait.is_some() => {
                 let code = result?? as i32;
-                // A write that ended with the child is not left counted as
-                // undelivered; one still blocked is.
-                if self.windows.writing.as_ref().is_some_and(|task| task.is_finished()) {
-                    let (file, written) = join(&mut self.windows.writing).await?;
-                    self.finish_write(file, written);
-                }
                 self.exit = Some(code);
-                self.close_input("CLI exited");
                 self.end_tree();
+                // A write in progress is counted when it returns, which the
+                // close above makes prompt: what it wrote was delivered.
+                if self.windows.writing.is_none() {
+                    self.close_input("CLI exited");
+                } else {
+                    self.input_closed = true;
+                }
                 Ok(Event::Exited(code))
             },
             result = join(&mut self.windows.writing), if self.windows.writing.is_some() => {
@@ -767,6 +767,9 @@ impl Session {
         match written {
             Ok(()) => self.windows.in_flight = 0,
             Err(error) => self.close_input(&format!("PTY write failed: {error}")),
+        }
+        if self.exit.is_some() {
+            self.close_input("CLI exited");
         }
     }
 
@@ -801,8 +804,12 @@ impl Session {
     pub fn interrupt_input(&mut self) -> io::Result<()> {
         let pending = self.input.len();
         self.input.clear();
-        self.input_error = Some(format!("Interrupted: discarded {pending} queued bytes"));
-        self.signal(libc::SIGINT)
+        let signal = self.signal(libc::SIGINT);
+        self.input_error = Some(match &signal {
+            Ok(()) => format!("Interrupted: discarded {pending} queued bytes"),
+            Err(error) => format!("Interrupt failed: {error}; {pending} queued bytes discarded"),
+        });
+        signal
     }
 
     pub fn resize(&mut self, width: u16, height: u16) -> io::Result<()> {
@@ -1349,6 +1356,8 @@ mod windows_tests {
         assert!(session.input.is_empty() && session.windows.in_flight == 0);
         assert!(session.input(b"again").is_err());
         assert_eq!(session.signal(libc::SIGINT).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(session.interrupt_input().is_err());
+        assert!(session.input_error.as_ref().unwrap().starts_with("Interrupt failed"));
         drop(console_input);
     }
 
