@@ -1,0 +1,409 @@
+//! A child process on a Windows pseudoconsole (ConPTY), owned by a job.
+//!
+//! Contract:
+//! - [`Conpty::spawn`] runs `command_line` (passed verbatim as
+//!   `lpCommandLine`, no interior NUL) on a new pseudoconsole of
+//!   `columns` x `rows`, suspended; adds it to a [`Job`]; then resumes it, so
+//!   the child runs no code outside the job. A failure at any step ends the
+//!   child, closes everything created so far, and returns the error.
+//! - Output: [`Conpty::next_output`] yields the terminal byte stream in
+//!   order; `None` is the end (the pseudoconsole closed its output). A reader
+//!   thread owns the blocking read; it never stops draining, so closing
+//!   cannot deadlock on an unread pipe.
+//! - [`Conpty::write`] sends input bytes. It is a blocking pipe write and
+//!   returns when the bytes are accepted, which a child that never reads can
+//!   delay; call it off the async executor.
+//! - [`Conpty::wait`] blocks until the leader exits and returns its exit
+//!   code; call it from a blocking context. [`Conpty::resize`] sets the size.
+//! - [`Conpty::close`] (also on drop) ends the whole job, drops the input,
+//!   closes the pseudoconsole, and joins the reader. Idempotent.
+//!
+//! Why `ClosePseudoConsole` is not called from the reader: before Windows 11
+//! 24H2 it waits for the console to exit, which needs the output pipe
+//! drained; from 24H2 it returns at once. "Don't call `ClosePseudoConsole` on
+//! the same thread that you're reading the output pipe from"
+//! (<https://learn.microsoft.com/en-us/windows/console/closepseudoconsole>).
+//!
+//! Why not std `Command`: the attribute-list API it would need is unstable,
+//! the same reason as `process_job`'s rejected design B.
+#![allow(dead_code, reason = "the Windows terminal session (T3c-6b) uses it")]
+use crate::process_job::Job;
+use std::{
+    ffi::c_void,
+    fs::File,
+    io::{self, Read, Write},
+    mem,
+    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr,
+    thread::JoinHandle,
+};
+use tokio::sync::mpsc;
+use windows_sys::Win32::{
+    Foundation::{HANDLE, S_OK, WAIT_OBJECT_0},
+    System::{
+        Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+        Pipes::CreatePipe,
+        Threading::{
+            CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+            InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, UpdateProcThreadAttribute,
+            WaitForSingleObject,
+        },
+    },
+};
+
+/// Bytes the reader may read at once; also the largest output event.
+const READ_SIZE: usize = 8192;
+/// Output events buffered before the reader waits for the consumer.
+const OUTPUT_QUEUE: usize = 64;
+
+pub struct Conpty {
+    pseudoconsole: Option<HPCON>,
+    input: Option<File>,
+    output: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    reader: Option<JoinHandle<()>>,
+    leader: OwnedHandle,
+    job: Job,
+}
+
+fn owned(raw: HANDLE) -> OwnedHandle {
+    // SAFETY: only called on a handle a successful Win32 call just returned.
+    unsafe { OwnedHandle::from_raw_handle(raw) }
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn hresult(result: i32) -> io::Result<()> {
+    if result == S_OK {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(result))
+    }
+}
+
+fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
+    check(unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) })?;
+    Ok((owned(read), owned(write)))
+}
+
+fn coord(columns: u16, rows: u16) -> COORD {
+    COORD {
+        X: columns as i16,
+        Y: rows as i16,
+    }
+}
+
+/// The attribute list that hands `pseudoconsole` to `CreateProcessW`.
+struct AttributeList(Vec<usize>);
+
+impl AttributeList {
+    fn new(pseudoconsole: &HPCON) -> io::Result<Self> {
+        let mut bytes = 0;
+        // The first call only reports the size and "fails" with
+        // ERROR_INSUFFICIENT_BUFFER.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes) };
+        // `usize` storage keeps the list aligned.
+        let mut list = Self(vec![0; bytes.div_ceil(mem::size_of::<usize>())]);
+        check(unsafe { InitializeProcThreadAttributeList(list.raw(), 1, 0, &mut bytes) })?;
+        let set = unsafe {
+            UpdateProcThreadAttribute(
+                list.raw(),
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                ptr::from_ref(pseudoconsole).cast(),
+                mem::size_of::<HPCON>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if let Err(error) = check(set) {
+            unsafe { DeleteProcThreadAttributeList(list.raw()) };
+            return Err(error);
+        }
+        Ok(list)
+    }
+
+    fn raw(&mut self) -> *mut c_void {
+        self.0.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.raw()) };
+    }
+}
+
+/// Owns a pseudoconsole until `Conpty` takes it, so a failed `spawn` closes it.
+struct Pseudoconsole(Option<HPCON>);
+
+impl Pseudoconsole {
+    fn take(&mut self) -> HPCON {
+        self.0.take().expect("pseudoconsole is taken once")
+    }
+}
+
+impl Drop for Pseudoconsole {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            unsafe { ClosePseudoConsole(handle) };
+        }
+    }
+}
+
+/// Reads until the pseudoconsole closes its output. After the consumer is
+/// gone it keeps reading and discards, which is what lets `close` finish.
+fn read_output(mut pipe: File, queue: mpsc::Sender<io::Result<Vec<u8>>>) {
+    let mut buffer = [0u8; READ_SIZE];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => {
+                let _ = queue.blocking_send(Ok(buffer[..count].to_vec()));
+            }
+            Err(error) => {
+                let _ = queue.blocking_send(Err(error));
+                return;
+            }
+        }
+    }
+}
+
+impl Conpty {
+    pub fn spawn(command_line: &str, columns: u16, rows: u16) -> io::Result<Self> {
+        let mut command: Vec<u16> = command_line.encode_utf16().collect();
+        if command.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the command line contains a NUL",
+            ));
+        }
+        command.push(0);
+
+        let (input_read, input_write) = pipe()?;
+        let (output_read, output_write) = pipe()?;
+        let mut raw = 0;
+        hresult(unsafe {
+            CreatePseudoConsole(
+                coord(columns, rows),
+                input_read.as_raw_handle(),
+                output_write.as_raw_handle(),
+                0,
+                &mut raw,
+            )
+        })?;
+        let mut pseudoconsole = Pseudoconsole(Some(raw));
+        // The pseudoconsole holds its own copies of its two ends.
+        drop((input_read, output_write));
+
+        let mut attributes = AttributeList::new(&raw)?;
+        let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
+        startup.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attributes.raw();
+        let mut created: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+        check(unsafe {
+            CreateProcessW(
+                ptr::null(),
+                command.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                ptr::null(),
+                ptr::null(),
+                &startup.StartupInfo,
+                &mut created,
+            )
+        })?;
+        let (leader, thread) = (owned(created.hProcess), owned(created.hThread));
+        drop(attributes);
+
+        let job = Job::adopt(leader.as_handle()).inspect_err(|_| end_suspended(&leader))?;
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            end_suspended(&leader);
+            return Err(error);
+        }
+
+        let (queue, output) = mpsc::channel(OUTPUT_QUEUE);
+        let pipe = File::from(output_read);
+        let reader = std::thread::Builder::new()
+            .name("conpty-output".into())
+            .spawn(move || read_output(pipe, queue))?;
+        Ok(Self {
+            pseudoconsole: Some(pseudoconsole.take()),
+            input: Some(File::from(input_write)),
+            output: Some(output),
+            reader: Some(reader),
+            leader,
+            job,
+        })
+    }
+
+    /// The next chunk of terminal output; `None` once the console is closed.
+    pub async fn next_output(&mut self) -> Option<io::Result<Vec<u8>>> {
+        self.output.as_mut()?.recv().await
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        match &self.input {
+            Some(input) => (&*input).write_all(bytes),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    pub fn resize(&self, columns: u16, rows: u16) -> io::Result<()> {
+        match self.pseudoconsole {
+            Some(console) => hresult(unsafe { ResizePseudoConsole(console, coord(columns, rows)) }),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// Blocks until the leader exits; its exit code.
+    pub fn wait(&self) -> io::Result<u32> {
+        let handle = self.leader.as_raw_handle();
+        if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut code = 0;
+        check(unsafe { GetExitCodeProcess(handle, &mut code) })?;
+        Ok(code)
+    }
+
+    pub fn close(&mut self) -> io::Result<()> {
+        // Ends every member first, so the console has no client left to wait
+        // for; dropping the receiver makes the reader discard from here on.
+        let ended = self.job.terminate();
+        self.output = None;
+        self.input = None;
+        if let Some(console) = self.pseudoconsole.take() {
+            unsafe { ClosePseudoConsole(console) };
+        }
+        if let Some(reader) = self.reader.take()
+            && reader.join().is_err()
+        {
+            return Err(io::Error::other("the output reader panicked"));
+        }
+        ended
+    }
+}
+
+impl Drop for Conpty {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("hamn: cannot close pseudoconsole: {error}");
+        }
+    }
+}
+
+/// Ends a child that has not run and waits for it.
+fn end_suspended(process: &OwnedHandle) {
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    unsafe {
+        TerminateProcess(process.as_raw_handle(), 1);
+        WaitForSingleObject(process.as_raw_handle(), INFINITE);
+    }
+}
+
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Output until it contains `needle`, within the deadline.
+    async fn output_until(console: &mut Conpty, needle: &str) -> String {
+        let mut seen = String::new();
+        let found = timeout(DEADLINE, async {
+            while !seen.contains(needle) {
+                let chunk = console.next_output().await?.ok()?;
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            Some(())
+        })
+        .await;
+        assert!(matches!(found, Ok(Some(()))), "no {needle:?} in {seen:?}");
+        seen
+    }
+
+    async fn exit_code(console: Conpty) -> u32 {
+        let (code, _console) = tokio::task::spawn_blocking(move || (console.wait(), console))
+            .await
+            .unwrap();
+        code.unwrap()
+    }
+
+    #[tokio::test]
+    async fn windows_conpty_relays_child_output() {
+        let mut console = Conpty::spawn("cmd /c echo hi", 80, 24).unwrap();
+        output_until(&mut console, "hi").await;
+    }
+
+    #[tokio::test]
+    async fn windows_conpty_relays_input() {
+        let mut console =
+            Conpty::spawn("cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24).unwrap();
+        console.write(b"abc\r").unwrap();
+        output_until(&mut console, "got abc").await;
+    }
+
+    #[tokio::test]
+    async fn windows_conpty_reports_exit_code() {
+        let console = Conpty::spawn("cmd /c exit 5", 80, 24).unwrap();
+        assert_eq!(exit_code(console).await, 5);
+    }
+
+    #[tokio::test]
+    async fn windows_conpty_resize_reaches_child() {
+        let mut console = Conpty::spawn("cmd /k mode con", 80, 24).unwrap();
+        output_until(&mut console, "Columns:").await;
+        console.resize(100, 30).unwrap();
+        console.write(b"mode con\r").unwrap();
+        output_until(&mut console, "100").await;
+    }
+
+    #[tokio::test]
+    async fn windows_conpty_close_ends_process_tree() {
+        let mut console = Conpty::spawn(
+            "cmd /c start /b ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1",
+            80,
+            24,
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let members = loop {
+            let members = console.job.members().unwrap();
+            if members.len() >= 2 || start.elapsed() > DEADLINE {
+                break members;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(members.len() >= 2, "members: {members:?}");
+        let handles: Vec<_> = members
+            .iter()
+            .map(|&pid| {
+                use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                assert!(!raw.is_null(), "cannot open member {pid}");
+                owned(raw)
+            })
+            .collect();
+        console.close().unwrap();
+        for handle in handles {
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle.as_raw_handle(), DEADLINE.as_millis() as u32) },
+                WAIT_OBJECT_0
+            );
+        }
+    }
+}

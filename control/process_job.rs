@@ -117,16 +117,9 @@ mod job {
             .raw_handle()
             .ok_or_else(|| io::Error::other("new child has no process handle"))?;
         // SAFETY: the Child owns the handle while this borrow is used.
-        let process = unsafe { BorrowedHandle::borrow_raw(raw) };
-        let job = create_job()?;
-        check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) })?;
-        let leader = process.try_clone_to_owned()?;
+        let job = Job::adopt(unsafe { BorrowedHandle::borrow_raw(raw) })?;
         resume(pid)?;
-        Ok(Job {
-            job,
-            leader,
-            terminated: AtomicBool::new(false),
-        })
+        Ok(job)
     }
 
     fn create_job() -> io::Result<OwnedHandle> {
@@ -212,6 +205,23 @@ mod job {
     }
 
     impl Job {
+        /// Puts a process that is still suspended into a new job whose handle
+        /// closing kills every member. For a caller that created the process
+        /// itself (ConPTY cannot use `spawn`) and resumes it after this
+        /// returns. `process` needs `PROCESS_SET_QUOTA | PROCESS_TERMINATE`
+        /// and `SYNCHRONIZE`, which `CreateProcessW`'s handle has.
+        pub fn adopt(process: BorrowedHandle<'_>) -> io::Result<Job> {
+            let job = create_job()?;
+            check(unsafe {
+                AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle())
+            })?;
+            Ok(Job {
+                job,
+                leader: process.try_clone_to_owned()?,
+                terminated: AtomicBool::new(false),
+            })
+        }
+
         /// Ends every member, then waits for the leader to have exited.
         /// Idempotent: a group that is already gone succeeds.
         pub fn terminate(&self) -> io::Result<()> {
