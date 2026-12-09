@@ -398,38 +398,74 @@ mod windows_tests {
         output_until(&mut console, "100").await;
     }
 
-    #[tokio::test]
-    async fn windows_conpty_close_ends_process_tree() {
-        let mut console = Conpty::spawn(
-            "cmd /c start /b ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1",
-            80,
-            24,
-        )
-        .unwrap();
+    /// A leader, a member on the pseudoconsole, and a member that has its own
+    /// console (`start ""` without `/b` is CREATE_NEW_CONSOLE), so closing the
+    /// pseudoconsole does not reach it and only the job can end it.
+    const TREE: &str = "cmd /c start \"\" ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1";
+
+    /// Waits until the job holds the whole tree and opens each member.
+    async fn tree_members(console: &Conpty) -> Vec<OwnedHandle> {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
         let start = std::time::Instant::now();
         let members = loop {
             let members = console.job.members().unwrap();
-            if members.len() >= 2 || start.elapsed() > DEADLINE {
+            if members.len() >= 3 || start.elapsed() > DEADLINE {
                 break members;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        assert!(members.len() >= 2, "members: {members:?}");
-        let handles: Vec<_> = members
+        assert!(members.len() >= 3, "members: {members:?}");
+        members
             .iter()
             .map(|&pid| {
-                use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
                 let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
                 assert!(!raw.is_null(), "cannot open member {pid}");
                 owned(raw)
             })
-            .collect();
+            .collect()
+    }
+
+    fn has_exited(handle: &OwnedHandle, wait_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_ms) == WAIT_OBJECT_0 }
+    }
+
+    #[tokio::test]
+    async fn windows_conpty_close_ends_process_tree() {
+        let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let handles = tree_members(&console).await;
         console.close().unwrap();
         for handle in handles {
-            assert_eq!(
-                unsafe { WaitForSingleObject(handle.as_raw_handle(), DEADLINE.as_millis() as u32) },
-                WAIT_OBJECT_0
-            );
+            assert!(has_exited(&handle, DEADLINE.as_millis() as u32));
+        }
+    }
+
+    /// Sensitivity of the test above, observed without touching product code:
+    /// closing only the pseudoconsole leaves the own-console member running,
+    /// so it is the job that ends it.
+    #[tokio::test]
+    async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
+        let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let handles = tree_members(&console).await;
+        let pseudoconsole = console.pseudoconsole.take().unwrap();
+        // The reader drains the pipe, so this cannot block on unread output.
+        unsafe { ClosePseudoConsole(pseudoconsole) };
+        // The leader and the member on the pseudoconsole end with it.
+        console.wait().unwrap();
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let alive = loop {
+            let alive: Vec<_> = handles.iter().filter(|h| !has_exited(h, 0)).collect();
+            if alive.len() <= 1 || std::time::Instant::now() > deadline {
+                break alive.len();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            alive, 1,
+            "only the own-console member should outlive the pseudoconsole"
+        );
+        console.close().unwrap();
+        for handle in &handles {
+            assert!(has_exited(handle, DEADLINE.as_millis() as u32));
         }
     }
 }
