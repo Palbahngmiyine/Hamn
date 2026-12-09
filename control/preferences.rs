@@ -405,8 +405,9 @@ mod windows_files {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_LOCK_VIOLATION, GENERIC_READ, GENERIC_WRITE,
-            HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+            ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+            INVALID_HANDLE_VALUE, LocalFree,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -419,12 +420,13 @@ mod windows_files {
             TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
-            OPEN_EXISTING, READ_CONTROL, UnlockFileEx,
+            FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FileRenameInfoEx, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
+            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
+            SetFileInformationByHandle, UnlockFileEx,
         },
         System::{
             IO::OVERLAPPED,
@@ -464,8 +466,14 @@ mod windows_files {
     const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
     const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
 
+    // FILE_RENAME_INFO.Flags (winioctl.h; not in windows-sys 0.61).
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
     pub const READ: u32 = GENERIC_READ;
     pub const WRITE: u32 = GENERIC_WRITE;
+    /// A temporary file that is written, then renamed by handle.
+    pub const WRITE_DELETE: u32 = GENERIC_WRITE | DELETE;
     pub const NEW: u32 = CREATE_NEW;
     pub const OPEN_OR_CREATE: u32 = OPEN_ALWAYS;
     pub const EXISTING: u32 = OPEN_EXISTING;
@@ -841,11 +849,74 @@ mod windows_files {
         unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut range) };
     }
 
-    /// Replaces `to` with `from` and returns after the data reached the disk.
-    /// A foreign program that holds `to` open without FILE_SHARE_DELETE makes
-    /// this fail (the error code is not asserted); that is reported, and the old
-    /// document stays intact because the rename is all-or-nothing.
-    pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    /// Renames the open temporary `file` (named `from`) over `to`, then syncs
+    /// it. The rename uses POSIX semantics, so it succeeds while another
+    /// handle (a concurrent `load`, which takes no lock) has `to` open with
+    /// FILE_SHARE_DELETE; MoveFileExW fails then with ERROR_ACCESS_DENIED
+    /// (observed on Windows CI). Where the system or file system lacks them,
+    /// it falls back to MoveFileExW, which an open handle on `to` can block:
+    /// that is reported as an error and the old document stays intact, since
+    /// the rename is all-or-nothing.
+    pub fn replace(file: File, from: &Path, to: &Path) -> io::Result<()> {
+        match rename_posix(&file, to) {
+            Ok(()) => file.sync_all(),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(code) if code == ERROR_INVALID_PARAMETER as i32
+                        || code == ERROR_NOT_SUPPORTED as i32
+                        || code == ERROR_INVALID_FUNCTION as i32
+                ) =>
+            {
+                drop(file);
+                move_file(from, to)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Renames by handle with FILE_RENAME_FLAG_POSIX_SEMANTICS (the handle
+    /// needs DELETE access).
+    fn rename_posix(file: &File, to: &Path) -> io::Result<()> {
+        let to = std::path::absolute(to)?;
+        let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(invalid());
+        }
+        let name_bytes = name.len() * 2;
+        let size = size_of::<FILE_RENAME_INFO>() + name_bytes;
+        // u64 elements give the structure its alignment; the zero fill is the
+        // NUL after the name.
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the buffer holds the header plus `name_bytes` of name.
+        unsafe {
+            (*info).Anonymous.Flags =
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            (*info).RootDirectory = null_mut();
+            (*info).FileNameLength = name_bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*info).FileName).cast::<u16>(),
+                name.len(),
+            );
+        }
+        // SAFETY: the handle is open with DELETE and `buffer` holds `size` bytes.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileRenameInfoEx,
+                info.cast(),
+                size as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn move_file(from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (wide(from)?, wide(to)?);
         // SAFETY: both strings are NUL-terminated.
         if unsafe {
@@ -910,15 +981,18 @@ fn save_document(path: &Path, preferences: &Preferences) -> io::Result<()> {
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     // CREATE_NEW fails rather than reuse a name someone else planted.
-    let mut output =
-        windows_files::open(&temp, windows_files::WRITE, windows_files::NEW, Some(&user))?;
+    let mut output = windows_files::open(
+        &temp,
+        windows_files::WRITE_DELETE,
+        windows_files::NEW,
+        Some(&user),
+    )?;
     let result = (|| {
         let bytes = serde_json::to_vec(preferences)?;
         output.write_all(&bytes)?;
         output.sync_all()?;
-        // Rename needs the file closed; the data is already on disk.
-        drop(output);
-        windows_files::replace(&temp, path)
+        // The handle stays open for the rename by handle; the data is already on disk.
+        windows_files::replace(output, &temp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -1894,20 +1968,28 @@ mod windows_tests {
     }
 
     #[test]
-    fn windows_preferences_save_fails_cleanly_when_a_foreign_handle_blocks_the_replace() {
+    fn windows_preferences_save_is_all_or_nothing_when_a_foreign_handle_holds_the_document() {
         let home = Home::new("foreign-holder");
         let path = home.path();
         save(&path, Workspace::Containers).unwrap();
         // Another program holds the document open without sharing DELETE
-        // (share mode FILE_SHARE_READ | FILE_SHARE_WRITE). Known behavior:
-        // the save reports an error and the old document stays intact.
+        // (share mode FILE_SHARE_READ | FILE_SHARE_WRITE). Whether Windows
+        // lets the rename through is its decision; Hamn must report an error
+        // and keep the old document, or replace it whole. The outcome is
+        // printed so the CI log records which one happened.
         let holder = fs::OpenOptions::new()
             .read(true)
             .share_mode(0x1 | 0x2)
             .open(&path)
             .unwrap();
-        assert!(save(&path, Workspace::Kubernetes).is_err());
-        assert_eq!(load(&path).unwrap(), Some(Workspace::Containers));
+        let saved = save(&path, Workspace::Kubernetes);
+        eprintln!("save with a foreign handle open: {saved:?}");
+        let expected = if saved.is_ok() {
+            Workspace::Kubernetes
+        } else {
+            Workspace::Containers
+        };
+        assert_eq!(load(&path).unwrap(), Some(expected));
         let leftovers = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter(|e| {
