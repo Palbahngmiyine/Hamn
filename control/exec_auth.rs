@@ -310,25 +310,41 @@ mod windows_tests {
         );
     }
 
-    /// Direct children of `parent` named `image` (case-insensitive).
-    fn children_named(parent: u32, image: &str) -> Vec<u32> {
+    /// Processes named `image` (case-insensitive) that descend from `root`,
+    /// however many shells lie between (`start` and batch files add some).
+    fn descendants_named(root: u32, image: &str) -> Vec<u32> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         assert!(!snapshot.is_null() && snapshot as isize != -1);
         // SAFETY: a valid handle that nothing else owns.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = Vec::new();
+        // (pid, parent pid, image name) of every process in the snapshot.
+        let mut all = Vec::new();
         let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
         while more {
             let length = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
             let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-            if entry.th32ParentProcessID == parent && name.eq_ignore_ascii_case(image) {
-                found.push(entry.th32ProcessID);
-            }
+            all.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
             more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
         }
-        found
+        let mut family = vec![root];
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (pid, parent, _) in &all {
+                if family.contains(parent) && !family.contains(pid) {
+                    family.push(*pid);
+                    grew = true;
+                }
+            }
+        }
+        all.into_iter()
+            .filter(|(pid, _, name)| {
+                *pid != root && family.contains(pid) && name.eq_ignore_ascii_case(image)
+            })
+            .map(|(pid, _, _)| pid)
+            .collect()
     }
 
     fn open(pid: u32) -> OwnedHandle {
@@ -358,7 +374,7 @@ mod windows_tests {
             };
             let end = Instant::now() + DEADLINE;
             let helpers = loop {
-                let helpers = children_named(pid, "ping.exe");
+                let helpers = descendants_named(pid, "ping.exe");
                 if helpers.len() >= 2 {
                     break helpers;
                 }
