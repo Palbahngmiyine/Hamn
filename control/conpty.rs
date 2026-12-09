@@ -398,10 +398,11 @@ mod windows_tests {
         output_until(&mut console, "100").await;
     }
 
-    /// A leader, a member on the pseudoconsole, and a member that has its own
-    /// console (`start ""` without `/b` is CREATE_NEW_CONSOLE), so closing the
-    /// pseudoconsole does not reach it and only the job can end it.
-    const TREE: &str = "cmd /c start \"\" ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1";
+    /// A leader, a member on the pseudoconsole (`choice.exe`), and a member
+    /// with its own console and console host (`ping.exe`: `start ""` without
+    /// `/b` is CREATE_NEW_CONSOLE), so closing the pseudoconsole does not
+    /// reach the second and only the job can end it.
+    const TREE: &str = "cmd /c start \"\" ping -n 60 127.0.0.1 & choice /t 60 /d y";
 
     struct Member {
         pid: u32,
@@ -410,14 +411,17 @@ mod windows_tests {
     }
 
     impl Member {
-        fn open(pid: u32) -> Self {
+        /// `None` when the process is already gone.
+        fn open(pid: u32) -> Option<Self> {
             use windows_sys::Win32::System::Threading::{
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
                 QueryFullProcessImageNameW,
             };
             let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
             let raw = unsafe { OpenProcess(access, 0, pid) };
-            assert!(!raw.is_null(), "cannot open member {pid}");
+            if raw.is_null() {
+                return None;
+            }
             let handle = owned(raw);
             let mut name = [0u16; 512];
             let mut len = name.len() as u32;
@@ -431,7 +435,7 @@ mod windows_tests {
                     .unwrap_or("?")
                     .to_ascii_lowercase(),
             };
-            Self { pid, image, handle }
+            Some(Self { pid, image, handle })
         }
 
         fn has_exited(&self, wait_ms: u32) -> bool {
@@ -446,15 +450,26 @@ mod windows_tests {
     /// Waits until the job holds the whole tree and opens each member.
     async fn tree_members(console: &Conpty) -> Vec<Member> {
         let start = std::time::Instant::now();
-        let members = loop {
-            let members = console.job.members().unwrap();
-            if members.len() >= 3 || start.elapsed() > DEADLINE {
-                break members;
+        loop {
+            let members: Vec<_> = console
+                .job
+                .members()
+                .unwrap()
+                .into_iter()
+                .filter_map(Member::open)
+                .collect();
+            let has = |image: &str| members.iter().any(|m| m.image == image);
+            if has("cmd.exe") && has("choice.exe") && has("ping.exe") {
+                return members;
             }
+            let seen: Vec<_> = members.iter().map(Member::describe).collect();
+            assert!(start.elapsed() < DEADLINE, "members: {seen:?}");
             tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert!(members.len() >= 3, "members: {members:?}");
-        members.into_iter().map(Member::open).collect()
+        }
+    }
+
+    fn member<'a>(members: &'a [Member], image: &str) -> &'a Member {
+        members.iter().find(|m| m.image == image).unwrap()
     }
 
     #[tokio::test]
@@ -472,25 +487,25 @@ mod windows_tests {
     }
 
     /// Sensitivity of the test above, observed without touching product code:
-    /// closing only the pseudoconsole leaves the own-console member running,
-    /// so it is the job that ends it.
+    /// once closing the pseudoconsole has ended the leader and the member on
+    /// it, the own-console member is still running, so only the job ends it.
     #[tokio::test]
     async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
         let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
         let members = tree_members(&console).await;
-        let all: Vec<_> = members.iter().map(Member::describe).collect();
         let pseudoconsole = console.pseudoconsole.take().unwrap();
         // The reader drains the pipe, so this cannot block on unread output.
         unsafe { ClosePseudoConsole(pseudoconsole) };
-        console.wait().unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let alive: Vec<_> = members
-            .iter()
-            .filter(|m| !m.has_exited(0))
-            .map(Member::describe)
-            .collect();
-        eprintln!("DIAG all={all:?} alive={alive:?}");
-        assert!(alive.is_empty(), "DIAG all={all:?} alive={alive:?}");
+        let wait = DEADLINE.as_millis() as u32;
+        assert!(member(&members, "cmd.exe").has_exited(wait));
+        assert!(member(&members, "choice.exe").has_exited(wait));
+        let own = member(&members, "ping.exe");
+        assert!(
+            !own.has_exited(0),
+            "{} ended with the pseudoconsole",
+            own.describe()
+        );
         console.close().unwrap();
+        assert!(own.has_exited(wait), "{} outlived the job", own.describe());
     }
 }
