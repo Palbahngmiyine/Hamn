@@ -363,13 +363,10 @@ mod windows_tests {
         let (leader_tx, leader_rx) = tokio::sync::oneshot::channel();
         let mut pending = Box::pin(resolve_started(&mut config, |pid| {
             // The leader's handle also keeps its PID from being reused.
-            leader_tx.send(open(pid)).unwrap();
+            leader_tx.send((pid, open(pid))).unwrap();
         }));
         let watched = async {
-            let leader = leader_rx.await.unwrap();
-            let pid = unsafe {
-                windows_sys::Win32::System::Threading::GetProcessId(leader.as_raw_handle())
-            };
+            let (pid, leader) = leader_rx.await.unwrap();
             let end = Instant::now() + DEADLINE;
             let helpers = loop {
                 let family = descendants(pid);
