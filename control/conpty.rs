@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
-    Foundation::{HANDLE, S_OK, WAIT_OBJECT_0},
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0},
     System::{
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
         Pipes::CreatePipe,
@@ -47,8 +47,8 @@ use windows_sys::Win32::{
             CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
             EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
             InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -208,6 +208,13 @@ impl Conpty {
         let mut attributes = AttributeList::new(raw)?;
         let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
         startup.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
+        // A parent whose own stdio is redirected (a service, a test runner)
+        // would otherwise hand those handles to the child, which then writes
+        // past the pseudoconsole. Invalid handles make it use the console.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         startup.lpAttributeList = attributes.raw();
         let mut created: PROCESS_INFORMATION = unsafe { mem::zeroed() };
         check(unsafe {
