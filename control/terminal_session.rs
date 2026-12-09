@@ -621,7 +621,9 @@ fn windows_command_line(program: &str, args: &[String]) -> io::Result<String> {
 ///   closes the input and reports every queued byte as not delivered.
 /// - `signal(SIGINT)` puts `0x03` before the queued input: the console turns
 ///   it into Ctrl-C for its processes unless the child turned processed
-///   input off. A chunk already being written is not recalled.
+///   input off. A chunk already being written is not recalled. With the
+///   input closed by a failed write while the child runs, it is
+///   `BrokenPipe`; after the exit it does nothing.
 ///   `signal(SIGTERM)` ends the job; other signals are `InvalidInput`.
 /// - The exit code is the leader's `u32` code as `i32`, so an NTSTATUS such
 ///   as `STATUS_CONTROL_C_EXIT` is negative.
@@ -660,10 +662,13 @@ impl Session {
     /// nothing runs.
     pub fn start(invocation: Invocation, width: u16, height: u16) -> io::Result<Self> {
         let program = invocation.program();
-        let application = crate::native::rust_spawn_path(program).ok_or_else(|| {
+        let found = crate::native::rust_spawn_path(program).ok_or_else(|| {
             // ERROR_FILE_NOT_FOUND, what CreateProcessW reports.
             io::Error::from_raw_os_error(2)
         })?;
+        // A relative PATH entry gives a relative path; std's spawn resolves
+        // it against the current directory, and so does this.
+        let application = std::path::absolute(found)?;
         let mut args = invocation.args.clone();
         let body = match invocation.body.as_deref() {
             Some(body) => {
@@ -733,6 +738,12 @@ impl Session {
             },
             result = join(&mut self.windows.exit_wait), if self.windows.exit_wait.is_some() => {
                 let code = result?? as i32;
+                // A write that ended with the child is not left counted as
+                // undelivered; one still blocked is.
+                if self.windows.writing.as_ref().is_some_and(|task| task.is_finished()) {
+                    let (file, written) = join(&mut self.windows.writing).await?;
+                    self.finish_write(file, written);
+                }
                 self.exit = Some(code);
                 self.close_input("CLI exited");
                 self.end_tree();
@@ -740,11 +751,7 @@ impl Session {
             },
             result = join(&mut self.windows.writing), if self.windows.writing.is_some() => {
                 let (file, written) = result?;
-                self.windows.writer = Some(file);
-                match written {
-                    Ok(()) => self.windows.in_flight = 0,
-                    Err(error) => self.close_input(&format!("PTY write failed: {error}")),
-                }
+                self.finish_write(file, written);
                 Ok(Event::InputProgress)
             },
             result = join(&mut self.windows.closing), if self.windows.closing.is_some() => {
@@ -752,6 +759,14 @@ impl Session {
                 Ok(Event::InputProgress)
             },
             else => std::future::pending().await,
+        }
+    }
+
+    fn finish_write(&mut self, file: std::fs::File, written: io::Result<()>) {
+        self.windows.writer = Some(file);
+        match written {
+            Ok(()) => self.windows.in_flight = 0,
+            Err(error) => self.close_input(&format!("PTY write failed: {error}")),
         }
     }
 
@@ -804,6 +819,12 @@ impl Session {
             libc::SIGINT => {
                 if !self.input_closed {
                     self.input.push_front(0x03);
+                } else if self.exit.is_none() {
+                    // The input failed while the child runs: no way to deliver it.
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "PTY input is closed; Ctrl-C was not sent",
+                    ));
                 }
                 Ok(())
             }
@@ -1198,9 +1219,17 @@ mod windows_tests {
     }
 
     fn session(program: &str, line: &str) -> Session {
-        let invocation =
-            crate::native::parse("version", &crate::tui_state::State::new(Default::default()))
-                .unwrap();
+        // Built directly: parsing reads the environment (HOME), which a
+        // Windows test need not have.
+        let invocation = Invocation {
+            workspace: crate::preferences::Workspace::Containers,
+            args: vec!["version".into()],
+            target: String::new(),
+            resource: None,
+            hamn_profile: None,
+            reset_selection: false,
+            body: None,
+        };
         Session::spawn_console(&system(program), line, None, invocation, 80, 24).unwrap()
     }
 
@@ -1242,6 +1271,8 @@ mod windows_tests {
         let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
         run_until(&mut session, "a reply", |s| s.parser.screen().contents().contains("TTL=")).await;
         session.signal(libc::SIGINT).unwrap();
+        // Ctrl-C goes through the input; the job is not ended for it.
+        assert!(session.windows.conpty.is_some() && session.input.front() == Some(&3));
         run_until(&mut session, "exit after Ctrl-C", finished).await;
     }
 
@@ -1317,6 +1348,7 @@ mod windows_tests {
         );
         assert!(session.input.is_empty() && session.windows.in_flight == 0);
         assert!(session.input(b"again").is_err());
+        assert_eq!(session.signal(libc::SIGINT).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         drop(console_input);
     }
 
