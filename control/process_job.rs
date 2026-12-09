@@ -12,7 +12,10 @@
 //!   waits (at most [`LEADER_EXIT_WAIT`]) until the leader has exited.
 //!   Descendants end shortly after; they are not waited for.
 //! - A cleanup failure of `Drop` goes to stderr. A caller that must route it
-//!   elsewhere (the TUI) calls `terminate` itself, which settles the job.
+//!   elsewhere calls `terminate` itself, which settles the job so `Drop`
+//!   writes nothing: `QueryProcess` and the exec plugin's `ProcessGroup` send
+//!   the failure to `query_process::report`, which holds it while the TUI
+//!   draws.
 //! - Windows only. [`only_thread`], the one decision that is not an OS call,
 //!   is plain and tested on every OS.
 //!

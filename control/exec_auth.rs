@@ -7,14 +7,12 @@ use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Owns the plugin and everything it starts; dropping it ends them all and
-/// waits for the plugin. On Windows that is a Job Object (its `Drop` does the
-/// work); on Unix a process group the `Drop` below kills and reaps.
+/// waits for the plugin. On Windows that is a Job Object; on Unix a process
+/// group. Each `Drop` below does the work.
 #[cfg(unix)]
 struct ProcessGroup(i32);
 #[cfg(windows)]
-struct ProcessGroup(
-    #[allow(dead_code, reason = "held only for the job's `Drop`")] crate::process_job::Job,
-);
+struct ProcessGroup(crate::process_job::Job);
 #[cfg(not(any(unix, windows)))]
 struct ProcessGroup;
 
@@ -46,6 +44,20 @@ impl Drop for ProcessGroup {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // Ends the plugin and its helpers and waits for the plugin. Done here,
+        // not left to the job's own drop (which writes to stderr), so the TUI
+        // can hold a failure instead of having it land on its screen.
+        if let Err(error) = self.0.terminate() {
+            crate::query_process::report(format!(
+                "cannot terminate authentication plugin job: {error}"
+            ));
         }
     }
 }

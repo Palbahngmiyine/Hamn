@@ -296,8 +296,9 @@ pub(crate) fn reports_test_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Writes a cleanup failure to stderr, or holds it while the TUI draws.
 #[cfg(any(unix, windows))]
-fn report(message: String) {
+pub(crate) fn report(message: String) {
     match held_reports().as_mut() {
         Some(held) => held.push(message),
         None => eprintln!("hamn: {message}"),
