@@ -218,6 +218,8 @@ mod windows_input {
     /// Whether `pid` is a running process. Doubtful cases (no access, other
     /// errors) count as running, so a live owner's file is never swept.
     fn process_exists(pid: u32) -> bool {
+        // `OpenProcess` also rejects PID 0 (System Idle) with the same error.
+        if pid == 0 { return true; }
         // SAFETY: plain call; the result is checked.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
@@ -413,7 +415,6 @@ mod windows_input {
             let mut child = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
             let dead = child.id();
             child.wait().unwrap();
-            drop(child); // last handle: the pid is now unknown to OpenProcess
             let stale = dir.0.join(input_name(dead, 0, 1));
             let mine = dir.0.join(input_name(std::process::id(), 9999, 2));
             let foreign = dir.0.join(".hamn-input-not-ours");
