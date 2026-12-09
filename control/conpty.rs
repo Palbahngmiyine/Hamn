@@ -1,12 +1,16 @@
 //! A child process on a Windows pseudoconsole (ConPTY), owned by a job.
 //!
 //! Contract:
-//! - [`Conpty::spawn`] runs `command_line` (passed verbatim as
+//! - [`Conpty::spawn`] runs the program at `application`, which must be an
+//!   absolute path (`InvalidInput` otherwise, before anything is created), as
+//!   `lpApplicationName`, so no current-directory or PATH search picks it;
+//!   `command_line` (passed verbatim as
 //!   `lpCommandLine`, no interior NUL) on a new pseudoconsole of
 //!   `columns` x `rows`, suspended; adds it to a [`Job`]; then resumes it, so
 //!   the child runs no code outside the job. A failure at any step ends the
 //!   child, closes everything created so far, and returns the error.
-//! - Output: [`Conpty::next_output`] yields the terminal byte stream in
+//! - Output: [`Conpty::next_output`], or the receiver [`Conpty::take_output`]
+//!   hands out once (after which `next_output` is `None`), yields the terminal byte stream in
 //!   order; `None` is the end (the pseudoconsole closed its output). A reader
 //!   thread owns the blocking read; it never stops draining, so closing
 //!   cannot deadlock on an unread pipe.
@@ -14,7 +18,9 @@
 //!   returns when the bytes are accepted, which a child that never reads can
 //!   delay; call it off the async executor.
 //! - [`Conpty::wait`] blocks until the leader exits and returns its exit
-//!   code; call it from a blocking context. [`Conpty::resize`] sets the size.
+//!   code; call it from a blocking context. [`Conpty::exit_handle`] returns an
+//!   [`ExitHandle`] on a duplicate of the leader handle that waits the same
+//!   way without borrowing the `Conpty`. [`Conpty::resize`] sets the size.
 //! - [`Conpty::close`] (also on drop) ends the whole job, drops the input,
 //!   closes the pseudoconsole, and joins the reader. Idempotent.
 //!
@@ -34,6 +40,7 @@ use std::{
     io::{self, Read, Write},
     mem,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
     ptr,
     thread::JoinHandle,
 };
@@ -92,6 +99,42 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
     check(unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) })?;
     Ok((owned(read), owned(write)))
+}
+
+/// UTF-16 with a terminating NUL; `InvalidInput` for an interior NUL.
+fn wide(text: &std::ffi::OsStr, what: &str) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut units: Vec<u16> = text.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the {what} contains a NUL"),
+        ));
+    }
+    units.push(0);
+    Ok(units)
+}
+
+/// Waits for `process` to exit; its exit code.
+fn wait_exit(process: &OwnedHandle) -> io::Result<u32> {
+    let handle = process.as_raw_handle();
+    if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut code = 0;
+    check(unsafe { GetExitCodeProcess(handle, &mut code) })?;
+    Ok(code)
+}
+
+/// A duplicate of the leader handle: waiting on it needs no `Conpty` borrow,
+/// and it keeps the exit code readable after the `Conpty` is closed.
+pub struct ExitHandle(OwnedHandle);
+
+impl ExitHandle {
+    /// Blocks until the leader exits; its exit code.
+    pub fn wait(&self) -> io::Result<u32> {
+        wait_exit(&self.0)
+    }
 }
 
 fn coord(columns: u16, rows: u16) -> COORD {
@@ -195,15 +238,23 @@ fn read_output(mut pipe: File, queue: mpsc::Sender<io::Result<Vec<u8>>>) {
 }
 
 impl Conpty {
-    pub fn spawn(command_line: &str, columns: u16, rows: u16) -> io::Result<Self> {
-        let mut command: Vec<u16> = command_line.encode_utf16().collect();
-        if command.contains(&0) {
+    pub fn spawn(
+        application: &Path,
+        command_line: &str,
+        columns: u16,
+        rows: u16,
+    ) -> io::Result<Self> {
+        if !application.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the command line contains a NUL",
+                format!(
+                    "the application path is not absolute: {}",
+                    application.display()
+                ),
             ));
         }
-        command.push(0);
+        let application = wide(application.as_os_str(), "application path")?;
+        let mut command = wide(command_line.as_ref(), "command line")?;
 
         let (input_read, input_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
@@ -238,7 +289,7 @@ impl Conpty {
         let mut created: PROCESS_INFORMATION = unsafe { mem::zeroed() };
         check(unsafe {
             CreateProcessW(
-                ptr::null(),
+                application.as_ptr(),
                 command.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -276,6 +327,11 @@ impl Conpty {
     }
 
     /// The next chunk of terminal output; `None` once the console is closed.
+    /// The output receiver, once; the caller then owns the stream.
+    pub fn take_output(&mut self) -> Option<mpsc::Receiver<io::Result<Vec<u8>>>> {
+        self.output.take()
+    }
+
     pub async fn next_output(&mut self) -> Option<io::Result<Vec<u8>>> {
         self.output.as_mut()?.recv().await
     }
@@ -296,13 +352,12 @@ impl Conpty {
 
     /// Blocks until the leader exits; its exit code.
     pub fn wait(&self) -> io::Result<u32> {
-        let handle = self.leader.as_raw_handle();
-        if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut code = 0;
-        check(unsafe { GetExitCodeProcess(handle, &mut code) })?;
-        Ok(code)
+        wait_exit(&self.leader)
+    }
+
+    /// A waiter on a duplicate of the leader handle.
+    pub fn exit_handle(&self) -> io::Result<ExitHandle> {
+        Ok(ExitHandle(self.leader.try_clone()?))
     }
 
     pub fn close(&mut self) -> io::Result<()> {
@@ -367,45 +422,67 @@ mod windows_tests {
         seen
     }
 
+    /// `%SystemRoot%\System32\cmd.exe`.
+    fn cmd() -> std::path::PathBuf {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+        std::path::Path::new(&root).join(r"System32\cmd.exe")
+    }
+
+    /// The exit code, waited on through a duplicate handle while `console`
+    /// stays alive.
     async fn exit_code(console: Conpty) -> u32 {
-        let (code, _console) = tokio::task::spawn_blocking(move || (console.wait(), console))
+        let waiter = console.exit_handle().unwrap();
+        let code = tokio::task::spawn_blocking(move || waiter.wait())
             .await
             .unwrap();
+        drop(console);
         code.unwrap()
     }
 
     #[test]
     fn windows_conpty_spawn_failures_return_errors_and_leave_nothing_behind() {
-        assert!(Conpty::spawn("cmd /c echo \0", 80, 24).is_err());
+        assert!(Conpty::spawn(&cmd(), "cmd /c echo \0", 80, 24).is_err());
         // CreateProcessW fails after the pseudoconsole exists.
+        let missing = std::env::temp_dir().join("hamn-no-such-program-t3c6a.exe");
         for _ in 0..3 {
-            assert!(Conpty::spawn("hamn-no-such-program-t3c6a", 80, 24).is_err());
+            assert!(Conpty::spawn(&missing, "hamn-no-such-program-t3c6a", 80, 24).is_err());
         }
+    }
+
+    /// A relative name is refused before anything is created, so a
+    /// same-named program in the current directory is never chosen.
+    #[test]
+    fn windows_conpty_rejects_relative_application() {
+        let error = match Conpty::spawn(std::path::Path::new("cmd.exe"), "cmd /c exit 0", 80, 24) {
+            Ok(_) => panic!("a relative application name was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     }
 
     #[tokio::test]
     async fn windows_conpty_relays_child_output() {
-        let mut console = Conpty::spawn("cmd /c echo hi", 80, 24).unwrap();
+        let mut console = Conpty::spawn(&cmd(), "cmd /c echo hi", 80, 24).unwrap();
         output_until(&mut console, "hi").await;
     }
 
     #[tokio::test]
     async fn windows_conpty_relays_input() {
         let mut console =
-            Conpty::spawn("cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24).unwrap();
+            Conpty::spawn(&cmd(), "cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24).unwrap();
         console.write(b"abc\r").unwrap();
         output_until(&mut console, "got abc").await;
     }
 
     #[tokio::test]
     async fn windows_conpty_reports_exit_code() {
-        let console = Conpty::spawn("cmd /c exit 5", 80, 24).unwrap();
+        let console = Conpty::spawn(&cmd(), "cmd /c exit 5", 80, 24).unwrap();
         assert_eq!(exit_code(console).await, 5);
     }
 
     #[tokio::test]
     async fn windows_conpty_resize_reaches_child() {
-        let mut console = Conpty::spawn("cmd /k mode con", 80, 24).unwrap();
+        let mut console = Conpty::spawn(&cmd(), "cmd /k mode con", 80, 24).unwrap();
         output_until(&mut console, "Columns:").await;
         console.resize(100, 30).unwrap();
         console.write(b"mode con\r").unwrap();
@@ -488,7 +565,7 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_conpty_close_ends_process_tree() {
-        let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let mut console = Conpty::spawn(&cmd(), TREE, 80, 24).unwrap();
         let members = tree_members(&console).await;
         console.close().unwrap();
         for member in members {
@@ -507,7 +584,7 @@ mod windows_tests {
     /// the close on hosted Windows ARM64.
     #[tokio::test]
     async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
-        let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let mut console = Conpty::spawn(&cmd(), TREE, 80, 24).unwrap();
         let members = tree_members(&console).await;
         let pseudoconsole = console.pseudoconsole.take().unwrap();
         // Nothing reads the output here; the queue holds far more than this tree writes.
