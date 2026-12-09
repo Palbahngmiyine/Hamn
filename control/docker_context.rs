@@ -617,10 +617,11 @@ mod pipe {
         /// Waits for `process` to exit, at most `DEADLINE`, on a blocking
         /// thread so the runtime keeps relaying meanwhile.
         async fn exits(what: &str, process: &OwnedHandle) {
-            let raw = process.as_raw_handle() as usize;
+            // The wait owns its own handle: it may outlive this future.
+            let process = process.try_clone().unwrap();
             let waited = tokio::task::spawn_blocking(move || {
-                // SAFETY: the caller keeps the handle open across this await.
-                unsafe { WaitForSingleObject(raw as _, DEADLINE.as_millis() as u32) }
+                // SAFETY: `process` is open for the whole wait.
+                unsafe { WaitForSingleObject(process.as_raw_handle(), DEADLINE.as_millis() as u32) }
             })
             .await
             .unwrap();
