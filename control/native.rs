@@ -441,6 +441,10 @@ fn windows_directories() -> [Option<PathBuf>; 2] {
 #[derive(Clone, Copy)]
 pub(crate) enum Lookup {
     /// Hamn's own `Command::new`: `.exe` is added to a name without one.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "Windows searches through rust_spawn_path_in")
+    )]
     RustSpawn,
     /// kubectl's plugin search, Go's `exec.LookPath`: PATHEXT.
     GoLookPath,

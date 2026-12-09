@@ -21,8 +21,13 @@
 //!   code; call it from a blocking context. [`Conpty::exit_handle`] returns an
 //!   [`ExitHandle`] on a duplicate of the leader handle that waits the same
 //!   way without borrowing the `Conpty`. [`Conpty::resize`] sets the size.
+//!   [`Conpty::take_input`] hands out the input pipe once, so a blocking task
+//!   can own the writes; `write` then fails with `BrokenPipe`. A write in
+//!   progress fails once the pseudoconsole is closed.
 //! - [`Conpty::close`] (also on drop) ends the whole job, drops the input,
-//!   closes the pseudoconsole, and joins the reader. Idempotent.
+//!   closes the pseudoconsole, and joins the reader. Idempotent. The reader
+//!   waits while a taken output receiver is full, so its holder drops the
+//!   receiver or keeps reading until `close` returns.
 //!
 //! Why `ClosePseudoConsole` is not called from the reader: before Windows 11
 //! 24H2 it waits for the console to exit, which needs the output pipe
@@ -326,12 +331,23 @@ impl Conpty {
         })
     }
 
-    /// The next chunk of terminal output; `None` once the console is closed.
     /// The output receiver, once; the caller then owns the stream.
     pub fn take_output(&mut self) -> Option<mpsc::Receiver<io::Result<Vec<u8>>>> {
         self.output.take()
     }
 
+    /// The input pipe, once; the caller then owns the writes.
+    pub fn take_input(&mut self) -> Option<File> {
+        self.input.take()
+    }
+
+    /// Process IDs in the job, for tests that watch the whole tree.
+    #[cfg(test)]
+    pub(crate) fn job_members(&self) -> io::Result<Vec<u32>> {
+        self.job.members()
+    }
+
+    /// The next chunk of terminal output; `None` once the console is closed.
     pub async fn next_output(&mut self) -> Option<io::Result<Vec<u8>>> {
         self.output.as_mut()?.recv().await
     }
