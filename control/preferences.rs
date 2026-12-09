@@ -385,7 +385,9 @@ fn save_document(path: &Path, preferences: &Preferences) -> io::Result<()> {
 
 /// Windows file access for the preferences. Every handle is opened without
 /// following a reparse point, then judged from the handle itself (attributes,
-/// link count, owner SID), so the answer cannot change between check and use.
+/// link count, owner SID, and the DACL: a file may name only the user, SYSTEM
+/// and Administrators; a directory may give others no write access), so the
+/// answer cannot change between check and use.
 #[cfg(windows)]
 mod windows_files {
     use super::{invalid, trust};
@@ -841,7 +843,7 @@ mod windows_files {
 
     /// Replaces `to` with `from` and returns after the data reached the disk.
     /// A foreign program that holds `to` open without FILE_SHARE_DELETE makes
-    /// this fail with a sharing violation; that is reported, and the old
+    /// this fail (the error code is not asserted); that is reported, and the old
     /// document stays intact because the rename is all-or-nothing.
     pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (wide(from)?, wide(to)?);
@@ -1845,6 +1847,81 @@ mod windows_tests {
             unsafe { LocalFree(sid) };
             assert_eq!(bytes, literal, "{text}");
         }
+    }
+
+    #[test]
+    fn windows_preferences_deny_entry_does_not_excuse_an_allow_entry() {
+        let home = Home::new("deny-then-allow");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        let user = windows_files::current_user().unwrap().text;
+        // A deny ACE before the allow ACE would block Everyone's write, but
+        // the allow entry still names an other principal: refused.
+        set_dacl(
+            &path,
+            &format!("D:P(D;;FW;;;WD)(A;;FA;;;{user})(A;;FR;;;WD)"),
+        );
+        assert!(is_invalid(load(&path)));
+    }
+
+    #[test]
+    fn windows_preferences_conditional_allow_entry_for_others_is_refused() {
+        let home = Home::new("callback-ace");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        let user = windows_files::current_user().unwrap().text;
+        // An XA entry is an ACCESS_ALLOWED_CALLBACK ACE: its condition can
+        // only narrow the grant, so it counts like a plain allow entry.
+        set_dacl(
+            &path,
+            &format!("D:P(A;;FA;;;{user})(XA;;FR;;;WD;(Member_of {{SID(WD)}}))"),
+        );
+        assert!(is_invalid(load(&path)));
+    }
+
+    #[test]
+    fn windows_preferences_save_replaces_a_document_hamn_holds_open() {
+        let home = Home::new("open-reader");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        // A reader (as `load` is, without the update lock) keeps tui.json
+        // open; all Hamn handles share DELETE, so a concurrent save works.
+        let reader =
+            windows_files::open(&path, windows_files::READ, windows_files::EXISTING, None).unwrap();
+        save(&path, Workspace::Kubernetes).unwrap();
+        drop(reader);
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Kubernetes));
+    }
+
+    #[test]
+    fn windows_preferences_save_fails_cleanly_when_a_foreign_handle_blocks_the_replace() {
+        let home = Home::new("foreign-holder");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        // Another program holds the document open without sharing DELETE
+        // (share mode FILE_SHARE_READ | FILE_SHARE_WRITE). Known behavior:
+        // the save reports an error and the old document stays intact.
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
+        assert!(save(&path, Workspace::Kubernetes).is_err());
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Containers));
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tui-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "the temporary file is removed");
+        drop(holder);
+        save(&path, Workspace::Kubernetes).unwrap();
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Kubernetes));
     }
 
     #[test]
