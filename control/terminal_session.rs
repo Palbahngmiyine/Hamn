@@ -688,6 +688,12 @@ impl Session {
         height: u16,
     ) -> io::Result<Self> {
         let (rows, cols) = (height.saturating_sub(3).max(1), width.max(1));
+        // A child inherits "ignore Ctrl-C" from its parent, which a launcher
+        // that made Hamn with CREATE_NEW_PROCESS_GROUP turned on; the console
+        // then never delivers the `0x03` of `signal(SIGINT)` as Ctrl-C.
+        // Hamn's own Ctrl-C handling (raw mode, tokio's handler) does not
+        // depend on that flag (`SetConsoleCtrlHandler`, NULL handler).
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
         let mut conpty = crate::conpty::Conpty::spawn(application, command_line, cols, rows)?;
         let output = conpty.take_output();
         let writer = conpty.take_input();
