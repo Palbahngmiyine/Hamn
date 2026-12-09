@@ -148,6 +148,75 @@ mod trust {
         attributes & ATTRIBUTE_REPARSE_POINT == 0
             && (attributes & ATTRIBUTE_DIRECTORY != 0) == directory
     }
+
+    /// Who an access-control entry names, relative to the current user. SYSTEM
+    /// and Administrators are trusted like root is on Unix, where the mode
+    /// bits do not bind root either; every other SID is `Other`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Principal {
+        User,
+        System,
+        Administrators,
+        Other,
+    }
+    /// One ACCESS_ALLOWED entry: whom it names and the access mask it grants.
+    pub type Grant = (Principal, u32);
+
+    // Access-mask bits (winnt.h) that let a principal change a directory or
+    // what it contains. `windows_files` asserts these equal windows-sys.
+    pub const FILE_ADD_FILE: u32 = 0x2; // FILE_WRITE_DATA on a file
+    pub const FILE_ADD_SUBDIRECTORY: u32 = 0x4; // FILE_APPEND_DATA on a file
+    pub const FILE_DELETE_CHILD: u32 = 0x40;
+    pub const DELETE: u32 = 0x1_0000;
+    pub const WRITE_DAC: u32 = 0x4_0000;
+    pub const WRITE_OWNER: u32 = 0x8_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const GENERIC_ALL: u32 = 0x1000_0000;
+    pub const DIRECTORY_WRITE_MASK: u32 = FILE_ADD_FILE
+        | FILE_ADD_SUBDIRECTORY
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+
+    pub const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]; // S-1-5-18
+    pub const ADMINISTRATORS_SID: [u8; 16] =
+        [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0]; // S-1-5-32-544
+
+    /// The current user wins over the well-known SIDs, so a process running
+    /// as SYSTEM treats SYSTEM as itself.
+    pub fn classify(sid: &[u8], user: &[u8]) -> Principal {
+        if owner_is_user(sid, user) {
+            Principal::User
+        } else if sid == SYSTEM_SID {
+            Principal::System
+        } else if sid == ADMINISTRATORS_SID {
+            Principal::Administrators
+        } else {
+            Principal::Other
+        }
+    }
+
+    /// A lock or document file is private when no other principal has any
+    /// allow entry (the Unix `mode & 0o077 == 0`). `None` is a NULL DACL,
+    /// which grants everyone full access, so it is not private; an empty
+    /// `Some` list denies everyone and is.
+    pub fn file_dacl_is_private(dacl: Option<&[Grant]>) -> bool {
+        dacl.is_some_and(|grants| grants.iter().all(|(who, _)| *who != Principal::Other))
+    }
+
+    /// A directory is safe when no other principal can write to it or change
+    /// its permissions (the Unix `mode & 0o022 == 0`). Read and traverse
+    /// access for others is allowed, as on Unix.
+    pub fn directory_dacl_blocks_others(dacl: Option<&[Grant]>) -> bool {
+        dacl.is_some_and(|grants| {
+            grants
+                .iter()
+                .all(|(who, mask)| *who != Principal::Other || mask & DIRECTORY_WRITE_MASK == 0)
+        })
+    }
 }
 #[cfg(unix)]
 fn directory(path: &Path) -> io::Result<()> {
@@ -338,12 +407,14 @@ mod windows_files {
             HANDLE, INVALID_HANDLE_VALUE, LocalFree,
         },
         Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
                 GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
             },
-            GetLengthSid, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-            SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid, IsValidSid,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
@@ -370,7 +441,26 @@ mod windows_files {
             trust::ATTRIBUTE_REPARSE_POINT
                 == windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
         );
+        use windows_sys::Win32::{Foundation, Storage::FileSystem as Fs};
+        assert!(trust::FILE_ADD_FILE == Fs::FILE_ADD_FILE);
+        assert!(trust::FILE_ADD_SUBDIRECTORY == Fs::FILE_ADD_SUBDIRECTORY);
+        assert!(trust::FILE_DELETE_CHILD == Fs::FILE_DELETE_CHILD);
+        assert!(trust::DELETE == Fs::DELETE);
+        assert!(trust::WRITE_DAC == Fs::WRITE_DAC);
+        assert!(trust::WRITE_OWNER == Fs::WRITE_OWNER);
+        assert!(trust::GENERIC_WRITE == Foundation::GENERIC_WRITE);
+        assert!(trust::GENERIC_ALL == Foundation::GENERIC_ALL);
     };
+
+    // ACE_HEADER.AceType values (winnt.h). Callback ACEs have the plain
+    // layout plus a condition that can only narrow the grant, so they count
+    // in full. The object and compound allow types lay the SID out
+    // differently and are refused rather than guessed at.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_ALLOWED_COMPOUND_ACE_TYPE: u8 = 4;
+    const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
+    const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+    const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
 
     pub const READ: u32 = GENERIC_READ;
     pub const WRITE: u32 = GENERIC_WRITE;
@@ -510,7 +600,10 @@ mod windows_files {
     }
 
     /// Opens `path` itself, never what a reparse point there points to. Only
-    /// a file that this call creates gets the private descriptor.
+    /// a file that this call creates gets the private descriptor. Every
+    /// handle Hamn opens on these paths, here and nowhere else in this
+    /// module's Windows code, allows FILE_SHARE_DELETE (in the CreateFileW
+    /// call below), so Hamn's own open handles never make `replace` fail.
     pub fn open(
         path: &Path,
         access: u32,
@@ -575,9 +668,84 @@ mod windows_files {
         bytes
     }
 
+    /// The allow entries of the handle's DACL (deny, audit and label entries
+    /// only narrow access, so they are skipped; a deny entry placed before an
+    /// allow entry does not excuse it), or `None` for a NULL DACL. Fails
+    /// closed on an allow entry whose layout it cannot read.
+    fn allowed_grants(file: &File, user: &User) -> io::Result<Option<Vec<trust::Grant>>> {
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the handle is open with READ_CONTROL; the out pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // SAFETY: `dacl` is null or points into `descriptor`, freed after the copy.
+        let grants = unsafe { read_grants(dacl, user) };
+        unsafe { LocalFree(descriptor) };
+        grants
+    }
+
+    /// SAFETY: `dacl` is null or a valid ACL that stays valid for the call.
+    unsafe fn read_grants(dacl: *mut ACL, user: &User) -> io::Result<Option<Vec<trust::Grant>>> {
+        if dacl.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: all-zero is a valid ACL_SIZE_INFORMATION.
+        let mut size: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `dacl` is valid and the length matches `size`.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut size).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut grants = Vec::new();
+        for index in 0..size.AceCount {
+            let mut ace = null_mut();
+            // SAFETY: `index` is below the ACE count.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: GetAce returned a pointer to an ACE inside the DACL.
+            match unsafe { (*ace.cast::<ACE_HEADER>()).AceType } {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
+                    let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    // SAFETY: both types store the mask, then the SID in place.
+                    let (mask, sid) = unsafe { ((*ace).Mask, (&raw mut (*ace).SidStart) as PSID) };
+                    // SAFETY: the SID lies inside the ACE, which lies inside the DACL.
+                    let sid = unsafe { sid_bytes(sid) }?;
+                    grants.push((trust::classify(&sid, &user.bytes), mask));
+                }
+                ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+                | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => return Err(invalid()),
+                _ => {}
+            }
+        }
+        Ok(Some(grants))
+    }
+
     /// The handle must be a directory or file as asked, not a reparse point,
     /// and owned by `user`. A file must also have exactly one link and at most
-    /// `max_len` bytes.
+    /// `max_len` bytes. A file's DACL may name only `user`, SYSTEM and
+    /// Administrators; a directory's may give others no write access.
     fn verify(file: &File, user: &User, directory: bool, max_len: u64) -> io::Result<()> {
         let info = information(file)?;
         let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
@@ -588,6 +756,15 @@ mod windows_files {
             || (!directory && len > max_len)
             || !trust::owner_is_user(&owner(file)?, &user.bytes)
         {
+            return Err(invalid());
+        }
+        let grants = allowed_grants(file, user)?;
+        let trusted = if directory {
+            trust::directory_dacl_blocks_others(grants.as_deref())
+        } else {
+            trust::file_dacl_is_private(grants.as_deref())
+        };
+        if !trusted {
             return Err(invalid());
         }
         Ok(())
@@ -663,6 +840,9 @@ mod windows_files {
     }
 
     /// Replaces `to` with `from` and returns after the data reached the disk.
+    /// A foreign program that holds `to` open without FILE_SHARE_DELETE makes
+    /// this fail with a sharing violation; that is reported, and the old
+    /// document stays intact because the rename is all-or-nothing.
     pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (wide(from)?, wide(to)?);
         // SAFETY: both strings are NUL-terminated.
@@ -1156,6 +1336,125 @@ mod trust_tests {
             assert!(!plain_kind(reparse, true));
         }
     }
+
+    // Binary SIDs: revision, sub-authority count, 6-byte authority (5 = NT),
+    // then little-endian sub-authorities.
+    const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]; // S-1-5-18
+    const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0]; // S-1-5-32-544
+    const USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0]; // S-1-5-32-545
+    const FULL_CONTROL: u32 = 0x001F_01FF;
+    const READ_DATA: u32 = 0x1;
+    const FILE_ADD_FILE: u32 = 0x2;
+    const FILE_ADD_SUBDIRECTORY: u32 = 0x4;
+    const FILE_DELETE_CHILD: u32 = 0x40;
+    const DELETE: u32 = 0x1_0000;
+    const WRITE_DAC: u32 = 0x4_0000;
+    const WRITE_OWNER: u32 = 0x8_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const WRITE_FAMILY: [u32; 8] = [
+        FILE_ADD_FILE,
+        FILE_ADD_SUBDIRECTORY,
+        FILE_DELETE_CHILD,
+        DELETE,
+        WRITE_DAC,
+        WRITE_OWNER,
+        GENERIC_WRITE,
+        GENERIC_ALL,
+    ];
+
+    #[test]
+    fn sids_are_classified_as_user_system_administrators_or_other() {
+        assert_eq!(classify(&USER, &USER), Principal::User);
+        assert_eq!(classify(&SYSTEM_SID, &USER), Principal::System);
+        assert_eq!(
+            classify(&ADMINISTRATORS_SID, &USER),
+            Principal::Administrators
+        );
+        assert_eq!(classify(&USERS_SID, &USER), Principal::Other);
+        assert_eq!(classify(&ADMINISTRATORS_SID[..12], &USER), Principal::Other);
+        assert_eq!(classify(&[], &USER), Principal::Other);
+        assert_eq!(
+            classify(&[], &[]),
+            Principal::Other,
+            "an empty SID names nobody"
+        );
+        // A service running as SYSTEM is its own user; the user match wins.
+        assert_eq!(classify(&SYSTEM_SID, &SYSTEM_SID), Principal::User);
+    }
+
+    #[test]
+    fn dacl_rejects_other_principals_on_files() {
+        use Principal::*;
+        assert!(file_dacl_is_private(Some(&[(User, FULL_CONTROL)])));
+        // Any allow ACE for another principal fails, even one that grants no
+        // right the mode check would call dangerous (0o077 covers reads too).
+        for mask in [0, READ_DATA, 0x80, 0x10_0000, FULL_CONTROL, 0x8000_0000] {
+            assert!(
+                !file_dacl_is_private(Some(&[(User, FULL_CONTROL), (Other, mask)])),
+                "mask {mask:#x}"
+            );
+            assert!(
+                !file_dacl_is_private(Some(&[(Other, mask), (User, FULL_CONTROL)])),
+                "order must not matter, mask {mask:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn dacl_allows_system_and_administrators() {
+        use Principal::*;
+        let grants = [
+            (User, FULL_CONTROL),
+            (System, FULL_CONTROL),
+            (Administrators, FULL_CONTROL),
+        ];
+        assert!(file_dacl_is_private(Some(&grants)));
+        assert!(directory_dacl_blocks_others(Some(&grants)));
+        assert!(
+            file_dacl_is_private(Some(&[])),
+            "an empty DACL denies everyone"
+        );
+        assert!(directory_dacl_blocks_others(Some(&[])));
+    }
+
+    #[test]
+    fn dacl_rejects_null_dacl() {
+        // A NULL DACL grants everyone full access; it is not "no ACEs".
+        assert!(!file_dacl_is_private(None));
+        assert!(!directory_dacl_blocks_others(None));
+    }
+
+    #[test]
+    fn directory_dacl_rejects_only_write_access_for_others() {
+        use Principal::*;
+        // Others may read and traverse (Unix 0o022 leaves read bits alone).
+        for mask in [READ_DATA, 0x20, 0x1200A9, 0x8000_0000, 0x2000_0000] {
+            assert!(
+                directory_dacl_blocks_others(Some(&[(User, FULL_CONTROL), (Other, mask)])),
+                "read-style mask {mask:#x}"
+            );
+        }
+        for mask in WRITE_FAMILY {
+            assert!(
+                !directory_dacl_blocks_others(Some(&[(User, FULL_CONTROL), (Other, mask)])),
+                "write-family mask {mask:#x}"
+            );
+            // The write bit hidden among read bits still counts.
+            assert!(
+                !directory_dacl_blocks_others(Some(&[(Other, READ_DATA | mask)])),
+                "mixed mask {mask:#x}"
+            );
+            // The same right for the user, SYSTEM or Administrators is fine.
+            for trusted in [User, System, Administrators] {
+                assert!(directory_dacl_blocks_others(Some(&[(trusted, mask)])));
+            }
+        }
+        assert_eq!(
+            DIRECTORY_WRITE_MASK,
+            WRITE_FAMILY.iter().fold(0, |all, bit| all | bit)
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1165,11 +1464,18 @@ mod windows_tests {
         fs::{OpenOptionsExt, symlink_file},
         io::AsRawHandle,
     };
-    use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-        Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-        OWNER_SECURITY_INFORMATION, PSID,
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+            },
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+            GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+        },
     };
 
     /// ACE_HEADER.AceType of an ACCESS_ALLOWED_ACE (winnt.h).
@@ -1247,7 +1553,60 @@ mod windows_tests {
                 }
             }
         }
+        // SAFETY: `descriptor` came from GetSecurityInfo and nothing uses it now.
+        unsafe { LocalFree(descriptor) };
         sids
+    }
+    /// Replaces the DACL of `path` (a file or directory) with the one `sddl`
+    /// describes, protected so nothing is inherited.
+    fn set_dacl(path: &Path, sddl: &str) {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(0x0004_0000 | 0x0002_0000) // WRITE_DAC | READ_CONTROL
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated and `descriptor` is a valid out pointer.
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "{sddl}"
+        );
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: `descriptor` is valid and the out pointers are valid.
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert!(present != 0, "{sddl} has no DACL section"); // a null `dacl` is a NULL DACL
+        // SAFETY: the handle has WRITE_DAC; `dacl` lives inside `descriptor`.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: allocated by ConvertStringSecurityDescriptor..., freed once.
+        unsafe { LocalFree(descriptor) };
+        assert_eq!(status, 0, "SetSecurityInfo failed for {sddl}");
     }
     fn junction(link: &Path, target: &Path) {
         let output = std::process::Command::new("cmd")
@@ -1383,6 +1742,8 @@ mod windows_tests {
             )
         };
         drop(file);
+        // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+        unsafe { LocalFree(sid) };
         if status != 0 {
             eprintln!(
                 "owner not changed (error {status}); the pure owner test covers the decision"
@@ -1391,6 +1752,99 @@ mod windows_tests {
         }
         assert!(is_invalid(load(&path)));
         assert!(is_invalid(targets(&path, false)));
+    }
+
+    #[test]
+    fn windows_preferences_reject_file_shared_with_everyone() {
+        let home = Home::new("everyone-file");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        let user = windows_files::current_user().unwrap().text;
+        // Positive control: SYSTEM and Administrators beside the user are fine.
+        set_dacl(
+            &path,
+            &format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)"),
+        );
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Containers));
+        // Everyone (WD) may only read, which is still more than the Unix 0o077 allows.
+        set_dacl(&path, &format!("D:P(A;;FA;;;{user})(A;;FR;;;WD)"));
+        assert!(is_invalid(load(&path)));
+        assert!(is_invalid(targets(&path, false)));
+        // Saving replaces the document with a fresh private one (as on Unix, the
+        // old file is never read), which makes it trusted again.
+        save(&path, Workspace::Kubernetes).unwrap();
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Kubernetes));
+    }
+
+    #[test]
+    fn windows_preferences_reject_lock_shared_with_everyone() {
+        let home = Home::new("everyone-lock");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        let user = windows_files::current_user().unwrap().text;
+        set_dacl(
+            &path.with_file_name("tui.lock"),
+            &format!("D:P(A;;FA;;;{user})(A;;FR;;;WD)"),
+        );
+        assert!(is_invalid(update_lock(&path)));
+        assert!(is_invalid(save(&path, Workspace::Kubernetes)));
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Containers));
+    }
+
+    #[test]
+    fn windows_preferences_directory_may_be_read_but_not_written_by_others() {
+        let home = Home::new("everyone-directory");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        let directory = path.parent().unwrap();
+        let user = windows_files::current_user().unwrap().text;
+        // Everyone may read and traverse: allowed, as Unix allows 0o755.
+        set_dacl(
+            directory,
+            &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FR;;;WD)"),
+        );
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Containers));
+        save(&path, Workspace::Kubernetes).unwrap();
+        // FILE_ADD_FILE (0x2) for Everyone lets anyone plant a file: refused.
+        set_dacl(directory, &format!("D:P(A;OICI;FA;;;{user})(A;;0x2;;;WD)"));
+        assert!(is_invalid(load(&path)));
+        assert!(is_invalid(save(&path, Workspace::Containers)));
+        assert!(is_invalid(update_lock(&path)));
+        set_dacl(directory, &format!("D:P(A;OICI;FA;;;{user})"));
+        assert_eq!(load(&path).unwrap(), Some(Workspace::Kubernetes));
+    }
+
+    #[test]
+    fn windows_preferences_reject_null_dacl() {
+        let home = Home::new("null-dacl");
+        let path = home.path();
+        save(&path, Workspace::Containers).unwrap();
+        // SDDL "D:NO_ACCESS_CONTROL" is a NULL DACL: everyone has full access.
+        set_dacl(&path, "D:NO_ACCESS_CONTROL");
+        assert!(is_invalid(load(&path)));
+    }
+
+    #[test]
+    fn windows_well_known_sid_literals_match_the_system() {
+        for (text, literal) in [
+            ("S-1-5-18", &trust::SYSTEM_SID[..]),
+            ("S-1-5-32-544", &trust::ADMINISTRATORS_SID[..]),
+        ] {
+            let name: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let mut sid: PSID = std::ptr::null_mut();
+            // SAFETY: `name` is NUL-terminated and `sid` is a valid out pointer.
+            assert_ne!(
+                unsafe { ConvertStringSidToSidW(name.as_ptr(), &mut sid) },
+                0
+            );
+            // SAFETY: a valid SID has GetLengthSid readable bytes.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) }
+                    .to_vec();
+            // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+            unsafe { LocalFree(sid) };
+            assert_eq!(bytes, literal, "{text}");
+        }
     }
 
     #[test]
