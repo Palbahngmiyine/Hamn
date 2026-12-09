@@ -325,11 +325,58 @@ mod windows_tests {
         );
     }
 
+    /// Set in the child process that runs the held-report scenario.
+    const CLEANUP_SCENARIO_ENV: &str = "HAMN_TEST_JOB_CLEANUP_SCENARIO";
+    const CLEANUP_SCENARIO_TEST: &str =
+        "exec_auth::windows_tests::windows_job_cleanup_failure_scenario_in_child";
+    /// Printed by the child once the scenario's assertions passed.
+    const CLEANUP_SCENARIO_DONE: &str = "job cleanup scenario done";
+
     /// While the TUI holds reports, a failure to end the plugin's job is held
     /// for it once, not written over its screen: the group's drop routes it,
     /// and the job's own drop (which writes to stderr) then stays silent.
+    /// A write to stderr is seen only from outside the process, so this runs
+    /// the scenario in a child copy of this test binary and reads its output.
+    #[test]
+    fn windows_job_cleanup_failure_is_held_while_reports_are_held() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                CLEANUP_SCENARIO_TEST,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CLEANUP_SCENARIO_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + 3 * DEADLINE;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the scenario child did not finish in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(CLEANUP_SCENARIO_DONE),
+            "scenario failed or did not run:\n{stdout}\n{stderr}"
+        );
+        for written in [&stdout, &stderr] {
+            assert!(
+                !written.contains("cannot terminate"),
+                "a cleanup failure reached the terminal:\n{written}"
+            );
+        }
+    }
+
+    /// The scenario itself; does nothing unless run by the test above.
     #[tokio::test]
-    async fn windows_job_cleanup_failure_is_held_while_reports_are_held() {
+    async fn windows_job_cleanup_failure_scenario_in_child() {
         use crate::query_process::{
             hold_reports, release_reports, reports_test_lock, take_reports,
         };
@@ -342,6 +389,9 @@ mod windows_tests {
             }
         }
 
+        if std::env::var_os(CLEANUP_SCENARIO_ENV).is_none() {
+            return;
+        }
         let _serial = reports_test_lock();
         let mut command = tokio::process::Command::new("cmd");
         command.args(["/c", "exit 0"]);
@@ -358,6 +408,7 @@ mod windows_tests {
             .filter(|message| message.starts_with("cannot terminate authentication plugin job: "))
             .count();
         assert_eq!(ours, 1, "held reports: {held:?}");
+        println!("{CLEANUP_SCENARIO_DONE}");
     }
 
     /// The `(pid, image)` of every process that descends from `root`,
