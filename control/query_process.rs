@@ -411,6 +411,17 @@ mod windows_tests {
         status.expect("query did not exit in time").unwrap();
         assert!(members_until(&process, |members| members.is_empty()).is_empty());
     }
+
+    /// Sensitivity of the test above: waiting for the CLI alone, without
+    /// `wait` ending the job, leaves the helper as a member.
+    #[tokio::test]
+    async fn windows_query_cli_exit_alone_leaves_its_helper_in_the_job() {
+        let (mut process, _stdout, _stderr) =
+            QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & exit 0")).unwrap();
+        let status = tokio::time::timeout(DEADLINE, process.child.wait()).await;
+        status.expect("query did not exit in time").unwrap();
+        assert!(!process.job.members().unwrap().is_empty(), "the helper ended on its own");
+    }
 }
 
 #[cfg(all(test, unix))]
