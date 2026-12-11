@@ -377,7 +377,10 @@ mod windows_tests {
         read.expect("stdout did not end in time").unwrap();
         assert_eq!(output, "hi\r\n");
         let status = tokio::time::timeout(DEADLINE, process.wait()).await;
-        assert_eq!(status.expect("query did not exit in time").unwrap().code(), Some(3));
+        assert_eq!(
+            status.expect("query did not exit in time").unwrap().code(),
+            Some(3)
+        );
     }
 
     #[tokio::test]
@@ -420,7 +423,10 @@ mod windows_tests {
             QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & exit 0")).unwrap();
         let status = tokio::time::timeout(DEADLINE, process.child.wait()).await;
         status.expect("query did not exit in time").unwrap();
-        assert!(!process.job.members().unwrap().is_empty(), "the helper ended on its own");
+        assert!(
+            !process.job.members().unwrap().is_empty(),
+            "the helper ended on its own"
+        );
     }
 }
 

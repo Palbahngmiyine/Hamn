@@ -338,7 +338,12 @@ mod job {
             let raw = child.raw_handle().expect("child is not yet waited for");
             assert!(job.contains(raw).unwrap());
             let status = tokio::time::timeout(DEADLINE, child.wait()).await;
-            assert!(status.expect("child did not exit in time").unwrap().success());
+            assert!(
+                status
+                    .expect("child did not exit in time")
+                    .unwrap()
+                    .success()
+            );
         }
 
         /// A job handle that cannot terminate (query access only), so
@@ -381,10 +386,20 @@ mod job {
                 }
                 let started = std::time::Instant::now();
                 drop(job);
-                assert!(started.elapsed() < DEADLINE, "Drop took {:?}", started.elapsed());
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "Drop took {:?}",
+                    started.elapsed()
+                );
                 let status = tokio::time::timeout(DEADLINE, child.wait()).await;
-                let status = status.expect("the leader outlived the dropped job").unwrap();
-                assert_eq!(status.code(), Some(1), "caller first: {caller_terminates_first}");
+                let status = status
+                    .expect("the leader outlived the dropped job")
+                    .unwrap();
+                assert_eq!(
+                    status.code(),
+                    Some(1),
+                    "caller first: {caller_terminates_first}"
+                );
                 drop(full);
             }
         }
