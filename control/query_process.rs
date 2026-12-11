@@ -4,7 +4,7 @@
 //! the group and reap its leader. Deliberately detached sessions are not owned.
 //! A cleanup failure that no caller receives (on drop) goes to stderr, or is
 //! held for the TUI while it draws on the terminal ([`hold_reports`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::Stdio;
 use std::{
     io,
@@ -21,11 +21,14 @@ pub struct QueryProcess {
     pid: libc::pid_t,
     #[cfg(unix)]
     exited: Signal,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     armed: bool,
-    // Without Unix process groups no query can be owned: spawning fails and
-    // `wait` is statically unreachable. Job Objects are later work.
-    #[cfg(not(unix))]
+    /// On Windows the Job Object owns the CLI and its helpers.
+    #[cfg(windows)]
+    job: crate::process_job::Job,
+    // Without an owned process group or job no query can be owned: spawning
+    // fails and `wait` is statically unreachable.
+    #[cfg(not(any(unix, windows)))]
     never: std::convert::Infallible,
 }
 
@@ -45,8 +48,9 @@ impl QueryProcess {
     }
 }
 
-/// Fails with `Unsupported`: owning a query's helpers needs a process group.
-#[cfg(not(unix))]
+/// Fails with `Unsupported`: owning a query's helpers needs a process group
+/// or a Job Object.
+#[cfg(not(any(unix, windows)))]
 impl QueryProcess {
     fn spawn_with_input(_: Command, _: bool) -> io::Result<(Self, ChildStdout, ChildStderr)> {
         Err(io::Error::new(
@@ -60,6 +64,40 @@ impl QueryProcess {
 
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         match self.never {}
+    }
+}
+
+#[cfg(windows)]
+impl QueryProcess {
+    fn spawn_with_input(
+        mut command: Command,
+        piped: bool,
+    ) -> io::Result<(Self, ChildStdout, ChildStderr)> {
+        command
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, job) = crate::process_job::spawn(command)?;
+        let stdout = child.stdout.take().expect("query stdout is piped");
+        let stderr = child.stderr.take().expect("query stderr is piped");
+        Ok((
+            Self {
+                child,
+                armed: true,
+                job,
+            },
+            stdout,
+            stderr,
+        ))
+    }
+
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        // Descendants may still hold output pipes after the CLI exits. Stop
+        // them, then let the reader drain the finite queued tail.
+        self.job.terminate()?;
+        self.armed = false;
+        Ok(status)
     }
 }
 
@@ -249,8 +287,18 @@ pub fn release_reports() -> Vec<String> {
     held_reports().take().unwrap_or_default()
 }
 
-#[cfg(unix)]
-fn report(message: String) {
+/// Serializes the tests that switch holding on and off: the held list is
+/// process-wide, so two such tests running at once would see each other's
+/// reports and releases.
+#[cfg(test)]
+pub(crate) fn reports_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes a cleanup failure to stderr, or holds it while the TUI draws.
+#[cfg(any(unix, windows))]
+pub(crate) fn report(message: String) {
     match held_reports().as_mut() {
         Some(held) => held.push(message),
         None => eprintln!("hamn: {message}"),
@@ -278,6 +326,117 @@ impl Drop for QueryProcess {
                 break;
             }
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for QueryProcess {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Ends the CLI and its helpers and waits for the CLI to exit. Routed
+        // here, not left to the job's own drop, so a failure can be held for
+        // the TUI.
+        if let Err(error) = self.job.terminate() {
+            report(format!("cannot terminate query process job: {error}"));
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        time::{Duration, Instant},
+    };
+    use tokio::io::AsyncReadExt;
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    fn cmd(script: &str) -> Command {
+        let mut command = Command::new("cmd");
+        command.args(["/c", script]);
+        command
+    }
+
+    /// Polls `members` until `done` accepts it, or fails at the deadline.
+    fn members_until(process: &QueryProcess, done: impl Fn(&[u32]) -> bool) -> Vec<u32> {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            let members = process.job.members().unwrap();
+            if done(&members) {
+                return members;
+            }
+            assert!(Instant::now() < end, "job members stayed {members:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_query_reads_output_and_exit_status() {
+        let (mut process, mut stdout, _stderr) =
+            QueryProcess::spawn(cmd("echo hi& exit 3")).unwrap();
+        let mut output = String::new();
+        let read = tokio::time::timeout(DEADLINE, stdout.read_to_string(&mut output)).await;
+        read.expect("stdout did not end in time").unwrap();
+        assert_eq!(output, "hi\r\n");
+        let status = tokio::time::timeout(DEADLINE, process.wait()).await;
+        assert_eq!(
+            status.expect("query did not exit in time").unwrap().code(),
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_dropping_a_query_ends_its_grandchildren() {
+        let (process, _stdout, _stderr) =
+            QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1"))
+                .unwrap();
+        let members = members_until(&process, |members| members.len() >= 2);
+        let handles: Vec<OwnedHandle> = members
+            .iter()
+            .map(|&pid| {
+                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                assert!(!raw.is_null(), "cannot open member {pid}");
+                unsafe { OwnedHandle::from_raw_handle(raw) }
+            })
+            .collect();
+        drop(process);
+        for handle in &handles {
+            let waited = unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) };
+            assert_eq!(waited, WAIT_OBJECT_0, "a member outlived the dropped query");
+        }
+    }
+
+    /// The CLI exits while a helper it started keeps running, so only
+    /// `wait` ending the job leaves no member.
+    #[tokio::test]
+    async fn windows_query_wait_after_exit_keeps_no_member() {
+        let (mut process, _stdout, _stderr) =
+            QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & exit 0")).unwrap();
+        let status = tokio::time::timeout(DEADLINE, process.wait()).await;
+        status.expect("query did not exit in time").unwrap();
+        assert!(members_until(&process, |members| members.is_empty()).is_empty());
+    }
+
+    /// Sensitivity of the test above: waiting for the CLI alone, without
+    /// `wait` ending the job, leaves the helper as a member.
+    #[tokio::test]
+    async fn windows_query_cli_exit_alone_leaves_its_helper_in_the_job() {
+        let (mut process, _stdout, _stderr) =
+            QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & exit 0")).unwrap();
+        let status = tokio::time::timeout(DEADLINE, process.child.wait()).await;
+        status.expect("query did not exit in time").unwrap();
+        assert!(
+            !process.job.members().unwrap().is_empty(),
+            "the helper ended on its own"
+        );
     }
 }
 
@@ -355,6 +514,7 @@ mod tests {
     /// released, the rest are handed back and nothing more is held.
     #[test]
     fn held_cleanup_failures_wait_for_the_screen() {
+        let _serial = reports_test_lock();
         hold_reports();
         report("first".into());
         report("second".into());
