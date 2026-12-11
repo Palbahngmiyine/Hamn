@@ -11,6 +11,10 @@
 //! - Dropping or [`Job::terminate`]ing the [`Job`] ends the whole group, then
 //!   waits (at most [`LEADER_EXIT_WAIT`]) until the leader has exited.
 //!   Descendants end shortly after; they are not waited for.
+//! - If ending the group failed or timed out (in `terminate` or in `Drop`),
+//!   `Drop` ends the leader through its own process handle and waits for it
+//!   again, at most [`LEADER_EXIT_WAIT`], so a broken job handle neither
+//!   leaves the leader running nor blocks `Drop` without bound.
 //! - A cleanup failure of `Drop` goes to stderr. A caller that must route it
 //!   elsewhere calls `terminate` itself, which settles the job so `Drop`
 //!   writes nothing: `QueryProcess` and the exec plugin's `ProcessGroup` send
@@ -69,7 +73,7 @@ mod job {
             },
             Threading::{
                 CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-                WaitForSingleObject,
+                TerminateProcess, WaitForSingleObject,
             },
         },
     };
@@ -83,8 +87,11 @@ mod job {
         job: OwnedHandle,
         /// Our own handle to the leader, so waiting does not need the `Child`.
         leader: OwnedHandle,
-        /// Set once `terminate` ran, so `Drop` does not report it again.
+        /// Set once `terminate` ran, before it acts, so `Drop` does not
+        /// report it again.
         terminated: AtomicBool,
+        /// Set once `terminate` succeeded: the leader has exited.
+        settled: AtomicBool,
     }
 
     pub fn spawn(mut command: Command) -> io::Result<(Child, Job)> {
@@ -129,6 +136,7 @@ mod job {
             job,
             leader,
             terminated: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
         })
     }
 
@@ -220,6 +228,16 @@ mod job {
         pub fn terminate(&self) -> io::Result<()> {
             self.terminated.store(true, Ordering::Relaxed);
             check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;
+            wait_exited(self.leader.as_handle())?;
+            self.settled.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        /// Ends the leader alone, through its own handle, then waits for it.
+        /// The fallback when the job could not be terminated.
+        fn end_leader(&self) -> io::Result<()> {
+            // A leader that already exited makes this fail; the wait decides.
+            unsafe { TerminateProcess(self.leader.as_raw_handle(), 1) };
             wait_exited(self.leader.as_handle())
         }
 
@@ -292,12 +310,26 @@ mod job {
 
     impl Drop for Job {
         fn drop(&mut self) {
+            if self.settled.load(Ordering::Relaxed) {
+                return;
+            }
             // Closing the job handle kills any member anyway; this also waits
             // for the leader and reports a failure to do so.
-            if !self.terminated.load(Ordering::Relaxed)
-                && let Err(error) = self.terminate()
+            let reported = self.terminated.load(Ordering::Relaxed);
+            if !reported {
+                match self.terminate() {
+                    Ok(()) => return,
+                    Err(error) => eprintln!("hamn: cannot terminate process job: {error}"),
+                }
+            }
+            // The group was not ended, here or in an earlier `terminate`. End
+            // the leader by its own handle so it does not outlive the job.
+            // A caller that called `terminate` already reported the failure
+            // and routes output itself (the TUI), so stay silent for it.
+            if let Err(error) = self.end_leader()
+                && !reported
             {
-                eprintln!("hamn: cannot terminate process job: {error}");
+                eprintln!("hamn: cannot end the job's leader: {error}");
             }
         }
     }
@@ -305,6 +337,9 @@ mod job {
     #[cfg(test)]
     mod windows_tests {
         use super::*;
+        use std::time::Duration;
+
+        const DEADLINE: Duration = Duration::from_secs(10);
 
         /// The child is assigned before its thread is resumed, so it has been
         /// in the job since before its first instruction.
@@ -315,7 +350,75 @@ mod job {
             let (mut child, job) = spawn(command).unwrap();
             let raw = child.raw_handle().expect("child is not yet waited for");
             assert!(job.contains(raw).unwrap());
-            assert!(child.wait().await.unwrap().success());
+            let status = tokio::time::timeout(DEADLINE, child.wait()).await;
+            assert!(
+                status
+                    .expect("child did not exit in time")
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        /// A job handle that cannot terminate (query access only), so
+        /// `TerminateJobObject` fails. The full handle is returned so the
+        /// test, not `KILL_ON_JOB_CLOSE`, decides when the group closes.
+        fn break_terminate(job: &mut Job) -> OwnedHandle {
+            use windows_sys::Win32::{
+                Foundation::DuplicateHandle, System::Threading::GetCurrentProcess,
+            };
+            // winnt.h; windows-sys puts it behind a feature Hamn does not enable.
+            const JOB_OBJECT_QUERY: u32 = 0x0004;
+            let mut weak = ptr::null_mut();
+            check(unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    job.job.as_raw_handle(),
+                    GetCurrentProcess(),
+                    &mut weak,
+                    JOB_OBJECT_QUERY,
+                    0,
+                    0,
+                )
+            })
+            .unwrap();
+            mem::replace(&mut job.job, owned(weak).unwrap())
+        }
+
+        /// Whether a terminate failure was reported by the caller first or
+        /// met by `Drop` itself, dropping the job still ends the leader, in
+        /// bounded time.
+        #[tokio::test]
+        async fn windows_job_drop_ends_the_leader_when_terminate_fails() {
+            for caller_terminates_first in [true, false] {
+                let mut command = Command::new("cmd");
+                command.args(["/c", "ping -n 60 127.0.0.1 >nul"]);
+                let (mut child, mut job) = spawn(command).unwrap();
+                let full = break_terminate(&mut job);
+                if caller_terminates_first {
+                    assert!(job.terminate().is_err(), "a query-only handle terminated");
+                }
+                let started = std::time::Instant::now();
+                drop(job);
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "Drop took {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    child.try_wait().unwrap().is_some(),
+                    "Drop returned before the leader exited (caller first: {caller_terminates_first})"
+                );
+                let status = tokio::time::timeout(DEADLINE, child.wait()).await;
+                let status = status
+                    .expect("the leader outlived the dropped job")
+                    .unwrap();
+                assert_eq!(
+                    status.code(),
+                    Some(1),
+                    "caller first: {caller_terminates_first}"
+                );
+                drop(full);
+            }
         }
     }
 }

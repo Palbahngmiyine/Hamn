@@ -383,9 +383,14 @@ mod windows_tests {
         let (mut process, mut stdout, _stderr) =
             QueryProcess::spawn(cmd("echo hi& exit 3")).unwrap();
         let mut output = String::new();
-        stdout.read_to_string(&mut output).await.unwrap();
+        let read = tokio::time::timeout(DEADLINE, stdout.read_to_string(&mut output)).await;
+        read.expect("stdout did not end in time").unwrap();
         assert_eq!(output, "hi\r\n");
-        assert_eq!(process.wait().await.unwrap().code(), Some(3));
+        let status = tokio::time::timeout(DEADLINE, process.wait()).await;
+        assert_eq!(
+            status.expect("query did not exit in time").unwrap().code(),
+            Some(3)
+        );
     }
 
     #[tokio::test]
@@ -409,11 +414,29 @@ mod windows_tests {
         }
     }
 
+    /// The CLI exits while a helper it started keeps running, so only
+    /// `wait` ending the job leaves no member.
     #[tokio::test]
     async fn windows_query_wait_after_exit_keeps_no_member() {
-        let (mut process, _stdout, _stderr) = QueryProcess::spawn(cmd("exit 0")).unwrap();
-        process.wait().await.unwrap();
+        let (mut process, _stdout, _stderr) =
+            QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & exit 0")).unwrap();
+        let status = tokio::time::timeout(DEADLINE, process.wait()).await;
+        status.expect("query did not exit in time").unwrap();
         assert!(members_until(&process, |members| members.is_empty()).is_empty());
+    }
+
+    /// Sensitivity of the test above: waiting for the CLI alone, without
+    /// `wait` ending the job, leaves the helper as a member.
+    #[tokio::test]
+    async fn windows_query_cli_exit_alone_leaves_its_helper_in_the_job() {
+        let (mut process, _stdout, _stderr) =
+            QueryProcess::spawn(cmd("start /b ping -n 60 127.0.0.1 & exit 0")).unwrap();
+        let status = tokio::time::timeout(DEADLINE, process.child.wait()).await;
+        status.expect("query did not exit in time").unwrap();
+        assert!(
+            !process.job.members().unwrap().is_empty(),
+            "the helper ended on its own"
+        );
     }
 }
 
