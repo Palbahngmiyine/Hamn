@@ -11,10 +11,12 @@
 //! - Unix: unchanged; `InputFile` is the open `File`. Other OSes: `Unsupported`.
 //! - Windows: first removes leftover `.hamn-input-<pid>-<seq>-<nonce>` files
 //!   in the temp directory whose owner `<pid>` is gone (a failure is reported
-//!   on stderr and never fails the attach), then creates a new file with a
+//!   through `query_process::report`, so it is held while the TUI owns the
+//!   screen, and never fails the attach), then creates a new file with a
 //!   protected DACL granting only the current user. Dropping the `InputFile`
-//!   deletes it; a failed deletion is reported on stderr and the file is
-//!   removed by a later `attach`. Not async: it does a few small file calls.
+//!   deletes it; a failed deletion is silent (drop has no caller to tell) and
+//!   the file is removed by a later `attach` once this process has exited.
+//!   Not async: it does a few small file calls.
 //! - Windows temp-directory paths that are not Unicode are rejected.
 //!
 //! Why not `FILE_FLAG_DELETE_ON_CLOSE`: Go's `syscall.Open` (kubectl) shares
@@ -60,6 +62,20 @@ fn input_name_owner_pid(name: &str) -> Option<u32> {
     if well_formed { pid.parse().ok() } else { None }
 }
 
+/// `ERROR_INVALID_PARAMETER`: what `OpenProcess` reports for a PID that
+/// belongs to no process.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows sweep opens processes"))]
+const ERROR_INVALID_PARAMETER: i32 = 87;
+
+/// Whether an input file's owner may still run when `OpenProcess` on its PID
+/// failed with `error` (the raw OS error code, if any). Only "no such process"
+/// settles it as gone; doubt (no access, anything else) counts as running so
+/// a live owner's file is never swept.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows sweep opens processes"))]
+fn owner_may_run_after_open_failure(error: Option<i32>) -> bool {
+    error != Some(ERROR_INVALID_PARAMETER)
+}
+
 /// Fails with `Unsupported`: a child inherits an unnamed file only through
 /// a Unix descriptor (`/dev/fd/N`).
 #[cfg(not(any(unix, windows)))]
@@ -95,7 +111,8 @@ pub fn attach(command: &mut tokio::process::Command, body: &[u8]) -> io::Result<
 
 #[cfg(windows)]
 mod windows_input {
-    use super::{NAME_PREFIX, input_name, input_name_owner_pid};
+    use super::{NAME_PREFIX, input_name, input_name_owner_pid, owner_may_run_after_open_failure};
+    use crate::query_process::report;
     use std::{
         collections::hash_map::RandomState,
         ffi::c_void,
@@ -123,9 +140,6 @@ mod windows_input {
         },
     };
 
-    /// `ERROR_INVALID_PARAMETER`: what `OpenProcess` reports for a PID that
-    /// belongs to no process.
-    const ERROR_INVALID_PARAMETER: i32 = 87;
     /// Fresh names tried before giving up on name collisions.
     const CREATE_ATTEMPTS: u32 = 4;
 
@@ -136,15 +150,11 @@ mod windows_input {
 
     impl Drop for InputFile {
         fn drop(&mut self) {
-            // A failure (the child may still hold the file open) is reported
-            // and not fatal: no path reaches the caller after drop, and the
-            // next `attach` of any Hamn process sweeps the file once this
-            // process has exited.
-            if let Err(error) = std::fs::remove_file(&self.path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                eprintln!("could not remove command input {}: {error}", self.path.display());
-            }
+            // A failure (the child may still hold the file open) is left
+            // silent: drop has no caller to report to, printing would land on
+            // the TUI screen, and the next `attach` of any Hamn process sweeps
+            // the file once this process has exited.
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 
@@ -194,12 +204,23 @@ mod windows_input {
     fn sweep(dir: &Path) {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(error) => return eprintln!("could not list {} for stale command input: {error}", dir.display()),
+            Err(error) => {
+                return report(format!(
+                    "could not list {} for stale command input: {error}",
+                    dir.display()
+                ));
+            }
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(error) => { eprintln!("could not read an entry of {}: {error}", dir.display()); continue }
+                Err(error) => {
+                    report(format!(
+                        "could not read an entry of {}: {error}",
+                        dir.display()
+                    ));
+                    continue;
+                }
             };
             let name = entry.file_name();
             let Some(pid) = name.to_str().filter(|n| n.starts_with(NAME_PREFIX)).and_then(input_name_owner_pid)
@@ -210,7 +231,10 @@ mod windows_input {
             if let Err(error) = std::fs::remove_file(entry.path())
                 && error.kind() != io::ErrorKind::NotFound
             {
-                eprintln!("could not remove stale command input {}: {error}", entry.path().display());
+                report(format!(
+                    "could not remove stale command input {}: {error}",
+                    entry.path().display()
+                ));
             }
         }
     }
@@ -223,7 +247,7 @@ mod windows_input {
         // SAFETY: plain call; the result is checked.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
-            return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+            return owner_may_run_after_open_failure(io::Error::last_os_error().raw_os_error());
         }
         // SAFETY: `handle` is a new handle this function owns.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -350,7 +374,7 @@ mod windows_input {
             let body = b"{\"kind\":\"DeleteOptions\",\n\"preconditions\":{\"uid\":\"u-1\"}}";
             let (input, path) = attach_in(&dir.0, body).unwrap();
             let mut command = tokio::process::Command::new("cmd");
-            command.args(["/c", "type", &path]);
+            command.args(["/d", "/c", "type", &path]);
             let output = tokio::time::timeout(DEADLINE, command.output()).await.unwrap().unwrap();
             drop(input);
             assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
@@ -409,17 +433,38 @@ mod windows_input {
             assert_ne!(unsafe { EqualSid(sid, sid_of(&user)) }, 0, "the one entry must be the current user");
         }
 
+        /// Reaps `child`, failing the test if it has not exited within
+        /// `DEADLINE` (a plain `wait` would hang the suite instead).
+        fn wait_within_deadline(child: &mut std::process::Child) {
+            let millis = u32::try_from(DEADLINE.as_millis()).unwrap();
+            // SAFETY: the handle stays valid while `child` lives.
+            let state = unsafe { WaitForSingleObject(child.as_raw_handle(), millis) };
+            assert_eq!(
+                state, WAIT_OBJECT_0,
+                "child did not exit within {DEADLINE:?}"
+            );
+            child.wait().unwrap();
+        }
+
         #[test]
         fn windows_command_input_sweeps_inputs_of_dead_processes() {
             let dir = TestDir::new();
-            let mut child = std::process::Command::new("cmd").args(["/c", "exit", "0"]).spawn().unwrap();
+            let mut child = std::process::Command::new("cmd")
+                .args(["/d", "/c", "exit", "0"])
+                .spawn()
+                .unwrap();
             let dead = child.id();
-            child.wait().unwrap();
+            wait_within_deadline(&mut child);
             let stale = dir.0.join(input_name(dead, 0, 1));
             let mine = dir.0.join(input_name(std::process::id(), 9999, 2));
             let foreign = dir.0.join(".hamn-input-not-ours");
             // A running process other than ours owns this one.
-            let mut live = std::process::Command::new("cmd").args(["/c", "more"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let mut live = std::process::Command::new("cmd")
+                .args(["/d", "/c", "more"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
             let live_file = dir.0.join(input_name(live.id(), 0, 3));
             for path in [&stale, &mine, &foreign, &live_file] {
                 std::fs::write(path, b"x").unwrap();
@@ -430,7 +475,7 @@ mod windows_input {
             assert!(foreign.exists(), "a name outside the pattern must stay");
             assert!(live_file.exists(), "a running owner's file must stay");
             live.kill().unwrap();
-            live.wait().unwrap();
+            wait_within_deadline(&mut live);
             assert!(Path::new(&path).exists());
             drop(input);
         }
@@ -476,6 +521,18 @@ mod name_tests {
             ".hamn-output-12-3-0123456789abcdef",
         ] {
             assert_eq!(input_name_owner_pid(foreign), None, "{foreign:?}");
+        }
+    }
+
+    #[test]
+    fn open_failure_counts_as_running_unless_no_such_process() {
+        // ERROR_INVALID_PARAMETER (87): no process has this PID.
+        assert!(!owner_may_run_after_open_failure(Some(87)));
+        // ERROR_ACCESS_DENIED (5): another user's live process.
+        assert!(owner_may_run_after_open_failure(Some(5)));
+        // Any other code, zero, or no code at all is doubt.
+        for doubtful in [Some(0), Some(6), Some(-1), Some(i32::MAX), None] {
+            assert!(owner_may_run_after_open_failure(doubtful), "{doubtful:?}");
         }
     }
 }
