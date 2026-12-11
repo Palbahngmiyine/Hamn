@@ -1778,9 +1778,12 @@ mod windows_tests {
         junction(&home.0.join(".hamn"), &real);
         let path = home.path();
         assert!(is_invalid(save(&path, Workspace::Containers)));
-        assert!(
-            fs::symlink_metadata(&real).is_err(),
-            "the junction target was created"
+        assert_eq!(
+            fs::symlink_metadata(&real)
+                .map_err(|error| error.kind())
+                .err(),
+            Some(io::ErrorKind::NotFound),
+            "the junction target must not exist"
         );
     }
 
