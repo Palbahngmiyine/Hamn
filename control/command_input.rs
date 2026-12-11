@@ -21,64 +21,44 @@
 //!
 //! Why not `FILE_FLAG_DELETE_ON_CLOSE`: Go's `syscall.Open` (kubectl) shares
 //! only READ|WRITE, so it cannot open a delete-on-close file.
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 #[cfg(not(windows))]
 use std::{fs::File, io};
 #[cfg(unix)]
-use std::{
-    fs::OpenOptions,
-    io::{Seek, SeekFrom, Write},
-    os::fd::AsRawFd,
-};
+use std::{fs::OpenOptions, io::{Seek, SeekFrom, Write}, os::fd::AsRawFd};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Keeps the command input alive; see the module contract.
 #[cfg(not(windows))]
 pub type InputFile = File;
 #[cfg(windows)]
-#[allow(
-    unused_imports,
-    reason = "callers infer the type; the name is part of the contract"
-)]
+#[allow(unused_imports, reason = "callers infer the type; the name is part of the contract")]
 pub use windows_input::{InputFile, attach};
 
 /// Name prefix of every Windows input file.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the Windows attach names files")
-)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows attach names files"))]
 const NAME_PREFIX: &str = ".hamn-input-";
 
 /// `.hamn-input-<pid>-<seq>-<16 hex digits>`.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the Windows attach names files")
-)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows attach names files"))]
 fn input_name(pid: u32, sequence: u64, nonce: u64) -> String {
     format!("{NAME_PREFIX}{pid}-{sequence}-{nonce:016x}")
 }
 
 /// The process that made an input file, or `None` when `name` is not exactly
 /// the form [`input_name`] makes (so the sweep never touches foreign files).
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the Windows sweep reads names")
-)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows sweep reads names"))]
 fn input_name_owner_pid(name: &str) -> Option<u32> {
     let mut parts = name.strip_prefix(NAME_PREFIX)?.split('-');
     let (pid, sequence, nonce) = (parts.next()?, parts.next()?, parts.next()?);
     // Canonical decimal only: `input_name` never writes leading zeros.
-    let digits = |s: &str| {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
-    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
     let well_formed = parts.next().is_none()
         && digits(pid)
         && digits(sequence)
         && sequence.parse::<u64>().is_ok()
         && nonce.len() == 16
-        && nonce
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     if well_formed { pid.parse().ok() } else { None }
 }
 
@@ -106,13 +86,10 @@ fn owner_may_run_after_open_failure(error: Option<i32>) -> bool {
 /// a Unix descriptor (`/dev/fd/N`).
 #[cfg(not(any(unix, windows)))]
 pub fn attach(_: &mut tokio::process::Command, _: &[u8]) -> io::Result<(InputFile, String)> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "unnamed command input is not supported on {}: it needs Unix descriptor inheritance",
-            crate::platform::CURRENT.name()
-        ),
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+        "unnamed command input is not supported on {}: it needs Unix descriptor inheritance",
+        crate::platform::CURRENT.name()
+    )))
 }
 
 /// Makes `body` readable by `command`'s child at the returned `/dev/fd/N`
@@ -120,34 +97,23 @@ pub fn attach(_: &mut tokio::process::Command, _: &[u8]) -> io::Result<(InputFil
 /// only this child inherits its descriptor. Keep the returned file open until
 /// the child has started.
 #[cfg(unix)]
-pub fn attach(
-    command: &mut tokio::process::Command,
-    body: &[u8],
-) -> io::Result<(InputFile, String)> {
+pub fn attach(command: &mut tokio::process::Command, body: &[u8]) -> io::Result<(InputFile, String)> {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(".hamn-input-{}-{sequence}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
     // Rust opens CLOEXEC; only this child's pre_exec will inherit the descriptor.
     std::fs::remove_file(path)?;
     file.write_all(body)?;
     file.seek(SeekFrom::Start(0))?;
     let fd = file.as_raw_fd();
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    unsafe { command.pre_exec(move || {
+        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 { return Err(io::Error::last_os_error()); }
+        Ok(())
+    }); }
     Ok((file, format!("/dev/fd/{fd}")))
 }
+
 
 #[cfg(windows)]
 mod windows_input {
@@ -159,10 +125,7 @@ mod windows_input {
         fs::File,
         hash::{BuildHasher, Hasher},
         io,
-        os::windows::{
-            ffi::OsStrExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
+        os::windows::{ffi::OsStrExt, io::{FromRawHandle, OwnedHandle, AsRawHandle}},
         path::{Path, PathBuf},
         ptr,
         sync::atomic::{AtomicU64, Ordering},
@@ -210,11 +173,7 @@ mod windows_input {
         sweep(dir);
         let sid = user_sid_string()?;
         for _ in 0..CREATE_ATTEMPTS {
-            let path = dir.join(input_name(
-                std::process::id(),
-                next_sequence(),
-                random_nonce(),
-            ));
+            let path = dir.join(input_name(std::process::id(), next_sequence(), random_nonce()));
             let mut file = match create_private(&path, &sid) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -227,18 +186,12 @@ mod windows_input {
             drop(file);
             written?;
             let text = input.path.to_str().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the temp directory path is not Unicode",
-                )
+                io::Error::new(io::ErrorKind::InvalidData, "the temp directory path is not Unicode")
             })?;
             let text = text.to_owned();
             return Ok((input, text));
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "no unused command input name",
-        ))
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no unused command input name"))
     }
 
     fn next_sequence() -> u64 {
@@ -276,13 +229,8 @@ mod windows_input {
                 }
             };
             let name = entry.file_name();
-            let Some(pid) = name
-                .to_str()
-                .filter(|n| n.starts_with(NAME_PREFIX))
-                .and_then(input_name_owner_pid)
-            else {
-                continue;
-            };
+            let Some(pid) = name.to_str().filter(|n| n.starts_with(NAME_PREFIX)).and_then(input_name_owner_pid)
+            else { continue };
             if pid == std::process::id() || process_exists(pid) {
                 continue;
             }
@@ -301,9 +249,7 @@ mod windows_input {
     /// errors) count as running, so a live owner's file is never swept.
     fn process_exists(pid: u32) -> bool {
         // `OpenProcess` also rejects PID 0 (System Idle) with the same error.
-        if pid == 0 {
-            return true;
-        }
+        if pid == 0 { return true; }
         // SAFETY: plain call; the result is checked.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
@@ -323,10 +269,7 @@ mod windows_input {
         // SAFETY: `sddl` is NUL-terminated; `descriptor` receives a LocalAlloc block.
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
+                sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, ptr::null_mut(),
             )
         })?;
         let _free = LocalBlock(descriptor);
@@ -338,15 +281,7 @@ mod windows_input {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: `wide` is NUL-terminated and `attributes` outlives the call.
         let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_WRITE,
-                0,
-                &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
+            CreateFileW(wide.as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, ptr::null_mut())
         };
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -365,11 +300,7 @@ mod windows_input {
     }
 
     pub(super) fn check(result: i32) -> io::Result<()> {
-        if result == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
     /// The current user's `TOKEN_USER` record, in 8-byte-aligned storage. The
@@ -382,28 +313,14 @@ mod windows_input {
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         let mut needed = 0;
         // SAFETY: a zero-length probe; it fails and reports the size.
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                ptr::null_mut(),
-                0,
-                &mut needed,
-            )
-        };
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, ptr::null_mut(), 0, &mut needed) };
         if needed == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
         // SAFETY: the buffer holds at least `needed` bytes.
         check(unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
+            GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), needed, &mut needed)
         })?;
         Ok(buffer)
     }
@@ -423,9 +340,7 @@ mod windows_input {
         // SAFETY: `text` is NUL-terminated.
         let units = unsafe {
             let mut length = 0;
-            while *text.add(length) != 0 {
-                length += 1;
-            }
+            while *text.add(length) != 0 { length += 1; }
             std::slice::from_raw_parts(text, length)
         };
         String::from_utf16(units).map_err(io::Error::other)
@@ -447,11 +362,8 @@ mod windows_input {
         struct TestDir(PathBuf);
         impl TestDir {
             fn new() -> Self {
-                let dir = std::env::temp_dir().join(format!(
-                    "hamn-command-input-test-{}-{:016x}",
-                    std::process::id(),
-                    random_nonce()
-                ));
+                let dir = std::env::temp_dir()
+                    .join(format!("hamn-command-input-test-{}-{:016x}", std::process::id(), random_nonce()));
                 std::fs::create_dir(&dir).unwrap();
                 Self(dir)
             }
@@ -469,16 +381,9 @@ mod windows_input {
             let (input, path) = attach_in(&dir.0, body).unwrap();
             let mut command = tokio::process::Command::new("cmd");
             command.args(["/d", "/c", "type", &path]);
-            let output = tokio::time::timeout(DEADLINE, command.output())
-                .await
-                .unwrap()
-                .unwrap();
+            let output = tokio::time::timeout(DEADLINE, command.output()).await.unwrap().unwrap();
             drop(input);
-            assert!(
-                output.status.success(),
-                "{:?}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
             assert_eq!(output.stdout, body);
         }
 
@@ -497,64 +402,29 @@ mod windows_input {
             let dir = TestDir::new();
             let (_input, path) = attach_in(&dir.0, b"x").unwrap();
             let user = token_user().unwrap();
-            let wide: Vec<u16> = Path::new(&path)
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect();
+            let wide: Vec<u16> = Path::new(&path).as_os_str().encode_wide().chain([0]).collect();
             let mut needed = 0;
             // SAFETY: a zero-length probe reports the size.
-            unsafe {
-                GetFileSecurityW(
-                    wide.as_ptr(),
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    0,
-                    &mut needed,
-                )
-            };
+            unsafe { GetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, ptr::null_mut(), 0, &mut needed) };
             let mut descriptor = vec![0u64; (needed as usize).div_ceil(8).max(1)];
             // SAFETY: the buffer holds `needed` bytes.
             check(unsafe {
-                GetFileSecurityW(
-                    wide.as_ptr(),
-                    DACL_SECURITY_INFORMATION,
-                    descriptor.as_mut_ptr().cast(),
-                    needed,
-                    &mut needed,
-                )
+                GetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), needed, &mut needed)
             })
             .unwrap();
             let descriptor = descriptor.as_mut_ptr().cast::<c_void>();
             let (mut control, mut revision) = (0u16, 0u32);
             // SAFETY: `descriptor` is a valid security descriptor.
-            check(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) })
-                .unwrap();
+            check(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }).unwrap();
             assert_ne!(control & SE_DACL_PROTECTED, 0, "DACL must not inherit");
-            let (mut present, mut defaulted, mut acl): (i32, i32, *mut ACL) =
-                (0, 0, ptr::null_mut());
+            let (mut present, mut defaulted, mut acl): (i32, i32, *mut ACL) = (0, 0, ptr::null_mut());
             // SAFETY: as above.
-            check(unsafe {
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)
-            })
-            .unwrap();
-            assert!(
-                present != 0 && !acl.is_null(),
-                "a missing DACL grants everyone access"
-            );
-            let mut size = ACL_SIZE_INFORMATION {
-                AceCount: 0,
-                AclBytesInUse: 0,
-                AclBytesFree: 0,
-            };
+            check(unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) }).unwrap();
+            assert!(present != 0 && !acl.is_null(), "a missing DACL grants everyone access");
+            let mut size = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
             // SAFETY: `size` is the structure of `AclSizeInformation`.
             check(unsafe {
-                GetAclInformation(
-                    acl,
-                    (&raw mut size).cast(),
-                    size_of::<ACL_SIZE_INFORMATION>() as u32,
-                    AclSizeInformation,
-                )
+                GetAclInformation(acl, (&raw mut size).cast(), size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation)
             })
             .unwrap();
             assert_eq!(size.AceCount, 1);
@@ -562,20 +432,11 @@ mod windows_input {
             // SAFETY: index 0 exists (one entry).
             check(unsafe { GetAce(acl, 0, &mut ace) }).unwrap();
             // SAFETY: `ace` points to an ACE whose first field is the header.
-            assert_eq!(
-                unsafe { (*ace.cast::<ACE_HEADER>()).AceType },
-                0,
-                "must be an allow entry"
-            );
+            assert_eq!(unsafe { (*ace.cast::<ACE_HEADER>()).AceType }, 0, "must be an allow entry");
             // SAFETY: an allow entry; its SID starts at `SidStart`.
-            let sid =
-                unsafe { (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast::<c_void>() };
+            let sid = unsafe { (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast::<c_void>() };
             // SAFETY: both pointers are valid SIDs.
-            assert_ne!(
-                unsafe { EqualSid(sid, sid_of(&user)) },
-                0,
-                "the one entry must be the current user"
-            );
+            assert_ne!(unsafe { EqualSid(sid, sid_of(&user)) }, 0, "the one entry must be the current user");
         }
 
         /// Reaps `child`, failing the test if it has not exited within
@@ -638,8 +499,7 @@ mod tests {
         let (input, path) = attach(&mut command, b"private delete preconditions").unwrap();
         assert_eq!(input.metadata().unwrap().nlink(), 0);
         command.arg(path);
-        let output = command.output().await.unwrap();
-        drop(input);
+        let output = command.output().await.unwrap(); drop(input);
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(output.stdout, b"private delete preconditions");
     }
@@ -650,30 +510,21 @@ mod name_tests {
     use super::*;
     #[test]
     fn input_name_parses_owner_pid() {
-        assert_eq!(
-            input_name_owner_pid(&input_name(4242, 7, 0xdead_beef_0123_4567)),
-            Some(4242)
-        );
-        assert_eq!(
-            input_name_owner_pid(&input_name(u32::MAX, u64::MAX, 0)),
-            Some(u32::MAX)
-        );
+        assert_eq!(input_name_owner_pid(&input_name(4242, 7, 0xdead_beef_0123_4567)), Some(4242));
+        assert_eq!(input_name_owner_pid(&input_name(u32::MAX, u64::MAX, 0)), Some(u32::MAX));
         for foreign in [
-            "",
-            ".hamn-input-",
-            ".hamn-input-12",
-            ".hamn-input-12-3",
-            ".hamn-input-07-3-0123456789abcdef", // leading zero
+            "", ".hamn-input-", ".hamn-input-12", ".hamn-input-12-3",
+            ".hamn-input-07-3-0123456789abcdef",         // leading zero
             ".hamn-input-7-003-0123456789abcdef",
             ".hamn-input-1-18446744073709551616-0123456789abcdef", // seq overflows u64
-            ".hamn-input-12-3-0123456789abcdef-x",                 // extra field
-            ".hamn-input-x-3-0123456789abcdef",                    // pid not a number
-            ".hamn-input--3-0123456789abcdef",                     // empty pid
-            ".hamn-input-12-3-0123456789abcde",                    // nonce too short
-            ".hamn-input-12-3-0123456789abcdeg",                   // nonce not hex
-            ".hamn-input-12-3-0123456789ABCDEF",                   // we only write lowercase
-            ".hamn-input-4294967296-3-0123456789abcdef",           // pid overflows u32
-            "hamn-input-12-3-0123456789abcdef",                    // wrong prefix
+            ".hamn-input-12-3-0123456789abcdef-x",   // extra field
+            ".hamn-input-x-3-0123456789abcdef",      // pid not a number
+            ".hamn-input--3-0123456789abcdef",       // empty pid
+            ".hamn-input-12-3-0123456789abcde",      // nonce too short
+            ".hamn-input-12-3-0123456789abcdeg",     // nonce not hex
+            ".hamn-input-12-3-0123456789ABCDEF",     // we only write lowercase
+            ".hamn-input-4294967296-3-0123456789abcdef", // pid overflows u32
+            "hamn-input-12-3-0123456789abcdef",      // wrong prefix
             ".hamn-output-12-3-0123456789abcdef",
         ] {
             assert_eq!(input_name_owner_pid(foreign), None, "{foreign:?}");
