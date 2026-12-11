@@ -350,9 +350,18 @@ mod windows_tests {
 
     /// Output until it contains `needle`, within the deadline.
     async fn output_until(console: &mut Conpty, needle: &str) -> String {
+        output_matching(console, needle, |seen| seen.contains(needle)).await
+    }
+
+    /// Output until `done` accepts it, within the deadline; `what` names it.
+    async fn output_matching(
+        console: &mut Conpty,
+        what: &str,
+        done: impl Fn(&str) -> bool,
+    ) -> String {
         let mut seen = String::new();
         let found = timeout(DEADLINE, async {
-            while !seen.contains(needle) {
+            while !done(&seen) {
                 match console.next_output().await {
                     Some(Ok(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk)),
                     Some(Err(error)) => return format!("read error: {error}"),
@@ -363,15 +372,60 @@ mod windows_tests {
         })
         .await;
         let why = found.unwrap_or_else(|_| "deadline".into());
-        assert!(why.is_empty(), "no {needle:?} in {seen:?}: {why}");
+        assert!(why.is_empty(), "no {what:?} in {seen:?}: {why}");
         seen
     }
 
-    async fn exit_code(console: Conpty) -> u32 {
-        let (code, _console) = tokio::task::spawn_blocking(move || (console.wait(), console))
-            .await
-            .unwrap();
-        code.unwrap()
+    /// The leader's exit code. Waits for the exit with the deadline first,
+    /// so `wait` returns at once instead of blocking the test forever.
+    fn exit_code(console: &Conpty) -> u32 {
+        let wait = DEADLINE.as_millis() as u32;
+        let exited = unsafe { WaitForSingleObject(console.leader.as_raw_handle(), wait) };
+        assert_eq!(exited, WAIT_OBJECT_0, "the leader did not exit");
+        console.wait().unwrap()
+    }
+
+    /// `close` on its own thread, failing at the deadline if it never
+    /// returns. A plain thread: a stuck one does not hold the test runtime.
+    fn close_within_deadline(mut console: Conpty) -> io::Result<()> {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(console.close());
+        });
+        finished.recv_timeout(DEADLINE).expect("close did not return")
+    }
+
+    /// Whether `text` has `mode con`'s `Columns:` reporting exactly
+    /// `columns`. ConPTY may render the padding as cursor moves, so
+    /// whitespace and CSI sequences after the label are skipped.
+    fn reports_columns(text: &str, columns: u16) -> bool {
+        let want = columns.to_string();
+        text.match_indices("Columns:").any(|(at, label)| {
+            let mut rest = text[at + label.len()..].trim_start();
+            while let Some(csi) = rest.strip_prefix("\x1b[") {
+                // Parameters and intermediates, then one final byte 0x40-0x7E.
+                match csi.find(|c: char| ('\x40'..='\x7e').contains(&c)) {
+                    Some(end) => rest = csi[end + 1..].trim_start(),
+                    None => return false,
+                }
+            }
+            rest.strip_prefix(want.as_str())
+                .and_then(|after| after.chars().next())
+                .is_some_and(|next| !next.is_ascii_digit())
+        })
+    }
+
+    #[test]
+    fn windows_conpty_columns_match_only_the_columns_value() {
+        assert!(reports_columns("    Columns:        100\r\n", 100));
+        assert!(reports_columns("Columns:\x1b[8C100\r", 100));
+        assert!(!reports_columns("    Columns:        80\r\n", 100));
+        // Rows and columns swapped: a bare "100" match passed this.
+        assert!(!reports_columns("    Lines:          100\r\n    Columns:        30\r\n", 100));
+        assert!(!reports_columns("C:\\100>    Columns:        80\r\n", 100));
+        assert!(!reports_columns("Columns: 1000\r\n", 100));
+        // The value may still be arriving.
+        assert!(!reports_columns("Columns: 100", 100));
     }
 
     #[test]
@@ -400,16 +454,18 @@ mod windows_tests {
     #[tokio::test]
     async fn windows_conpty_reports_exit_code() {
         let console = Conpty::spawn("cmd /c exit 5", 80, 24).unwrap();
-        assert_eq!(exit_code(console).await, 5);
+        assert_eq!(exit_code(&console), 5);
     }
 
     #[tokio::test]
     async fn windows_conpty_resize_reaches_child() {
         let mut console = Conpty::spawn("cmd /k mode con", 80, 24).unwrap();
-        output_until(&mut console, "Columns:").await;
+        let before =
+            output_matching(&mut console, "Columns: 80", |seen| reports_columns(seen, 80)).await;
+        assert!(!reports_columns(&before, 100), "{before:?}");
         console.resize(100, 30).unwrap();
         console.write(b"mode con\r").unwrap();
-        output_until(&mut console, "100").await;
+        output_matching(&mut console, "Columns: 100", |seen| reports_columns(seen, 100)).await;
     }
 
     /// A leader, a member on the pseudoconsole (`choice.exe`), and a member
@@ -488,9 +544,9 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_conpty_close_ends_process_tree() {
-        let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let console = Conpty::spawn(TREE, 80, 24).unwrap();
         let members = tree_members(&console).await;
-        console.close().unwrap();
+        close_within_deadline(console).unwrap();
         for member in members {
             assert!(
                 member.has_exited(DEADLINE.as_millis() as u32),
@@ -520,7 +576,7 @@ mod windows_tests {
             "{} ended with the pseudoconsole",
             own.describe()
         );
-        console.close().unwrap();
+        close_within_deadline(console).unwrap();
         assert!(own.has_exited(wait), "{} outlived the job", own.describe());
     }
 }
