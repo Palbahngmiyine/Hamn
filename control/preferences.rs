@@ -1770,6 +1770,21 @@ mod windows_tests {
     }
 
     #[test]
+    fn windows_preferences_do_not_create_through_a_dangling_junction() {
+        // `.hamn` is a junction to a directory that does not exist yet; saving
+        // must refuse it rather than create the target through the junction.
+        let home = Home::new("dangling-junction");
+        let real = home.0.join("real");
+        junction(&home.0.join(".hamn"), &real);
+        let path = home.path();
+        assert!(is_invalid(save(&path, Workspace::Containers)));
+        assert!(
+            fs::symlink_metadata(&real).is_err(),
+            "the junction target was created"
+        );
+    }
+
+    #[test]
     fn windows_preferences_new_file_is_private() {
         let home = Home::new("private");
         let path = home.path();
