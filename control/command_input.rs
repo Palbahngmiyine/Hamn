@@ -64,14 +64,20 @@ fn input_name_owner_pid(name: &str) -> Option<u32> {
 
 /// `ERROR_INVALID_PARAMETER`: what `OpenProcess` reports for a PID that
 /// belongs to no process.
-#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows sweep opens processes"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows sweep opens processes")
+)]
 const ERROR_INVALID_PARAMETER: i32 = 87;
 
 /// Whether an input file's owner may still run when `OpenProcess` on its PID
 /// failed with `error` (the raw OS error code, if any). Only "no such process"
 /// settles it as gone; doubt (no access, anything else) counts as running so
 /// a live owner's file is never swept.
-#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows sweep opens processes"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows sweep opens processes")
+)]
 fn owner_may_run_after_open_failure(error: Option<i32>) -> bool {
     error != Some(ERROR_INVALID_PARAMETER)
 }
@@ -434,15 +440,16 @@ mod windows_input {
         }
 
         /// Reaps `child`, failing the test if it has not exited within
-        /// `DEADLINE` (a plain `wait` would hang the suite instead).
+        /// `DEADLINE` (a plain `wait` would hang the suite instead). A child
+        /// past the deadline is killed first: `Child` does not kill on drop.
         fn wait_within_deadline(child: &mut std::process::Child) {
             let millis = u32::try_from(DEADLINE.as_millis()).unwrap();
             // SAFETY: the handle stays valid while `child` lives.
             let state = unsafe { WaitForSingleObject(child.as_raw_handle(), millis) };
-            assert_eq!(
-                state, WAIT_OBJECT_0,
-                "child did not exit within {DEADLINE:?}"
-            );
+            if state != WAIT_OBJECT_0 {
+                let _ = child.kill();
+                panic!("child did not exit within {DEADLINE:?}");
+            }
             child.wait().unwrap();
         }
 
