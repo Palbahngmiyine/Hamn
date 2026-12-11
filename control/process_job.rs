@@ -124,9 +124,17 @@ mod job {
             .raw_handle()
             .ok_or_else(|| io::Error::other("new child has no process handle"))?;
         // SAFETY: the Child owns the handle while this borrow is used.
-        let job = Job::adopt(unsafe { BorrowedHandle::borrow_raw(raw) })?;
+        let process = unsafe { BorrowedHandle::borrow_raw(raw) };
+        let job = create_job()?;
+        check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) })?;
+        let leader = process.try_clone_to_owned()?;
         resume(pid)?;
-        Ok(job)
+        Ok(Job {
+            job,
+            leader,
+            terminated: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
+        })
     }
 
     fn create_job() -> io::Result<OwnedHandle> {
