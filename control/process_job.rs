@@ -391,6 +391,10 @@ mod job {
                     "Drop took {:?}",
                     started.elapsed()
                 );
+                assert!(
+                    child.try_wait().unwrap().is_some(),
+                    "Drop returned before the leader exited (caller first: {caller_terminates_first})"
+                );
                 let status = tokio::time::timeout(DEADLINE, child.wait()).await;
                 let status = status
                     .expect("the leader outlived the dropped job")
