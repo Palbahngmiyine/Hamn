@@ -291,11 +291,19 @@ mod windows_tests {
 
     const CREDENTIAL: &str = r#"echo {"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"plugin-token"}}"#;
 
+    /// `resolve`, failing the test instead of hanging when a plugin that
+    /// never resumes or never closes its output leaves it pending.
+    async fn resolve_by_deadline(config: &mut Config) -> Result<()> {
+        tokio::time::timeout(DEADLINE, resolve(config))
+            .await
+            .expect("the plugin did not finish within the deadline")
+    }
+
     #[tokio::test]
     async fn windows_exec_auth_reads_credential_from_plugin() {
         let plugin = Plugin::new("credential", CREDENTIAL);
         let mut config = plugin.config();
-        resolve(&mut config).await.unwrap();
+        resolve_by_deadline(&mut config).await.unwrap();
         assert!(config.auth_info.exec.is_none());
         // The token is a secret type; its serialization is the way to read it.
         let auth = serde_json::to_value(&config.auth_info).unwrap();
@@ -305,7 +313,7 @@ mod windows_tests {
     #[tokio::test]
     async fn windows_exec_auth_failed_plugin_reports_failure() {
         let plugin = Plugin::new("failing", "exit 1");
-        let failure = resolve(&mut plugin.config()).await.unwrap_err();
+        let failure = resolve_by_deadline(&mut plugin.config()).await.unwrap_err();
         assert_eq!(failure.code, "authenticationFailed");
         assert_eq!(
             failure.message,
