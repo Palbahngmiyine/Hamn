@@ -4,25 +4,33 @@ use kube::{
     config::{ExecInteractiveMode, KubeConfigOptions, Kubeconfig},
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
+/// Read the explicit file, otherwise KUBECONFIG, otherwise ~/.kube/config.
+/// Windows consoles can provide only USERPROFILE. Never turn an empty
+/// Windows home into a relative path under the current working directory.
 pub fn load(request: &Request) -> Result<Kubeconfig> {
-    let environment = std::env::var_os("KUBECONFIG").filter(|p| !p.is_empty());
+    load_from(request, cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn load_from(
+    request: &Request,
+    windows: bool,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Kubeconfig> {
     let explicit = request.kubeconfig.is_some();
     let paths: Vec<PathBuf> = if let Some(path) = &request.kubeconfig {
         vec![path.into()]
-    } else if let Some(paths) = environment {
+    } else if let Some(paths) = var("KUBECONFIG").filter(|p| !p.is_empty()) {
         std::env::split_paths(&paths)
             .filter(|p| !p.as_os_str().is_empty())
             .collect()
     } else {
-        vec![
-            PathBuf::from(
-                std::env::var_os("HOME")
-                    .ok_or_else(|| Failure::new("configurationInvalid", "HOME is not set"))?,
-            )
-            .join(".kube/config"),
-        ]
+        let home = crate::platform::config_home(windows, var).ok_or_else(|| {
+            let message = if windows { "neither HOME nor USERPROFILE is set" } else { "HOME is not set" };
+            Failure::new("configurationInvalid", message)
+        })?;
+        vec![PathBuf::from(home).join(".kube/config")]
     };
     if paths.len() > 32 {
         return Err(Failure::new(
@@ -148,5 +156,78 @@ mod tests {
         assert_eq!(result[0]["current"], true);
         assert!(!result.to_string().contains("secret-token"));
         assert_eq!(config.current_context.as_deref(), Some("dev"));
+    }
+}
+
+#[cfg(test)]
+mod platform {
+    use super::*;
+
+    struct Home(PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture(case: &str) -> Home {
+        let root = std::env::temp_dir().join(format!("hamn kube {case}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let home = Home(root);
+        std::fs::create_dir(home.0.join(".kube")).unwrap();
+        std::fs::write(
+            home.0.join(".kube/config"),
+            "apiVersion: v1\nkind: Config\ncurrent-context: office\ncontexts:\n- name: office\n  context:\n    cluster: local\n",
+        )
+        .unwrap();
+        home
+    }
+
+    #[test]
+    fn windows_kubeconfig_uses_userprofile_when_home_is_missing_or_empty() {
+        let home = fixture("home");
+        for value in [None, Some(OsString::new())] {
+            let config = load_from(&Request::default(), true, |name| match name {
+                "HOME" => value.clone(),
+                "USERPROFILE" => Some(home.0.clone().into_os_string()),
+                _ => Some(OsString::new()),
+            })
+            .unwrap();
+            assert_eq!(contexts(&config)[0]["name"], "office");
+        }
+    }
+
+    #[test]
+    fn windows_kubeconfig_keeps_explicit_environment_and_home_priority() {
+        let home = fixture("priority");
+        let path = home.0.join(".kube/config");
+        for source in ["explicit", "KUBECONFIG", "HOME"] {
+            let request = Request {
+                kubeconfig: (source == "explicit").then(|| path.to_str().unwrap().into()),
+                ..Request::default()
+            };
+            let config = load_from(&request, true, |name| match name {
+                "KUBECONFIG" if source == "HOME" => None,
+                "KUBECONFIG" if source == name => Some(path.clone().into_os_string()),
+                "HOME" if source == name => Some(home.0.clone().into_os_string()),
+                _ => panic!("unexpected lookup of {name} with {source} configured"),
+            })
+            .unwrap();
+            assert_eq!(config.current_context.as_deref(), Some("office"));
+        }
+    }
+
+    #[test]
+    fn missing_home_fails_without_reading_a_relative_config() {
+        for windows in [false, true] {
+            let error = load_from(&Request::default(), windows, |name| match name {
+                "HOME" | "USERPROFILE" if windows => Some(OsString::new()),
+                "USERPROFILE" => panic!("Unix must ignore USERPROFILE"),
+                _ => None,
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "configurationInvalid");
+        }
     }
 }

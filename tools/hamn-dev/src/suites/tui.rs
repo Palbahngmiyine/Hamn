@@ -197,10 +197,11 @@ fn wait_stopped(pid: u32, timeout: Duration) -> Option<i32> {
 }
 
 /// The product's unit-test executable from `cargo test --no-run`, built the
-/// way `make test-control-rust` builds it.
+/// way `make test-control-rust` builds it. Cargo may otherwise list a
+/// separate integration test executable before the binary's unit tests.
 fn build_test_binary() -> PathBuf {
     let build = exec::output_within(
-        Command::new("cargo").args(["test", "--locked", "--no-run", "--message-format=json"]),
+        Command::new("cargo").args(["test", "--locked", "--bin", "hamn", "--no-run", "--message-format=json"]),
         Duration::from_secs(180),
     );
     assert!(build.status.success(), "cargo test --no-run: {}", String::from_utf8_lossy(&build.stderr));

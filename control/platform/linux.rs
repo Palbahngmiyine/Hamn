@@ -11,9 +11,6 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use tokio_util::sync::CancellationToken;
 
-/// Docker's own default for Unix hosts (bollard `DEFAULT_SOCKET`).
-const DEFAULT_DOCKER_HOST: &str = "unix:///var/run/docker.sock";
-
 /// The `vm list` answer: Hamn manages no environments on Linux. The host
 /// Docker Engine appears in the TUI through its existing Docker context row.
 pub(super) async fn call(request: &Request) -> Result<Value> {
@@ -41,14 +38,7 @@ pub(super) async fn docker_endpoint(_request: &Request) -> Result<String> {
 /// value means unset, as in the Docker CLI. A non-UTF-8 value is refused
 /// with `invalidRequest` rather than silently replaced by the default.
 fn endpoint(docker_host: Option<&OsStr>) -> Result<String> {
-    match docker_host {
-        None => Ok(DEFAULT_DOCKER_HOST.to_owned()),
-        Some(value) if value.is_empty() => Ok(DEFAULT_DOCKER_HOST.to_owned()),
-        Some(value) => value
-            .to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| Failure::new("invalidRequest", "DOCKER_HOST is not valid UTF-8")),
-    }
+    super::host_endpoint(CURRENT, docker_host)
 }
 
 fn not_on_linux(operation: &str) -> Failure {
