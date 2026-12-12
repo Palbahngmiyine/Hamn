@@ -385,14 +385,115 @@ mod windows_tests {
         console.wait().unwrap()
     }
 
-    /// `close` on its own thread, failing at the deadline if it never
-    /// returns. A plain thread: a stuck one does not hold the test runtime.
-    fn close_within_deadline(mut console: Conpty) -> io::Result<()> {
+    /// Runs `close(value)` on its own thread and waits at most `deadline`.
+    /// `None` when it did not finish. A plain thread: a stuck one does not
+    /// hold the test runtime (it is leaked, which ends with the process).
+    fn run_bounded<T: Send + 'static, R: Send + 'static>(
+        value: T,
+        deadline: Duration,
+        close: fn(T) -> R,
+    ) -> Option<R> {
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(console.close());
+            let _ = done.send(close(value));
         });
-        finished.recv_timeout(DEADLINE).expect("close did not return")
+        finished.recv_timeout(deadline).ok()
+    }
+
+    /// Owns a value whose teardown may hang, so a test never leaves that
+    /// teardown to an unbounded `Drop`. Dropping runs `close` on its own
+    /// thread; if it misses the deadline the drop panics, except while the
+    /// test is already panicking (a second panic would abort the run), when
+    /// it is reported on stderr instead.
+    struct Bounded<T: Send + 'static> {
+        value: Option<T>,
+        deadline: Duration,
+        close: fn(T),
+    }
+
+    impl<T: Send + 'static> Bounded<T> {
+        fn new(value: T, deadline: Duration, close: fn(T)) -> Self {
+            Self { value: Some(value), deadline, close }
+        }
+    }
+
+    impl<T: Send + 'static> std::ops::Deref for Bounded<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            self.value.as_ref().expect("closed")
+        }
+    }
+
+    impl<T: Send + 'static> std::ops::DerefMut for Bounded<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.value.as_mut().expect("closed")
+        }
+    }
+
+    impl<T: Send + 'static> Drop for Bounded<T> {
+        fn drop(&mut self) {
+            let Some(value) = self.value.take() else { return };
+            if run_bounded(value, self.deadline, self.close).is_some() {
+                return;
+            }
+            if std::thread::panicking() {
+                eprintln!("hamn test: close missed its {:?} deadline", self.deadline);
+            } else {
+                panic!("close missed its {:?} deadline", self.deadline);
+            }
+        }
+    }
+
+    /// A console whose drop is bounded by `DEADLINE`.
+    type Console = Bounded<Conpty>;
+
+    fn spawn(command_line: &str, columns: u16, rows: u16) -> Console {
+        let console = Conpty::spawn(command_line, columns, rows).unwrap();
+        Bounded::new(console, DEADLINE, drop)
+    }
+
+    /// `close` and its result, failing at the deadline if it never returns.
+    fn close_within_deadline(mut console: Console) -> io::Result<()> {
+        let value = console.value.take().expect("closed");
+        run_bounded(value, DEADLINE, |mut console| console.close())
+            .expect("close did not return")
+    }
+
+    #[test]
+    fn windows_bounded_drop_panics_when_close_misses_the_deadline() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let guard = Bounded::new(blocked, Duration::from_millis(50), |blocked| {
+            let _ = blocked.recv();
+        });
+        let panic = std::panic::catch_unwind(move || drop(guard)).unwrap_err();
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.contains("deadline"), "{message:?}");
+        drop(release); // lets the leaked close thread end
+    }
+
+    #[test]
+    fn windows_bounded_drop_does_not_double_panic_while_panicking() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let panic = std::panic::catch_unwind(move || {
+            let _guard = Bounded::new(blocked, Duration::from_millis(50), |blocked| {
+                let _ = blocked.recv();
+            });
+            panic!("test body failed");
+        })
+        .unwrap_err();
+        // The body's own panic survives; a guard panic would have aborted.
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"test body failed"));
+        drop(release);
+    }
+
+    #[test]
+    fn windows_bounded_drop_runs_close_once_within_the_deadline() {
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let guard = Bounded::new(closed.clone(), DEADLINE, |closed| {
+            closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        drop(guard);
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Whether `text` has `mode con`'s `Columns:` reporting exactly
@@ -439,27 +540,27 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_conpty_relays_child_output() {
-        let mut console = Conpty::spawn("cmd /c echo hi", 80, 24).unwrap();
+        let mut console = spawn("cmd /c echo hi", 80, 24);
         output_until(&mut console, "hi").await;
     }
 
     #[tokio::test]
     async fn windows_conpty_relays_input() {
         let mut console =
-            Conpty::spawn("cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24).unwrap();
+            spawn("cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24);
         console.write(b"abc\r").unwrap();
         output_until(&mut console, "got abc").await;
     }
 
     #[tokio::test]
     async fn windows_conpty_reports_exit_code() {
-        let console = Conpty::spawn("cmd /c exit 5", 80, 24).unwrap();
+        let console = spawn("cmd /c exit 5", 80, 24);
         assert_eq!(exit_code(&console), 5);
     }
 
     #[tokio::test]
     async fn windows_conpty_resize_reaches_child() {
-        let mut console = Conpty::spawn("cmd /k mode con", 80, 24).unwrap();
+        let mut console = spawn("cmd /k mode con", 80, 24);
         let before =
             output_matching(&mut console, "Columns: 80", |seen| reports_columns(seen, 80)).await;
         assert!(!reports_columns(&before, 100), "{before:?}");
@@ -544,7 +645,7 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_conpty_close_ends_process_tree() {
-        let console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let console = spawn(TREE, 80, 24);
         let members = tree_members(&console).await;
         close_within_deadline(console).unwrap();
         for member in members {
@@ -563,7 +664,7 @@ mod windows_tests {
     /// the close on hosted Windows ARM64.
     #[tokio::test]
     async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
-        let mut console = Conpty::spawn(TREE, 80, 24).unwrap();
+        let mut console = spawn(TREE, 80, 24);
         let members = tree_members(&console).await;
         let pseudoconsole = console.pseudoconsole.take().unwrap();
         // Nothing reads the output here; the queue holds far more than this tree writes.
