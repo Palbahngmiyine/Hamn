@@ -1231,6 +1231,7 @@ mod command_line_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+    use crate::conpty::windows_tests::{Bounded, DEADLINE, reports_columns};
     use std::{
         os::windows::io::{AsRawHandle, FromRawHandle},
         path::PathBuf,
@@ -1241,14 +1242,21 @@ mod windows_tests {
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
-    const DEADLINE: Duration = Duration::from_secs(10);
+    /// A session whose drop (job ended, pseudoconsole closed) is bounded by
+    /// `DEADLINE`, so no test leaves an unbounded `Drop` when it returns or
+    /// unwinds.
+    type Live = Bounded<Session>;
+
+    fn bounded(session: Session) -> Live {
+        Bounded::new(session, DEADLINE, drop)
+    }
 
     fn system(program: &str) -> PathBuf {
         let root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
         std::path::Path::new(&root).join("System32").join(program)
     }
 
-    fn session(program: &str, line: &str) -> Session {
+    fn session(program: &str, line: &str) -> Live {
         // Built directly: parsing reads the environment (HOME), which a
         // Windows test need not have.
         let invocation = Invocation {
@@ -1260,7 +1268,7 @@ mod windows_tests {
             reset_selection: false,
             body: None,
         };
-        Session::spawn_console(&system(program), line, None, invocation, 80, 24).unwrap()
+        bounded(Session::spawn_console(&system(program), line, None, invocation, 80, 24).unwrap())
     }
 
     /// Feeds output to the screen until `done` holds; panics at the deadline.
@@ -1327,11 +1335,13 @@ mod windows_tests {
         let kubectl_exe = scratch.0.join("kubectl.exe");
         std::fs::copy(system("cmd.exe"), &kubectl_exe).unwrap();
         let asked = std::sync::Mutex::new(Vec::new());
-        let mut session = Session::start_with(kubectl(&["/c", "echo hi& exit 7"]), 80, 24, |name| {
-            asked.lock().unwrap().push(name.to_string());
-            Some(kubectl_exe.clone())
-        })
-        .unwrap();
+        let mut session = bounded(
+            Session::start_with(kubectl(&["/c", "echo hi& exit 7"]), 80, 24, |name| {
+                asked.lock().unwrap().push(name.to_string());
+                Some(kubectl_exe.clone())
+            })
+            .unwrap(),
+        );
         assert_eq!(*asked.lock().unwrap(), ["kubectl"]);
         run_until(&mut session, "exit and end", finished).await;
         assert_eq!(session.exit, Some(7));
@@ -1498,14 +1508,26 @@ mod windows_tests {
         run_until(&mut session, "exit after interrupt", finished).await;
     }
 
-    /// A resize reaches the console: `mode con` reports the new width.
+    /// A resize reaches the console: `mode con` reports the new width, as its
+    /// `Columns:` value (a bare "100" also matches the rows, a path or the
+    /// echoed input), after it reported the old one.
     #[tokio::test]
     async fn windows_session_resize_reaches_the_console() {
         let mut session = session("cmd.exe", "cmd /k");
         run_until(&mut session, "a prompt", |s| s.parser.screen().contents().contains('>')).await;
+        session.input(b"mode con\r").unwrap();
+        run_until(&mut session, "Columns: 80", |s| {
+            reports_columns(&s.parser.screen().contents(), 80)
+        })
+        .await;
+        let before = session.parser.screen().contents();
+        assert!(!reports_columns(&before, 100), "{before:?}");
         session.resize(100, 33).unwrap();
         session.input(b"mode con\r").unwrap();
-        run_until(&mut session, "the new width", |s| s.parser.screen().contents().contains("100")).await;
+        run_until(&mut session, "Columns: 100", |s| {
+            reports_columns(&s.parser.screen().contents(), 100)
+        })
+        .await;
         session.signal(libc::SIGTERM).unwrap();
         run_until(&mut session, "exit after SIGTERM", finished).await;
     }
