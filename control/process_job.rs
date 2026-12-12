@@ -17,7 +17,10 @@
 //!   again, at most [`LEADER_EXIT_WAIT`], so a broken job handle neither
 //!   leaves the leader running nor blocks `Drop` without bound.
 //! - A cleanup failure of `Drop` goes to stderr. A caller that must route it
-//!   elsewhere (the TUI) calls `terminate` itself, which settles the job.
+//!   elsewhere calls `terminate` itself, which settles the job so `Drop`
+//!   writes nothing: `QueryProcess` and the exec plugin's `ProcessGroup` send
+//!   the failure to `query_process::report`, which holds it while the TUI
+//!   draws.
 //! - Windows only. [`only_thread`], the one decision that is not an OS call,
 //!   is plain and tested on every OS.
 //!
@@ -70,7 +73,7 @@ fn abandon_after_kill<H>(
 }
 
 #[cfg(windows)]
-pub use job::{Job, spawn};
+pub use job::{Job, end_process, spawn};
 
 #[cfg(windows)]
 mod job {
@@ -238,7 +241,39 @@ mod job {
         }
     }
 
+    /// Request termination on a borrowed process handle, then allow up to
+    /// LEADER_EXIT_WAIT milliseconds for exit. An already exiting process
+    /// may reject termination, so only the wait decides success.
+    pub fn end_process(process: BorrowedHandle<'_>) -> io::Result<()> {
+        let killed = check(unsafe { TerminateProcess(process.as_raw_handle(), 1) });
+        wait_exited(process).map_err(|wait| match killed {
+            Ok(()) => wait,
+            Err(kill) => io::Error::new(
+                wait.kind(),
+                format!("could not terminate process: {kill}; could not confirm exit: {wait}"),
+            ),
+        })
+    }
+
     impl Job {
+        /// Puts a process that is still suspended into a new job whose handle
+        /// closing kills every member. For a caller that created the process
+        /// itself (ConPTY cannot use `spawn`) and resumes it after this
+        /// returns. `process` needs `PROCESS_SET_QUOTA | PROCESS_TERMINATE`
+        /// and `SYNCHRONIZE`, which `CreateProcessW`'s handle has.
+        pub fn adopt(process: BorrowedHandle<'_>) -> io::Result<Job> {
+            let job = create_job()?;
+            check(unsafe {
+                AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle())
+            })?;
+            Ok(Job {
+                job,
+                leader: process.try_clone_to_owned()?,
+                terminated: AtomicBool::new(false),
+                settled: AtomicBool::new(false),
+            })
+        }
+
         /// Ends every member, then waits for the leader to have exited.
         /// Idempotent: a group that is already gone succeeds.
         pub fn terminate(&self) -> io::Result<()> {
@@ -252,9 +287,7 @@ mod job {
         /// Ends the leader alone, through its own handle, then waits for it.
         /// The fallback when the job could not be terminated.
         fn end_leader(&self) -> io::Result<()> {
-            // A leader that already exited makes this fail; the wait decides.
-            unsafe { TerminateProcess(self.leader.as_raw_handle(), 1) };
-            wait_exited(self.leader.as_handle())
+            end_process(self.leader.as_handle())
         }
 
         /// The process IDs now in the job.
@@ -311,6 +344,16 @@ mod job {
             let mut inside = 0;
             check(unsafe { IsProcessInJob(process, self.job.as_raw_handle(), &mut inside) })?;
             Ok(inside != 0)
+        }
+
+        /// Makes the next `terminate` fail at once: the job handle becomes a
+        /// valid handle of the wrong type (the leader's process), so
+        /// `TerminateJobObject` rejects it. Closing the real job here ends any
+        /// member left, so call it only after the leader has been waited for.
+        #[cfg(test)]
+        pub fn break_job_handle(&mut self) -> io::Result<()> {
+            self.job = self.leader.try_clone()?;
+            Ok(())
         }
     }
 
