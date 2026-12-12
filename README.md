@@ -9,13 +9,14 @@
 
 ----
 
-Hamn manages a Linux VM, its Docker Engine, and external Kubernetes clusters
-from one macOS executable. Run `hamn` for the terminal interface or
+Hamn manages a Linux VM and its Docker Engine on macOS. On Linux and
+Windows it connects to an existing Docker Engine. All three builds can
+use external Kubernetes clusters. Run `hamn` for the terminal interface or
 use `hamn --headless` for headless automation.
 
 ----
 
-## Requirements
+## macOS requirements
 
 - Apple Silicon Mac with macOS 13 or later.
 - Container images built for `linux/arm64`. The guest image has no amd64
@@ -24,7 +25,7 @@ use `hamn --headless` for headless automation.
 TUI container browsing requires Docker CLI; Kubernetes browsing requires kubectl.
 Docker Desktop is not required.
 
-## Install
+## Install on macOS
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 \
@@ -35,7 +36,7 @@ curl -fsSL --proto '=https' --tlsv1.2 \
 It downloads Hamn and its Linux guest image, verifies both, and installs the
 `hamn` command in `~/.local/bin`. Update later with `hamn upgrade`.
 
-## Getting started
+## Getting started on macOS
 
 ```sh
 hamn
@@ -45,12 +46,32 @@ export DOCKER_HOST="unix://$HOME/.hamn/work/docker.sock"
 docker compose up -d
 ```
 
-`hamn --headless capabilities` lists every headless operation.
+## Linux and Windows
+
+Build from source with `cargo build --locked -p hamn`. Use the binary in
+`target/debug` (`hamn.exe` on Windows). The installer above is for macOS.
+For TUI browsing, install the Docker CLI or kubectl for the view you use.
+
+- Linux uses the host kernel. `hamn --headless vm list` returns an empty list.
+- Windows lists existing WSL distributions. Use `vm status`, `vm start` or
+  `vm stop` with `--profile <distribution>`. Start and stop require WSL 2
+  and `--yes`. Each start leaves a `sleep` process in the distribution.
+  Stop terminates all its processes, including unrelated workloads.
+
+`hamn --headless docker containers list` uses `DOCKER_HOST`, falling back
+to `unix:///var/run/docker.sock` on Linux or `npipe:////./pipe/docker_engine`
+on Windows. Selecting a WSL distribution does not select a Docker Engine.
+For changes, pass `--host-engine` and `--yes`. To use a Docker CLI context
+for reads or changes, select `--context <name>` instead of `--host-engine`.
+
+On every OS, `hamn --headless capabilities` reports the current `platform`
+and `supportedOperations`.
 
 ## Development
 
-Building Hamn from source needs Apple Silicon macOS 13+, Apple command-line
-developer tools, and the Rust toolchain in `rust-toolchain.toml`.
+Use the Rust toolchain in `rust-toolchain.toml` and a native C toolchain.
+The macOS build requires Apple Silicon, macOS 13+ and Apple command-line
+developer tools.
 
 ## Security
 
