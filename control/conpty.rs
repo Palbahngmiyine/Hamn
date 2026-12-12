@@ -253,11 +253,11 @@ impl Conpty {
         let (leader, thread) = (owned(created.hProcess), owned(created.hThread));
         drop(attributes);
 
-        let job = Job::adopt(leader.as_handle()).inspect_err(|_| end_suspended(&leader))?;
+        let job = Job::adopt(leader.as_handle())
+            .map_err(|error| spawn_error(error, end_suspended(&leader)))?;
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             let error = io::Error::last_os_error();
-            end_suspended(&leader);
-            return Err(error);
+            return Err(spawn_error(error, job.terminate()));
         }
 
         let (queue, output) = mpsc::channel(OUTPUT_QUEUE);
@@ -306,6 +306,11 @@ impl Conpty {
     }
 
     pub fn close(&mut self) -> io::Result<()> {
+        // An explicit close already returned any error to its caller. Drop
+        // must not terminate again or print that error over the TUI.
+        if self.reader.is_none() {
+            return Ok(());
+        }
         // Ends every member first, so the console has no client left to wait
         // for; dropping the receiver makes the reader discard from here on.
         let ended = self.job.terminate();
@@ -326,17 +331,23 @@ impl Conpty {
 impl Drop for Conpty {
     fn drop(&mut self) {
         if let Err(error) = self.close() {
-            eprintln!("hamn: cannot close pseudoconsole: {error}");
+            crate::query_process::report(format!("cannot close pseudoconsole: {error}"));
         }
     }
 }
 
-/// Ends a child that has not run and waits for it.
-fn end_suspended(process: &OwnedHandle) {
-    use windows_sys::Win32::System::Threading::TerminateProcess;
-    unsafe {
-        TerminateProcess(process.as_raw_handle(), 1);
-        WaitForSingleObject(process.as_raw_handle(), INFINITE);
+/// Before adoption there may be no job. Use the same bounded process
+/// termination as the job's fallback, including when termination fails.
+fn end_suspended(process: &OwnedHandle) -> io::Result<()> {
+    crate::process_job::end_process(process.as_handle())
+}
+
+fn spawn_error(error: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::other(format!(
+            "{error}; could not end the suspended console child: {cleanup}"
+        )),
     }
 }
 
@@ -374,6 +385,29 @@ mod windows_tests {
         let why = found.unwrap_or_else(|_| "deadline".into());
         assert!(why.is_empty(), "no {what:?} in {seen:?}: {why}");
         seen
+    }
+
+    /// A synchronize-only handle cannot kill the suspended child. Keep the
+    /// real handle for cleanup even if the production wait never returns.
+    #[test]
+    fn windows_conpty_failed_termination_does_not_wait_forever() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let mut child = Bounded::new(child, DEADLINE, |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id()) };
+        assert!(!handle.is_null());
+        let result = run_bounded(owned(handle), 2 * DEADLINE, |handle| end_suspended(&handle));
+        assert!(child.try_wait().unwrap().is_none());
+        let error = result.expect("suspended process cleanup hung").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     /// The leader's exit code. Waits for the exit with the deadline first,
