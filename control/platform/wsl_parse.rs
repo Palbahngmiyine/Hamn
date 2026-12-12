@@ -13,9 +13,6 @@ use std::ffi::OsStr;
 /// The most characters of raw output a `coreProtocol` failure quotes.
 const QUOTE_CHARS: usize = 120;
 
-/// Docker's own default on Windows (bollard `DEFAULT_NAMED_PIPE`).
-const DEFAULT_DOCKER_HOST: &str = "npipe:////./pipe/docker_engine";
-
 /// One row of `wsl.exe --list --verbose`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Distro {
@@ -391,14 +388,7 @@ pub fn unavailable(problem: String) -> Failure {
 /// `DOCKER_HOST` when set and non-empty, else the default named pipe
 /// (Requirement 5.7). A non-UTF-8 value is refused, not replaced.
 pub fn docker_endpoint(docker_host: Option<&OsStr>) -> Result<String> {
-    match docker_host {
-        None => Ok(DEFAULT_DOCKER_HOST.to_owned()),
-        Some(value) if value.is_empty() => Ok(DEFAULT_DOCKER_HOST.to_owned()),
-        Some(value) => value
-            .to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| Failure::new("invalidRequest", "DOCKER_HOST is not valid UTF-8")),
-    }
+    super::host_endpoint(Platform::Wsl, docker_host)
 }
 
 fn protocol(problem: &str, raw: &str) -> Failure {

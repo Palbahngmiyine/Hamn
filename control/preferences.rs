@@ -94,13 +94,36 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid or unsafe ~/.hamn/tui.json; choose a default workspace to replace it")
 }
 pub fn path() -> io::Result<PathBuf> {
-    // A Windows console often sets only USERPROFILE.
-    let home = std::env::var_os("HOME").or_else(|| {
-        cfg!(not(unix))
-            .then(|| std::env::var_os("USERPROFILE"))
-            .flatten()
-    });
-    Ok(PathBuf::from(home.ok_or_else(invalid)?).join(".hamn/tui.json"))
+    path_from(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn path_from(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+    let home = crate::platform::config_home(windows, var).ok_or_else(invalid)?;
+    Ok(PathBuf::from(home).join(".hamn/tui.json"))
+}
+
+#[cfg(test)]
+mod platform {
+    use super::*;
+
+    #[test]
+    fn windows_preferences_never_use_an_empty_home_as_the_current_directory() {
+        for home in [None, Some(""), Some("preferred")] {
+            for profile in [None, Some(""), Some("fallback")] {
+                let path = path_from(true, |key| match key {
+                    "HOME" => home.map(Into::into),
+                    "USERPROFILE" => profile.map(Into::into),
+                    _ => unreachable!(),
+                });
+                let expected = match (home, profile) {
+                    (Some("preferred"), _) => Some("preferred"),
+                    (_, Some("fallback")) => Some("fallback"),
+                    _ => None,
+                };
+                assert_eq!(path.ok(), expected.map(|dir| Path::new(dir).join(".hamn/tui.json")));
+            }
+        }
+    }
 }
 // Unix and Windows each check owner, link count and no-follow before touching
 // the file (the Windows checks are in `windows_files`). Rather than read or

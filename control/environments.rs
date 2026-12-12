@@ -1,5 +1,6 @@
 use crate::{model::{Failure, Request, Result}, native::{self, Invocation}, preferences::Workspace};
 use serde_json::{Value, json};
+use crate::platform::{CURRENT, Platform};
 
 pub async fn containers(config: Option<&str>) -> Result<Value> {
     let profile_query = Request { words: vec!["vm".into(), "list".into()], timeout: 30, ..Default::default() };
@@ -11,7 +12,10 @@ pub async fn containers(config: Option<&str>) -> Result<Value> {
     let (profiles, contexts) = tokio::join!(profiles, native::query(&context_query));
     let mut rows = Vec::new();
     match profiles {
+        // Preserve WSL row identities when opening the distribution list.
+        Ok(Value::Array(distros)) if CURRENT == Platform::Wsl => rows.extend(distros),
         Ok(Value::Array(profiles)) => for mut profile in profiles { profile["environmentKind"] = "hamn".into(); rows.push(profile); },
+        Err(error) if CURRENT == Platform::Wsl => rows.push(json!({"name":"WSL distributions unavailable", "reason":error.message, "disabled":true})),
         Err(error) => rows.push(json!({"name":"Hamn profiles unavailable", "reason":error.message, "disabled":true})),
         _ => {},
     }

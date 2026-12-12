@@ -607,6 +607,15 @@ pub fn command_workspace(text: &str, fallback: Workspace) -> Workspace {
     }
 }
 pub fn parse(text: &str, state: &State) -> Result<Invocation> {
+    parse_for(text, state, crate::platform::CURRENT, std::env::var_os("DOCKER_HOST").as_deref())
+}
+
+fn parse_for(
+    text: &str,
+    state: &State,
+    platform: crate::platform::Platform,
+    docker_host: Option<&std::ffi::OsStr>,
+) -> Result<Invocation> {
     let mut args = split_command(text)?;
     let explicit_program = args
         .first()
@@ -678,6 +687,8 @@ pub fn parse(text: &str, state: &State) -> Result<Invocation> {
         if workspace == Workspace::Containers {
             if let Some(context) = &state.docker_context {
                 defaults.extend(["--context".into(), context.clone()]);
+            } else if platform != crate::platform::Platform::MacVm {
+                defaults.extend(["--host".into(), crate::platform::host_endpoint(platform, docker_host)?]);
             } else {
                 let home =
                     std::env::var("HOME").map_err(|e| Failure::new("configurationInvalid", e))?;
@@ -943,6 +954,34 @@ pub async fn query(invocation: &Invocation) -> Result<Value> {
         } else {
             Value::Array(vec![value])
         })
+    }
+}
+
+#[cfg(test)]
+mod platform {
+    use super::*;
+    use crate::platform::Platform::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn host_cli_uses_the_engine_and_never_offers_a_profile_repair() {
+        let mut state = State::new(Default::default());
+        state.request.profile = None;
+        for (os, default) in [(LinuxHost, "unix:///var/run/docker.sock"), (Wsl, "npipe:////./pipe/docker_engine")] {
+            for (input, expected) in [(None, default), (Some(""), default), (Some("tcp://localhost:2375"), "tcp://localhost:2375")] {
+                let inv = parse_for("", &state, os, input.map(OsStr::new)).unwrap();
+                assert_eq!(inv.args, ["--host", expected, "ps"]);
+                assert_eq!(inv.hamn_profile, None);
+                assert_eq!(inv.target, format!("--host {expected}"));
+            }
+            let explicit = parse_for("docker --context remote ps", &state, os, None).unwrap();
+            assert_eq!(explicit.args, ["--context", "remote", "ps"]);
+            let secret = OsStr::new("tcp://user:password@localhost:2375");
+            let Err(error) = parse_for("ps", &state, os, Some(secret)) else {
+                panic!("credentials must not reach the process arguments or screen");
+            };
+            assert!(!error.message.contains("password"));
+        }
     }
 }
 

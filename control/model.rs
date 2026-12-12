@@ -20,6 +20,10 @@ pub struct Request {
     pub words: Vec<String>,
     #[arg(long)]
     pub profile: Option<String>,
+    #[cfg_attr(target_os = "macos", arg(skip))]
+    #[cfg_attr(not(target_os = "macos"), arg(long, help = "Target the Docker Engine at DOCKER_HOST or the OS default endpoint"))]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_engine: bool,
     #[arg(long)]
     pub context: Option<String>,
     #[arg(
@@ -223,6 +227,17 @@ impl Request {
             .any(|(op, mutation)| *op == self.operation() && *mutation)
     }
     pub fn impact(&self) -> String {
+        self.impact_for(crate::platform::CURRENT)
+    }
+    pub(crate) fn impact_for(&self, platform: crate::platform::Platform) -> String {
+        use crate::platform::Platform::*;
+        match (platform, self.operation().as_str()) {
+            (LinuxHost, "vm list") => return "Linux has no Hamn-managed VMs.".into(),
+            (Wsl, "vm list") => return "List installed WSL distributions and their versions.".into(),
+            (Wsl, "vm start") => return "Start the WSL 2 distribution and leave a sleep process running until it stops.".into(),
+            (Wsl, "vm stop") => return "Terminate the selected WSL 2 distribution and all processes in it.".into(),
+            _ => {}
+        }
         match self.operation().as_str() {
             "vm create" => "Create a profile and its VM configuration.".into(),
             "vm configure" => "Change the stopped VM's CPU, memory or disk settings.".into(),
@@ -250,6 +265,9 @@ impl Request {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_for(crate::platform::CURRENT)
+    }
+    fn validate_for(&self, platform: crate::platform::Platform) -> Result<()> {
         let invalid = |message| Failure::new("invalidRequest", message);
         if !OPERATIONS.iter().any(|(op, _)| *op == self.operation()) {
             // `vm status work`: a profile-taking VM operation followed by a word.
@@ -309,9 +327,19 @@ impl Request {
                 "an explicit --profile is required; list profiles with: hamn --headless vm list",
             ));
         }
-        if self.words.first().is_some_and(|word| word == "docker")
-            && (self.profile.is_some() == self.context.is_some())
-        {
+        let docker = self.words[0] == "docker";
+        let profile_engine = platform == crate::platform::Platform::MacVm;
+        if self.host_engine && (!docker || profile_engine || self.context.is_some()) {
+            return Err(invalid("--host-engine requires host Docker without --context"));
+        }
+        if docker && !profile_engine {
+            if self.profile.is_some() {
+                return Err(invalid("Docker does not use VM profiles on this platform; use --host-engine or --context"));
+            }
+            if self.mutates() && !self.host_engine && self.context.is_none() {
+                return Err(invalid("Docker changes require --host-engine or --context"));
+            }
+        } else if docker && (self.profile.is_some() == self.context.is_some()) {
             return Err(invalid(if self.profile.is_some() {
                 "Docker requires exactly one explicit --profile or --context"
             } else {
@@ -399,7 +427,7 @@ impl Request {
             }
         }
         if let Some(profile) = &self.profile {
-            if !profile_name_ok(profile, cfg!(windows)) {
+            if !profile_name_ok(profile, platform == crate::platform::Platform::Wsl) {
                 return Err(invalid("invalid profile name"));
             }
         }
@@ -470,8 +498,12 @@ impl Request {
         Ok(())
     }
     pub fn target(&self) -> Value {
-        json!({"profile":self.profile,"workspace":self.workspace,"context":self.context,
-            "namespace":self.namespace,"name":self.name,"dockerConfig":self.docker_config})
+        let mut target = json!({"profile":self.profile,"workspace":self.workspace,"context":self.context,
+            "namespace":self.namespace,"name":self.name,"dockerConfig":self.docker_config});
+        if self.host_engine {
+            target["hostEngine"] = true.into();
+        }
+        target
     }
 }
 
@@ -498,6 +530,53 @@ pub fn envelope(request: &Request, id: &str, result: Result<Value>) -> Value {
     };
     json!({"schemaVersion":1,"requestId":id,"ok":error.is_null(),
         "target":request.target(),"data":data,"error":error})
+}
+
+#[cfg(test)]
+mod platform {
+    use super::*;
+    use crate::platform::Platform::*;
+
+    #[test]
+    fn host_reads_need_no_profile_and_writes_need_a_single_explicit_engine() {
+        for os in [LinuxHost, Wsl] {
+            let mut request = Request::try_parse_from(["hamn", "--headless", "docker", "containers", "list"]).unwrap();
+            request.validate_for(os).unwrap();
+            request.words[2] = "stop".into();
+            request.name = Some("web".into());
+            request.yes = true;
+            assert!(request.validate_for(os).is_err());
+            request.profile = Some("Ubuntu-24.04".into());
+            assert!(request.validate_for(os).is_err());
+            request.profile = Some("default".into());
+            assert!(request.validate_for(os).is_err());
+            request.profile = None;
+            request.host_engine = true;
+            request.validate_for(os).unwrap();
+            assert!(request.validate_for(MacVm).is_err());
+            request.yes = false;
+            assert!(request.validate_for(os).is_err());
+            request.yes = true;
+            request.context = Some("remote".into());
+            assert!(request.validate_for(os).is_err());
+            request.host_engine = false;
+            request.validate_for(os).unwrap();
+            request.words = vec!["vm".into(), "list".into()];
+            request.host_engine = true;
+            assert!(request.validate_for(os).is_err());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn host_engine_flag_is_an_explicit_docker_target() {
+        let mut r = Request::try_parse_from([
+            "hamn", "--headless", "docker", "containers", "stop", "web", "--host-engine", "--yes",
+        ]).unwrap();
+        r.normalize().unwrap();
+        r.validate().unwrap();
+        assert_eq!(r.target()["hostEngine"], true);
+    }
 }
 
 #[cfg(test)]

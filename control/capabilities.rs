@@ -1,5 +1,5 @@
 use crate::model::{OPERATIONS, Request};
-use crate::platform::{CURRENT, Support, support};
+use crate::platform::{CURRENT, Platform, Support, support};
 use serde_json::{Value, json};
 
 /// `operations` lists every registered operation on every platform;
@@ -21,6 +21,10 @@ pub fn describe() -> Value {
 }
 
 fn operation(name: &str, mutation: bool) -> Value {
+    operation_for(name, mutation, CURRENT)
+}
+
+fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let words: Vec<_> = name.split_whitespace().collect();
     let domain = words[0];
     let action = *words.last().unwrap();
@@ -49,17 +53,28 @@ fn operation(name: &str, mutation: bool) -> Value {
             !upgrade && !apply,
         );
     }
-    if matches!(domain, "vm" | "docker") && name != "vm list" && !workspace {
+    let host_docker = domain == "docker" && platform != Platform::MacVm;
+    if host_docker {
+        add(
+            "host-engine",
+            json!({"type":"boolean","const":true,"description":"Use DOCKER_HOST or the host default. Reads use this engine unless a context is selected."}),
+            false,
+        );
+    } else if matches!(domain, "vm" | "docker") && name != "vm list" && !workspace {
         add(
             "profile",
-            json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}}),
+            if platform == Platform::Wsl {
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}})
+            } else {
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}})
+            },
             domain == "vm",
         );
     }
     if domain == "docker" {
         add(
             "context",
-            json!({"type":"string", "minLength":1, "maxLength":253, "pattern":"^[^\\u0000-\\u001F\\u007F-\\u009F]+$", "description":"Explicit external Docker context, exclusive with profile; requires Docker CLI"}),
+            json!({"type":"string", "minLength":1, "maxLength":253, "pattern":"^[^\\u0000-\\u001F\\u007F-\\u009F]+$", "description": if host_docker { "Explicit Docker CLI context, exclusive with host-engine" } else { "Explicit external Docker context, exclusive with profile; requires Docker CLI" }}),
             false,
         );
         add(
@@ -106,7 +121,8 @@ fn operation(name: &str, mutation: bool) -> Value {
             );
         }
     }
-    if domain == "vm" && matches!(action, "create" | "configure" | "start" | "up") {
+    if domain == "vm" && matches!(action, "create" | "configure" | "start" | "up")
+        && !(platform == Platform::Wsl && action == "start") {
         for (flag, unit) in [
             ("cpu", "virtual CPUs"),
             ("memory", "GiB of memory"),
@@ -226,7 +242,14 @@ fn operation(name: &str, mutation: bool) -> Value {
     };
     let mut arguments = json!({"type":"object", "properties":properties, "required":required});
     if domain == "docker" {
-        arguments["oneOf"] = json!([{"required":["profile"],"not":{"required":["context"]}}, {"required":["context"],"not":{"required":["profile"]}}]);
+        if host_docker {
+            arguments["not"] = json!({"anyOf":[{"required":["profile"]},{"required":["host-engine","context"]}]});
+            if mutation {
+                arguments["oneOf"] = json!([{"required":["host-engine"]}, {"required":["context"]}]);
+            }
+        } else {
+            arguments["oneOf"] = json!([{"required":["profile"],"not":{"required":["context"]}}, {"required":["context"],"not":{"required":["profile"]}}]);
+        }
         arguments["dependentRequired"] = json!({"docker-config":["context"]});
     }
     if upgrade {
@@ -238,9 +261,34 @@ fn operation(name: &str, mutation: bool) -> Value {
         arguments["if"] = json!({"required":["dry-run"],"properties":{"dry-run":{"const":true}}});
         arguments["else"] = json!({"required":["yes"]});
     }
-    json!({"name":name, "mutates":mutation, "impact":request.impact(),
+    json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
         "arguments":arguments,
         "output": if action == "logs" {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}})
+}
+
+#[cfg(test)]
+mod platform {
+    use super::*;
+    use crate::platform::Platform::*;
+
+    #[test]
+    fn host_schema_distinguishes_engines_from_distributions() {
+        for os in [LinuxHost, Wsl] {
+            let read = operation_for("docker containers list", false, os);
+            assert!(read["arguments"]["properties"].get("profile").is_none());
+            assert!(read["arguments"].get("oneOf").is_none());
+            let write = operation_for("docker containers stop", true, os);
+            assert_eq!(write["arguments"]["oneOf"], json!([
+                {"required":["host-engine"]}, {"required":["context"]}
+            ]));
+        }
+        let start = operation_for("vm start", true, Wsl);
+        let args = &start["arguments"]["properties"];
+        assert_eq!(args["profile"]["pattern"], "^[A-Za-z0-9._-]+$");
+        for flag in ["cpu", "memory", "disk"] {
+            assert!(args.get(flag).is_none());
+        }
+    }
 }
 
 #[cfg(test)]
