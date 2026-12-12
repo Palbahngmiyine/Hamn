@@ -3,6 +3,8 @@ use std::io::IsTerminal;
 mod capabilities;
 mod cluster_kinds;
 mod command_input;
+#[cfg(windows)]
+mod conpty;
 // The C core's Rust side; only control/platform/macos.rs calls it.
 #[cfg(target_os = "macos")]
 mod core;

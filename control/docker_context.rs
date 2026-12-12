@@ -139,22 +139,7 @@ async fn bridge(
             }
             Ok(())
         };
-        tokio::pin!(completion, to_daemon, from_daemon);
-        let mut input_done = false;
-        loop {
-            tokio::select! {
-                // A normally exited CLI may still have a finite stdout tail in its
-                // pipe. Reaping the leader must not discard those response bytes.
-                result = &mut completion => { result?; from_daemon.await?; break; },
-                // End of output does not say why the CLI stopped. Its exit status
-                // must be known before the client sees the stream close, or a
-                // failed transport surfaces as the client's bare connection error.
-                // `dial-stdio` closes stdout only as it exits; a CLI that lingered
-                // would be bounded by the request deadline, which drops this future.
-                result = &mut from_daemon => { result?; completion.await?; break; },
-                result = &mut to_daemon, if !input_done => { result?; input_done = true; },
-            }
-        }
+        relay_io(completion, to_daemon, from_daemon).await?;
     }
     // A Unix socket half-closes here. A named pipe has no half-close: this
     // only flushes, and the client sees the end when the instance is dropped.
@@ -163,6 +148,109 @@ async fn bridge(
         // response and closed its end. That is a completed half-close.
         Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
         result => result,
+    }
+}
+
+/// Keep polling input and output independently until the CLI exits. The
+/// request deadline bounds a transport that never reports its status.
+#[cfg(any(unix, windows))]
+async fn relay_io(
+    completion: impl Future<Output = io::Result<()>>,
+    to_daemon: impl Future<Output = io::Result<()>>,
+    from_daemon: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    tokio::pin!(completion, to_daemon, from_daemon);
+    let mut input_done = false;
+    let mut output_done = false;
+    loop {
+        tokio::select! {
+            result = &mut completion => {
+                result?;
+                // Preserve any finite stdout tail after a successful exit.
+                if !output_done {
+                    from_daemon.await?;
+                }
+                return Ok(());
+            },
+            result = &mut from_daemon, if !output_done => {
+                result?;
+                // The CLI may still need stdin EOF before it can exit.
+                output_done = true;
+            },
+            result = &mut to_daemon, if !input_done => {
+                // A CLI rejecting a context may close stdin before its
+                // status and stderr arrive. Keep the original diagnosis.
+                if let Err(error) = result
+                    && error.kind() != io::ErrorKind::BrokenPipe
+                {
+                    return Err(error);
+                }
+                input_done = true;
+            },
+        }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod relay_tests {
+    use super::*;
+    use tokio::{
+        sync::oneshot,
+        time::{Duration, timeout},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_context_input_closed_before_the_transport_reports_its_failure() {
+        let (closed, wait) = oneshot::channel();
+        let input = async move {
+            closed.send(()).unwrap();
+            Err(io::ErrorKind::BrokenPipe.into())
+        };
+        let status = async {
+            wait.await.unwrap();
+            Err(io::Error::other("transport exited 7: no such context"))
+        };
+        let result = relay_io(status, input, std::future::pending());
+        let error = timeout(Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "transport exited 7: no such context");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_context_unrelated_input_errors_stop_the_relay() {
+        let input = async { Err(io::ErrorKind::ConnectionReset.into()) };
+        let result = relay_io(std::future::pending(), input, std::future::pending());
+        let error = timeout(Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_context_stdout_eof_still_forwards_client_close_to_cli() {
+        let (output_done, wait_output) = oneshot::channel();
+        let (input_done, wait_input) = oneshot::channel();
+        let output = async move {
+            output_done.send(()).unwrap();
+            Ok(())
+        };
+        let input = async move {
+            wait_output.await.unwrap();
+            input_done.send(()).unwrap();
+            Ok(())
+        };
+        let status = async move {
+            wait_input.await.unwrap();
+            Ok(())
+        };
+        let result = relay_io(status, input, output);
+        timeout(Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 

@@ -288,7 +288,7 @@ pub fn release_reports() -> Vec<String> {
 }
 
 #[cfg(any(unix, windows))]
-fn report(message: String) {
+pub(crate) fn report(message: String) {
     match held_reports().as_mut() {
         Some(held) => held.push(message),
         None => eprintln!("hamn: {message}"),

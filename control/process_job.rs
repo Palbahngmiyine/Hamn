@@ -6,8 +6,9 @@
 //!   resumes it, so the child runs no code outside the job. It returns the
 //!   tokio [`Child`] (its pipes and exit status work as usual) and the
 //!   [`Job`]. The caller must not set `creation_flags`: `spawn` replaces
-//!   them. A failed assignment or resume terminates and waits for the child,
-//!   then returns the error; the child has run nothing.
+//!   them. A failed assignment or resume requests termination and waits up to
+//!   `LEADER_EXIT_WAIT` for exit even if termination failed. The original
+//!   error is returned with cleanup details if exit could not be confirmed.
 //! - Dropping or [`Job::terminate`]ing the [`Job`] ends the whole group, then
 //!   waits (at most [`LEADER_EXIT_WAIT`]) until the leader has exited.
 //!   Descendants end shortly after; they are not waited for.
@@ -43,8 +44,33 @@ fn only_thread(ids: &[u32]) -> io::Result<u32> {
     }
 }
 
+/// A failed attach can already have closed a kill-on-close job. In that
+/// case the second kill can fail while the child is still exiting. Only
+/// the bounded wait on the original process handle can confirm exit.
+#[cfg(any(windows, test))]
+fn abandon_after_kill<H>(
+    error: io::Error,
+    killed: io::Result<()>,
+    handle: Option<H>,
+    wait: impl FnOnce(H) -> io::Result<()>,
+) -> io::Error {
+    let waited = match handle {
+        Some(handle) => wait(handle),
+        None => Err(io::Error::other("no process handle")),
+    };
+    match (killed, waited) {
+        (_, Ok(())) => error,
+        (Ok(()), Err(wait)) => io::Error::other(format!(
+            "{error}; could not confirm suspended child exit: {wait}"
+        )),
+        (Err(kill), Err(wait)) => io::Error::other(format!(
+            "{error}; could not kill the suspended child: {kill}; could not confirm exit: {wait}"
+        )),
+    }
+}
+
 #[cfg(windows)]
-pub use job::{Job, spawn};
+pub use job::{Job, end_process, spawn};
 
 #[cfg(windows)]
 mod job {
@@ -103,17 +129,10 @@ mod job {
     /// Ends a child that never ran, keeping the first error and adding what
     /// went wrong while ending it.
     fn abandon(child: &mut Child, error: io::Error) -> io::Error {
-        let ended = child.start_kill().and_then(|()| match child.raw_handle() {
+        super::abandon_after_kill(error, child.start_kill(), child.raw_handle(), |raw| {
             // SAFETY: the Child owns the handle for this whole call.
-            Some(raw) => wait_exited(unsafe { BorrowedHandle::borrow_raw(raw) }),
-            None => Ok(()),
-        });
-        match ended {
-            Ok(()) => error,
-            Err(cleanup) => io::Error::other(format!(
-                "{error}; also could not end the suspended child: {cleanup}"
-            )),
-        }
+            wait_exited(unsafe { BorrowedHandle::borrow_raw(raw) })
+        })
     }
 
     fn attach(child: &Child) -> io::Result<Job> {
@@ -219,7 +238,39 @@ mod job {
         }
     }
 
+    /// Request termination on a borrowed process handle, then allow up to
+    /// LEADER_EXIT_WAIT milliseconds for exit. An already exiting process
+    /// may reject termination, so only the wait decides success.
+    pub fn end_process(process: BorrowedHandle<'_>) -> io::Result<()> {
+        let killed = check(unsafe { TerminateProcess(process.as_raw_handle(), 1) });
+        wait_exited(process).map_err(|wait| match killed {
+            Ok(()) => wait,
+            Err(kill) => io::Error::new(
+                wait.kind(),
+                format!("could not terminate process: {kill}; could not confirm exit: {wait}"),
+            ),
+        })
+    }
+
     impl Job {
+        /// Puts a process that is still suspended into a new job whose handle
+        /// closing kills every member. For a caller that created the process
+        /// itself (ConPTY cannot use `spawn`) and resumes it after this
+        /// returns. `process` needs `PROCESS_SET_QUOTA | PROCESS_TERMINATE`
+        /// and `SYNCHRONIZE`, which `CreateProcessW`'s handle has.
+        pub fn adopt(process: BorrowedHandle<'_>) -> io::Result<Job> {
+            let job = create_job()?;
+            check(unsafe {
+                AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle())
+            })?;
+            Ok(Job {
+                job,
+                leader: process.try_clone_to_owned()?,
+                terminated: AtomicBool::new(false),
+                settled: AtomicBool::new(false),
+            })
+        }
+
         /// Ends every member, then waits for the leader to have exited.
         /// Idempotent: a group that is already gone succeeds.
         pub fn terminate(&self) -> io::Result<()> {
@@ -233,9 +284,7 @@ mod job {
         /// Ends the leader alone, through its own handle, then waits for it.
         /// The fallback when the job could not be terminated.
         fn end_leader(&self) -> io::Result<()> {
-            // A leader that already exited makes this fail; the wait decides.
-            unsafe { TerminateProcess(self.leader.as_raw_handle(), 1) };
-            wait_exited(self.leader.as_handle())
+            end_process(self.leader.as_handle())
         }
 
         /// The process IDs now in the job.
@@ -328,6 +377,28 @@ mod job {
 
         const DEADLINE: Duration = Duration::from_secs(10);
 
+        /// Reproduce the job closing during a failed attach, before resume.
+        #[tokio::test]
+        async fn windows_abandon_confirms_exit_after_the_job_closed() {
+            let mut child = Command::new("cmd")
+                .args(["/d", "/c", "exit 0"])
+                .creation_flags(CREATE_SUSPENDED)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let job = create_job().unwrap();
+            let raw = child.raw_handle().unwrap();
+            // SAFETY: the job and child own both handles during assignment.
+            check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), raw) }).unwrap();
+            drop(job);
+            let result = abandon(&mut child, io::Error::from_raw_os_error(123));
+            assert_eq!(result.raw_os_error(), Some(123), "{result}");
+            assert!(
+                child.try_wait().unwrap().is_some(),
+                "child outlived abandon"
+            );
+        }
+
         /// The child is assigned before its thread is resumed, so it has been
         /// in the job since before its first instruction.
         #[tokio::test]
@@ -412,7 +483,61 @@ mod job {
 
 #[cfg(test)]
 mod tests {
-    use super::only_thread;
+    use super::{abandon_after_kill, only_thread};
+    use std::io;
+
+    #[test]
+    fn windows_abandon_waits_after_a_failed_kill_and_keeps_the_attach_error() {
+        let mut waited = false;
+        let result = abandon_after_kill(
+            io::Error::from_raw_os_error(123),
+            Err(io::Error::other("kill failed")),
+            Some(7),
+            |handle| {
+                assert_eq!(handle, 7);
+                waited = true;
+                Ok(())
+            },
+        );
+        assert!(waited, "the failed kill skipped the exit wait");
+        assert_eq!(result.raw_os_error(), Some(123));
+    }
+
+    #[test]
+    fn windows_abandon_reports_a_missing_process_handle() {
+        let result = abandon_after_kill(
+            io::Error::other("attach failed"),
+            Ok(()),
+            None::<u32>,
+            |_| panic!("no handle to wait on"),
+        );
+        let message = result.to_string();
+        assert!(
+            message.contains("attach failed") && message.contains("no process handle"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn windows_abandon_reports_a_timeout_even_after_a_failed_kill() {
+        for kill_failed in [false, true] {
+            let killed = if kill_failed {
+                Err(io::Error::other("kill failed"))
+            } else {
+                Ok(())
+            };
+            let result =
+                abandon_after_kill(io::Error::other("attach failed"), killed, Some(7), |_| {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "exit timeout"))
+                });
+            let message = result.to_string();
+            assert!(
+                message.contains("attach failed") && message.contains("exit timeout"),
+                "{message}"
+            );
+            assert_eq!(message.contains("kill failed"), kill_failed, "{message}");
+        }
+    }
 
     #[test]
     fn only_thread_requires_exactly_one() {
