@@ -598,6 +598,7 @@ struct ctl_status {
     int pid;
     uint64_t start_sec;
     uint64_t start_usec;
+    char state[32];
 };
 
 enum ctl_status_result {
@@ -665,6 +666,9 @@ static enum ctl_status_result ctl_status_read(
         status->pid = (int)pid->valuedouble;
         status->start_sec = (uint64_t)sec->valuedouble;
         status->start_usec = (uint64_t)usec->valuedouble;
+        if (strlen(state->valuestring) < sizeof(status->state))
+            snprintf(status->state, sizeof(status->state), "%s",
+                     state->valuestring);
     }
     cJSON_Delete(j);
     return valid ? CTL_STATUS_VALID : CTL_STATUS_UNCERTAIN;
@@ -687,8 +691,11 @@ static int process_identity_same(const struct process_identity *a,
                   sizeof(a->executable_uuid)) == 0;
 }
 
+enum identity_policy { RECOVER_IDENTITY, REQUIRE_STORED_IDENTITY };
+
 static enum vm_process_state ctl_identity_adopt(
-    const struct profile *p, const struct ctl_status *status, int *pid_out)
+    const struct profile *p, const struct ctl_status *status, int *pid_out,
+    enum identity_policy policy)
 {
     struct process_identity identity = { .pid = status->pid };
     if (proc_start_identity(status->pid, &identity.start_sec,
@@ -707,7 +714,8 @@ static enum vm_process_state ctl_identity_adopt(
                     stored_identity_read(p, &stored) == 0 &&
                     process_identity_same(&stored, &identity);
     if (!persisted) {
-        if (process_looks_like_hamn(status->pid) != 1)
+        if (policy == REQUIRE_STORED_IDENTITY ||
+            process_looks_like_hamn(status->pid) != 1)
             return VM_PROCESS_UNVERIFIED;
         if (stored_identity_write(p, &identity) != 0 ||
             pid_file_write(p, identity.pid) != 0) {
@@ -724,7 +732,9 @@ static enum vm_process_state ctl_identity_adopt(
 
 static enum vm_process_state process_probe(const struct profile *p,
                                            int *pid_out,
-                                           long long ctl_deadline_ms)
+                                           long long ctl_deadline_ms,
+                                           enum identity_policy policy,
+                                           struct ctl_status *observed)
 {
     int pid = -1;
     if (pid_out)
@@ -738,8 +748,13 @@ static enum vm_process_state process_probe(const struct profile *p,
     struct ctl_status status;
     enum ctl_status_result ctl_result =
         ctl_status_read(p, &status, ctl_deadline_ms);
-    if (ctl_result == CTL_STATUS_VALID)
-        return ctl_identity_adopt(p, &status, pid_out);
+    if (ctl_result == CTL_STATUS_VALID) {
+        enum vm_process_state state =
+            ctl_identity_adopt(p, &status, pid_out, policy);
+        if (state == VM_PROCESS_VERIFIED && observed)
+            *observed = status;
+        return state;
+    }
     if (ctl_result == CTL_STATUS_UNCERTAIN)
         return VM_PROCESS_UNVERIFIED;
 
@@ -785,7 +800,20 @@ static enum vm_process_state process_probe(const struct profile *p,
 
 enum vm_process_state vm_process_probe(const struct profile *p, int *pid_out)
 {
-    return process_probe(p, pid_out, CTL_STATUS_NO_DEADLINE);
+    return process_probe(p, pid_out, CTL_STATUS_NO_DEADLINE,
+                         RECOVER_IDENTITY, NULL);
+}
+
+const char *vm_live_state_readonly(const struct profile *p, char *buf, size_t cap)
+{
+    /* Use only the reply whose identity we checked. A process seen before
+     * its control socket is available does not establish a live VM state. */
+    struct ctl_status observed = {0};
+    enum vm_process_state state = process_probe(
+        p, NULL, CTL_STATUS_NO_DEADLINE, REQUIRE_STORED_IDENTITY, &observed);
+    snprintf(buf, cap, "%s", state == VM_PROCESS_STALE ? "stopped" :
+             observed.state[0] ? observed.state : "unknown");
+    return buf;
 }
 
 int vm_running_pid(const struct profile *p, int budget_ms)
@@ -796,8 +824,9 @@ int vm_running_pid(const struct profile *p, int budget_ms)
     if (now < 0)
         return -1;
     int pid = -1;
-    return process_probe(p, &pid, now + budget_ms) == VM_PROCESS_VERIFIED ?
-           pid : -1;
+    enum vm_process_state state =
+        process_probe(p, &pid, now + budget_ms, RECOVER_IDENTITY, NULL);
+    return state == VM_PROCESS_VERIFIED ? pid : -1;
 }
 
 static int wait_owned_pid_gone(const struct process_identity *identity,

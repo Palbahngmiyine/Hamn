@@ -15,6 +15,36 @@ mod platform {
     }
 
     #[tokio::test]
+    async fn mac_vm_access_is_neither_advertised_as_supported_nor_dispatched() {
+        let path = std::env::temp_dir().join(format!("hamn-access-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let home = Home(path);
+        for args in [&["capabilities"][..], &["vm", "access", "--workspace", "."]] {
+            let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hamn"));
+            cmd.env("HOME", &home.0)
+                .env("USERPROFILE", &home.0)
+                .current_dir(&home.0)
+                .arg("--headless")
+                .args(args)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+                .await
+                .expect("headless request did not exit")
+                .unwrap();
+            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if args[0] == "capabilities" {
+                assert!(output.status.success(), "{response}");
+                let supported = response["data"]["supportedOperations"].as_array().unwrap();
+                assert!(supported.iter().any(|name| name == "vm list"));
+                assert!(!supported.iter().any(|name| name == "vm access"));
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{response}");
+                assert_eq!(response["error"]["code"], "unsupportedOnPlatform");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn headless_host_requests_reach_only_the_selected_engine() {
         let id = std::process::id();
         let path = std::env::temp_dir().join(format!("hamn-host-{id}"));

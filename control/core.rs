@@ -10,6 +10,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 unsafe extern "C" {
     fn proc_cancel_install() -> i32;
     fn hamn_control_query(profile: *const libc::c_char, result: *mut *mut libc::c_char) -> i32;
+    fn hamn_control_access(
+        profile: *const libc::c_char,
+        path: *const libc::c_char,
+        result: *mut *mut libc::c_char,
+    ) -> i32;
     fn hamn_control_free(result: *mut libc::c_char);
     // C borrows profile for this call and writes refusal on every return: owned
     // UTF-8 JSON on 7 (release only with hamn_control_free), null otherwise.
@@ -118,14 +123,21 @@ fn query(profile: Option<&CString>) -> Result<Value> {
             &mut output,
         )
     };
+    query_result(rc, output)
+}
+
+/// Both query functions in core/control.h transfer a NUL-terminated JSON
+/// allocation on success. Consume it here, including on a decoding error.
+fn query_result(rc: i32, output: *mut libc::c_char) -> Result<Value> {
     if rc != 0 {
         // errno first: it is only meaningful right after the failed call.
         let os_error = std::io::Error::last_os_error();
         let reason = recorded_error();
+        let code = if rc == 2 { "invalidRequest" } else { "profileUnavailable" };
         return Err(if reason.is_empty() {
-            Failure::new("profileUnavailable", os_error)
+            Failure::new(code, os_error)
         } else {
-            Failure::new("profileUnavailable", reason)
+            Failure::new(code, reason)
         });
     }
     if output.is_null() {
@@ -332,6 +344,25 @@ fn execute(request: &Request) -> Result<Value> {
     let mut output = std::ptr::null_mut();
     if operation == "vm list" {
         return query(None);
+    }
+    if operation == "vm access" {
+        let directory = match request.workspace.as_deref() {
+            Some(".") => Some(std::env::current_dir()
+                .map_err(|e| Failure::new("invalidRequest", e))?.into_os_string().into_encoded_bytes()),
+            path => path.map(|path| path.as_bytes().to_vec()),
+        };
+        let directory = directory.map(CString::new).transpose()
+            .map_err(|e| Failure::new("invalidRequest", e))?;
+        // SAFETY: both optional strings live through the call. The access
+        // query never sweeps the profiles that its caller wants to inspect.
+        let rc = unsafe {
+            hamn_control_access(
+                pointer,
+                directory.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                &mut output,
+            )
+        };
+        return query_result(rc, output);
     }
     if operation == "vm status" {
         return query(profile.as_ref());

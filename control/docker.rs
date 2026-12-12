@@ -153,6 +153,73 @@ async fn reach(endpoint: &str, name_unreachable_endpoint: bool) -> Result<Docker
         .map_err(failure)
 }
 
+/// Read one profile's forwarded Docker socket for `vm access`. Version negotiation
+/// and the four concurrent GETs share a five-second budget. Dropping this future
+/// cancels the reads. Return only resource identities and container state; raw
+/// metadata and daemon error messages can contain credentials. A failed list
+/// is null with a code in errors, unlike an empty list. Negotiation failure
+/// returns only errors.engine.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) async fn inventory(endpoint: &str) -> Value {
+    use tokio::time::{Duration, Instant, timeout_at};
+
+    async fn read<T>(
+        deadline: Instant,
+        request: impl Future<Output = std::result::Result<T, bollard::errors::Error>>,
+        select: impl FnOnce(T) -> Vec<Value>,
+    ) -> std::result::Result<Vec<Value>, String> {
+        match timeout_at(deadline, request).await {
+            Ok(Ok(rows)) => Ok(select(rows)),
+            Ok(Err(error)) => Err(failure(error).code),
+            Err(_) => Err("timeout".into()),
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let docker = match timeout_at(deadline, reach(endpoint, false)).await {
+        Ok(Ok(docker)) => docker,
+        Ok(Err(error)) => return json!({"errors":{"engine":error.code}}),
+        Err(_) => return json!({"errors":{"engine":"timeout"}}),
+    };
+    let all = ListContainersOptions { all: true, ..Default::default() };
+    let (containers, images, volumes, networks) = tokio::join!(
+        read(deadline, docker.list_containers(Some(all)), |rows| {
+            rows.into_iter().map(|c| json!({
+                "id":c.id, "names":c.names, "image":c.image, "state":c.state
+            })).collect()
+        }),
+        read(deadline, docker.list_images(None::<ListImagesOptions>), |rows| {
+            rows.into_iter()
+                .map(|i| json!({"id":i.id, "tags":i.repo_tags}))
+                .collect()
+        }),
+        read(deadline, docker.list_volumes(None::<ListVolumesOptions>), |response| {
+            response.volumes.unwrap_or_default().into_iter()
+                .map(|v| json!({"name":v.name}))
+                .collect()
+        }),
+        read(deadline, docker.list_networks(None), |rows| {
+            rows.into_iter().map(|n| json!({"id":n.id, "name":n.name})).collect()
+        }),
+    );
+    let mut result = json!({"errors":{}});
+    for (kind, list) in [
+        ("containers", containers),
+        ("images", images),
+        ("volumes", volumes),
+        ("networks", networks),
+    ] {
+        result[kind] = match list {
+            Ok(rows) => Value::Array(rows),
+            Err(code) => {
+                result["errors"][kind] = code.into();
+                Value::Null
+            }
+        };
+    }
+    result
+}
+
 /// Whether an error in `error`'s source chain, `error` included, is an I/O
 /// error of kind `TimedOut`, such as a TCP connect's `ETIMEDOUT`.
 fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -397,6 +464,100 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inventory_keeps_only_identities_and_separates_empty_from_failed_reads() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{Duration, timeout};
+
+        for partial in [false, true] {
+            let scratch = Scratch::new();
+            let path = scratch.0.join("inventory.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let serve = async {
+                // One negotiation, then the four lists in any order.
+                for index in 0..5 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut request = String::new();
+                    while reader.read_line(&mut request).await.unwrap() > 2 {}
+                    let mut words = request.split_whitespace();
+                    assert_eq!(words.next(), Some("GET"));
+                    let target = words.next().unwrap();
+                    let (route, query) = target.split_once('?').unwrap_or((target, ""));
+                    assert_eq!(index == 0, route.ends_with("/version"));
+                    let (status, body) = match route {
+                        p if p.ends_with("/version") => (200, json!({"ApiVersion":"1.47"})),
+                        p if p.ends_with("/containers/json") => {
+                            assert!(query.split('&').any(|arg| arg == "all=true"), "{target}");
+                            (200, json!([{"Id":"c", "Names":["/web"], "Image":"app", "State":"exited",
+                                "Command":"private", "Labels":{"key":"private"}}]))
+                        }
+                        p if p.ends_with("/images/json") && partial => (403, json!({"message":"private"})),
+                        p if p.ends_with("/images/json") => (200, json!([{
+                            "Id":"i", "ParentId":"", "RepoTags":["app:v1"], "RepoDigests":[],
+                            "Created":0, "Size":1, "SharedSize":0, "Containers":1, "Labels":{"key":"private"}
+                        }])),
+                        p if p.ends_with("/volumes") && partial => (200, json!({"Volumes":null})),
+                        p if p.ends_with("/volumes") => (200, json!({"Volumes":[{
+                            "Name":"data", "Driver":"local", "Scope":"local", "Mountpoint":"/private",
+                            "Labels":{}, "Options":{"key":"private"}
+                        }]})),
+                        p if p.ends_with("/networks") => (200, json!([{
+                            "Name":"bridge", "Id":"n", "Labels":{"key":"private"}
+                        }])),
+                        _ => panic!("unexpected request: {target}"),
+                    };
+                    let body = body.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+            };
+            let endpoint = format!("unix://{}", path.display());
+            let (result, served) = tokio::join!(
+                super::inventory(&endpoint),
+                timeout(Duration::from_secs(6), serve)
+            );
+            served.expect("expected one version and four list requests");
+            let mut expected = json!({
+                "containers":[{"id":"c", "names":["/web"], "image":"app", "state":"exited"}],
+                "images":[{"id":"i", "tags":["app:v1"]}],
+                "volumes":[{"name":"data"}],
+                "networks":[{"id":"n", "name":"bridge"}],
+                "errors":{}
+            });
+            if partial {
+                expected["images"] = json!(null);
+                expected["volumes"] = json!([]);
+                expected["errors"] = json!({"images":"permissionDenied"});
+            }
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn inventory_bounds_engine_negotiation_and_omits_endpoint_errors() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("silent.sock");
+        let endpoint = format!("unix://{}", path.display());
+        assert_eq!(
+            super::inventory(&endpoint).await,
+            serde_json::json!({"errors":{"engine":"dockerUnavailable"}})
+        );
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            super::inventory(&endpoint).await,
+            serde_json::json!({"errors":{"engine":"timeout"}})
+        );
+        assert_eq!(start.elapsed().as_secs(), 5);
     }
 
     // bollard handles unix:// only on Unix builds.

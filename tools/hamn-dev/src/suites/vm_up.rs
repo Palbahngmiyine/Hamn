@@ -31,6 +31,11 @@ pub fn main(filters: &[String]) -> ExitCode {
         "vm-up",
         "a workspace's VM is created, reused, stopped and purged by vm up and vm down alone",
         vec![
+            case("vm_access_finds_workspaces_and_configured_shares", vm_access_finds_workspaces_and_configured_shares),
+            case("vm_access_matches_only_valid_share_sources", vm_access_matches_only_valid_share_sources),
+            case("vm_access_never_claims_or_reclaims_stale_records", vm_access_never_claims_or_reclaims_stale_records),
+            #[cfg(target_os = "macos")]
+            case("vm_access_reads_only_a_verified_running_engine", vm_access_reads_only_a_verified_running_engine),
             case("a_refused_vm_up_leaves_no_profile_it_made", a_refused_vm_up_leaves_no_profile_it_made),
             case("a_new_profile_that_cannot_start_is_deleted_again", a_new_profile_that_cannot_start_is_deleted_again),
             case("a_new_profile_unconfirmed_or_unrecorded_is_deleted_again", a_new_profile_unconfirmed_or_unrecorded_is_deleted_again),
@@ -573,6 +578,170 @@ fn reclaim(home: &Home, record: &str) -> (Option<i32>, String) {
 fn sorted(mut names: Vec<String>) -> Vec<String> {
     names.sort();
     names
+}
+
+fn vm_access_finds_workspaces_and_configured_shares() {
+    let home = Home::new();
+    assert_eq!(home.run(&["vm", "access"])["data"], json!([]));
+    assert!(!home.hamn().exists());
+    let tree = home.directory("project");
+    let git = home.directory("git");
+    let child = tree.join("work here");
+    fs::create_dir(&child).unwrap();
+    let alias = home.path().join("alias");
+    std::os::unix::fs::symlink(&child, &alias).unwrap();
+    let name = profile_of(&tree);
+    home.make_ephemeral(&tree, Some(&real(&git)));
+    home.make_ephemeral(&home.directory("project-other"), None);
+    assert_eq!(home.run(&["vm", "create", "--profile", "work", "--cpu", "3", "--yes"])["ok"], true);
+    let before = home.tree();
+    let all = home.run(&["vm", "access"]);
+    assert_eq!(all["data"].as_array().unwrap().len(), 3, "{all}");
+    let one = home.run(&["vm", "access", "--profile", &name]);
+    let row = &one["data"][0];
+    assert_eq!(one["data"].as_array().unwrap().len(), 1);
+    assert_eq!(row["name"], name);
+    assert_eq!(row["workspace"], json!(real(&tree)));
+    assert_eq!(row["workspaceStatus"], "verified");
+    assert_eq!(row["state"], "stopped");
+    assert_eq!(row["dockerStatus"], "unavailable");
+    assert_eq!(row.get("resources"), Some(&Value::Null));
+    assert_eq!(row["sharedDirectories"], json!([
+        {"hostPath":real(&tree), "guestPath":real(&tree), "writable":true},
+        {"hostPath":real(&git), "guestPath":real(&git), "writable":false}
+    ]));
+    let mut here = home.command(&["vm", "access", "--workspace", "."], &[]);
+    let current = api_fixtures::run(here.current_dir(&child), None, Duration::from_secs(10)).json();
+    let linked = home.run(&["vm", "access", "--workspace", alias.to_str().unwrap()]);
+    assert_eq!(current["data"], linked["data"]);
+    let rows = current["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{current}");
+    assert!(rows.iter().any(|row| row["name"] == name && row["match"] == "workspace"));
+    assert!(rows.iter().any(|row| row["name"] == "work" && row["match"] == "sharedDirectory"
+        && row["cpus"] == 3 && row["workspace"].is_null() && row["workspaceStatus"] == "none"));
+    assert_eq!(home.tree(), before);
+}
+
+fn vm_access_matches_only_valid_share_sources() {
+    let home = Home::new();
+    let outside = TempDir::new("hamn-other-");
+    let tree = real(&home.directory("tree"));
+    let alias = real(home.path()).join("alias");
+    std::os::unix::fs::symlink(&tree, &alias).unwrap();
+    assert_eq!(home.run(&["vm", "create", "--profile", "manual", "--yes"])["ok"], true);
+    let config = home.hamn().join("manual/config.yaml");
+    let query = |path: &Path| home.run(&["vm", "access", "--workspace", path.to_str().unwrap()]);
+    let share = |source: &Path, writable| {
+        private_file(&config, &format!("mountHome: false\nmounts:\n{}", mount(source, writable)));
+    };
+    share(&tree, true);
+    assert_eq!(query(&tree)["data"][0]["match"], "sharedDirectory");
+    assert_eq!(query(&home.directory("tree-two"))["data"], json!([]));
+    share(&alias, false);
+    assert_eq!(query(&tree)["data"], json!([]));
+    share(&real(outside.path()), true);
+    assert_eq!(query(outside.path())["data"], json!([]));
+    share(&real(outside.path()), false);
+    assert_eq!(query(outside.path())["data"][0]["match"], "sharedDirectory");
+}
+
+fn vm_access_never_claims_or_reclaims_stale_records() {
+    let home = Home::new();
+    let tree = home.directory("tree");
+    let profile = home.make_ephemeral(&tree, None);
+    private_file(&profile.join("disk.img"), "still here");
+    fs::rename(&tree, home.path().join("old")).unwrap();
+    let before = home.tree();
+    let missing = home.run(&["vm", "access"]);
+    assert_eq!(missing["data"][0]["workspaceStatus"], "unverified", "{missing}");
+    let lookup = ["vm", "access", "--workspace", tree.to_str().unwrap()];
+    failure(&home.run(&lookup), "invalidRequest", "does not exist");
+    failure(&home.run(&["vm", "access", "--workspace", "tree"]), "invalidRequest", "absolute");
+    failure(&home.run(&["vm", "access", "--workspace", ".", "--profile", "work"]), "invalidRequest", "either");
+    assert_eq!(home.tree(), before);
+    fs::create_dir(&tree).unwrap();
+    assert_eq!(home.run(&lookup)["data"], json!([]));
+    private_file(&profile.join("ephemeral"), "malformed\n");
+    assert_eq!(home.run(&lookup)["data"], json!([]));
+    fs::write(profile.join("ephemeral"), b"1 2 /bad\xff\n").unwrap();
+    let invalid = home.run(&["vm", "access"]);
+    assert_eq!(invalid["data"][0]["workspaceStatus"], "unverified", "{invalid}");
+    assert_eq!(invalid["data"][0]["workspace"], Value::Null);
+    private_file(&profile.join("config.yaml"), "private-setting: hidden-value\n");
+    let broken = home.run(&["vm", "access"]);
+    assert_eq!(broken["data"][0]["configurationError"], true, "{broken}");
+    assert!(!broken.to_string().contains("private-setting"));
+    private_file(&profile.join("deleted"), "");
+    assert_eq!(home.run(&["vm", "access"])["data"], json!([]));
+    assert_eq!(fs::read_to_string(profile.join("disk.img")).unwrap(), "still here");
+}
+
+/// The test process answers as vmrun. Even a working Docker socket must be
+/// ignored if its VM is stopped, unverified or awaiting recovery.
+#[cfg(target_os = "macos")]
+fn vm_access_reads_only_a_verified_running_engine() {
+    use crate::suites::workspace_live::processes::{System, Table};
+    use crate::support::http::{Options, Response, Server};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    let home = Home::new();
+    let tree = home.directory("project");
+    let profile = home.make_ephemeral(&tree, None);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let _engine = Server::unix(&profile.join("docker.sock"), Options::default(), move |request| {
+        seen.lock().unwrap().push(request.method.clone());
+        let body = match request.path().rsplit('/').next().unwrap() {
+            "version" => json!({"ApiVersion":"1.47"}),
+            "volumes" => return Response::json(403, &json!({"message":"sensitive detail"})).into(),
+            "json" if request.path().ends_with("/containers/json") => json!([
+                {"Id":"one","Names":["/app"],"State":"running","Command":"sensitive detail"}
+            ]),
+            _ => json!([]),
+        };
+        Response::json(200, &body).into()
+    });
+    let socket = profile.join("docker.sock");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let lookup = ["vm", "access", "--workspace", tree.to_str().unwrap()];
+    assert_eq!(home.run(&lookup)["data"][0]["state"], "stopped");
+    let id = System.identity(std::process::id() as i32).unwrap();
+    let listener = UnixListener::bind(profile.join("vmrun.sock")).unwrap();
+    let observe = || std::thread::scope(|scope| {
+        let worker = scope.spawn(|| home.run(&lookup));
+        let limit = Duration::from_secs(5);
+        assert!(!crate::support::pty::readable(&[listener.as_raw_fd()], limit).is_empty());
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(limit)).unwrap();
+        let mut request = String::new();
+        BufReader::new(&socket).read_line(&mut request).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&request).unwrap(), json!({"cmd":"status"}));
+        // Like vmrun, send the complete status line in one write.
+        let status = json!({"state":"running","pid":id.pid,
+            "start_sec":id.start_sec,"start_usec":id.start_usec});
+        socket.write_all(format!("{status}\n").as_bytes()).unwrap();
+        worker.join().unwrap()
+    });
+    assert_eq!(observe()["data"][0]["state"], "unknown");
+    private_file(&profile.join("vmrun.pid"), &format!("{}\n", id.pid));
+    private_file(&profile.join("vmrun.identity"),
+        &format!("{} {} {} {}\n", id.pid, id.start_sec, id.start_usec, id.executable_uuid));
+    let answer = observe();
+    let row = &answer["data"][0];
+    assert_eq!(row["dockerStatus"], "ready", "{answer}");
+    assert_eq!(row["resources"]["containers"][0]["names"], json!(["/app"]));
+    assert_eq!(row["resources"]["errors"], json!({"volumes":"permissionDenied"}));
+    assert!(!answer.to_string().contains("sensitive detail"));
+    let other = home.path().join("other.sock");
+    fs::rename(&socket, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &socket).unwrap();
+    assert_eq!(observe()["data"][0]["resources"]["errors"]["engine"], "dockerUnavailable");
+    fs::rename(&other, &socket).unwrap();
+    private_file(&profile.join("operation.json"), "broken");
+    assert_eq!(observe()["data"][0]["dockerStatus"], "recoveryRequired");
+    assert_eq!(*calls.lock().unwrap(), ["GET"; 5]);
 }
 
 /// A worktree deleted while its VM is stopped: the next vm list purges its
