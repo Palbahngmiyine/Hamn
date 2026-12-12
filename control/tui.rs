@@ -806,7 +806,8 @@ impl NoSuspend {
 /// any fields. Otherwise the initial CLI query could run on a different host.
 fn validate_startup(request: &Request) -> Result<()> {
     if CURRENT != Platform::MacVm {
-        if request.docker_config.is_some()
+        if request.context.is_some()
+            && request.docker_config.is_some()
             && (request.kubeconfig.is_some() || request.namespace.is_some())
         {
             return Err(crate::model::Failure::new(
@@ -842,6 +843,28 @@ fn startup_targets(mut request: Request, first: Workspace, platform: Platform) -
     (request, other)
 }
 
+/// The first-run picker has no target until Enter. Its placeholder states
+/// never dispatch a query. Later settings changes just swap live states.
+fn initial_targets(
+    request: Request,
+    saved: Option<Workspace>,
+    platform: Platform,
+) -> (Request, Request, Option<Request>) {
+    if saved.is_none() && platform != Platform::MacVm {
+        return (Request::default(), Request::default(), Some(request));
+    }
+    let (initial, alternate) = startup_targets(request, saved.unwrap_or(Workspace::Containers), platform);
+    (initial, alternate, None)
+}
+
+fn open_workspace(request: Request, workspace: Workspace) -> State {
+    let mut state = State::for_workspace(request, workspace);
+    if state.request.operation() != "k8s contexts list" {
+        state.native = crate::native::parse("", &state).ok();
+    }
+    state
+}
+
 pub async fn run(request: Request) -> std::io::Result<()> {
     validate_startup(&request).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: {}", error.code, error.message))
@@ -859,16 +882,15 @@ pub async fn run(request: Request) -> std::io::Result<()> {
     let mut settings = false;
     let mut choice = saved.unwrap_or(Workspace::Containers).index();
     let first = saved.unwrap_or(Workspace::Containers);
-    let (initial, alternate) = startup_targets(request, first, CURRENT);
-    let mut state = State::for_workspace(initial, first);
-    let mut other = State::for_workspace(
-        alternate,
-        if state.workspace == Workspace::Containers {
-            Workspace::Kubernetes
-        } else {
-            Workspace::Containers
-        },
-    );
+    let (initial, alternate, mut pending) = initial_targets(request, saved, CURRENT);
+    let (mut state, mut other) = if pending.is_some() {
+        let mut other = State::new(alternate);
+        other.workspace = Workspace::Kubernetes;
+        (State::new(initial), other)
+    } else {
+        let second = if first == Workspace::Containers { Workspace::Kubernetes } else { Workspace::Containers };
+        (open_workspace(initial, first), open_workspace(alternate, second))
+    };
     let mut terminal = ratatui::init();
     let _restore = Restore;
     // A line on stderr would land in the middle of the screen from now on.
@@ -904,12 +926,6 @@ pub async fn run(request: Request) -> std::io::Result<()> {
         sender: kinds_sender,
     };
     let mut exit_after_cancel = false;
-    if state.request.operation() != "k8s contexts list" {
-        state.native = crate::native::parse("", &state).ok();
-    }
-    if other.request.operation() != "k8s contexts list" {
-        other.native = crate::native::parse("", &other).ok();
-    }
     if !choosing {
         job.refresh(&mut state);
     }
@@ -1189,6 +1205,11 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                                     choosing = false; settings = false;
                                     settings_error = result.err().map(|error| error.to_string()).unwrap_or_default();
                                     if state.workspace != workspace { std::mem::swap(&mut state, &mut other); }
+                                    if let Some(request) = pending.take() {
+                                        let (initial, alternate) = startup_targets(request, workspace, CURRENT);
+                                        state = open_workspace(initial, workspace);
+                                        other = open_workspace(alternate, other.workspace);
+                                    }
                                     job.refresh(&mut state);
                                 },
                             }
@@ -1434,6 +1455,21 @@ pub async fn run(request: Request) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_run_waits_for_the_workspace_before_binding_a_bare_context() {
+        use Workspace::*;
+        for os in [Platform::LinuxHost, Platform::Wsl] {
+            let request = Request { context: Some("work".into()), ..Request::default() };
+            let (primary, alternate, pending) = initial_targets(request, None, os);
+            assert!(primary.context.is_none() && alternate.context.is_none());
+            for chosen in [Containers, Kubernetes] {
+                let (initial, other) = startup_targets(pending.clone().unwrap(), chosen, os);
+                assert_eq!(initial.context.as_deref(), Some("work"));
+                assert!(other.context.is_none());
+            }
+        }
+    }
+
     #[test]
     fn startup_never_copies_a_context_between_engines_and_clusters() {
         use Workspace::*;
