@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.2 (2026-12-12)
+
+## What's Changed
+* fix(tui): keep failures readable and the message area steady by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/106
+* feat(control): add the platform layer and route macOS through it by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/108
+* ci: land the Linux CI jobs and the Linux backend on main by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/114
+* fix(control): compile the terminal and process layer for Windows (T3a) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/111
+* fix(control): compile the installer and upgrade layers for Windows (T3b) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/115
+* ci: build Hamn and run the platform tests on Windows x64 and Arm64 (T5W) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/116
+* feat(docker): name the endpoint when the Engine cannot be reached off macOS (T2b) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/112
+* feat(platform): list, start and stop WSL 2 distributions on Windows (T4) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/117
+* fix(control): match kubectl and Windows program searches exactly (T6) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/118
+* ci: add windows-sys and run windows_ tests on Windows CI (T3c-0) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/119
+* feat(control): own Windows CLI queries with a Job Object (T3c-1) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/120
+* feat(control): save TUI preferences on Windows with owner, link and reparse checks (T3c-4) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/121
+* feat(control): attach unnamed command input on Windows with a private named file (T3c-5) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/122
+* feat(control): ConPTY child process inside a job (T3c-6a) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/123
+* feat(control): run Windows kube exec plugins in a Job Object (T3c-2) by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/124
+
+
+**Full Changelog**: https://github.com/Palbahngmiyine/Hamn/compare/v0.4.1...v0.4.2
+
 ## 0.4.1 (2026-11-04)
 
 ## What's Changed
