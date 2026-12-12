@@ -37,6 +37,17 @@
  * profile, and neither step ever fails the list. Callers still treat the
  * list as a query that needs no confirmation. */
 int hamn_control_query(const char *profile, char **result);
+/* Read-only vm access. Borrow at most one selector: a profile name or an
+ * absolute directory owned by this user. With neither, list all non-deleted
+ * profiles. Match directories against verified workspace roots (including
+ * descendants), or configured host shares for profiles without a record.
+ * Return 0 with an owned JSON array, empty for no matches, 2 for invalid
+ * input or -1 on failure (*result NULL). Rows have the verified workspace
+ * path (null otherwise), verification status, VM state and configured resources, or
+ * configurationError when unreadable. The caller queries Docker separately.
+ * No sweep, profile writes or identity recovery. No lifecycle lock: the
+ * worker deadline bounds the snapshot and a concurrent change can date it. */
+int hamn_control_access(const char *profile, const char *path, char **result);
 void hamn_control_free(char *result);
 /* Start the VM of profile, or bring a running one back to ready. A zero
  * resource keeps the profile's value. Returns 0; 2 for invalid arguments;

@@ -72,28 +72,6 @@ static int mac_ensure(const struct profile *p, char *mac, size_t cap)
     return 0;
 }
 
-static int path_is_within(const char *base, const char *path)
-{
-    size_t length = strlen(base);
-    return strncmp(base, path, length) == 0 &&
-        (base[length - 1] == '/' || path[length] == '\0' || path[length] == '/');
-}
-
-static int canonical_owned_directory(const char *path, char output[PATH_MAX],
-                                     int reject_symlinks)
-{
-    struct stat status;
-    if (!path || !path[0] || lstat(path, &status) != 0 ||
-        !S_ISDIR(status.st_mode) || status.st_uid != geteuid() ||
-        !realpath(path, output))
-        return -1;
-    if (reject_symlinks && strcmp(path, output) != 0) {
-        errno = ELOOP;
-        return -1;
-    }
-    return 0;
-}
-
 static int append_vm_share(char entries[VZ_MAX_SHARES][PATH_MAX + 32],
                            int read_only[VZ_MAX_SHARES], size_t *count,
                            const char *tag, const char *host_path,
@@ -127,7 +105,7 @@ static int prepare_vm_shares(const struct profile *p,
         return -1;
     }
     if (p->mount_home) {
-        if (canonical_owned_directory(home, home_real, 0) != 0 ||
+        if (profile_home_source(home, home_real) != 0 ||
             append_vm_share(entries, read_only, count, "home", home_real,
                             p->home_read_only) != 0) {
             logerr("cannot prepare the home mount: %s", strerror(errno));
@@ -140,8 +118,7 @@ static int prepare_vm_shares(const struct profile *p,
     for (size_t index = 0; index < p->mount_count; index++) {
         char source[PATH_MAX], tag[32];
         const struct profile_mount *mount = &p->mounts[index];
-        if (canonical_owned_directory(mount->location, source, 1) != 0 ||
-            (mount->writable && !path_is_within(home_real, source))) {
+        if (profile_mount_source(mount, home_real, source) != 0) {
             logerr("mount %s must be an owned non-symlink directory%s",
                    mount->location, mount->writable ? " beneath HOME" : "");
             return -1;

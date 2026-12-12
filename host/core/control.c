@@ -25,8 +25,6 @@
 #include "fwd/ports.h"
 #include "util/fs.h"
 
-const char *vm_live_state(const struct profile *, char *, size_t);
-
 static int append_shared_directory(cJSON *shares, const char *host_path,
                                    const char *guest_path, int writable)
 {
@@ -70,24 +68,44 @@ fail:
     return NULL;
 }
 
+static int add_vm_resources(cJSON *value, const struct profile *profile)
+{
+    char socket[PROFILE_PATH_CAP];
+    if (!profile_path(profile, "docker.sock", socket, sizeof(socket)) ||
+        !cJSON_AddStringToObject(value, "dockerSocket", socket) ||
+        !cJSON_AddNumberToObject(value, "cpus", profile->cpus) ||
+        !cJSON_AddNumberToObject(value, "memoryMiB", profile->mem_mib) ||
+        !cJSON_AddNumberToObject(value, "diskGiB", profile->disk_gib))
+        return -1;
+    cJSON *shares = shared_directories(profile);
+    if (!shares || !cJSON_AddItemToObject(value, "sharedDirectories", shares)) {
+        cJSON_Delete(shares);
+        return -1;
+    }
+    return 0;
+}
+
+static int recovery_required(const cJSON *operation)
+{
+    const cJSON *status = cJSON_GetObjectItem(operation, "status");
+    return !operation ||
+           (cJSON_IsString(status) && !strcmp(status->valuestring, "outcomeUnknown")) ||
+           cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(operation, "recoveryRequired"));
+}
+
 /* The status of a profile whose configuration was read. */
 static cJSON *profile_status(const struct profile *profile)
 {
     struct vm_state state;
     if (state_load(profile, &state) != 0)
         return NULL;
-    char live[32], socket[PROFILE_PATH_CAP];
+    char live[32];
     vm_live_state(profile, live, sizeof(live));
-    if (!profile_path(profile, "docker.sock", socket, sizeof(socket)))
-        return NULL;
     cJSON *value = cJSON_CreateObject();
     if (!value || !cJSON_AddStringToObject(value, "name", profile->name) ||
         !cJSON_AddStringToObject(value, "state", live) ||
         !cJSON_AddStringToObject(value, "directory", profile->dir) ||
-        !cJSON_AddStringToObject(value, "dockerSocket", socket) ||
-        !cJSON_AddNumberToObject(value, "cpus", profile->cpus) ||
-        !cJSON_AddNumberToObject(value, "memoryMiB", profile->mem_mib) ||
-        !cJSON_AddNumberToObject(value, "diskGiB", profile->disk_gib) ||
+        add_vm_resources(value, profile) != 0 ||
         !cJSON_AddBoolToObject(value, "mountHome", profile->mount_home) ||
         !cJSON_AddBoolToObject(value, "homeReadOnly", profile->home_read_only) ||
         !cJSON_AddBoolToObject(value, "mountInotify", profile->mount_inotify) ||
@@ -95,12 +113,6 @@ static cJSON *profile_status(const struct profile *profile)
         !cJSON_AddStringToObject(value, "fileEvents", profile->mount_inotify ?
             "best-effort-existing-files" : "disabled") ||
         !cJSON_AddStringToObject(value, "ip", state.ip)) {
-        cJSON_Delete(value);
-        return NULL;
-    }
-    cJSON *shares = shared_directories(profile);
-    if (!shares || !cJSON_AddItemToObject(value, "sharedDirectories", shares)) {
-        cJSON_Delete(shares);
         cJSON_Delete(value);
         return NULL;
     }
@@ -121,8 +133,7 @@ static cJSON *profile_status(const struct profile *profile)
         docker_status = "recoveryRequired";
     } else {
         const cJSON *status = cJSON_GetObjectItem(operation, "status");
-        if ((cJSON_IsString(status) && !strcmp(status->valuestring, "outcomeUnknown")) ||
-            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(operation, "recoveryRequired")))
+        if (recovery_required(operation))
             docker_status = "recoveryRequired";
         else if (!strcmp(live, "running"))
             docker_status = guest_deployment_docker_ready(profile) ? "ready" :
@@ -196,6 +207,79 @@ static cJSON *unreadable_profile_row(const struct profile *located,
     return value;
 }
 
+/* A non-NULL filter selects the read-only inventory, even with neither
+ * selector set. Directory comparisons use resolved paths and whole names. */
+struct access_filter {
+    const char *profile;
+    const char *directory;
+};
+
+static int shares_directory(const struct profile *profile, const char *path)
+{
+    char home_real[PATH_MAX], source[PATH_MAX];
+    const char *home = getenv("HOME");
+    if (!home || (profile->mount_home ? profile_home_source(home, home_real) != 0
+                                    : !realpath(home, home_real)))
+        return 0;
+    int matched = profile->mount_home && profile_path_within(home_real, path);
+    for (size_t i = 0; i < profile->mount_count; i++) {
+        if (profile_mount_source(&profile->mounts[i], home_real, source) != 0)
+            return 0;
+        if (profile_path_within(source, path))
+            matched = 1;
+    }
+    return matched;
+}
+
+/* A workspace record outranks a share. A replaced directory or a copied
+ * record must never match through the old mount at the same path. Build
+ * only the public fields, without state files, logs or parser diagnostics. */
+static int access_row(const struct profile *profile, int configured,
+                      const char *directory, cJSON **row)
+{
+    struct workspace recorded, current;
+    int found = workspace_record_read(profile, &recorded);
+    int verified = found == 1 && !strcmp(profile->name, recorded.profile) &&
+                   workspace_presence(recorded.path) == WORKSPACE_PRESENT &&
+                   workspace_identify(recorded.path, &current) == 0 &&
+                   workspace_same(&recorded, &current);
+    if (directory && !(verified && profile_path_within(recorded.path, directory)) &&
+        !(found == 0 && configured && shares_directory(profile, directory)))
+        return 0;
+
+    char live[32];
+    vm_live_state_readonly(profile, live, sizeof(live));
+    cJSON *value = cJSON_CreateObject();
+    if (!value || !cJSON_AddStringToObject(value, "name", profile->name) ||
+        !cJSON_AddStringToObject(value, "state", live) ||
+        !(verified ? cJSON_AddStringToObject(value, "workspace", recorded.path)
+                   : cJSON_AddNullToObject(value, "workspace")) ||
+        !cJSON_AddStringToObject(value, "workspaceStatus",
+            verified ? "verified" : found == 0 ? "none" : "unverified") ||
+        (directory && !cJSON_AddStringToObject(value, "match",
+            verified ? "workspace" : "sharedDirectory")))
+        goto fail;
+    if (configured) {
+        /* The caller checks the actual Docker API after this snapshot. */
+        cJSON *operation = operation_snapshot(profile);
+        const cJSON *status = cJSON_GetObjectItem(operation, "status");
+        const char *docker = recovery_required(operation) ? "recoveryRequired" :
+            !strcmp(live, "running") && cJSON_IsString(status) &&
+            !strcmp(status->valuestring, "running") ? "preparing" : "unavailable";
+        cJSON_Delete(operation);
+        if (add_vm_resources(value, profile) != 0 ||
+            !cJSON_AddStringToObject(value, "dockerStatus", docker))
+            goto fail;
+    } else if (!cJSON_AddBoolToObject(value, "configurationError", 1)) {
+        goto fail;
+    }
+    *row = value;
+    return 1;
+fail:
+    cJSON_Delete(value);
+    return -1;
+}
+
 /* One row of the list, for a directory that held a config.yaml a moment
  * ago. Returns 1 with *row, 0 when the directory holds no profile after all,
  * and -1 when the list fails.
@@ -206,12 +290,15 @@ static cJSON *unreadable_profile_row(const struct profile *located,
  * of memory or descriptors learned nothing about the file, and the next
  * profile would fare the same; and a profile directory that is not this
  * user's alone is not looked into, not even for the state of a VM. */
-static int profile_list_row(const char *name, cJSON **row)
+static int profile_list_row(const char *name, const struct access_filter *filter,
+                            cJSON **row)
 {
     struct profile profile;
     char reason[PROFILE_REASON_CAP];
     *row = NULL;
     if (profile_read_existing_reason(&profile, name, reason) == 0) {
+        if (filter)
+            return access_row(&profile, 1, filter->directory, row);
         *row = profile_status(&profile);
         return *row ? 1 : -1;
     }
@@ -228,11 +315,13 @@ static int profile_list_row(const char *name, cJSON **row)
         errno = error;
         return -1;
     }
+    if (filter)
+        return access_row(&located, 0, filter->directory, row);
     *row = unreadable_profile_row(&located, reason);
     return *row ? 1 : -1;
 }
 
-static cJSON *profiles_snapshot(void)
+static cJSON *profiles_snapshot(const struct access_filter *filter)
 {
     char root[PROFILE_PATH_CAP];
     if (!hamn_home(root, sizeof(root)))
@@ -255,7 +344,8 @@ static cJSON *profiles_snapshot(void)
             if (errno) goto fail;
             break;
         }
-        if (!profile_name_valid(entry->d_name))
+        if (!profile_name_valid(entry->d_name) ||
+            (filter && filter->profile && strcmp(entry->d_name, filter->profile)))
             continue;
         char path[PROFILE_PATH_CAP];
         int length = snprintf(path, sizeof(path), "%s/%s/config.yaml",
@@ -278,7 +368,7 @@ static cJSON *profiles_snapshot(void)
         }
         if (errno != ENOENT) goto fail;
         cJSON *value = NULL;
-        int listed = profile_list_row(entry->d_name, &value);
+        int listed = profile_list_row(entry->d_name, filter, &value);
         if (listed < 0)
             goto fail;
         if (listed > 0 && !cJSON_AddItemToArray(values, value)) {
@@ -312,11 +402,30 @@ int hamn_control_query(const char *profile, char **result)
         purge_sweep();
     }
     log_clear_error();
-    cJSON *value = profile ? profile_snapshot(profile) : profiles_snapshot();
+    cJSON *value = profile ? profile_snapshot(profile) : profiles_snapshot(NULL);
     if (!value)
         return -1;
     *result = cJSON_PrintUnformatted(value);
     cJSON_Delete(value);
+    return *result ? 0 : -1;
+}
+
+int hamn_control_access(const char *profile, const char *path, char **result)
+{
+    log_clear_error();
+    if (!result)
+        return 2;
+    *result = NULL;
+    struct workspace directory;
+    if ((profile && (path || !profile_name_valid(profile))) ||
+        (path && workspace_identify(path, &directory) != 0))
+        return 2;
+    struct access_filter filter = { profile, path ? directory.path : NULL };
+    cJSON *rows = profiles_snapshot(&filter);
+    if (!rows)
+        return -1;
+    *result = cJSON_PrintUnformatted(rows);
+    cJSON_Delete(rows);
     return *result ? 0 : -1;
 }
 

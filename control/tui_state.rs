@@ -266,6 +266,9 @@ struct Browser {
 pub struct State {
     browser: Option<Browser>,
     picker_return: Option<Browser>,
+    /// A read-only view over the current Docker target. Its profile and
+    /// workspace filter only this query; never inherit them for a command.
+    pub access: Option<Request>,
     pub workspace: Workspace,
     pub docker_context: Option<String>,
     pub docker_config: Option<String>,
@@ -335,6 +338,7 @@ impl State {
         Self {
             browser: None,
             picker_return: None,
+            access: None,
             workspace: Workspace::Containers,
             docker_context: None,
             docker_config: None,
@@ -439,11 +443,16 @@ impl State {
     }
     pub fn hamn_environment(&self) -> bool {
         self.workspace == Workspace::Containers
+            && self.access.is_none()
             && self.docker_context.is_none()
             && self
                 .native
                 .as_ref()
                 .is_none_or(|command| command.hamn_profile.is_some())
+    }
+    /// The structured read to refresh, including while a row detail is open.
+    pub fn view_request(&self) -> &Request {
+        self.access.as_ref().unwrap_or(&self.request)
     }
     pub fn vm_panel(&self) -> bool {
         !self.environment_picker
@@ -490,6 +499,7 @@ impl State {
         if self.picker_return.is_none() {
             self.picker_return = Some(self.snapshot());
         }
+        self.access = None;
         self.native = None;
         self.environment_picker = false;
         self.detail = None;
@@ -502,10 +512,12 @@ impl State {
         self.connection_status = "Connecting".into();
     }
     pub fn discard_picker(&mut self) {
+        self.access = None;
         self.picker_return = None;
     }
     pub fn cancel_picker(&mut self) -> bool {
         if let Some(browser) = self.picker_return.take() {
+            self.access = None;
             self.restore(browser);
             true
         } else {
@@ -581,7 +593,7 @@ impl State {
                             || self.environment_picker
                             || self.workspace != Workspace::Containers
                             || self.show_all
-                            || self.request.operation() != "docker containers list"
+                            || self.view_request().operation() != "docker containers list"
                             || row["State"] == "running")
                             && (filter.is_empty() || label(row).to_lowercase().contains(&filter))
                     })
@@ -742,6 +754,15 @@ impl State {
         )
         .map_err(|e| Failure::new("invalidRequest", e))?;
         request.normalize()?;
+        // vm access is itself a list. Rewriting it to vm list would run
+        // workspace reclamation on the first refresh.
+        if request.operation() == "vm access" {
+            crate::platform::admit(&request)?;
+            request.validate()?;
+            self.open_picker();
+            self.access = Some(request.clone());
+            return Ok(request);
+        }
         let context_changed = request
             .context
             .as_ref()
@@ -798,6 +819,9 @@ impl State {
         request.yes = true; // UI confirmation is mandatory before dispatch.
         request.validate()?;
         if !request.mutates() {
+            if self.access.is_some() {
+                self.discard_picker();
+            }
             if request.words.first().is_some_and(|word| word == "docker") {
                 // Structured reads establish the displayed Docker environment.
                 // Commit its UI target only after validation, so headers, VM
@@ -832,6 +856,9 @@ impl State {
         Ok(request)
     }
     pub fn action(&self, action: &str) -> Result<Request> {
+        if self.access.is_some() {
+            return Err(Failure::new("readOnly", "VM access is a read-only view"));
+        }
         if self.environment_picker {
             return Err(Failure::new(
                 "selectEnvironment",
@@ -968,7 +995,7 @@ impl State {
         let Some(row) = self.selected() else {
             return Ok(None);
         };
-        match self.request.operation().as_str() {
+        match self.view_request().operation().as_str() {
             "k8s contexts list" => {
                 self.invalidate_results();
                 self.request.context = row["name"].as_str().map(String::from);
@@ -986,7 +1013,7 @@ impl State {
                 self.show_row_detail(&row);
                 Ok(None)
             }
-            "docker images list" | "docker volumes list" | "docker networks list" => {
+            "vm access" | "docker images list" | "docker volumes list" | "docker networks list" => {
                 self.show_row_detail(&row);
                 Ok(None)
             }
@@ -997,7 +1024,7 @@ impl State {
     /// list that arrives makes it again ([`Self::follow_row_detail`]). A row
     /// without an identity cannot be found again; its detail stays as it is.
     fn show_row_detail(&mut self, row: &Value) {
-        let text = row_detail_text(&self.request.operation(), row);
+        let text = row_detail_text(&self.view_request().operation(), row);
         self.row_detail = identity(row).map(|row| RowDetail {
             row,
             shown: text.clone(),
@@ -1048,19 +1075,98 @@ impl State {
 
 /// The detail that Enter shows of a row of the list `operation`.
 fn row_detail_text(operation: &str, row: &Value) -> String {
-    if operation == "vm list" {
-        profile_detail(row)
-    } else {
-        serde_json::to_string_pretty(row).unwrap()
+    match operation {
+        "vm list" => profile_detail(row),
+        "vm access" => access_detail(row),
+        _ => serde_json::to_string_pretty(row).unwrap(),
     }
+}
+
+// Paths and Docker names must not inject extra lines into a row or detail.
+fn access_text(value: &Value) -> String {
+    value.as_str().unwrap_or("-").escape_debug().to_string()
+}
+
+fn access_workspace(row: &Value) -> String {
+    match row["workspaceStatus"].as_str() {
+        Some("verified") => access_text(&row["workspace"]),
+        Some("unverified") => format!("unverified  {}", access_text(&row["workspace"])),
+        _ if row["match"] == "sharedDirectory" => "shared directory match".into(),
+        _ => "no workspace".into(),
+    }
+}
+
+fn access_label(row: &Value) -> String {
+    let summary = if row["configurationError"] == true {
+        "unreadable configuration".to_owned()
+    } else {
+        let resources = &row["resources"];
+        let count = if resources["errors"].as_object().is_some_and(|errors| !errors.is_empty()) {
+            "  query errors".into()
+        } else if let Some(items) = resources["containers"].as_array() {
+            format!("  Containers: {}", items.len())
+        } else {
+            String::new()
+        };
+        format!("{} CPU  {} MiB  {} GiB disk  Docker {}{count}",
+            row["cpus"], row["memoryMiB"], row["diskGiB"], access_text(&row["dockerStatus"]))
+    };
+    format!("{}  {}\n  {}  {summary}",
+        access_text(&row["name"]), access_workspace(row), access_text(&row["state"]))
+}
+
+fn access_detail(row: &Value) -> String {
+    let mut text = format!("Workspace: {}\n", access_workspace(row));
+    if row["configurationError"] == true {
+        return format!("{text}Profile: {}\nVM: {}\nConfiguration: unreadable",
+            access_text(&row["name"]), access_text(&row["state"]));
+    }
+    text.push_str(&profile_detail(row));
+    text.push_str(&format!("\nDocker socket: {}\n\nConfigured shares:",
+        access_text(&row["dockerSocket"])));
+    let shares = row["sharedDirectories"].as_array().map_or(&[][..], Vec::as_slice);
+    if shares.is_empty() {
+        text.push_str(" none");
+    }
+    for share in shares {
+        let mode = if share["writable"] == true { "read/write" } else { "read-only" };
+        text.push_str(&format!("\n  {mode}  {} → {}",
+            access_text(&share["hostPath"]), access_text(&share["guestPath"])));
+    }
+    let resources = &row["resources"];
+    if resources.is_null() {
+        return format!("{text}\n\nDocker resources: not queried");
+    }
+    if let Some(errors) = resources["errors"].as_object() {
+        for (kind, code) in errors {
+            text.push_str(&format!("\n{} query failed: {}", kind.escape_debug(), access_text(code)));
+        }
+    }
+    for (key, label) in [("containers", "Containers"), ("images", "Images"),
+                         ("volumes", "Volumes"), ("networks", "Networks")] {
+        let Some(items) = resources[key].as_array() else { continue };
+        text.push_str(&format!("\n\n{label}: {}", items.len()));
+        for item in items {
+            let names = item["names"].as_array().or_else(|| item["tags"].as_array());
+            let name = match names {
+                Some(names) if !names.is_empty() => names.iter().map(access_text).collect::<Vec<_>>().join(", "),
+                _ => access_text(item.get("name").unwrap_or(&item["id"])),
+            };
+            text.push_str(&format!("\n  {name}"));
+            if key == "containers" {
+                text.push_str(&format!("  {}  {}", access_text(&item["state"]), access_text(&item["image"])));
+            }
+        }
+    }
+    text
 }
 
 /// The detail of a row of the VM panel. A profile whose configuration cannot
 /// be read has no settings to show: the detail says why and where the file
 /// is, because every operation on the profile is refused until it reads.
 fn profile_detail(row: &Value) -> String {
-    // Strings are shown as text, not as JSON with quotes.
-    let value = |key: &str| row[key].as_str().map_or_else(|| row[key].to_string(), String::from);
+    // Keep the state reported by the VM on one line, also in vm access.
+    let value = |key: &str| row[key].as_str().map_or_else(|| row[key].to_string(), |s| s.escape_debug().to_string());
     if let Some(error) = row["configurationError"].as_str() {
         return format!(
             "Profile: {}\nVM: {}\nConfiguration: cannot be read: {error}\nFile: {}/config.yaml\n\nStart, stop, delete and settings are refused until the file is corrected.",
@@ -1139,6 +1245,9 @@ pub fn clean(text: &str) -> String {
 }
 
 fn label(value: &Value) -> String {
+    if value.get("workspaceStatus").is_some() {
+        return access_label(value);
+    }
     let name = value["name"]
         .as_str()
         .or_else(|| value["metadata"]["name"].as_str())
@@ -1331,6 +1440,15 @@ fn field(name: &str, value: String) -> Line<'static> {
 fn info_lines(state: &State, width: u16, full_width: u16) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     let mut lines = Vec::new();
     match state.workspace {
+        Workspace::Containers if state.access.is_some() => {
+            let request = state.view_request();
+            lines.push(field("VM access", match (&request.profile, &request.workspace) {
+                (Some(profile), _) => format!("profile {profile}"),
+                (_, Some(path)) => format!("workspace {}", path.escape_debug()),
+                _ => "all profiles".into(),
+            }));
+            lines.push(Line::styled("Configured capacity and shares · live Docker lists", theme::dim()));
+        }
         Workspace::Containers if state.environment_picker => {
             lines.push(Line::styled("Choose a Hamn profile or Docker context", theme::value()));
             lines.push(Line::styled("Enter selects the environment; Esc cancels", theme::dim()));
@@ -1531,7 +1649,7 @@ fn crumbs(state: &State) -> Vec<String> {
     } else if let Some(invocation) = &state.native {
         invocation.resource.clone().unwrap_or_else(|| "command".into())
     } else {
-        let words = &state.request.words;
+        let words = &state.view_request().words;
         words.get(words.len().saturating_sub(2)).cloned().unwrap_or_default()
     };
     let mut names = vec![resource];
@@ -1569,7 +1687,7 @@ fn title(state: &State) -> Line<'static> {
                 invocation.resource.as_deref().unwrap_or("command")
             )
         } else {
-            state.request.operation()
+            state.view_request().operation()
         };
         spans.push(Span::styled(name, theme::key(workspace)));
         if let Some(scope) = scope(state) {
@@ -1969,7 +2087,9 @@ fn operation_lines(state: &State) -> Vec<Line<'static>> {
 
 /// The state that a row of a Hamn profile or environment reports.
 fn label_tone(row: &Value) -> theme::Tone {
-    if row["configurationError"].is_string()
+    if row["configurationError"].is_string() || row["configurationError"] == true
+        || row["workspaceStatus"] == "unverified"
+        || row["resources"]["errors"].as_object().is_some_and(|errors| !errors.is_empty())
         || row["dockerStatus"] == "recoveryRequired"
         || guest_disk_damaged(row)
         || guest_kernel_panic(row).is_some_and(|panic| panic.panicked)
@@ -2063,6 +2183,85 @@ pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vm_access_rows_and_details_escape_controls_in_reported_fields() {
+        let row = serde_json::json!({
+            "name":"work", "workspaceStatus":"verified", "workspace":"/repo\nVM: fake",
+            "state":"running\nProfile: fake", "dockerSocket":"/path\tto/socket",
+            "sharedDirectories":[{"hostPath":"/repo", "guestPath":"/work\nnot-a-field", "writable":false}],
+            "resources":{"containers":[{"names":["/web\r\nStatus: fake"]}]}
+        });
+        assert_eq!(access_label(&row).lines().count(), 2);
+        let detail = access_detail(&row);
+        for escaped in [r"/repo\nVM: fake", r"running\nProfile: fake", r"/path\tto/socket",
+                        r"/work\nnot-a-field", r"/web\r\nStatus: fake"] {
+            assert!(detail.contains(escaped), "{escaped}: {detail}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vm_access_filters_profiles_and_follows_the_selected_workspaces_resources() {
+        use serde_json::json;
+        let mut state = State::new(Request::default());
+        state.accept(Ok(json!([{"Id":"original", "State":"running"}])));
+        let request = state.view("vm access").unwrap();
+        assert!(!request.mutates() && request.profile.is_none() && request.workspace.is_none());
+        let mut rows = json!([
+            {"name":"ws-1", "state":"running", "workspace":"/repo/tree", "workspaceStatus":"verified",
+             "cpus":3, "memoryMiB":2048, "diskGiB":40, "dockerStatus":"ready",
+             "dockerSocket":"/vm/docker.sock", "sharedDirectories":[
+                 {"hostPath":"/repo/tree", "guestPath":"/work", "writable":true},
+                 {"hostPath":"/repo/.git", "guestPath":"/git", "writable":false}
+             ], "resources":{"containers":[{"names":["/web"], "state":"running", "image":"app:v1"}],
+                 "images":[{"tags":[], "id":"untagged-id"}], "networks":[{"name":"bridge"}],
+                 "volumes":null, "errors":{"volumes":"permissionDenied"}}},
+            {"name":"old", "state":"stopped", "workspace":"/gone", "workspaceStatus":"unverified",
+             "configurationError":true}
+        ]);
+        state.accept(Ok(rows.clone()));
+        let screen = rendered(&state, 100, 28).join("\n");
+        for marker in ["vm access[2]", "ws-1  /repo/tree", "3 CPU  2048 MiB  40 GiB disk",
+                       "old  unverified  /gone", "unreadable configuration"] {
+            assert!(screen.contains(marker), "{marker}: {screen}");
+        }
+        state.input = Some(('/', String::new()));
+        state.edit_input("tree", false);
+        state.close_input();
+        assert_eq!(state.rows().len(), 1);
+        assert!(state.enter().unwrap().is_none());
+        let detail = state.detail.as_deref().unwrap();
+        for marker in ["read/write  /repo/tree → /work", "read-only  /repo/.git → /git",
+                       "/web  running  app:v1", "untagged-id", "bridge", "volumes query failed: permissionDenied"] {
+            assert!(detail.contains(marker), "{marker}: {detail}");
+        }
+        assert_eq!(state.action("delete").unwrap_err().code, "readOnly");
+        assert_eq!(state.view_request().operation(), "vm access");
+        assert!(state.may_refresh_in_background());
+        rows[0]["resources"] = Value::Null;
+        rows[0]["dockerStatus"] = "unavailable".into();
+        state.accept(Ok(rows));
+        assert!(state.detail.as_deref().unwrap().contains("Docker resources: not queried"));
+        assert!(state.cancel_picker());
+        assert_eq!(state.selected().unwrap()["Id"], "original");
+        assert_eq!(state.view_request().operation(), "docker containers list");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vm_access_filter_never_retargets_a_following_command() {
+        let mut state = State::new(Request::default());
+        state.view("vm access --workspace .").unwrap();
+        assert!(state.view("vm access --workspace . --profile bad").is_err());
+        assert_eq!(state.view_request().workspace.as_deref(), Some("."));
+        state.view("vm access --profile other").unwrap();
+        assert_eq!(state.view_request().profile.as_deref(), Some("other"));
+        assert_eq!(state.view("vm stop").unwrap().profile.as_deref(), Some("default"));
+        assert_eq!(state.view("containers").unwrap().profile.as_deref(), Some("default"));
+        assert!(!state.cancel_picker());
+        assert_eq!(state.view_request().operation(), "docker containers list");
+    }
+
     #[test]
     fn structured_target_switches_keep_header_scope_and_followup_requests_consistent() {
         let mut state = State::new(Request::default());
