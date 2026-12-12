@@ -72,7 +72,7 @@ pub fn commands(workspace: Workspace, cluster_kinds: &[String]) -> Vec<String> {
     let (program, hamn_views, native): (&str, &[&str], Vec<String>) = match workspace {
         Workspace::Containers => (
             "docker",
-            &["vm"],
+            if cfg!(target_os = "macos") { &["vm", "vm access"] } else { &["vm"] },
             DOCKER_COMMANDS
                 .iter()
                 .chain(DOCKER_VIEW_ALIASES.iter().map(|(alias, _)| alias))
@@ -368,7 +368,7 @@ mod tests {
                     workspace,
                     "{command}"
                 );
-                if ["vm", "contexts", "ctx"].contains(&command.as_str()) {
+                if ["vm", "vm access", "contexts", "ctx"].contains(&command.as_str()) {
                     // The Hamn views; `tui.rs` sends these to `State::view`.
                     let request = state.view(command).unwrap();
                     assert!(!request.mutates(), "{command}");

@@ -86,6 +86,16 @@ int profile_parse_positive(const char *text, unsigned *value);
  * Hamn-owned Docker/containerd boundaries. */
 int profile_docker_daemon_json_valid(const char *text);
 
+/* Whether canonical absolute path is base itself or below it. */
+int profile_path_within(const char *base, const char *path);
+/* The host directories vm start can share. Read only. Return 0 with the
+ * resolved source, -1 for an inaccessible directory or one this user does
+ * not own. Custom mounts must already be canonical, and writable ones
+ * must lie within home_real, the canonical absolute HOME. */
+int profile_home_source(const char *home, char source[PATH_MAX]);
+int profile_mount_source(const struct profile_mount *mount,
+                         const char *home_real, char source[PATH_MAX]);
+
 /* ~/.hamn path. Successful calls return buf. */
 const char *hamn_home(char *buf, size_t cap);
 /* Opens ~/.hamn, checked as hamn_home checks it, without following a

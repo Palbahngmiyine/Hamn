@@ -1,13 +1,13 @@
-//! macOS backend: the C virtualization core, unchanged (Requirement 2).
-//! A thin wrapper over `control/core.rs`; this file and `core.rs` hold the
-//! only Rust declarations of C core symbols, so no other target links them.
+//! macOS backend: the C virtualization core and profile Docker sockets.
+//! Only this file and `core.rs` declare C core symbols. No other target links them.
 
 use crate::{
     core,
     model::{Failure, Request, Result},
 };
-use serde_json::Value;
-use std::{ffi::CString, os::unix::ffi::OsStrExt};
+use serde_json::{Value, json};
+use std::ffi::CString;
+use std::os::unix::{ffi::OsStrExt, fs::{FileTypeExt, MetadataExt}};
 use tokio_util::sync::CancellationToken;
 
 unsafe extern "C" {
@@ -15,7 +15,39 @@ unsafe extern "C" {
 }
 
 pub(super) async fn call(request: &Request) -> Result<Value> {
-    core::call(request).await
+    let mut result = core::call(request).await?;
+    if request.operation() == "vm access" {
+        let rows = result.as_array_mut()
+            .ok_or_else(|| Failure::new("coreProtocol", "expected profile list"))?;
+        rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        // A stale socket alone does not identify a running VM. Never fall
+        // back to the caller's Docker context or DOCKER_HOST.
+        for row in rows {
+            row["resources"] = Value::Null;
+            if row["state"] != "running" || row["dockerStatus"] == "recoveryRequired"
+                || row["configurationError"] == true
+            {
+                continue;
+            }
+            let socket = row["dockerSocket"].as_str()
+                .ok_or_else(|| Failure::new("coreProtocol", "Docker socket missing"))?;
+            // The SSH forward uses StreamLocalBindMask=0177. A link to
+            // another profile's socket must not attribute its resources here.
+            if !std::fs::symlink_metadata(socket).is_ok_and(|m| {
+                m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() }
+                    && m.mode() & 0o077 == 0
+            }) {
+                row["resources"] = json!({"errors":{"engine":"dockerUnavailable"}});
+                continue;
+            }
+            let resources = crate::docker::inventory(&format!("unix://{socket}")).await;
+            if resources["errors"]["engine"].is_null() {
+                row["dockerStatus"] = "ready".into();
+            }
+            row["resources"] = resources;
+        }
+    }
+    Ok(result)
 }
 
 pub(super) async fn call_control(

@@ -71,6 +71,14 @@ int vm_process_wait_spawn_transition(const struct profile *p,
 /* ctl PID의 OS start token과 저장된 소유권을 확인해야 VERIFIED. */
 enum vm_process_state vm_process_probe(const struct profile *p, int *pid);
 
+/* Return buf with the VM state (or "unknown" when unverified), truncated
+ * to cap - 1 bytes and NUL-terminated. cap must be positive. Each control
+ * socket send and receive waits up to 300 ms. vm_live_state can recover
+ * missing identity files. The read-only query requires both records to
+ * match before it reports the state from that same socket reply. */
+const char *vm_live_state(const struct profile *p, char *buf, size_t cap);
+const char *vm_live_state_readonly(const struct profile *p, char *buf, size_t cap);
+
 /* direct child가 zombie인 동안 PID 재사용 전에 exact start/UUID를 캡처한다. */
 enum vm_spawn_process_result vm_process_capture_spawned(
     int pid, struct vm_spawned_process *spawned);

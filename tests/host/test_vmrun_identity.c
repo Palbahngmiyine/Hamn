@@ -5,6 +5,7 @@
  * of this test (so it shares the test executable's UUID) that answers status
  * requests with scripted replies; no VM is involved. */
 #include <assert.h>
+#include <copyfile.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
@@ -303,6 +304,34 @@ static void status_with_start_identity_is_verified(const char *root)
     assert(!supervisor_kill(&supervisor));
 }
 
+/* Run from a copy named hamn: the ordinary probe can recover this
+ * supervisor's identity by its executable name. A read-only one must
+ * leave missing and conflicting records exactly as it found them. */
+static void readonly_status_never_repairs_identity(const char *root)
+{
+    struct profile p;
+    profile_create(root, "readonly", &p);
+    char state[32], pid[64];
+    assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "stopped"));
+    const enum reply replies[] = { REPLY_START_IDENTITY };
+    struct supervisor supervisor;
+    supervisor_start(&p, replies, 1, &supervisor);
+    assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "unknown"));
+    assert(!exists(&p, "vmrun.identity") && !exists(&p, "vmrun.pid"));
+    assert(!strcmp(vm_live_state(&p, state, sizeof(state)), "running"));
+    assert(exists(&p, "vmrun.identity") && exists(&p, "vmrun.pid"));
+    assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "running"));
+    assert(!strcmp(vm_live_state_readonly(&p, state, 1), ""));
+    write_identity_without_uuid(&p, &supervisor);
+    assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "unknown"));
+    write_identity(&p, &supervisor);
+    write_text(&p, "vmrun.pid", "2147483646\n");
+    assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "unknown"));
+    read_text(&p, "vmrun.pid", pid, sizeof(pid));
+    assert(!strcmp(pid, "2147483646\n"));
+    assert(!supervisor_kill(&supervisor));
+}
+
 /* The status lacks, zeroes or changes the start token of a supervisor whose
  * pid, start token and executable are all recorded: never the owned VM. */
 static void status_without_matching_start_identity_is_unverified(
@@ -330,6 +359,8 @@ static void status_without_matching_start_identity_is_unverified(
         assert(vm_process_probe(&p, &pid) == VM_PROCESS_UNVERIFIED &&
                pid == -1);
         assert(vm_running_pid(&p, 300) == -1);
+        char state[32];
+        assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "unknown"));
         /* Neither stale cleanup nor stop may act on it. */
         assert(vm_cleanup_stale(&p) == -1);
         int was_running = 1;
@@ -407,6 +438,8 @@ static void identity_without_uuid_is_unverified_before_the_control_socket(
     struct supervisor supervisor;
     supervisor_start(&p, NULL, 0, &supervisor);
     write_identity(&p, &supervisor);
+    char state[32];
+    assert(!strcmp(vm_live_state_readonly(&p, state, sizeof(state)), "unknown"));
     int pid = -1;
     assert(vm_process_probe(&p, &pid) == VM_PROCESS_VERIFIED &&
            pid == supervisor.pid);
@@ -676,8 +709,12 @@ static void the_list_forgets_the_complaint_of_a_listed_profile(const char *root)
 /* The cases run in a child, so a failed assertion still leaves this process
  * to remove the profiles; supervisors exit when that child's end of their
  * alive pipe closes. */
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--readonly")) {
+        readonly_status_never_repairs_identity(argv[2]);
+        return 0;
+    }
     char root[] = "/tmp/hamn-vmrun-identity-XXXXXX";
     assert(mkdtemp(root));
     pid_t runner = fork();
@@ -693,7 +730,12 @@ int main(void)
         apply_changes_the_settings_of_a_stopped_vm_only(root);
         a_running_vm_is_listed_while_its_configuration_cannot_be_read(root);
         the_list_forgets_the_complaint_of_a_listed_profile(root);
-        _exit(0);
+        char copy[sizeof(root) + 8];
+        snprintf(copy, sizeof(copy), "%s/hamn", root);
+        assert(copyfile(argv[0], copy, NULL,
+                        COPYFILE_EXCL | COPYFILE_DATA | COPYFILE_STAT) == 0);
+        execl(copy, copy, "--readonly", root, (char *)NULL);
+        _exit(99);
     }
     int status = 0;
     pid_t reaped;
