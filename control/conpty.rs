@@ -412,18 +412,27 @@ fn end_suspended(process: &OwnedHandle) {
 }
 
 #[cfg(test)]
-mod windows_tests {
+pub(crate) mod windows_tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
 
-    const DEADLINE: Duration = Duration::from_secs(10);
+    pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 
     /// Output until it contains `needle`, within the deadline.
     async fn output_until(console: &mut Conpty, needle: &str) -> String {
+        output_matching(console, needle, |seen| seen.contains(needle)).await
+    }
+
+    /// Output until `done` accepts it, within the deadline; `what` names it.
+    async fn output_matching(
+        console: &mut Conpty,
+        what: &str,
+        done: impl Fn(&str) -> bool,
+    ) -> String {
         let mut seen = String::new();
         let found = timeout(DEADLINE, async {
-            while !seen.contains(needle) {
+            while !done(&seen) {
                 match console.next_output().await {
                     Some(Ok(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk)),
                     Some(Err(error)) => return format!("read error: {error}"),
@@ -434,7 +443,7 @@ mod windows_tests {
         })
         .await;
         let why = found.unwrap_or_else(|_| "deadline".into());
-        assert!(why.is_empty(), "no {needle:?} in {seen:?}: {why}");
+        assert!(why.is_empty(), "no {what:?} in {seen:?}: {why}");
         seen
     }
 
@@ -444,15 +453,159 @@ mod windows_tests {
         std::path::Path::new(&root).join(r"System32\cmd.exe")
     }
 
-    /// The exit code, waited on through a duplicate handle while `console`
-    /// stays alive.
-    async fn exit_code(console: Conpty) -> u32 {
+    /// The leader's exit code, waited on through a separate waiter (a
+    /// duplicate handle). The wait has the deadline first, so `wait` returns
+    /// at once instead of blocking the test forever.
+    fn exit_code(console: &Conpty) -> u32 {
         let waiter = console.exit_handle().unwrap();
-        let code = tokio::task::spawn_blocking(move || waiter.wait())
-            .await
-            .unwrap();
-        drop(console);
-        code.unwrap()
+        let wait = DEADLINE.as_millis() as u32;
+        let exited = unsafe { WaitForSingleObject(waiter.0.as_raw_handle(), wait) };
+        assert_eq!(exited, WAIT_OBJECT_0, "the leader did not exit");
+        waiter.wait().unwrap()
+    }
+
+    /// Runs `close(value)` on its own thread and waits at most `deadline`.
+    /// `None` when it did not finish. A plain thread: a stuck one does not
+    /// hold the test runtime (it is leaked, which ends with the process).
+    pub(crate) fn run_bounded<T: Send + 'static, R: Send + 'static>(
+        value: T,
+        deadline: Duration,
+        close: fn(T) -> R,
+    ) -> Option<R> {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(close(value));
+        });
+        finished.recv_timeout(deadline).ok()
+    }
+
+    /// Owns a value whose teardown may hang, so a test never leaves that
+    /// teardown to an unbounded `Drop`. Dropping runs `close` on its own
+    /// thread; if it misses the deadline the drop panics, except while the
+    /// test is already panicking (a second panic would abort the run), when
+    /// it is reported on stderr instead.
+    pub(crate) struct Bounded<T: Send + 'static> {
+        value: Option<T>,
+        deadline: Duration,
+        close: fn(T),
+    }
+
+    impl<T: Send + 'static> Bounded<T> {
+        pub(crate) fn new(value: T, deadline: Duration, close: fn(T)) -> Self {
+            Self { value: Some(value), deadline, close }
+        }
+    }
+
+    impl<T: Send + 'static> std::ops::Deref for Bounded<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            self.value.as_ref().expect("closed")
+        }
+    }
+
+    impl<T: Send + 'static> std::ops::DerefMut for Bounded<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.value.as_mut().expect("closed")
+        }
+    }
+
+    impl<T: Send + 'static> Drop for Bounded<T> {
+        fn drop(&mut self) {
+            let Some(value) = self.value.take() else { return };
+            if run_bounded(value, self.deadline, self.close).is_some() {
+                return;
+            }
+            if std::thread::panicking() {
+                eprintln!("hamn test: close missed its {:?} deadline", self.deadline);
+            } else {
+                panic!("close missed its {:?} deadline", self.deadline);
+            }
+        }
+    }
+
+    /// A console whose drop is bounded by `DEADLINE`.
+    type Console = Bounded<Conpty>;
+
+    fn spawn(command_line: &str, columns: u16, rows: u16) -> Console {
+        let console = Conpty::spawn(&cmd(), command_line, columns, rows).unwrap();
+        Bounded::new(console, DEADLINE, drop)
+    }
+
+    /// `close` and its result, failing at the deadline if it never returns.
+    fn close_within_deadline(mut console: Console) -> io::Result<()> {
+        let value = console.value.take().expect("closed");
+        run_bounded(value, DEADLINE, |mut console| console.close())
+            .expect("close did not return")
+    }
+
+    #[test]
+    fn windows_bounded_drop_panics_when_close_misses_the_deadline() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let guard = Bounded::new(blocked, Duration::from_millis(50), |blocked| {
+            let _ = blocked.recv();
+        });
+        let panic = std::panic::catch_unwind(move || drop(guard)).unwrap_err();
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.contains("deadline"), "{message:?}");
+        drop(release); // lets the leaked close thread end
+    }
+
+    #[test]
+    fn windows_bounded_drop_does_not_double_panic_while_panicking() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let panic = std::panic::catch_unwind(move || {
+            let _guard = Bounded::new(blocked, Duration::from_millis(50), |blocked| {
+                let _ = blocked.recv();
+            });
+            panic!("test body failed");
+        })
+        .unwrap_err();
+        // The body's own panic survives; a guard panic would have aborted.
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"test body failed"));
+        drop(release);
+    }
+
+    #[test]
+    fn windows_bounded_drop_runs_close_once_within_the_deadline() {
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let guard = Bounded::new(closed.clone(), DEADLINE, |closed| {
+            closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        drop(guard);
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Whether `text` has `mode con`'s `Columns:` reporting exactly
+    /// `columns`. ConPTY may render the padding as cursor moves, so
+    /// whitespace and CSI sequences after the label are skipped.
+    pub(crate) fn reports_columns(text: &str, columns: u16) -> bool {
+        let want = columns.to_string();
+        text.match_indices("Columns:").any(|(at, label)| {
+            let mut rest = text[at + label.len()..].trim_start();
+            while let Some(csi) = rest.strip_prefix("\x1b[") {
+                // Parameters and intermediates, then one final byte 0x40-0x7E.
+                match csi.find(|c: char| ('\x40'..='\x7e').contains(&c)) {
+                    Some(end) => rest = csi[end + 1..].trim_start(),
+                    None => return false,
+                }
+            }
+            rest.strip_prefix(want.as_str())
+                .and_then(|after| after.chars().next())
+                .is_some_and(|next| !next.is_ascii_digit())
+        })
+    }
+
+    #[test]
+    fn windows_conpty_columns_match_only_the_columns_value() {
+        assert!(reports_columns("    Columns:        100\r\n", 100));
+        assert!(reports_columns("Columns:\x1b[8C100\r", 100));
+        assert!(!reports_columns("    Columns:        80\r\n", 100));
+        // Rows and columns swapped: a bare "100" match passed this.
+        assert!(!reports_columns("    Lines:          100\r\n    Columns:        30\r\n", 100));
+        assert!(!reports_columns("C:\\100>    Columns:        80\r\n", 100));
+        assert!(!reports_columns("Columns: 1000\r\n", 100));
+        // The value may still be arriving.
+        assert!(!reports_columns("Columns: 100", 100));
     }
 
     #[test]
@@ -478,31 +631,33 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_conpty_relays_child_output() {
-        let mut console = Conpty::spawn(&cmd(), "cmd /c echo hi", 80, 24).unwrap();
+        let mut console = spawn("cmd /c echo hi", 80, 24);
         output_until(&mut console, "hi").await;
     }
 
     #[tokio::test]
     async fn windows_conpty_relays_input() {
         let mut console =
-            Conpty::spawn(&cmd(), "cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24).unwrap();
+            spawn("cmd /v:on /c \"set /p X=& echo got !X!\"", 80, 24);
         console.write(b"abc\r").unwrap();
         output_until(&mut console, "got abc").await;
     }
 
     #[tokio::test]
     async fn windows_conpty_reports_exit_code() {
-        let console = Conpty::spawn(&cmd(), "cmd /c exit 5", 80, 24).unwrap();
-        assert_eq!(exit_code(console).await, 5);
+        let console = spawn("cmd /c exit 5", 80, 24);
+        assert_eq!(exit_code(&console), 5);
     }
 
     #[tokio::test]
     async fn windows_conpty_resize_reaches_child() {
-        let mut console = Conpty::spawn(&cmd(), "cmd /k mode con", 80, 24).unwrap();
-        output_until(&mut console, "Columns:").await;
+        let mut console = spawn("cmd /k mode con", 80, 24);
+        let before =
+            output_matching(&mut console, "Columns: 80", |seen| reports_columns(seen, 80)).await;
+        assert!(!reports_columns(&before, 100), "{before:?}");
         console.resize(100, 30).unwrap();
         console.write(b"mode con\r").unwrap();
-        output_until(&mut console, "100").await;
+        output_matching(&mut console, "Columns: 100", |seen| reports_columns(seen, 100)).await;
     }
 
     /// A leader, a member on the pseudoconsole (`choice.exe`), and a member
@@ -581,9 +736,9 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_conpty_close_ends_process_tree() {
-        let mut console = Conpty::spawn(&cmd(), TREE, 80, 24).unwrap();
+        let console = spawn(TREE, 80, 24);
         let members = tree_members(&console).await;
-        console.close().unwrap();
+        close_within_deadline(console).unwrap();
         for member in members {
             assert!(
                 member.has_exited(DEADLINE.as_millis() as u32),
@@ -600,7 +755,7 @@ mod windows_tests {
     /// the close on hosted Windows ARM64.
     #[tokio::test]
     async fn windows_conpty_pseudoconsole_close_alone_leaves_own_console_member() {
-        let mut console = Conpty::spawn(&cmd(), TREE, 80, 24).unwrap();
+        let mut console = spawn(TREE, 80, 24);
         let members = tree_members(&console).await;
         let pseudoconsole = console.pseudoconsole.take().unwrap();
         // Nothing reads the output here; the queue holds far more than this tree writes.
@@ -613,7 +768,7 @@ mod windows_tests {
             "{} ended with the pseudoconsole",
             own.describe()
         );
-        console.close().unwrap();
+        close_within_deadline(console).unwrap();
         assert!(own.has_exited(wait), "{} outlived the job", own.describe());
     }
 }
