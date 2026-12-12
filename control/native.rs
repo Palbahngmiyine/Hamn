@@ -342,11 +342,21 @@ fn windows_search_finds(directories: &[PathBuf], names: &[String], lookup: Looku
         .filter(|directory| !directory.as_os_str().is_empty())
         .flat_map(|directory| names.iter().map(|name| directory.join(name)));
     match lookup {
-        Lookup::RustSpawn => candidates
-            .find(|path| std::fs::symlink_metadata(path).is_ok())
-            .is_some_and(|path| is_file(&path)),
+        Lookup::RustSpawn => rust_spawn_path_in(directories, names).is_some(),
         Lookup::GoLookPath => candidates.any(|path| is_file(&path)),
     }
+}
+/// Rust's std search over `directories` for `names`: the first entry that
+/// exists under a name, link not followed, decides; it is the program only
+/// when it is a file or a link to one. Empty directories are skipped.
+#[cfg_attr(unix, allow(dead_code))]
+fn rust_spawn_path_in(directories: &[PathBuf], names: &[String]) -> Option<PathBuf> {
+    directories
+        .iter()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .flat_map(|directory| names.iter().map(|name| directory.join(name)))
+        .find(|path| std::fs::symlink_metadata(path).is_ok())
+        .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()))
 }
 /// The directories kubectl's plugin search (Go's `exec.LookPath`) tries.
 /// On Windows Go first tries the current directory unless the variable
@@ -376,8 +386,11 @@ fn rust_spawn_directories(
         .chain(path.into_iter().flat_map(std::env::split_paths))
         .collect()
 }
-/// Whether Hamn's `Command::new(name)` would find a program.
-pub(crate) fn spawn_finds(name: &str) -> bool {
+/// The program Hamn's `Command::new(name)` would run: on Unix the first PATH
+/// directory's executable file `name`; on Windows the RustSpawn rule of
+/// [`rust_spawn_path_in`] over std's directories. `None` when nothing is
+/// found. The path is absolute when the searched directories are.
+pub(crate) fn rust_spawn_path(name: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     let (application, system) = (None, [None, None]);
     #[cfg(not(unix))]
@@ -394,9 +407,14 @@ pub(crate) fn spawn_finds(name: &str) -> bool {
     #[cfg(unix)]
     return directories
         .iter()
-        .any(|directory| runnable_in(directory, name, Lookup::RustSpawn));
+        .find(|directory| runnable_in(directory, name, Lookup::RustSpawn))
+        .map(|directory| directory.join(name));
     #[cfg(not(unix))]
-    windows_search_finds(&directories, &rust_spawn_names(name), Lookup::RustSpawn)
+    rust_spawn_path_in(&directories, &rust_spawn_names(name))
+}
+/// Whether Hamn's `Command::new(name)` would find a program.
+pub(crate) fn spawn_finds(name: &str) -> bool {
+    rust_spawn_path(name).is_some()
 }
 /// `GetSystemDirectoryW` and `GetWindowsDirectoryW`, read as std reads them.
 #[cfg(not(unix))]
@@ -423,6 +441,10 @@ fn windows_directories() -> [Option<PathBuf>; 2] {
 #[derive(Clone, Copy)]
 pub(crate) enum Lookup {
     /// Hamn's own `Command::new`: `.exe` is added to a name without one.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "Windows searches through rust_spawn_path_in")
+    )]
     RustSpawn,
     /// kubectl's plugin search, Go's `exec.LookPath`: PATHEXT.
     GoLookPath,
@@ -1018,6 +1040,14 @@ mod tests {
         let finds = |list: &[PathBuf]| windows_search_finds(list, &names, Lookup::RustSpawn);
         assert!(!finds(&[a.clone(), b.clone()]));
         assert!(finds(&[b, a]));
+    }
+    #[test]
+    fn rust_spawn_path_returns_the_first_file_match() {
+        let scratch = Scratch::new("spawn-path");
+        let (a, b) = same_named_directory(&scratch);
+        let names = rust_spawn_names("docker");
+        assert_eq!(rust_spawn_path_in(&[a.clone(), b.clone()], &names), None);
+        assert_eq!(rust_spawn_path_in(&[b.clone(), a], &names), Some(b.join("docker.exe")));
     }
     #[cfg(unix)]
     #[test]

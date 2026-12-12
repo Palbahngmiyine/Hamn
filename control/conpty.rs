@@ -1,12 +1,16 @@
 //! A child process on a Windows pseudoconsole (ConPTY), owned by a job.
 //!
 //! Contract:
-//! - [`Conpty::spawn`] runs `command_line` (passed verbatim as
+//! - [`Conpty::spawn`] runs the program at `application`, which must be an
+//!   absolute path (`InvalidInput` otherwise, before anything is created), as
+//!   `lpApplicationName`, so no current-directory or PATH search picks it;
+//!   `command_line` (passed verbatim as
 //!   `lpCommandLine`, no interior NUL) on a new pseudoconsole of
 //!   `columns` x `rows`, suspended; adds it to a [`Job`]; then resumes it, so
 //!   the child runs no code outside the job. A failure at any step ends the
 //!   child, closes everything created so far, and returns the error.
-//! - Output: [`Conpty::next_output`] yields the terminal byte stream in
+//! - Output: [`Conpty::next_output`], or the receiver [`Conpty::take_output`]
+//!   hands out once (after which `next_output` is `None`), yields the terminal byte stream in
 //!   order; `None` is the end (the pseudoconsole closed its output). A reader
 //!   thread owns the blocking read; it never stops draining, so closing
 //!   cannot deadlock on an unread pipe.
@@ -14,9 +18,16 @@
 //!   returns when the bytes are accepted, which a child that never reads can
 //!   delay; call it off the async executor.
 //! - [`Conpty::wait`] blocks until the leader exits and returns its exit
-//!   code; call it from a blocking context. [`Conpty::resize`] sets the size.
+//!   code; call it from a blocking context. [`Conpty::exit_handle`] returns an
+//!   [`ExitHandle`] on a duplicate of the leader handle that waits the same
+//!   way without borrowing the `Conpty`. [`Conpty::resize`] sets the size.
+//!   [`Conpty::take_input`] hands out the input pipe once, so a blocking task
+//!   can own the writes; `write` then fails with `BrokenPipe`. A write in
+//!   progress fails once the pseudoconsole is closed.
 //! - [`Conpty::close`] (also on drop) ends the whole job, drops the input,
-//!   closes the pseudoconsole, and joins the reader. Idempotent.
+//!   closes the pseudoconsole, and joins the reader. Idempotent. The reader
+//!   waits while a taken output receiver is full, so its holder drops the
+//!   receiver or keeps reading until `close` returns.
 //!
 //! Why `ClosePseudoConsole` is not called from the reader: before Windows 11
 //! 24H2 it waits for the console to exit, which needs the output pipe
@@ -34,6 +45,7 @@ use std::{
     io::{self, Read, Write},
     mem,
     os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
     ptr,
     thread::JoinHandle,
 };
@@ -92,6 +104,42 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
     check(unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) })?;
     Ok((owned(read), owned(write)))
+}
+
+/// UTF-16 with a terminating NUL; `InvalidInput` for an interior NUL.
+fn wide(text: &std::ffi::OsStr, what: &str) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut units: Vec<u16> = text.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the {what} contains a NUL"),
+        ));
+    }
+    units.push(0);
+    Ok(units)
+}
+
+/// Waits for `process` to exit; its exit code.
+fn wait_exit(process: &OwnedHandle) -> io::Result<u32> {
+    let handle = process.as_raw_handle();
+    if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut code = 0;
+    check(unsafe { GetExitCodeProcess(handle, &mut code) })?;
+    Ok(code)
+}
+
+/// A duplicate of the leader handle: waiting on it needs no `Conpty` borrow,
+/// and it keeps the exit code readable after the `Conpty` is closed.
+pub struct ExitHandle(OwnedHandle);
+
+impl ExitHandle {
+    /// Blocks until the leader exits; its exit code.
+    pub fn wait(&self) -> io::Result<u32> {
+        wait_exit(&self.0)
+    }
 }
 
 fn coord(columns: u16, rows: u16) -> COORD {
@@ -195,15 +243,23 @@ fn read_output(mut pipe: File, queue: mpsc::Sender<io::Result<Vec<u8>>>) {
 }
 
 impl Conpty {
-    pub fn spawn(command_line: &str, columns: u16, rows: u16) -> io::Result<Self> {
-        let mut command: Vec<u16> = command_line.encode_utf16().collect();
-        if command.contains(&0) {
+    pub fn spawn(
+        application: &Path,
+        command_line: &str,
+        columns: u16,
+        rows: u16,
+    ) -> io::Result<Self> {
+        if !application.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the command line contains a NUL",
+                format!(
+                    "the application path is not absolute: {}",
+                    application.display()
+                ),
             ));
         }
-        command.push(0);
+        let application = wide(application.as_os_str(), "application path")?;
+        let mut command = wide(command_line.as_ref(), "command line")?;
 
         let (input_read, input_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
@@ -238,7 +294,7 @@ impl Conpty {
         let mut created: PROCESS_INFORMATION = unsafe { mem::zeroed() };
         check(unsafe {
             CreateProcessW(
-                ptr::null(),
+                application.as_ptr(),
                 command.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -275,6 +331,22 @@ impl Conpty {
         })
     }
 
+    /// The output receiver, once; the caller then owns the stream.
+    pub fn take_output(&mut self) -> Option<mpsc::Receiver<io::Result<Vec<u8>>>> {
+        self.output.take()
+    }
+
+    /// The input pipe, once; the caller then owns the writes.
+    pub fn take_input(&mut self) -> Option<File> {
+        self.input.take()
+    }
+
+    /// Process IDs in the job, for tests that watch the whole tree.
+    #[cfg(test)]
+    pub(crate) fn job_members(&self) -> io::Result<Vec<u32>> {
+        self.job.members()
+    }
+
     /// The next chunk of terminal output; `None` once the console is closed.
     pub async fn next_output(&mut self) -> Option<io::Result<Vec<u8>>> {
         self.output.as_mut()?.recv().await
@@ -296,13 +368,12 @@ impl Conpty {
 
     /// Blocks until the leader exits; its exit code.
     pub fn wait(&self) -> io::Result<u32> {
-        let handle = self.leader.as_raw_handle();
-        if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut code = 0;
-        check(unsafe { GetExitCodeProcess(handle, &mut code) })?;
-        Ok(code)
+        wait_exit(&self.leader)
+    }
+
+    /// A waiter on a duplicate of the leader handle.
+    pub fn exit_handle(&self) -> io::Result<ExitHandle> {
+        Ok(ExitHandle(self.leader.try_clone()?))
     }
 
     pub fn close(&mut self) -> io::Result<()> {
@@ -352,12 +423,12 @@ fn spawn_error(error: io::Error, cleanup: io::Result<()>) -> io::Error {
 }
 
 #[cfg(test)]
-mod windows_tests {
+pub(crate) mod windows_tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
 
-    const DEADLINE: Duration = Duration::from_secs(10);
+    pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 
     /// Output until it contains `needle`, within the deadline.
     async fn output_until(console: &mut Conpty, needle: &str) -> String {
@@ -410,19 +481,27 @@ mod windows_tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
-    /// The leader's exit code. Waits for the exit with the deadline first,
-    /// so `wait` returns at once instead of blocking the test forever.
+    /// `%SystemRoot%\System32\cmd.exe`.
+    fn cmd() -> std::path::PathBuf {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+        std::path::Path::new(&root).join(r"System32\cmd.exe")
+    }
+
+    /// The leader's exit code, waited on through a separate waiter (a
+    /// duplicate handle). The wait has the deadline first, so `wait` returns
+    /// at once instead of blocking the test forever.
     fn exit_code(console: &Conpty) -> u32 {
+        let waiter = console.exit_handle().unwrap();
         let wait = DEADLINE.as_millis() as u32;
-        let exited = unsafe { WaitForSingleObject(console.leader.as_raw_handle(), wait) };
+        let exited = unsafe { WaitForSingleObject(waiter.0.as_raw_handle(), wait) };
         assert_eq!(exited, WAIT_OBJECT_0, "the leader did not exit");
-        console.wait().unwrap()
+        waiter.wait().unwrap()
     }
 
     /// Runs `close(value)` on its own thread and waits at most `deadline`.
     /// `None` when it did not finish. A plain thread: a stuck one does not
     /// hold the test runtime (it is leaked, which ends with the process).
-    fn run_bounded<T: Send + 'static, R: Send + 'static>(
+    pub(crate) fn run_bounded<T: Send + 'static, R: Send + 'static>(
         value: T,
         deadline: Duration,
         close: fn(T) -> R,
@@ -439,14 +518,14 @@ mod windows_tests {
     /// thread; if it misses the deadline the drop panics, except while the
     /// test is already panicking (a second panic would abort the run), when
     /// it is reported on stderr instead.
-    struct Bounded<T: Send + 'static> {
+    pub(crate) struct Bounded<T: Send + 'static> {
         value: Option<T>,
         deadline: Duration,
         close: fn(T),
     }
 
     impl<T: Send + 'static> Bounded<T> {
-        fn new(value: T, deadline: Duration, close: fn(T)) -> Self {
+        pub(crate) fn new(value: T, deadline: Duration, close: fn(T)) -> Self {
             Self { value: Some(value), deadline, close }
         }
     }
@@ -478,11 +557,65 @@ mod windows_tests {
         }
     }
 
+    /// Ends `runtime` with `shutdown_timeout(deadline)`; `false` when blocking
+    /// work (a hung `ClosePseudoConsole` or exit wait) was still running at
+    /// the deadline. A runtime's own drop waits for that work with no
+    /// deadline, so a test must not leave the runtime to drop.
+    pub(crate) fn shutdown_within(runtime: tokio::runtime::Runtime, deadline: Duration) -> bool {
+        let start = std::time::Instant::now();
+        runtime.shutdown_timeout(deadline);
+        start.elapsed() < deadline
+    }
+
+    /// Runs a test body on a runtime of its own and ends that runtime within
+    /// `deadline`, on return and on unwind. Blocking work still running then
+    /// fails the test, except while the body is already panicking (its panic
+    /// is kept and the miss is reported on stderr).
+    pub(crate) fn bounded_runtime_within<F: std::future::Future>(
+        deadline: Duration,
+        body: F,
+    ) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(body)));
+        let ended = shutdown_within(runtime, deadline);
+        match outcome {
+            Ok(output) => {
+                assert!(ended, "blocking work still ran {deadline:?} after the test ended");
+                output
+            }
+            Err(panic) => {
+                if !ended {
+                    eprintln!("hamn test: blocking work still ran {deadline:?} after the test failed");
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// `bounded_runtime_within(DEADLINE, body)`: what a `#[tokio::test]` body
+    /// becomes, so no test hangs in the runtime's drop.
+    pub(crate) fn bounded_runtime<F: std::future::Future>(body: F) -> F::Output {
+        bounded_runtime_within(DEADLINE, body)
+    }
+
+    /// `Conpty::spawn` that must fail; an unexpected success is closed through
+    /// the bounded guard before the test panics.
+    pub(crate) fn spawn_fails(application: &std::path::Path, line: &str) -> io::Error {
+        match Conpty::spawn(application, line, 80, 24) {
+            Ok(console) => {
+                drop(Bounded::new(console, DEADLINE, drop));
+                panic!("{line:?} was spawned");
+            }
+            Err(error) => error,
+        }
+    }
+
     /// A console whose drop is bounded by `DEADLINE`.
     type Console = Bounded<Conpty>;
 
     fn spawn(command_line: &str, columns: u16, rows: u16) -> Console {
-        let console = Conpty::spawn(command_line, columns, rows).unwrap();
+        let console = Conpty::spawn(&cmd(), command_line, columns, rows).unwrap();
         Bounded::new(console, DEADLINE, drop)
     }
 
@@ -520,6 +653,44 @@ mod windows_tests {
         drop(release);
     }
 
+    /// A blocking task that never ends must be reported at the deadline, not
+    /// waited for by the runtime's drop.
+    #[test]
+    fn windows_bounded_runtime_fails_when_blocking_work_misses_the_deadline() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let panic = std::panic::catch_unwind(move || {
+            bounded_runtime_within(Duration::from_millis(50), async move {
+                tokio::task::spawn_blocking(move || {
+                    let _ = blocked.recv();
+                });
+            })
+        })
+        .unwrap_err();
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.contains("blocking work still ran"), "{message:?}");
+        assert!(start.elapsed() < DEADLINE, "the bound did not fire");
+        drop(release); // lets the leaked blocking thread end
+    }
+
+    #[test]
+    fn windows_bounded_runtime_keeps_the_body_panic_and_returns_finished_work() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let panic = std::panic::catch_unwind(move || {
+            bounded_runtime_within(Duration::from_millis(50), async move {
+                tokio::task::spawn_blocking(move || {
+                    let _ = blocked.recv();
+                });
+                panic!("test body failed");
+            })
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"test body failed"));
+        drop(release);
+        let value = bounded_runtime(async { tokio::task::spawn_blocking(|| 7).await.unwrap() });
+        assert_eq!(value, 7);
+    }
+
     #[test]
     fn windows_bounded_drop_runs_close_once_within_the_deadline() {
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -533,7 +704,7 @@ mod windows_tests {
     /// Whether `text` has `mode con`'s `Columns:` reporting exactly
     /// `columns`. ConPTY may render the padding as cursor moves, so
     /// whitespace and CSI sequences after the label are skipped.
-    fn reports_columns(text: &str, columns: u16) -> bool {
+    pub(crate) fn reports_columns(text: &str, columns: u16) -> bool {
         let want = columns.to_string();
         text.match_indices("Columns:").any(|(at, label)| {
             let mut rest = text[at + label.len()..].trim_start();
@@ -565,11 +736,20 @@ mod windows_tests {
 
     #[test]
     fn windows_conpty_spawn_failures_return_errors_and_leave_nothing_behind() {
-        assert!(Conpty::spawn("cmd /c echo \0", 80, 24).is_err());
+        spawn_fails(&cmd(), "cmd /c echo \0");
         // CreateProcessW fails after the pseudoconsole exists.
+        let missing = std::env::temp_dir().join("hamn-no-such-program-t3c6a.exe");
         for _ in 0..3 {
-            assert!(Conpty::spawn("hamn-no-such-program-t3c6a", 80, 24).is_err());
+            spawn_fails(&missing, "hamn-no-such-program-t3c6a");
         }
+    }
+
+    /// A relative name is refused before anything is created, so a
+    /// same-named program in the current directory is never chosen.
+    #[test]
+    fn windows_conpty_rejects_relative_application() {
+        let error = spawn_fails(std::path::Path::new("cmd.exe"), "cmd /c exit 0");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     }
 
     #[tokio::test]
