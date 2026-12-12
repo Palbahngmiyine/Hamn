@@ -26,19 +26,10 @@ fn load_from(
             .filter(|p| !p.as_os_str().is_empty())
             .collect()
     } else {
-        let home = if windows {
-            var("HOME")
-                .filter(|p| !p.is_empty())
-                .or_else(|| var("USERPROFILE").filter(|p| !p.is_empty()))
-                .ok_or_else(|| {
-                    Failure::new(
-                        "configurationInvalid",
-                        "neither HOME nor USERPROFILE is set",
-                    )
-                })?
-        } else {
-            var("HOME").ok_or_else(|| Failure::new("configurationInvalid", "HOME is not set"))?
-        };
+        let home = crate::platform::config_home(windows, var).ok_or_else(|| {
+            let message = if windows { "neither HOME nor USERPROFILE is set" } else { "HOME is not set" };
+            Failure::new("configurationInvalid", message)
+        })?;
         vec![PathBuf::from(home).join(".kube/config")]
     };
     if paths.len() > 32 {

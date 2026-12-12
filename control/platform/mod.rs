@@ -76,6 +76,20 @@ pub async fn docker_endpoint(request: &Request) -> Result<String> {
     backend::docker_endpoint(request).await
 }
 
+/// Resolve the home for preferences and kubeconfig. Keep Unix HOME semantics.
+/// On Windows an empty setting must never select the working directory.
+pub fn config_home(
+    windows: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if !windows {
+        return var("HOME");
+    }
+    var("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| var("USERPROFILE").filter(|value| !value.is_empty()))
+}
+
 /// Resolve the host engine for both the native CLI and the structured API.
 /// No profile socket or WSL distribution can select a host engine. An invalid
 /// override must not silently redirect a request to the default engine.
