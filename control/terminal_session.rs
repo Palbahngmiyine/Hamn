@@ -748,13 +748,22 @@ impl Session {
     }
 
     pub async fn next(&mut self) -> io::Result<Event> {
+        // EOF can arrive before the thread closing the console reports its
+        // result. A caller may stop polling after Ended, so first observe
+        // the exit, any outstanding write and the entire close operation.
+        if !self.ended && self.exit.is_some() && self.windows.output.is_none()
+            && self.windows.closing.is_none() && self.windows.writing.is_none()
+        {
+            self.ended = true;
+            return Ok(Event::Ended);
+        }
         if !self.input.is_empty() && !self.input_closed {
             self.start_write();
         }
         tokio::select! {
-            result = async { self.windows.output.as_mut()?.recv().await }, if !self.ended => match result {
+            result = async { self.windows.output.as_mut()?.recv().await }, if self.windows.output.is_some() => match result {
                 Some(bytes) => Ok(Event::Output(bytes?)),
-                None => { self.ended = true; Ok(Event::Ended) },
+                None => { self.windows.output = None; Ok(Event::InputProgress) },
             },
             result = join(&mut self.windows.exit_wait), if self.windows.exit_wait.is_some() => {
                 let code = result?? as i32;
@@ -788,11 +797,12 @@ impl Session {
     fn finish_write(&mut self, file: std::fs::File, written: io::Result<()>) {
         self.windows.writer = Some(file);
         match written {
-            Ok(()) => self.windows.in_flight = 0,
+            Ok(()) => {
+                self.windows.in_flight = 0;
+                // The queue behind this write was already reported at exit.
+                self.windows.dropped_at_exit = 0;
+            }
             Err(error) => self.close_input(&format!("PTY write failed: {error}")),
-        }
-        if self.exit.is_some() {
-            self.close_input("CLI exited");
         }
     }
 
@@ -1347,6 +1357,42 @@ mod windows_tests {
             run_until(&mut session, "exit and end", finished).await;
             assert_eq!(session.exit, Some(7));
             assert!(session.parser.screen().contents().contains("hi"), "{:?}", session.parser.screen().contents());
+        });
+    }
+
+    #[test]
+    fn windows_session_eof_cannot_hide_a_late_close_failure() {
+        bounded_runtime(async {
+            let mut session = session("cmd.exe", "cmd /d /c exit 0");
+            run_until(&mut session, "exit", |s| s.exit.is_some()).await;
+            let close = session.windows.closing.take().unwrap();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            session.windows.closing = Some(tokio::spawn(async move {
+                close.await.unwrap()?;
+                wait.await.unwrap();
+                Err(io::Error::other("close failed"))
+            }));
+            run_until(&mut session, "EOF", |s| s.windows.output.is_none() || s.ended).await;
+            assert!(!session.ended);
+            release.send(()).unwrap();
+            let result = tokio::time::timeout(DEADLINE, session.next()).await.unwrap();
+            assert_eq!(result.err().unwrap().to_string(), "close failed");
+        });
+    }
+
+    #[test]
+    fn windows_session_late_success_preserves_the_latest_input_error() {
+        bounded_runtime(async {
+            let mut session = session("cmd.exe", "cmd /d /c exit 0");
+            run_until(&mut session, "exit", |s| s.exit.is_some()).await;
+            let writer = session.windows.writer.take().unwrap();
+            session.windows.in_flight = 1;
+            session.windows.dropped_at_exit = 3;
+            assert!(session.write(b"x").is_err());
+            let latest = session.input_error.clone();
+            session.finish_write(writer, Ok(()));
+            assert_eq!(session.input_error, latest);
+            assert_eq!(session.queued(), 0);
         });
     }
 
