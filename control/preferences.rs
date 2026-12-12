@@ -166,7 +166,9 @@ mod trust {
     // what it contains. `windows_files` asserts these equal windows-sys.
     pub const FILE_ADD_FILE: u32 = 0x2; // FILE_WRITE_DATA on a file
     pub const FILE_ADD_SUBDIRECTORY: u32 = 0x4; // FILE_APPEND_DATA on a file
+    pub const FILE_WRITE_EA: u32 = 0x10;
     pub const FILE_DELETE_CHILD: u32 = 0x40;
+    pub const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     pub const DELETE: u32 = 0x1_0000;
     pub const WRITE_DAC: u32 = 0x4_0000;
     pub const WRITE_OWNER: u32 = 0x8_0000;
@@ -174,7 +176,9 @@ mod trust {
     pub const GENERIC_ALL: u32 = 0x1000_0000;
     pub const DIRECTORY_WRITE_MASK: u32 = FILE_ADD_FILE
         | FILE_ADD_SUBDIRECTORY
+        | FILE_WRITE_EA
         | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
         | DELETE
         | WRITE_DAC
         | WRITE_OWNER
@@ -448,7 +452,9 @@ mod windows_files {
         use windows_sys::Win32::{Foundation, Storage::FileSystem as Fs};
         assert!(trust::FILE_ADD_FILE == Fs::FILE_ADD_FILE);
         assert!(trust::FILE_ADD_SUBDIRECTORY == Fs::FILE_ADD_SUBDIRECTORY);
+        assert!(trust::FILE_WRITE_EA == Fs::FILE_WRITE_EA);
         assert!(trust::FILE_DELETE_CHILD == Fs::FILE_DELETE_CHILD);
+        assert!(trust::FILE_WRITE_ATTRIBUTES == Fs::FILE_WRITE_ATTRIBUTES);
         assert!(trust::DELETE == Fs::DELETE);
         assert!(trust::WRITE_DAC == Fs::WRITE_DAC);
         assert!(trust::WRITE_OWNER == Fs::WRITE_OWNER);
@@ -1428,9 +1434,11 @@ mod trust_tests {
     const WRITE_OWNER: u32 = 0x8_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const GENERIC_ALL: u32 = 0x1000_0000;
-    const WRITE_FAMILY: [u32; 8] = [
+    const WRITE_FAMILY: [u32; 10] = [
         FILE_ADD_FILE,
         FILE_ADD_SUBDIRECTORY,
+        0x10,  // FILE_WRITE_EA
+        0x100, // FILE_WRITE_ATTRIBUTES
         FILE_DELETE_CHILD,
         DELETE,
         WRITE_DAC,
@@ -1899,11 +1907,13 @@ mod windows_tests {
         );
         assert_eq!(load(&path).unwrap(), Some(Workspace::Containers));
         save(&path, Workspace::Kubernetes).unwrap();
-        // FILE_ADD_FILE (0x2) for Everyone lets anyone plant a file: refused.
-        set_dacl(directory, &format!("D:P(A;OICI;FA;;;{user})(A;;0x2;;;WD)"));
-        assert!(is_invalid(load(&path)));
-        assert!(is_invalid(save(&path, Workspace::Containers)));
-        assert!(is_invalid(update_lock(&path)));
+        // Creating children and changing directory metadata are both writes.
+        for mask in ["0x2", "0x10", "0x100"] {
+            set_dacl(directory, &format!("D:P(A;OICI;FA;;;{user})(A;;{mask};;;WD)"));
+            assert!(is_invalid(load(&path)), "{mask}");
+            assert!(is_invalid(save(&path, Workspace::Containers)), "{mask}");
+            assert!(is_invalid(update_lock(&path)), "{mask}");
+        }
         set_dacl(directory, &format!("D:P(A;OICI;FA;;;{user})"));
         assert_eq!(load(&path).unwrap(), Some(Workspace::Kubernetes));
     }
