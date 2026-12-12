@@ -1150,7 +1150,8 @@ fn access_detail(row: &Value) -> String {
             let names = item["names"].as_array().or_else(|| item["tags"].as_array());
             let name = match names {
                 Some(names) if !names.is_empty() => names.iter().map(access_text).collect::<Vec<_>>().join(", "),
-                _ => access_text(item.get("name").unwrap_or(&item["id"])),
+                _ if item["name"].as_str().is_some_and(|s| !s.is_empty()) => access_text(&item["name"]),
+                _ => access_text(&item["id"]),
             };
             text.push_str(&format!("\n  {name}"));
             if key == "containers" {
@@ -2183,6 +2184,19 @@ pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vm_access_identifies_networks_without_a_name_by_id() {
+        let row = serde_json::json!({
+            "resources": {"networks": [
+                {"name":null, "id":"network-a"},
+                {"name":"", "id":"network-b"},
+                {"name":"bridge", "id":"network-c"}
+            ]}
+        });
+        let detail = access_detail(&row);
+        assert!(detail.ends_with("Networks: 3\n  network-a\n  network-b\n  bridge"), "{detail}");
+    }
+
     #[test]
     fn vm_access_rows_and_details_escape_controls_in_reported_fields() {
         let row = serde_json::json!({

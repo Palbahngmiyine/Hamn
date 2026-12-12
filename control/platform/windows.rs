@@ -268,3 +268,15 @@ fn not_on_windows(operation: &str) -> Failure {
         "on Windows Hamn only lists, starts and stops existing WSL 2 distributions",
     )
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// Windows CI requires this test by name, so a test filter that selects
+    /// nothing cannot pass. It also shows that `windows-sys` links.
+    #[test]
+    fn windows_ci_runs_windows_tests() {
+        // SAFETY: takes no argument and cannot fail.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+        assert_eq!(id, std::process::id());
+    }
+}
