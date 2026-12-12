@@ -16,12 +16,35 @@ pub fn main(filters: &[String]) -> ExitCode {
         .map(|kind| case(format!("check_environment_actions/{kind}"), move || check_environment_actions(kind)))
         .collect();
     cases.push(case("an_unreadable_profile_is_listed_with_its_reason", an_unreadable_profile_is_listed_with_its_reason));
+    #[cfg(target_os = "macos")]
+    cases.push(case("access_is_read_only_and_returns_to_the_original_target", access_is_read_only_and_returns_to_the_original_target));
     runner::run(
         "tui-environment-actions",
         "colliding Docker/Hamn names cannot dispatch VM actions in the environment picker; VM configure remains available only in a real Hamn VM panel; an unreadable profile is listed with its reason",
         cases,
         filters,
     )
+}
+
+#[cfg(target_os = "macos")]
+fn access_is_read_only_and_returns_to_the_original_target() {
+    let mut harness = Harness::new("containers");
+    harness.until("old-target-row");
+    let profile = harness.root.join(".hamn/audit");
+    fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+    fs::write(profile.join("config.yaml"), "cpus: 3\nhomeReadOnly: true\n").unwrap();
+    File::create(harness.root.join("released")).unwrap();
+    harness.send(b"A", "audit  no workspace");
+    harness.until("3 CPU");
+    harness.send(b"stcxX\x04\r", "Configured shares:");
+    harness.until("read-only");
+    harness.send(b"\x1b", "audit  no workspace");
+    harness.send(b"\x1b", "old-target-row");
+    harness.send(b":vm access --profile audit\r", "audit  no workspace");
+    fs::write(profile.join("config.yaml"), "cpus: 5\n").unwrap();
+    harness.send(b"R", "5 CPU");
+    harness.send(b"\x1b", "old-target-row");
+    assert!(!profile.join("operation.json").exists());
 }
 
 fn close_input(harness: &mut Harness, marker: &str) {

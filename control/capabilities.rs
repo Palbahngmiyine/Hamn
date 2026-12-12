@@ -27,6 +27,7 @@ fn operation(name: &str, mutation: bool) -> Value {
     let resource = words.get(1).copied().unwrap_or("");
     let upgrade = matches!(name, "system upgrade");
     let apply = name == "vm apply";
+    let access = name == "vm access";
     let workspace = matches!(name, "vm up" | "vm down");
     let namespaced = domain == "k8s" && !matches!(resource, "contexts" | "namespaces" | "nodes");
     let mut properties = serde_json::Map::new();
@@ -53,7 +54,7 @@ fn operation(name: &str, mutation: bool) -> Value {
         add(
             "profile",
             json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}}),
-            domain == "vm",
+            domain == "vm" && !access,
         );
     }
     if domain == "docker" {
@@ -135,6 +136,13 @@ fn operation(name: &str, mutation: bool) -> Value {
         add(
             "dry-run",
             json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing; no --yes required; the VM is not looked at"}),
+            false,
+        );
+    }
+    if access {
+        add(
+            "workspace",
+            json!({"type":"string", "pattern":"^(\\.$|/)", "description":"Use . or an absolute directory to find verified workspace profiles and ordinary profiles configured to share this path. Omit both selectors to list all profiles."}),
             false,
         );
     }
@@ -225,6 +233,9 @@ fn operation(name: &str, mutation: bool) -> Value {
         ..Default::default()
     };
     let mut arguments = json!({"type":"object", "properties":properties, "required":required});
+    if access {
+        arguments["not"] = json!({"required":["profile","workspace"]});
+    }
     if domain == "docker" {
         arguments["oneOf"] = json!([{"required":["profile"],"not":{"required":["context"]}}, {"required":["context"],"not":{"required":["profile"]}}]);
         arguments["dependentRequired"] = json!({"docker-config":["context"]});
@@ -312,13 +323,18 @@ mod tests {
             let workspace = op["name"] == "vm up" || op["name"] == "vm down";
             assert_eq!(
                 !op["arguments"]["properties"]["workspace"].is_null(),
-                workspace,
+                workspace || op["name"] == "vm access",
                 "workspace on {}",
                 op["name"]
             );
             if workspace {
                 assert_eq!(required, &[json!("yes"), json!("workspace")], "{op}");
                 assert!(op["arguments"]["properties"]["profile"].is_null(), "{op}");
+            }
+            if op["name"] == "vm access" {
+                assert!(required.is_empty() && op["mutates"] == false);
+                assert_eq!(op["arguments"]["properties"]["profile"]["type"], "string");
+                assert_eq!(op["arguments"]["not"]["required"], json!(["profile","workspace"]));
             }
             assert_eq!(
                 !op["arguments"]["properties"]["no-git-mount"].is_null(),

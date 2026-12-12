@@ -49,6 +49,9 @@ pub fn row_key(state: &State, code: KeyCode, modifiers: KeyModifiers) -> Option<
     if modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER) || (control && key != 'd') {
         return None;
     }
+    if state.access.is_some() {
+        return None;
+    }
     if state.native.is_none() {
         return match (key, control) {
             ('d', true) => Some(RowKey::Hamn("delete")),
@@ -156,6 +159,18 @@ pub fn hints(state: &State) -> Vec<Hint> {
             ("q", "quit"),
         ];
     }
+    if state.access.is_some() {
+        return vec![
+            ("Enter", "resources"),
+            ("Esc", "back"),
+            ("/", "filter"),
+            ("R", "refresh"),
+            ("A", "all profiles"),
+            (":", "command"),
+            ("?", "help"),
+            ("q", "quit"),
+        ];
+    }
     let operation = state.request.operation();
     if state.environment_picker
         || (state.native.is_none()
@@ -176,6 +191,8 @@ pub fn hints(state: &State) -> Vec<Hint> {
     if state.vm_panel() {
         return vec![
             ("Enter", "detail"),
+            #[cfg(target_os = "macos")]
+            ("A", "VM access"),
             ("s", start),
             ("t", "stop"),
             ("c", "settings"),
@@ -219,6 +236,8 @@ pub fn hints(state: &State) -> Vec<Hint> {
     }
     match state.workspace {
         Workspace::Containers => {
+            #[cfg(target_os = "macos")]
+            hints.insert(3, ("A", "VM access"));
             hints.push(("e", "environments"));
             if disk_damaged {
                 // The one key that helps comes first, so it fits a narrow terminal.
@@ -283,15 +302,16 @@ const SECTIONS: &[Section] = &[
     (
         "TARGET",
         &[
+            #[cfg(target_os = "macos")]
+            ("A", "VMs by workspace (:vm access)"),
             ("e", "Hamn profile, Docker context or kube context"),
             ("n", "Kubernetes namespace"),
             (
                 "v",
                 "Hamn VM controls; c settings; x resets the disk; X purges the profile",
             ),
-            ("b", "recent targets"),
+            ("b/B", "recent targets / favorite targets"),
             ("f", "toggle favorite target"),
-            ("B", "favorite targets"),
         ],
     ),
     (
@@ -532,6 +552,23 @@ mod tests {
                 KeyModifiers::NONE,
             ),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vm_access_offers_no_row_actions_even_over_a_vm_panel() {
+        let mut state = State::new(Request::default());
+        state.view("vm").unwrap();
+        assert!(hints(&state).contains(&("A", "VM access")));
+        state.view("vm access").unwrap();
+        assert!(!state.vm_panel());
+        assert_eq!(hints(&state)[0], ("Enter", "resources"));
+        for key in ["Ctrl+D", "s", "t", "r", "l", "g", "d"] {
+            let (code, modifiers) = press(key);
+            assert_eq!(row_key(&state, code, modifiers), None, "{key}");
+        }
+        assert!(state.cancel_picker());
+        assert!(state.vm_panel());
     }
 
     /// Every row key that a hint names is one the handler acts on in that

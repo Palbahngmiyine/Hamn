@@ -237,7 +237,7 @@ impl Job {
         } else if let Some(invocation) = state.native.clone() {
             self.start_query(Some(invocation), state);
         } else {
-            self.start(state.request.clone(), state);
+            self.start(state.view_request().clone(), state);
         }
     }
     // The periodic tick re-reads the displayed view without marking it as
@@ -1221,7 +1221,7 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                                 if state.workspace != target { job.cancel(&mut state); std::mem::swap(&mut state, &mut other); }
                                 if legacy {
                                     let request = state.view(&input);
-                                    if request.as_ref().is_ok_and(|r| !r.mutates()) { state.discard_picker(); }
+                                    if request.as_ref().is_ok_and(|r| !r.mutates() && state.access.is_none()) { state.discard_picker(); }
                                     job.dispatch(request, &mut state);
                                 } else {
                                     match crate::native::parse(&input, &state) {
@@ -1272,6 +1272,10 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                         state.refresh.next = std::time::Instant::now() + state.refresh.interval;
                     },
                     KeyCode::Char(',') => { choosing = true; settings = true; choice = state.workspace.index(); },
+                    #[cfg(target_os = "macos")]
+                    KeyCode::Char('A') if state.workspace == Workspace::Containers && !state.environment_picker => {
+                        let request = state.view("vm access"); job.dispatch(request, &mut state);
+                    },
                     KeyCode::Char('a') if state.workspace == Workspace::Containers && !state.environment_picker => {
                         if let Some(invocation) = state.native.as_mut().filter(|i| i.resource.as_deref() == Some("containers")) {
                             crate::native::toggle_all(invocation); state.selected = Some(0); job.refresh(&mut state);
@@ -1308,6 +1312,11 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                     },
                     KeyCode::Char('/') => state.input = Some(('/', String::new())),
                     KeyCode::Esc if state.help => { state.help = false; state.scroll = 0; },
+                    KeyCode::Esc if state.access.is_some() && (state.detail.is_some() || state.show_operation) => {
+                        if state.show_operation { state.show_operation = false; } else { state.detail = None; }
+                        state.scroll = 0;
+                    },
+                    KeyCode::Esc if state.access.is_some() && !state.filter.is_empty() => state.clear_filter(),
                     KeyCode::Esc => {
                         state.show_operation = false; state.detail = None; job.cancel(&mut state);
                         if state.cancel_picker() { job.refresh(&mut state); }

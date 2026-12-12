@@ -72,7 +72,7 @@ pub struct Request {
     // Left out of the worker request unless set, as the vm apply arguments.
     #[arg(
         long,
-        help = "Workspace directory for vm up and vm down: an absolute path, such as a git worktree"
+        help = "Absolute workspace path for vm up, vm down or vm access. For vm access, . selects the current directory"
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -130,6 +130,7 @@ pub type Result<T> = std::result::Result<T, Failure>;
 // Both frontends and capabilities use this registry.
 pub const OPERATIONS: &[(&str, bool)] = &[
     ("vm list", false),
+    ("vm access", false),
     ("vm status", false),
     ("vm create", true),
     ("vm configure", true),
@@ -236,6 +237,7 @@ impl Request {
             "vm down" if self.purge => "Stop the workspace's VM and permanently delete its profile: its settings, logs and disk with every container, image, volume and file inside the VM. The workspace and its git directory are kept.".into(),
             "vm down" => "Stop the workspace's VM and interrupt its running containers. Its disk and Docker data are preserved.".into(),
             "vm list" => "List the profiles. Each profile that vm up made whose workspace path no longer exists and whose VM is stopped is permanently deleted first, with its disk and Docker data; no other profile changes.".into(),
+            "vm access" => "Show this user's profiles, verified workspaces, configured VM capacity and shares, and readable Docker resources. Use --workspace . for an agent's current directory. Does not start or reclaim VMs or grant agent permissions.".into(),
             "vm diagnostics" =>"Write a redacted diagnostic archive to the selected path.".into(),
             "system upgrade" => "Download and publish a verified Hamn release and managed guest image.".into(),
             "system uninstall" => "Permanently remove ALL Hamn profiles, VM disks, Docker data and the managed installation.".into(),
@@ -275,7 +277,22 @@ impl Request {
         if self.mutates() && !self.yes {
             return Err(invalid("mutation requires --yes"));
         }
-        if self.selects_workspace() {
+        let access = self.operation() == "vm access";
+        if access {
+            if self.profile.is_some() && self.workspace.is_some() {
+                return Err(invalid("vm access accepts either --workspace or --profile"));
+            }
+            if let Some(path) = &self.workspace {
+                if path != "." && (!path.starts_with('/') || path.contains('\0')) {
+                    return Err(invalid("vm access requires an absolute --workspace path or ."));
+                }
+            }
+            if self.context.is_some() || self.name.is_some() || self.cpu.is_some()
+                || self.memory.is_some() || self.disk.is_some()
+            {
+                return Err(invalid("vm access reads Hamn profiles only, with no resource overrides"));
+            }
+        } else if self.selects_workspace() {
             if self.profile.is_some() {
                 return Err(invalid(
                     "vm up and vm down select the VM with --workspace, not --profile",
@@ -294,14 +311,14 @@ impl Request {
             }
         } else if self.workspace.is_some() {
             return Err(invalid(
-                "--workspace is only supported for vm up and vm down",
+                "--workspace is only supported for vm up, vm down and vm access",
             ));
         }
         if self.no_git_mount && self.operation() != "vm up" {
             return Err(invalid("--no-git-mount is only supported for vm up"));
         }
         if self.words.first().is_some_and(|word| word == "vm")
-            && self.operation() != "vm list"
+            && !matches!(self.operation().as_str(), "vm list" | "vm access")
             && !self.selects_workspace()
             && self.profile.is_none()
         {
@@ -861,7 +878,7 @@ mod tests {
             ),
             (
                 &["start", "--workspace", "/work/tree", "--profile", "work", "--yes"],
-                "--workspace is only supported for vm up and vm down",
+                "--workspace is only supported for vm up, vm down and vm access",
             ),
             (
                 &["down", "--workspace", "/work/tree", "--no-git-mount", "--yes"],

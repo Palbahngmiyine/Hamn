@@ -47,6 +47,40 @@ docker compose up -d
 
 `hamn --headless capabilities` lists every headless operation.
 
+## Check VM resources by agent workspace
+
+On macOS, run the first command from an agent's working directory to get
+matching profiles as JSON. The second lists all profiles and the third
+shows just the `work` profile.
+
+```sh
+hamn --headless vm access --workspace .
+hamn --headless vm access
+hamn --headless vm access --profile work
+```
+
+In Containers, press **A** to compare workspaces, profiles, VM state and
+configured CPU, memory and disk capacity. Press **/** to filter, **Enter**
+for shared paths, write settings and Docker resources, **R** to refresh
+and **Esc** to go back.
+You can also narrow the view with `:vm access --workspace .`.
+
+- `--workspace` accepts the current directory (`.`) or an absolute path.
+  It also works in subdirectories. If no profiles match, `data` is an
+  empty array. A `match` of `workspace` means the path
+  and filesystem identity recorded by `vm up` still match. A `sharedDirectory`
+  match means an ordinary profile is configured to share the path.
+  Unconfirmed records, including a directory replaced at the same path,
+  appear as `unverified` in the full list.
+- `sharedDirectories` and VM capacities come from saved settings. Live
+  mounts and free capacity may differ. `resources` lists Docker containers,
+  images, volumes and networks. A skipped query returns `null`, an empty
+  list returns `[]`, and failed reads have codes in `resources.errors`.
+
+The query never starts or reclaims a VM. It runs as the calling user and
+does not check individual agent identities or permission to make changes.
+Agents using the same directory cannot be distinguished.
+
 ## Development
 
 Building Hamn from source needs Apple Silicon macOS 13+, Apple command-line

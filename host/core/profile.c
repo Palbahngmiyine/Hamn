@@ -114,6 +114,42 @@ int profile_docker_daemon_json_valid(const char *text)
     return valid;
 }
 
+int profile_path_within(const char *base, const char *path)
+{
+    size_t length = strlen(base);
+    return strncmp(base, path, length) == 0 &&
+        (base[length - 1] == '/' || path[length] == '\0' || path[length] == '/');
+}
+
+static int canonical_owned_directory(const char *path, char output[PATH_MAX],
+                                     int reject_symlinks)
+{
+    struct stat status;
+    if (!path || !path[0] || lstat(path, &status) != 0 ||
+        !S_ISDIR(status.st_mode) || status.st_uid != geteuid() ||
+        !realpath(path, output))
+        return -1;
+    if (reject_symlinks && strcmp(path, output) != 0) {
+        errno = ELOOP;
+        return -1;
+    }
+    return 0;
+}
+
+int profile_home_source(const char *home, char source[PATH_MAX])
+{
+    return canonical_owned_directory(home, source, 0);
+}
+
+int profile_mount_source(const struct profile_mount *mount,
+                         const char *home_real, char source[PATH_MAX])
+{
+    if (canonical_owned_directory(mount->location, source, 1) != 0 ||
+        (mount->writable && !profile_path_within(home_real, source)))
+        return -1;
+    return 0;
+}
+
 const char *hamn_home(char *buf, size_t cap)
 {
     const char *home = getenv("HOME");
