@@ -1,4 +1,5 @@
 use crate::model::{Failure, Request, Result};
+use crate::platform::{CURRENT, Platform};
 use crate::preferences::Workspace;
 use crate::tui_failure::Level;
 use clap::Parser;
@@ -330,7 +331,11 @@ pub struct State {
 impl State {
     pub fn new(mut request: Request) -> Self {
         request.words = vec!["docker".into(), "containers".into(), "list".into()];
-        request.profile.get_or_insert("default".into());
+        if CURRENT == Platform::MacVm {
+            request.profile.get_or_insert("default".into());
+        } else {
+            request.profile = None;
+        }
         request.headless = false;
         Self {
             browser: None,
@@ -379,6 +384,10 @@ impl State {
         state.workspace = workspace;
         if workspace == Workspace::Kubernetes {
             state.request.profile = None;
+            if CURRENT != Platform::MacVm {
+                state.request.host_engine = false;
+                state.request.docker_config = None;
+            }
             state.request.words = vec!["k8s".into(), "contexts".into(), "list".into()];
             if let Ok(config) = crate::kubeconfig::load(&state.request) {
                 state.request.context = state.request.context.or(config.current_context);
@@ -403,7 +412,13 @@ impl State {
                 }
             }
         } else {
-            state.request.context = None;
+            if CURRENT == Platform::MacVm {
+                state.request.context = None;
+            } else {
+                state.docker_context = state.request.context.clone();
+                state.docker_config = state.request.docker_config.clone();
+                state.request.kubeconfig = None;
+            }
             state.request.namespace = None;
         }
         state
@@ -438,18 +453,37 @@ impl State {
         self.message_is_failure = false;
     }
     pub fn hamn_environment(&self) -> bool {
-        self.workspace == Workspace::Containers
+        CURRENT == Platform::MacVm
+            && self.workspace == Workspace::Containers
             && self.docker_context.is_none()
             && self
                 .native
                 .as_ref()
                 .is_none_or(|command| command.hamn_profile.is_some())
     }
+    pub fn offers_vm_panel(&self) -> bool {
+        self.hamn_environment() || (CURRENT == Platform::Wsl && self.workspace == Workspace::Containers)
+    }
     pub fn vm_panel(&self) -> bool {
         !self.environment_picker
             && self.native.is_none()
-            && self.hamn_environment()
+            && (self.offers_vm_panel() || CURRENT == Platform::LinuxHost)
             && self.request.operation() == "vm list"
+    }
+    /// A distribution is a VM target only. Keep the Docker browser behind
+    /// the picker, and follow the selected distribution through the refresh.
+    pub fn open_distribution(&mut self, row: &Value) -> Result<Request> {
+        let mut distributions = self.data.take();
+        if let Some(rows) = distributions.as_array_mut() {
+            rows.retain(|row| row["platform"] == Platform::Wsl.name());
+        }
+        self.cancel_picker();
+        self.save_browser();
+        let list = self.view("vm")?;
+        self.data = distributions;
+        self.selected = identity(row).and_then(|key| self.find_identity(&key));
+        self.enter()?;
+        Ok(list)
     }
     pub fn save_browser(&mut self) {
         if self.native.is_some() {
@@ -513,6 +547,9 @@ impl State {
         }
     }
     pub fn return_to_browser(&mut self) {
+        if CURRENT == Platform::Wsl {
+            self.request.profile = None;
+        }
         self.environment_picker = false;
         self.detail = None;
         self.request.words = vec!["docker".into(), "containers".into(), "list".into()];
@@ -742,6 +779,7 @@ impl State {
         )
         .map_err(|e| Failure::new("invalidRequest", e))?;
         request.normalize()?;
+        crate::platform::admit(&request)?;
         let context_changed = request
             .context
             .as_ref()
@@ -753,9 +791,9 @@ impl State {
         if request.words.first().is_some_and(|word| word == "docker") {
             // Docker and Kubernetes context names are independent namespaces.
             // Preserve explicit targets; inherit exactly one Docker UI target.
-            if request.profile.is_none() && request.context.is_none() {
+            if request.profile.is_none() && request.context.is_none() && !request.host_engine {
                 request.context = self.docker_context.clone();
-                if request.context.is_none() {
+                if CURRENT == Platform::MacVm && request.context.is_none() {
                     request.profile = self.request.profile.clone();
                 }
             }
@@ -767,7 +805,9 @@ impl State {
             if !request.selects_workspace() {
                 request.profile = request.profile.or_else(|| self.request.profile.clone());
             }
-            request.context = request.context.or_else(|| self.request.context.clone());
+            if CURRENT == Platform::MacVm || request.words.first().is_none_or(|word| word != "vm") {
+                request.context = request.context.or_else(|| self.request.context.clone());
+            }
         }
         if !context_changed {
             request.namespace = request.namespace.or_else(|| self.request.namespace.clone());
@@ -802,6 +842,11 @@ impl State {
                 // Structured reads establish the displayed Docker environment.
                 // Commit its UI target only after validation, so headers, VM
                 // controls and subsequent commands cannot refer to another one.
+                if self.docker_context != request.context || self.docker_config != request.docker_config {
+                    // External engines all have a null profile. Matching only
+                    // that profile on Esc would restore the old engine's rows.
+                    self.browser = None;
+                }
                 self.docker_context = request.context.clone();
                 self.docker_config = request.docker_config.clone();
             }
@@ -849,10 +894,16 @@ impl State {
             .ok_or_else(|| Failure::new("noSelection", "select a resource first"))?;
         let mut request = self.request.clone();
         *request.words.last_mut().unwrap() = action.into();
+        crate::platform::admit(&request)?;
         request.yes = true;
         if request.words[0] == "vm" {
             request.profile = row["name"].as_str().map(String::from);
         } else {
+            if CURRENT != Platform::MacVm && request.words[0] == "docker"
+                && request.context.is_none() && request.mutates()
+            {
+                request.host_engine = true;
+            }
             request.name = row["Id"]
                 .as_str()
                 .or_else(|| row["metadata"]["name"].as_str())
@@ -1048,7 +1099,9 @@ impl State {
 
 /// The detail that Enter shows of a row of the list `operation`.
 fn row_detail_text(operation: &str, row: &Value) -> String {
-    if operation == "vm list" {
+    if operation == "vm list" && row["platform"] == Platform::Wsl.name() {
+        format!("Distribution: {}\nDefault: {}", label(row), row["default"])
+    } else if operation == "vm list" {
         profile_detail(row)
     } else {
         serde_json::to_string_pretty(row).unwrap()
@@ -1160,6 +1213,10 @@ fn label(value: &Value) -> String {
                 .or_else(|| value["status"]["phase"].as_str())
         })
         .unwrap_or("");
+    if value["platform"] == Platform::Wsl.name() {
+        let availability = if value["targetable"] == true { "" } else { "  start/stop unavailable" };
+        return clean(&format!("{name}  WSL {}  {status}{availability}", value["wslVersion"]));
+    }
     let docker = match guest_disk_problem(value) {
         Some((true, _)) => format!(
             "{}  guest disk damaged",
@@ -1190,10 +1247,21 @@ fn label(value: &Value) -> String {
     clean(&format!("{name}  {status}  {docker}"))
 }
 
+fn host_target() -> String {
+    match crate::platform::host_endpoint(CURRENT, std::env::var_os("DOCKER_HOST").as_deref()) {
+        Ok(endpoint) => format!("Host Docker Engine ({endpoint})"),
+        Err(_) => "Host Docker Engine (invalid DOCKER_HOST)".into(),
+    }
+}
+
 fn confirmation(request: &Request, width: u16) -> Vec<String> {
     let mut text = format!("Confirm {}\n", request.operation());
+    if request.host_engine {
+        text.push_str(&format!("Target: {}\n", host_target()));
+    }
+    let profile = if CURRENT == Platform::Wsl { "WSL distribution" } else { "Profile" };
     for (key, value) in [
-        ("Profile", &request.profile),
+        (profile, &request.profile),
         ("Workspace", &request.workspace),
         ("Context", &request.context),
         ("Namespace", &request.namespace),
@@ -1332,13 +1400,26 @@ fn info_lines(state: &State, width: u16, full_width: u16) -> (Vec<Line<'static>>
     let mut lines = Vec::new();
     match state.workspace {
         Workspace::Containers if state.environment_picker => {
-            lines.push(Line::styled("Choose a Hamn profile or Docker context", theme::value()));
+            let prompt = match CURRENT {
+                Platform::MacVm => "Choose a Hamn profile or Docker context",
+                Platform::LinuxHost => "Choose a Docker context",
+                Platform::Wsl => "Choose a WSL distribution or Docker context",
+            };
+            lines.push(Line::styled(prompt, theme::value()));
             lines.push(Line::styled("Enter selects the environment; Esc cancels", theme::dim()));
         }
         Workspace::Containers => lines.push(field(
             "Environment",
-            if state.hamn_environment() {
+            if state.vm_panel() && CURRENT == Platform::Wsl {
+                "WSL distributions".into()
+            } else if state.vm_panel() && CURRENT == Platform::LinuxHost {
+                "Hamn manages no VM on Linux".into()
+            } else if state.hamn_environment() {
                 format!("Hamn profile {}", state.request.profile.as_deref().unwrap_or("default"))
+            } else if CURRENT != Platform::MacVm && state.native.is_some() {
+                scope(state).map(|c| format!("Docker context {c}")).unwrap_or_else(|| "Docker CLI".into())
+            } else if CURRENT != Platform::MacVm && state.docker_context.is_none() {
+                host_target()
             } else {
                 state
                     .docker_context
@@ -1556,7 +1637,8 @@ fn title(state: &State) -> Line<'static> {
         spans.push(Span::styled("Operation log", theme::key(workspace)));
     } else if state.detail.is_some() && state.vm_panel() {
         let profile = state.request.profile.as_deref().unwrap_or("default");
-        spans.push(Span::styled(format!("Profile {}", clean(profile)), theme::key(workspace)));
+        let kind = if CURRENT == Platform::Wsl { "WSL" } else { "Profile" };
+        spans.push(Span::styled(format!("{kind} {}", clean(profile)), theme::key(workspace)));
     } else if state.detail.is_some() {
         spans.push(Span::styled("Detail", theme::key(workspace)));
     } else {
@@ -2046,7 +2128,11 @@ pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &s
             Span::styled("kubectl: ", theme::label()),
             found("kubectl"),
         ]),
-        Line::raw("Containers: install Docker CLI, then e selects a Docker context or Hamn profile."),
+        Line::raw(match CURRENT {
+            Platform::MacVm => "Containers: install Docker CLI, then e selects a Docker context or Hamn profile.",
+            Platform::LinuxHost => "Containers: install Docker CLI, then e selects a Docker context.",
+            Platform::Wsl => "Containers: e selects a Docker context. Use v to manage WSL distributions.",
+        }),
         Line::raw("Kubernetes: install kubectl and configure kubeconfig; e selects an external cluster."),
         Line::styled("Connection and credentials are checked by the first resource query.", theme::dim()),
     ]);
@@ -2063,6 +2149,89 @@ pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod platform {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn switching_structured_contexts_discards_the_previous_docker_browser() {
+            let mut state = State::new(Request::default());
+            state.request.profile = None;
+            state.docker_context = Some("old".into());
+            state.native = Some(crate::native::parse("ps", &state).unwrap());
+            state.save_browser();
+            state.view("vm").unwrap();
+            state.view("docker containers list --context new").unwrap();
+            state.save_browser();
+            state.view("vm").unwrap();
+            state.return_to_browser();
+            assert_eq!(state.native.unwrap().args, ["--context", "new", "ps"]);
+        }
+
+        #[test]
+        fn distribution_rows_show_wsl_version_and_availability_without_vm_resources() {
+            let row = json!({"platform":"windows-wsl","name":"Legacy","state":"stopped",
+                "wslVersion":1,"default":true,"targetable":false});
+            let summary = label(&row);
+            let detail = row_detail_text("vm list", &row);
+            for text in [summary, detail] {
+                for fact in ["Legacy", "WSL 1", "stopped", "unavailable"] {
+                    assert!(text.contains(fact), "{text}");
+                }
+                assert!(!text.contains("Profile") && !text.contains("Disk") && !text.contains("CPU"));
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn structured_docker_actions_confirm_the_host_after_leaving_a_vm() {
+            let mut state = State::new(Request::default());
+            assert!(state.request.profile.is_none() && !state.hamn_environment());
+            assert_eq!(state.view("vm configure").unwrap_err().code, "unsupportedOnPlatform");
+            state.request.profile = Some("Debian".into());
+            assert!(state.view("containers").unwrap().profile.is_none());
+            state.accept(Ok(json!([{"Id":"alpha","State":"running"}])));
+            let stop = state.action("stop").unwrap();
+            assert!(stop.host_engine && stop.profile.is_none() && stop.context.is_none());
+            assert!(confirmation(&stop, 100).join("\n").contains("Host Docker Engine"));
+            state.view("docker containers list --context remote").unwrap();
+            state.accept(Ok(json!([{"Id":"alpha","State":"running"}])));
+            let stop = state.action("stop").unwrap();
+            assert!(!stop.host_engine && stop.context.as_deref() == Some("remote"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn picker_opens_the_selected_distribution_and_keeps_docker_separate() {
+            use crate::tui_keys::hints;
+            let mut state = State::new(Request::default());
+            state.docker_context = Some("work".into());
+            state.native = Some(crate::native::parse("ps", &state).unwrap());
+            assert!(hints(&state).contains(&("v", "WSL distributions")));
+            state.open_picker();
+            state.environment_picker = true;
+            let old = json!({"platform":"windows-wsl","name":"Legacy","wslVersion":1,"targetable":false});
+            let distro = json!({"platform":"windows-wsl","name":"Debian","state":"running",
+                "wslVersion":2,"default":false,"targetable":true});
+            state.accept(Ok(json!([old, distro, {"environmentKind":"docker","name":"Debian"}])));
+            state.selected = Some(1);
+            let list = state.open_distribution(&distro).unwrap();
+            assert_eq!(list.operation(), "vm list");
+            assert!(list.context.is_none() && state.native.is_none());
+            state.accept(Ok(json!([distro, old])));
+            assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("Debian"));
+            assert_eq!(state.action("delete").unwrap_err().code, "unsupportedOnPlatform");
+            let screen = rendered(&state, 160, 32).join("\n");
+            assert!(screen.contains("WSL 2") && screen.contains("Debian") && screen.contains("<t> stop"), "{screen}");
+            assert!(!screen.contains("reset disk") && !screen.contains("settings") && !screen.contains("purge"));
+            state.selected = Some(1);
+            assert!(!hints(&state).iter().any(|(key, _)| matches!(*key, "s" | "t")));
+            state.return_to_browser();
+            assert_eq!(state.native.unwrap().args, ["--context", "work", "ps"]);
+            assert!(state.request.profile.is_none());
+        }
+    }
+
     #[test]
     fn structured_target_switches_keep_header_scope_and_followup_requests_consistent() {
         let mut state = State::new(Request::default());

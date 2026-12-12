@@ -1,4 +1,5 @@
 use crate::preferences::{self, Workspace};
+use crate::platform::{CURRENT, Platform};
 use crate::terminal_session::{Event as TerminalEvent, Session};
 use crate::{
     model::{Request, Result},
@@ -93,6 +94,9 @@ fn write_outcomes(mut output: impl std::io::Write, states: &[&State]) -> std::io
 fn outcome_line(outcome: &Value) -> String {
     let text = |value: &Value| value.as_str().map(crate::tui_failure::single_line);
     let mut target = Vec::new();
+    if outcome["target"]["hostEngine"] == true {
+        target.push("Host Docker Engine".to_owned());
+    }
     for key in ["profile", "workspace", "context", "namespace", "name", "dockerConfig"] {
         if let Some(value) = text(&outcome["target"][key]) {
             target.push(format!("{key} {value}"));
@@ -517,6 +521,9 @@ fn current_target(state: &State) -> Option<preferences::Target> {
     }
 }
 fn apply_target(target: preferences::Target, state: &mut State, other: &mut State) -> Result<()> {
+    if CURRENT != Platform::MacVm && matches!(target, preferences::Target::Hamn { .. }) {
+        return Err(crate::model::Failure::new("unsupportedOnPlatform", "Hamn profiles require macOS"));
+    }
     let workspace = if matches!(target, preferences::Target::Kubernetes { .. }) {
         Workspace::Kubernetes
     } else {
@@ -795,7 +802,50 @@ impl NoSuspend {
     }
 }
 
+/// Reject conflicting engine selectors before the workspace split discards
+/// any fields. Otherwise the initial CLI query could run on a different host.
+fn validate_startup(request: &Request) -> Result<()> {
+    if CURRENT != Platform::MacVm {
+        if request.docker_config.is_some()
+            && (request.kubeconfig.is_some() || request.namespace.is_some())
+        {
+            return Err(crate::model::Failure::new(
+                "invalidRequest",
+                "use --context with either Docker or Kubernetes options",
+            ));
+        }
+        let mut read = request.clone();
+        read.words = vec!["docker".into(), "containers".into(), "list".into()];
+        read.validate()?;
+    }
+    Ok(())
+}
+
+/// A Docker and Kubernetes context can share a name. Apply a bare context
+/// to the initial workspace unless a configuration flag names its owner.
+fn startup_targets(mut request: Request, first: Workspace, platform: Platform) -> (Request, Request) {
+    let mut other = request.clone();
+    if platform != Platform::MacVm {
+        let owner = if request.docker_config.is_some() {
+            Workspace::Containers
+        } else if request.kubeconfig.is_some() || request.namespace.is_some() {
+            Workspace::Kubernetes
+        } else {
+            first
+        };
+        if owner == first {
+            other.context = None;
+        } else {
+            request.context = None;
+        }
+    }
+    (request, other)
+}
+
 pub async fn run(request: Request) -> std::io::Result<()> {
+    validate_startup(&request).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: {}", error.code, error.message))
+    })?;
     let preferences_path = preferences::path()?;
     let mut settings_error = String::new();
     let saved = match preferences::load(&preferences_path) {
@@ -808,9 +858,11 @@ pub async fn run(request: Request) -> std::io::Result<()> {
     let mut choosing = saved.is_none();
     let mut settings = false;
     let mut choice = saved.unwrap_or(Workspace::Containers).index();
-    let mut state = State::for_workspace(request.clone(), saved.unwrap_or(Workspace::Containers));
+    let first = saved.unwrap_or(Workspace::Containers);
+    let (initial, alternate) = startup_targets(request, first, CURRENT);
+    let mut state = State::for_workspace(initial, first);
     let mut other = State::for_workspace(
-        request,
+        alternate,
         if state.workspace == Workspace::Containers {
             Workspace::Kubernetes
         } else {
@@ -1277,15 +1329,15 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                             crate::native::toggle_all(invocation); state.selected = Some(0); job.refresh(&mut state);
                         }
                     },
-                    KeyCode::Char('c') if state.vm_panel() => state.edit_settings(),
+                    KeyCode::Char('c') if state.vm_panel() && CURRENT == Platform::MacVm => state.edit_settings(),
                     // A mutation: dispatch asks for confirmation with its impact.
-                    KeyCode::Char('x') if state.vm_panel() => {
+                    KeyCode::Char('x') if state.vm_panel() && CURRENT == Platform::MacVm => {
                         let request = state.action("reset"); job.dispatch(request, &mut state);
                     },
-                    KeyCode::Char('X') if state.vm_panel() => {
+                    KeyCode::Char('X') if state.vm_panel() && CURRENT == Platform::MacVm => {
                         let request = state.purge(); job.dispatch(request, &mut state);
                     },
-                    KeyCode::Char('v') if !state.environment_picker && state.hamn_environment() => {
+                    KeyCode::Char('v') if !state.environment_picker && state.offers_vm_panel() => {
                         state.save_browser(); state.native = None; state.environment_picker = false;
                         let request = state.view("vm"); job.dispatch(request, &mut state);
                     },
@@ -1319,6 +1371,11 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                     KeyCode::Up | KeyCode::Char('k') => state.move_by(-1),
                     KeyCode::Enter if state.environment_picker => {
                         if let Some(row) = state.selected().filter(|r| r["disabled"] != true) {
+                            if row["platform"] == Platform::Wsl.name() {
+                                let request = state.open_distribution(&row);
+                                job.dispatch(request, &mut state);
+                                continue;
+                            }
                             if row["environmentKind"] == "docker" {
                                 state.docker_context = row["name"].as_str().map(String::from);
                                 state.request.profile = None;
@@ -1377,6 +1434,56 @@ pub async fn run(request: Request) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_never_copies_a_context_between_engines_and_clusters() {
+        use Workspace::*;
+        for os in [Platform::Wsl, Platform::LinuxHost] {
+            for first in [Containers, Kubernetes] {
+                for owner in [None, Some(Containers), Some(Kubernetes)] {
+                    let request = Request {
+                        context: Some("work".into()),
+                        docker_config: (owner == Some(Containers)).then(|| "docker".into()),
+                        kubeconfig: (owner == Some(Kubernetes)).then(|| "kube".into()),
+                        ..Request::default()
+                    };
+                    let (initial, other) = startup_targets(request, first, os);
+                    let selected = owner.unwrap_or(first) == first;
+                    assert_eq!(initial.context.as_deref(), selected.then_some("work"));
+                    assert_eq!(other.context.as_deref(), (!selected).then_some("work"));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    mod platform {
+        use super::*;
+        use clap::Parser;
+
+        #[test]
+        fn startup_checks_the_target_before_opening_the_terminal() {
+            for args in [
+                vec!["hamn", "--profile", "Debian"],
+                vec!["hamn", "--host-engine", "--context", "work"],
+                vec!["hamn", "--context", "work", "--docker-config", "dir", "--kubeconfig", "file"],
+            ] {
+                let request = Request::try_parse_from(args).unwrap();
+                assert_eq!(validate_startup(&request).unwrap_err().code, "invalidRequest");
+            }
+            let request = Request::try_parse_from(["hamn", "--context", "work", "--docker-config", "config"]).unwrap();
+            validate_startup(&request).unwrap();
+            let mut containers = State::for_workspace(request, Workspace::Containers);
+            let cli = crate::native::parse("ps", &containers).unwrap();
+            assert_eq!(cli.args, ["--config", "config", "--context", "work", "ps"]);
+            assert_eq!(containers.view("containers").unwrap().context.as_deref(), Some("work"));
+            let request = Request::try_parse_from(["hamn", "--host-engine", "--kubeconfig", "missing"]).unwrap();
+            validate_startup(&request).unwrap();
+            let mut host = State::for_workspace(request.clone(), Workspace::Containers);
+            assert!(!host.view("vm").unwrap().host_engine);
+            let kube = State::for_workspace(request, Workspace::Kubernetes);
+            assert!(!kube.request.host_engine && kube.request.docker_config.is_none());
+        }
+    }
+
     #[test]
     fn remembered_target_uses_displayed_context_and_rejects_unstored_connection_overrides() {
         let mut state = State::new(Default::default());

@@ -11,6 +11,7 @@
 //! `l` logs and `Ctrl+D` delete. `t` starts or stops a container by its state.
 
 use crate::native_actions;
+use crate::platform::{CURRENT, Platform};
 use crate::preferences::Workspace;
 use crate::tui_state::State;
 use crate::tui_theme::{self, Hint};
@@ -50,6 +51,14 @@ pub fn row_key(state: &State, code: KeyCode, modifiers: KeyModifiers) -> Option<
         return None;
     }
     if state.native.is_none() {
+        if state.vm_panel() && CURRENT != Platform::MacVm {
+            return match (key, control) {
+                ('d', false) => Some(RowKey::Detail),
+                ('s', _) if wsl_target(state) => Some(RowKey::Hamn("start")),
+                ('t', _) if wsl_target(state) => Some(RowKey::Hamn("stop")),
+                _ => None,
+            };
+        }
         return match (key, control) {
             ('d', true) => Some(RowKey::Hamn("delete")),
             ('d', false) if state.vm_panel() => Some(RowKey::Detail),
@@ -74,6 +83,10 @@ pub fn row_key(state: &State, code: KeyCode, modifiers: KeyModifiers) -> Option<
         ('g', _) => RowKey::Native("stats"),
         _ => return None,
     })
+}
+
+fn wsl_target(state: &State) -> bool {
+    CURRENT == Platform::Wsl && state.selected().is_some_and(|row| row["targetable"] == true)
 }
 
 /// A Hamn profile whose Docker is not ready: `s` starts its VM.
@@ -131,6 +144,17 @@ pub fn hints(state: &State) -> Vec<Hint> {
             ("?", "help"),
             ("q", "quit"),
         ];
+    }
+    if state.vm_panel() && CURRENT != Platform::MacVm {
+        let mut keys = vec![("Esc", "containers")];
+        if wsl_target(state) {
+            keys.extend([("s", "start"), ("t", "stop")]);
+        }
+        if state.detail.is_none() && CURRENT == Platform::Wsl {
+            keys.extend([("Enter", "detail"), ("/", "filter")]);
+        }
+        keys.extend([(":", "command"), ("?", "help"), ("q", "quit")]);
+        return keys;
     }
     // A profile's detail keeps the keys that act on it.
     if state.detail.is_some() && state.vm_panel() {
@@ -223,6 +247,8 @@ pub fn hints(state: &State) -> Vec<Hint> {
             if disk_damaged {
                 // The one key that helps comes first, so it fits a narrow terminal.
                 hints.insert(0, ("v", "VM: reset disk"));
+            } else if CURRENT == Platform::Wsl {
+                hints.push(("v", "WSL distributions"));
             } else if state.hamn_environment() {
                 hints.push(("v", "VM settings"));
             }
@@ -348,14 +374,22 @@ fn section_lines(section: &Section, workspace: Workspace) -> Vec<Line<'static>> 
         section.0,
         Style::default().add_modifier(Modifier::BOLD),
     )];
-    for (key, label) in section.1 {
+    for &(key, label) in section.1 {
+        let label = match (CURRENT, key) {
+            (Platform::LinuxHost, "v") | (Platform::Wsl, "Ctrl+Z") => continue,
+            (Platform::Wsl, "v") => "WSL distributions: s starts, t stops a WSL 2 distribution",
+            (Platform::Wsl, "e") => "WSL distribution, Docker context or kube context",
+            (Platform::LinuxHost, "e") => "Docker context or kube context",
+            (Platform::LinuxHost | Platform::Wsl, "s") => "shell",
+            _ => label,
+        };
         let shown = format!("<{key}>");
         let pad = " ".repeat(width.saturating_sub(shown.chars().count()) + 1);
         lines.push(Line::from(vec![
             Span::raw(" "),
             Span::styled(shown, tui_theme::key(workspace)),
             Span::raw(pad),
-            Span::raw(*label),
+            Span::raw(label),
         ]));
     }
     lines.push(Line::raw(""));

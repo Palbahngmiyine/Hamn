@@ -24,7 +24,7 @@ use macos as backend;
 #[cfg(windows)]
 use windows as backend;
 
-pub use policy::{CURRENT, Support, support};
+pub use policy::{CURRENT, Platform, Support, support};
 
 use crate::model::{Request, Result};
 use serde_json::Value;
@@ -74,6 +74,30 @@ pub async fn call_control(
 /// a URI that `docker::execute` accepts (`unix://…`, `npipe://…`, `tcp://…`).
 pub async fn docker_endpoint(request: &Request) -> Result<String> {
     backend::docker_endpoint(request).await
+}
+
+/// Resolve the host engine for both the native CLI and the structured API.
+/// No profile socket or WSL distribution can select a host engine. An invalid
+/// override must not silently redirect a request to the default engine.
+pub fn host_endpoint(platform: Platform, value: Option<&std::ffi::OsStr>) -> Result<String> {
+    use crate::model::Failure;
+    let default = match platform {
+        Platform::LinuxHost => "unix:///var/run/docker.sock",
+        Platform::Wsl => "npipe:////./pipe/docker_engine",
+        Platform::MacVm => return Err(Failure::new("invalidRequest", "select a Docker profile or context")),
+    };
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(default.into());
+    };
+    let endpoint = value.to_str()
+        .ok_or_else(|| Failure::new("invalidRequest", "DOCKER_HOST is not valid UTF-8"))?;
+    // This value appears in argv, the target header and connection errors.
+    let authority = endpoint.split_once("://").map_or(endpoint, |(_, rest)| rest)
+        .split('/').next().unwrap_or_default();
+    if authority.contains('@') || endpoint.contains(['?', '#']) || endpoint.chars().any(char::is_control) {
+        return Err(Failure::new("invalidRequest", "DOCKER_HOST must be a plain endpoint without credentials, query or fragment"));
+    }
+    Ok(endpoint.into())
 }
 
 /// The release version this executable was built from; never empty.

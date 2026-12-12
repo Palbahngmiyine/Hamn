@@ -1,0 +1,63 @@
+//! Run the built binary with an isolated home and a deliberately absent Engine.
+//! The hosted jobs select tests by their fully qualified `platform::` name.
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    struct Home(PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_host_requests_reach_only_the_selected_engine() {
+        let id = std::process::id();
+        let path = std::env::temp_dir().join(format!("hamn-host-{id}"));
+        std::fs::create_dir(&path).unwrap();
+        let home = Home(path);
+        #[cfg(windows)]
+        let endpoint = format!("npipe:////./pipe/hamn-absent-{id}");
+        #[cfg(unix)]
+        let endpoint = format!("unix://{}/absent.sock", home.0.display());
+        for (args, code) in [
+            (vec!["list"], "dockerUnreachable"),
+            (vec!["stop", "web", "--yes"], "invalidRequest"),
+            (
+                vec!["stop", "web", "--profile", "Debian", "--yes"],
+                "invalidRequest",
+            ),
+            (
+                vec!["stop", "web", "--host-engine", "--yes"],
+                "dockerUnreachable",
+            ),
+        ] {
+            let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hamn"));
+            cmd.env("HOME", &home.0)
+                .env("USERPROFILE", &home.0)
+                .env("DOCKER_HOST", &endpoint)
+                .args(["--headless", "docker", "containers"])
+                .args(&args)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+                .await
+                .expect("headless request did not exit")
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(response["error"]["code"], code, "{args:?} {response}");
+            if code == "dockerUnreachable" {
+                assert!(
+                    response["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&endpoint)
+                );
+            }
+        }
+    }
+}
