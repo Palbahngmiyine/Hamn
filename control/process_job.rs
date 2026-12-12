@@ -17,7 +17,10 @@
 //!   again, at most [`LEADER_EXIT_WAIT`], so a broken job handle neither
 //!   leaves the leader running nor blocks `Drop` without bound.
 //! - A cleanup failure of `Drop` goes to stderr. A caller that must route it
-//!   elsewhere (the TUI) calls `terminate` itself, which settles the job.
+//!   elsewhere calls `terminate` itself, which settles the job so `Drop`
+//!   writes nothing: `QueryProcess` and the exec plugin's `ProcessGroup` send
+//!   the failure to `query_process::report`, which holds it while the TUI
+//!   draws.
 //! - Windows only. [`only_thread`], the one decision that is not an OS call,
 //!   is plain and tested on every OS.
 //!
@@ -341,6 +344,16 @@ mod job {
             let mut inside = 0;
             check(unsafe { IsProcessInJob(process, self.job.as_raw_handle(), &mut inside) })?;
             Ok(inside != 0)
+        }
+
+        /// Makes the next `terminate` fail at once: the job handle becomes a
+        /// valid handle of the wrong type (the leader's process), so
+        /// `TerminateJobObject` rejects it. Closing the real job here ends any
+        /// member left, so call it only after the leader has been waited for.
+        #[cfg(test)]
+        pub fn break_job_handle(&mut self) -> io::Result<()> {
+            self.job = self.leader.try_clone()?;
+            Ok(())
         }
     }
 

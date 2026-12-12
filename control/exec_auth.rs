@@ -7,14 +7,12 @@ use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Owns the plugin and everything it starts; dropping it ends them all and
-/// waits for the plugin. On Windows that is a Job Object (its `Drop` does the
-/// work); on Unix a process group the `Drop` below kills and reaps.
+/// waits for the plugin. On Windows that is a Job Object; on Unix a process
+/// group. Each `Drop` below does the work.
 #[cfg(unix)]
 struct ProcessGroup(i32);
 #[cfg(windows)]
-struct ProcessGroup(
-    #[allow(dead_code, reason = "held only for the job's `Drop`")] crate::process_job::Job,
-);
+struct ProcessGroup(crate::process_job::Job);
 #[cfg(not(any(unix, windows)))]
 struct ProcessGroup;
 
@@ -46,6 +44,20 @@ impl Drop for ProcessGroup {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // Ends the plugin and its helpers and waits for the plugin. Done here,
+        // not left to the job's own drop (which writes to stderr), so the TUI
+        // can hold a failure instead of having it land on its screen.
+        if let Err(error) = self.0.terminate() {
+            crate::query_process::report(format!(
+                "cannot terminate authentication plugin job: {error}"
+            ));
         }
     }
 }
@@ -319,6 +331,96 @@ mod windows_tests {
             failure.message,
             "authentication plugin failed; authenticate outside Hamn"
         );
+    }
+
+    /// Set in the child process that runs the held-report scenario.
+    const CLEANUP_SCENARIO_ENV: &str = "HAMN_TEST_JOB_CLEANUP_SCENARIO";
+    const CLEANUP_SCENARIO_TEST: &str =
+        "exec_auth::windows_tests::windows_job_cleanup_failure_scenario_in_child";
+    /// Printed by the child once the scenario's assertions passed.
+    const CLEANUP_SCENARIO_DONE: &str = "job cleanup scenario done";
+
+    /// While the TUI holds reports, a failure to end the plugin's job is held
+    /// for it once, not written over its screen: the group's drop routes it,
+    /// and the job's own drop (which writes to stderr) then stays silent.
+    /// A write to stderr is seen only from outside the process, so this runs
+    /// the scenario in a child copy of this test binary and reads its output.
+    #[test]
+    fn windows_job_cleanup_failure_is_held_while_reports_are_held() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                CLEANUP_SCENARIO_TEST,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CLEANUP_SCENARIO_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + 3 * DEADLINE;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the scenario child did not finish in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(CLEANUP_SCENARIO_DONE),
+            "scenario failed or did not run:\n{stdout}\n{stderr}"
+        );
+        for written in [&stdout, &stderr] {
+            assert!(
+                !written.contains("cannot terminate"),
+                "a cleanup failure reached the terminal:\n{written}"
+            );
+        }
+    }
+
+    /// The scenario itself, run only by the test above (`--ignored`).
+    #[tokio::test]
+    #[ignore = "run in a child process by windows_job_cleanup_failure_is_held_while_reports_are_held"]
+    async fn windows_job_cleanup_failure_scenario_in_child() {
+        use crate::query_process::{
+            hold_reports, release_reports, reports_test_lock, take_reports,
+        };
+        /// Stops holding even when an assertion fails, so other tests in
+        /// this binary write their reports to stderr as usual.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                release_reports();
+            }
+        }
+
+        if std::env::var_os(CLEANUP_SCENARIO_ENV).is_none() {
+            return;
+        }
+        let _serial = reports_test_lock();
+        let mut command = tokio::process::Command::new("cmd");
+        command.args(["/c", "exit 0"]);
+        let (mut child, mut group) = spawn_owned(command).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        group.0.break_job_handle().unwrap();
+
+        hold_reports();
+        let _release = Release;
+        drop(group);
+        let held = take_reports();
+        // This child runs no other test, so the list holds nothing else: one
+        // entry means the job's own drop did not report the failure again.
+        assert_eq!(held.len(), 1, "held reports: {held:?}");
+        assert!(
+            held[0].starts_with("cannot terminate authentication plugin job: "),
+            "held reports: {held:?}"
+        );
+        println!("{CLEANUP_SCENARIO_DONE}");
     }
 
     /// The `(pid, image)` of every process that descends from `root`,
