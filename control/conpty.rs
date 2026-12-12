@@ -523,6 +523,60 @@ pub(crate) mod windows_tests {
         }
     }
 
+    /// Ends `runtime` with `shutdown_timeout(deadline)`; `false` when blocking
+    /// work (a hung `ClosePseudoConsole` or exit wait) was still running at
+    /// the deadline. A runtime's own drop waits for that work with no
+    /// deadline, so a test must not leave the runtime to drop.
+    pub(crate) fn shutdown_within(runtime: tokio::runtime::Runtime, deadline: Duration) -> bool {
+        let start = std::time::Instant::now();
+        runtime.shutdown_timeout(deadline);
+        start.elapsed() < deadline
+    }
+
+    /// Runs a test body on a runtime of its own and ends that runtime within
+    /// `deadline`, on return and on unwind. Blocking work still running then
+    /// fails the test, except while the body is already panicking (its panic
+    /// is kept and the miss is reported on stderr).
+    pub(crate) fn bounded_runtime_within<F: std::future::Future>(
+        deadline: Duration,
+        body: F,
+    ) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(body)));
+        let ended = shutdown_within(runtime, deadline);
+        match outcome {
+            Ok(output) => {
+                assert!(ended, "blocking work still ran {deadline:?} after the test ended");
+                output
+            }
+            Err(panic) => {
+                if !ended {
+                    eprintln!("hamn test: blocking work still ran {deadline:?} after the test failed");
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// `bounded_runtime_within(DEADLINE, body)`: what a `#[tokio::test]` body
+    /// becomes, so no test hangs in the runtime's drop.
+    pub(crate) fn bounded_runtime<F: std::future::Future>(body: F) -> F::Output {
+        bounded_runtime_within(DEADLINE, body)
+    }
+
+    /// `Conpty::spawn` that must fail; an unexpected success is closed through
+    /// the bounded guard before the test panics.
+    pub(crate) fn spawn_fails(application: &std::path::Path, line: &str) -> io::Error {
+        match Conpty::spawn(application, line, 80, 24) {
+            Ok(console) => {
+                drop(Bounded::new(console, DEADLINE, drop));
+                panic!("{line:?} was spawned");
+            }
+            Err(error) => error,
+        }
+    }
+
     /// A console whose drop is bounded by `DEADLINE`.
     type Console = Bounded<Conpty>;
 
@@ -563,6 +617,44 @@ pub(crate) mod windows_tests {
         // The body's own panic survives; a guard panic would have aborted.
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"test body failed"));
         drop(release);
+    }
+
+    /// A blocking task that never ends must be reported at the deadline, not
+    /// waited for by the runtime's drop.
+    #[test]
+    fn windows_bounded_runtime_fails_when_blocking_work_misses_the_deadline() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let panic = std::panic::catch_unwind(move || {
+            bounded_runtime_within(Duration::from_millis(50), async move {
+                tokio::task::spawn_blocking(move || {
+                    let _ = blocked.recv();
+                });
+            })
+        })
+        .unwrap_err();
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.contains("blocking work still ran"), "{message:?}");
+        assert!(start.elapsed() < DEADLINE, "the bound did not fire");
+        drop(release); // lets the leaked blocking thread end
+    }
+
+    #[test]
+    fn windows_bounded_runtime_keeps_the_body_panic_and_returns_finished_work() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let panic = std::panic::catch_unwind(move || {
+            bounded_runtime_within(Duration::from_millis(50), async move {
+                tokio::task::spawn_blocking(move || {
+                    let _ = blocked.recv();
+                });
+                panic!("test body failed");
+            })
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"test body failed"));
+        drop(release);
+        let value = bounded_runtime(async { tokio::task::spawn_blocking(|| 7).await.unwrap() });
+        assert_eq!(value, 7);
     }
 
     #[test]
@@ -610,11 +702,11 @@ pub(crate) mod windows_tests {
 
     #[test]
     fn windows_conpty_spawn_failures_return_errors_and_leave_nothing_behind() {
-        assert!(Conpty::spawn(&cmd(), "cmd /c echo \0", 80, 24).is_err());
+        spawn_fails(&cmd(), "cmd /c echo \0");
         // CreateProcessW fails after the pseudoconsole exists.
         let missing = std::env::temp_dir().join("hamn-no-such-program-t3c6a.exe");
         for _ in 0..3 {
-            assert!(Conpty::spawn(&missing, "hamn-no-such-program-t3c6a", 80, 24).is_err());
+            spawn_fails(&missing, "hamn-no-such-program-t3c6a");
         }
     }
 
@@ -622,10 +714,7 @@ pub(crate) mod windows_tests {
     /// same-named program in the current directory is never chosen.
     #[test]
     fn windows_conpty_rejects_relative_application() {
-        let error = match Conpty::spawn(std::path::Path::new("cmd.exe"), "cmd /c exit 0", 80, 24) {
-            Ok(_) => panic!("a relative application name was accepted"),
-            Err(error) => error,
-        };
+        let error = spawn_fails(std::path::Path::new("cmd.exe"), "cmd /c exit 0");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     }
 

@@ -1231,7 +1231,7 @@ mod command_line_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::conpty::windows_tests::{Bounded, DEADLINE, reports_columns};
+    use crate::conpty::windows_tests::{Bounded, DEADLINE, bounded_runtime, reports_columns};
     use std::{
         os::windows::io::{AsRawHandle, FromRawHandle},
         path::PathBuf,
@@ -1329,23 +1329,25 @@ mod windows_tests {
 
     /// Through `Session::start`'s own path: `cmd.exe` copied as `kubectl.exe`
     /// and found by the given search; no kubectl is installed.
-    #[tokio::test]
-    async fn windows_session_runs_an_invocation_and_reports_exit() {
-        let scratch = Scratch::new("kubectl");
-        let kubectl_exe = scratch.0.join("kubectl.exe");
-        std::fs::copy(system("cmd.exe"), &kubectl_exe).unwrap();
-        let asked = std::sync::Mutex::new(Vec::new());
-        let mut session = bounded(
-            Session::start_with(kubectl(&["/c", "echo hi& exit 7"]), 80, 24, |name| {
-                asked.lock().unwrap().push(name.to_string());
-                Some(kubectl_exe.clone())
-            })
-            .unwrap(),
-        );
-        assert_eq!(*asked.lock().unwrap(), ["kubectl"]);
-        run_until(&mut session, "exit and end", finished).await;
-        assert_eq!(session.exit, Some(7));
-        assert!(session.parser.screen().contents().contains("hi"), "{:?}", session.parser.screen().contents());
+    #[test]
+    fn windows_session_runs_an_invocation_and_reports_exit() {
+        bounded_runtime(async {
+            let scratch = Scratch::new("kubectl");
+            let kubectl_exe = scratch.0.join("kubectl.exe");
+            std::fs::copy(system("cmd.exe"), &kubectl_exe).unwrap();
+            let asked = std::sync::Mutex::new(Vec::new());
+            let mut session = bounded(
+                Session::start_with(kubectl(&["/c", "echo hi& exit 7"]), 80, 24, |name| {
+                    asked.lock().unwrap().push(name.to_string());
+                    Some(kubectl_exe.clone())
+                })
+                .unwrap(),
+            );
+            assert_eq!(*asked.lock().unwrap(), ["kubectl"]);
+            run_until(&mut session, "exit and end", finished).await;
+            assert_eq!(session.exit, Some(7));
+            assert!(session.parser.screen().contents().contains("hi"), "{:?}", session.parser.screen().contents());
+        });
     }
 
     /// A program the search does not find is `NotFound`, and no session (the
@@ -1357,7 +1359,13 @@ mod windows_tests {
             asked.lock().unwrap().push(name.to_string());
             None
         });
-        let error = result.err().expect("a missing program does not start");
+        let error = match result {
+            Ok(session) => {
+                drop(bounded(session));
+                panic!("a missing program started");
+            }
+            Err(error) => error,
+        };
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(error.raw_os_error(), Some(2));
         assert_eq!(*asked.lock().unwrap(), ["kubectl"]);
@@ -1367,168 +1375,182 @@ mod windows_tests {
     /// stands in for the console input): the queue behind that write is
     /// reported at the exit, before the write returns; when that write fails,
     /// its report counts its own chunk and that queue together.
-    #[tokio::test]
-    async fn windows_session_exit_reports_queued_input_at_once() {
-        let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
-        let (reader, writer) = std::io::pipe().unwrap();
-        let console_input = session
-            .windows
-            .writer
-            .replace(std::fs::File::from(std::os::windows::io::OwnedHandle::from(writer)));
-        let total = 1024 * 1024;
-        session.input(&vec![b'x'; total]).unwrap();
-        session.signal(libc::SIGTERM).unwrap();
-        run_until(&mut session, "exit", |s| s.exit.is_some()).await;
-        assert!(session.windows.writing.is_some(), "the write was not blocked");
-        let in_flight = session.windows.in_flight;
-        assert_eq!(in_flight, 8192);
-        let queued = total - in_flight;
-        let error = session.input_error.clone().unwrap_or_default();
-        assert!(
-            error.contains(&format!("CLI exited: {queued} queued input bytes were not delivered")),
-            "{error:?}"
-        );
-        assert!(session.input.is_empty() && session.input_closed);
-        // The reader goes away: the blocked write fails, and its report keeps
-        // the queue reported at the exit.
-        drop(reader);
-        run_until(&mut session, "the write's return", |s| s.windows.writing.is_none()).await;
-        let error = session.input_error.clone().unwrap();
-        assert!(
-            error.contains("PTY write failed")
-                && error.contains(&format!("{total} queued input bytes were not delivered")),
-            "{error}"
-        );
-        assert_eq!((session.windows.in_flight, session.windows.dropped_at_exit), (0, 0));
-        drop(console_input);
+    #[test]
+    fn windows_session_exit_reports_queued_input_at_once() {
+        bounded_runtime(async {
+            let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
+            let (reader, writer) = std::io::pipe().unwrap();
+            let console_input = session
+                .windows
+                .writer
+                .replace(std::fs::File::from(std::os::windows::io::OwnedHandle::from(writer)));
+            let total = 1024 * 1024;
+            session.input(&vec![b'x'; total]).unwrap();
+            session.signal(libc::SIGTERM).unwrap();
+            run_until(&mut session, "exit", |s| s.exit.is_some()).await;
+            assert!(session.windows.writing.is_some(), "the write was not blocked");
+            let in_flight = session.windows.in_flight;
+            assert_eq!(in_flight, 8192);
+            let queued = total - in_flight;
+            let error = session.input_error.clone().unwrap_or_default();
+            assert!(
+                error.contains(&format!("CLI exited: {queued} queued input bytes were not delivered")),
+                "{error:?}"
+            );
+            assert!(session.input.is_empty() && session.input_closed);
+            // The reader goes away: the blocked write fails, and its report keeps
+            // the queue reported at the exit.
+            drop(reader);
+            run_until(&mut session, "the write's return", |s| s.windows.writing.is_none()).await;
+            let error = session.input_error.clone().unwrap();
+            assert!(
+                error.contains("PTY write failed")
+                    && error.contains(&format!("{total} queued input bytes were not delivered")),
+                "{error}"
+            );
+            assert_eq!((session.windows.in_flight, session.windows.dropped_at_exit), (0, 0));
+            drop(console_input);
+        });
     }
 
     /// `ping -n 30` runs about 29 s; only Ctrl-C ends it within the deadline,
     /// and `signal(SIGINT)` never ends the job.
-    #[tokio::test]
-    async fn windows_session_interrupt_reaches_the_child() {
-        let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
-        run_until(&mut session, "a reply", |s| s.parser.screen().contents().contains("TTL=")).await;
-        session.signal(libc::SIGINT).unwrap();
-        // Ctrl-C goes through the input; the job is not ended for it.
-        assert!(session.windows.conpty.is_some() && session.input.front() == Some(&3));
-        run_until(&mut session, "exit after Ctrl-C", finished).await;
+    #[test]
+    fn windows_session_interrupt_reaches_the_child() {
+        bounded_runtime(async {
+            let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
+            run_until(&mut session, "a reply", |s| s.parser.screen().contents().contains("TTL=")).await;
+            session.signal(libc::SIGINT).unwrap();
+            // Ctrl-C goes through the input; the job is not ended for it.
+            assert!(session.windows.conpty.is_some() && session.input.front() == Some(&3));
+            run_until(&mut session, "exit after Ctrl-C", finished).await;
+        });
     }
 
     /// The tree of `conpty`'s own test: a member on the pseudoconsole
     /// (`choice.exe`) and one with its own console (`ping.exe`).
-    #[tokio::test]
-    async fn windows_session_drop_ends_the_tree() {
-        let tree = "cmd /c start \"\" ping -n 60 127.0.0.1 & choice /t 60 /d y";
-        let session = session("cmd.exe", tree);
-        let conpty = session.windows.conpty.as_ref().unwrap();
-        let start = std::time::Instant::now();
-        let members = loop {
-            let members: Vec<_> = conpty
-                .job_members()
-                .unwrap()
-                .into_iter()
-                .filter_map(|pid| {
-                    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-                    (!raw.is_null()).then(|| unsafe {
-                        std::os::windows::io::OwnedHandle::from_raw_handle(raw)
+    #[test]
+    fn windows_session_drop_ends_the_tree() {
+        bounded_runtime(async {
+            let tree = "cmd /c start \"\" ping -n 60 127.0.0.1 & choice /t 60 /d y";
+            let session = session("cmd.exe", tree);
+            let conpty = session.windows.conpty.as_ref().unwrap();
+            let start = std::time::Instant::now();
+            let members = loop {
+                let members: Vec<_> = conpty
+                    .job_members()
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|pid| {
+                        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                        (!raw.is_null()).then(|| unsafe {
+                            std::os::windows::io::OwnedHandle::from_raw_handle(raw)
+                        })
                     })
-                })
-                .collect();
-            if members.len() >= 3 {
-                break members;
-            }
-            assert!(start.elapsed() < DEADLINE, "{} members", members.len());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        drop(session);
-        for member in members {
-            let ended = unsafe {
-                WaitForSingleObject(member.as_raw_handle(), DEADLINE.as_millis() as u32)
+                    .collect();
+                if members.len() >= 3 {
+                    break members;
+                }
+                assert!(start.elapsed() < DEADLINE, "{} members", members.len());
+                tokio::time::sleep(Duration::from_millis(10)).await;
             };
-            assert_eq!(ended, WAIT_OBJECT_0, "a member outlived the session");
-        }
+            drop(session);
+            for member in members {
+                let ended = unsafe {
+                    WaitForSingleObject(member.as_raw_handle(), DEADLINE.as_millis() as u32)
+                };
+                assert_eq!(ended, WAIT_OBJECT_0, "a member outlived the session");
+            }
+        });
     }
 
-    #[tokio::test]
-    async fn windows_session_input_queue_rejects_whole_overflow_and_preserves_accepted_order() {
-        let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
-        session.input(b"first").unwrap();
-        let rest = vec![b'x'; INPUT_LIMIT - 5];
-        session.input(&rest).unwrap();
-        assert!(session.input(b"rejected").is_err());
-        assert_eq!(session.input.len(), INPUT_LIMIT);
-        assert_eq!(session.input.iter().take(5).copied().collect::<Vec<_>>(), b"first");
-        assert!(session.input_error.as_ref().unwrap().contains("8 new bytes were not sent"));
-        session.close_input("test closure");
-        assert!(session.input(b"after close").is_err());
-        assert!(session.input_error.as_ref().unwrap().contains("PTY input is closed"));
-        session.signal(libc::SIGTERM).unwrap();
-        run_until(&mut session, "exit after SIGTERM", finished).await;
+    #[test]
+    fn windows_session_input_queue_rejects_whole_overflow_and_preserves_accepted_order() {
+        bounded_runtime(async {
+            let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
+            session.input(b"first").unwrap();
+            let rest = vec![b'x'; INPUT_LIMIT - 5];
+            session.input(&rest).unwrap();
+            assert!(session.input(b"rejected").is_err());
+            assert_eq!(session.input.len(), INPUT_LIMIT);
+            assert_eq!(session.input.iter().take(5).copied().collect::<Vec<_>>(), b"first");
+            assert!(session.input_error.as_ref().unwrap().contains("8 new bytes were not sent"));
+            session.close_input("test closure");
+            assert!(session.input(b"after close").is_err());
+            assert!(session.input_error.as_ref().unwrap().contains("PTY input is closed"));
+            session.signal(libc::SIGTERM).unwrap();
+            run_until(&mut session, "exit after SIGTERM", finished).await;
+        });
     }
 
     /// A write into a pipe whose reader is gone fails; every queued byte is
     /// reported, and none is written again.
-    #[tokio::test]
-    async fn windows_session_failed_write_reports_all_pending_bytes_without_replaying_input() {
-        let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let console_input = session
-            .windows
-            .writer
-            .replace(std::fs::File::from(std::os::windows::io::OwnedHandle::from(writer)));
-        session.input(b"not-delivered").unwrap();
-        run_until(&mut session, "closed input", |s| s.input_closed).await;
-        let error = session.input_error.clone().unwrap();
-        assert!(
-            error.contains("PTY write failed") && error.contains("13 queued input bytes were not delivered"),
-            "{error}"
-        );
-        assert!(session.input.is_empty() && session.windows.in_flight == 0);
-        assert!(session.input(b"again").is_err());
-        assert_eq!(session.signal(libc::SIGINT).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        assert!(session.interrupt_input().is_err());
-        assert!(session.input_error.as_ref().unwrap().starts_with("Interrupt failed"));
-        drop(console_input);
+    #[test]
+    fn windows_session_failed_write_reports_all_pending_bytes_without_replaying_input() {
+        bounded_runtime(async {
+            let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let console_input = session
+                .windows
+                .writer
+                .replace(std::fs::File::from(std::os::windows::io::OwnedHandle::from(writer)));
+            session.input(b"not-delivered").unwrap();
+            run_until(&mut session, "closed input", |s| s.input_closed).await;
+            let error = session.input_error.clone().unwrap();
+            assert!(
+                error.contains("PTY write failed") && error.contains("13 queued input bytes were not delivered"),
+                "{error}"
+            );
+            assert!(session.input.is_empty() && session.windows.in_flight == 0);
+            assert!(session.input(b"again").is_err());
+            assert_eq!(session.signal(libc::SIGINT).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert!(session.interrupt_input().is_err());
+            assert!(session.input_error.as_ref().unwrap().starts_with("Interrupt failed"));
+            drop(console_input);
+        });
     }
 
     /// `interrupt_input` discards the queue, and its `0x03` still ends the child.
-    #[tokio::test]
-    async fn windows_session_interrupt_input_discards_the_queue() {
-        let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
-        run_until(&mut session, "a reply", |s| s.parser.screen().contents().contains("TTL=")).await;
-        session.input(&vec![b'x'; 512 * 1024]).unwrap();
-        let pending = session.input.len();
-        session.interrupt_input().unwrap();
-        assert_eq!(session.input.iter().copied().collect::<Vec<_>>(), [3]);
-        assert!(
-            session.input_error.as_ref().unwrap().contains(&format!("discarded {pending} queued bytes"))
-        );
-        run_until(&mut session, "exit after interrupt", finished).await;
+    #[test]
+    fn windows_session_interrupt_input_discards_the_queue() {
+        bounded_runtime(async {
+            let mut session = session("PING.EXE", "ping -n 30 127.0.0.1");
+            run_until(&mut session, "a reply", |s| s.parser.screen().contents().contains("TTL=")).await;
+            session.input(&vec![b'x'; 512 * 1024]).unwrap();
+            let pending = session.input.len();
+            session.interrupt_input().unwrap();
+            assert_eq!(session.input.iter().copied().collect::<Vec<_>>(), [3]);
+            assert!(
+                session.input_error.as_ref().unwrap().contains(&format!("discarded {pending} queued bytes"))
+            );
+            run_until(&mut session, "exit after interrupt", finished).await;
+        });
     }
 
     /// A resize reaches the console: `mode con` reports the new width, as its
     /// `Columns:` value (a bare "100" also matches the rows, a path or the
     /// echoed input), after it reported the old one.
-    #[tokio::test]
-    async fn windows_session_resize_reaches_the_console() {
-        let mut session = session("cmd.exe", "cmd /k");
-        run_until(&mut session, "a prompt", |s| s.parser.screen().contents().contains('>')).await;
-        session.input(b"mode con\r").unwrap();
-        run_until(&mut session, "Columns: 80", |s| {
-            reports_columns(&s.parser.screen().contents(), 80)
-        })
-        .await;
-        let before = session.parser.screen().contents();
-        assert!(!reports_columns(&before, 100), "{before:?}");
-        session.resize(100, 33).unwrap();
-        session.input(b"mode con\r").unwrap();
-        run_until(&mut session, "Columns: 100", |s| {
-            reports_columns(&s.parser.screen().contents(), 100)
-        })
-        .await;
-        session.signal(libc::SIGTERM).unwrap();
-        run_until(&mut session, "exit after SIGTERM", finished).await;
+    #[test]
+    fn windows_session_resize_reaches_the_console() {
+        bounded_runtime(async {
+            let mut session = session("cmd.exe", "cmd /k");
+            run_until(&mut session, "a prompt", |s| s.parser.screen().contents().contains('>')).await;
+            session.input(b"mode con\r").unwrap();
+            run_until(&mut session, "Columns: 80", |s| {
+                reports_columns(&s.parser.screen().contents(), 80)
+            })
+            .await;
+            let before = session.parser.screen().contents();
+            assert!(!reports_columns(&before, 100), "{before:?}");
+            session.resize(100, 33).unwrap();
+            session.input(b"mode con\r").unwrap();
+            run_until(&mut session, "Columns: 100", |s| {
+                reports_columns(&s.parser.screen().contents(), 100)
+            })
+            .await;
+            session.signal(libc::SIGTERM).unwrap();
+            run_until(&mut session, "exit after SIGTERM", finished).await;
+        });
     }
 }
