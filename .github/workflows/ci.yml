@@ -130,17 +130,18 @@ jobs:
           grep -qx "release: $channel" "$RUNNER_TEMP/rustc.txt"
       - name: Build and link Hamn
         run: cargo build --locked -p hamn
-      # A test filter that matches nothing still exits 0, so require that
-      # tests actually ran and passed, and that the Windows-only test named
-      # below was among them.
+      # The Windows-only test matches both filters. Require one test unique
+      # to each filter too, so neither can hide the loss of the other.
       - name: Run the platform layer and Windows tests
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/platform-tests.log"
-          cargo test --locked -p hamn -- platform:: windows_ 2>&1 | tee "$log"
-          tr -d '\r' <"$log" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed'
-          tr -d '\r' <"$log" | grep -Eq '^test platform::windows::tests::windows_ci_runs_windows_tests \.\.\. ok$'
+          cargo test --locked -p hamn -- platform:: windows_ 2>&1 | tr -d '\r' | tee "$log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -Fxq 'test platform::windows::tests::windows_ci_runs_windows_tests ... ok' "$log"
+          grep -Fxq 'test platform::policy::tests::capabilities_reports_current_platform ... ok' "$log"
+          grep -Fxq 'test native::tests::windows_rust_spawn_adds_exe_only_to_a_name_without_an_extension ... ok' "$log"
 
   # Every local macOS gate runs exactly once across these shards (see
   # `make check-ci-macos-shards`), each shard on its own machine; the

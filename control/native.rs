@@ -318,20 +318,35 @@ pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, _: Lookup) ->
 }
 /// Windows has no execute bit: a file named as `lookup` would try. Go's
 /// and Rust's searches skip an empty PATH entry instead of reading the
-/// current directory; this check skips it for both lookups. Go's separate
-/// current-directory step is in `go_lookpath_directories`.
+/// current directory; `windows_search_finds` skips it for both lookups. Go's
+/// separate current-directory step is in `go_lookpath_directories`.
 #[cfg(not(unix))]
 pub(crate) fn runnable_in(directory: &std::path::Path, name: &str, lookup: Lookup) -> bool {
-    if directory.as_os_str().is_empty() {
-        return false;
-    }
     let names = match lookup {
         Lookup::RustSpawn => rust_spawn_names(name),
         Lookup::GoLookPath => go_lookpath_names(name, std::env::var("PATHEXT").ok().as_deref()),
     };
-    names
+    windows_search_finds(&[directory.to_path_buf()], &names, lookup)
+}
+/// The Windows search of `lookup` for `names` over `directories`, in order.
+/// Empty directories are skipped. A file or a link to one is a program.
+/// Go's search passes over anything else. Rust's std stops at the first
+/// entry that exists under the name, link not followed
+/// (`std/src/sys/process/windows.rs` `program_exists`), so a directory or a
+/// broken link there hides a program in a later directory.
+#[cfg_attr(unix, allow(dead_code))]
+fn windows_search_finds(directories: &[PathBuf], names: &[String], lookup: Lookup) -> bool {
+    let is_file = |path: &PathBuf| std::fs::metadata(path).is_ok_and(|m| m.is_file());
+    let mut candidates = directories
         .iter()
-        .any(|file| std::fs::metadata(directory.join(file)).is_ok_and(|m| m.is_file()))
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .flat_map(|directory| names.iter().map(|name| directory.join(name)));
+    match lookup {
+        Lookup::RustSpawn => candidates
+            .find(|path| std::fs::symlink_metadata(path).is_ok())
+            .is_some_and(|path| is_file(&path)),
+        Lookup::GoLookPath => candidates.any(|path| is_file(&path)),
+    }
 }
 /// The directories kubectl's plugin search (Go's `exec.LookPath`) tries.
 /// On Windows Go first tries the current directory unless the variable
@@ -372,9 +387,16 @@ pub(crate) fn spawn_finds(name: &str) -> bool {
             .and_then(|exe| exe.parent().map(PathBuf::from)),
         windows_directories(),
     );
-    rust_spawn_directories(application, system, std::env::var_os("PATH").as_deref())
+    let directories =
+        rust_spawn_directories(application, system, std::env::var_os("PATH").as_deref());
+    // Unix `execvp` passes over what it cannot run; Windows does not, so
+    // its search is judged as a whole rather than one directory at a time.
+    #[cfg(unix)]
+    return directories
         .iter()
-        .any(|directory| runnable_in(directory, name, Lookup::RustSpawn))
+        .any(|directory| runnable_in(directory, name, Lookup::RustSpawn));
+    #[cfg(not(unix))]
+    windows_search_finds(&directories, &rust_spawn_names(name), Lookup::RustSpawn)
 }
 /// `GetSystemDirectoryW` and `GetWindowsDirectoryW`, read as std reads them.
 #[cfg(not(unix))]
@@ -545,8 +567,13 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
         std::env::var_os("PATH").as_deref(),
         cfg!(not(unix)) && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none(),
     );
+    plugin_on_path(&directories, &args[index..], create_extension)
+}
+/// Whether `directories` hold a plugin kubectl would run for `words`, the
+/// command line from the command root on.
+fn plugin_on_path(directories: &[PathBuf], words: &[String], create_extension: bool) -> bool {
     let mut candidate = String::from("kubectl");
-    for part in &args[index..] {
+    for part in words {
         if part.starts_with('-') || part.contains('/') {
             break;
         }
@@ -557,14 +584,13 @@ pub(crate) fn installed_kubectl_plugin(args: &[String], index: Option<usize>) ->
         if create_extension && candidate == "kubectl-create" {
             continue;
         }
-        // kubectl also accepts literal hyphens for plugin subcommands.
-        for name in [candidate.clone(), candidate.replace('_', "-")] {
-            if directories
-                .iter()
-                .any(|dir| runnable_in(dir, &name, Lookup::GoLookPath))
-            {
-                return true;
-            }
+        // kubectl looks up only this name, each word's `-` written as `_`
+        // (kubectl `pkg/cmd/plugin.go` `HandlePluginCommand`).
+        if directories
+            .iter()
+            .any(|dir| runnable_in(dir, &candidate, Lookup::GoLookPath))
+        {
+            return true;
         }
     }
     false
@@ -923,6 +949,94 @@ pub async fn query(invocation: &Invocation) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A directory of its own for one test, removed even when the test fails.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            // `create_dir` fails on an existing path, so a run never takes
+            // over or removes a directory it did not make.
+            let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("hamn-native-{}-{nanos}-{name}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn directory(&self, name: &str) -> PathBuf {
+            let directory = self.0.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            directory
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    /// An executable `name`. Unix only: what Windows runs depends on the
+    /// caller's PATHEXT, which the `go_lookpath_names` tests cover.
+    #[cfg(unix)]
+    fn program(directory: &std::path::Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let file = directory.join(name);
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn plugin_lookup_tries_only_kubectl_underscore_names() {
+        let scratch = Scratch::new("underscore-names");
+        let args = ["pods", "web-api"].map(String::from);
+        let hyphen = scratch.directory("hyphen");
+        program(&hyphen, "kubectl-pods-web-api");
+        assert!(!plugin_on_path(&[hyphen], &args, false));
+        let underscore = scratch.directory("underscore");
+        program(&underscore, "kubectl-pods-web_api");
+        assert!(plugin_on_path(&[underscore], &args, false));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn plugin_lookup_keeps_user_underscores() {
+        let scratch = Scratch::new("user-underscores");
+        let directory = scratch.directory("bin");
+        program(&directory, "kubectl-pods-web_api");
+        let args = ["pods", "web_api"].map(String::from);
+        assert!(plugin_on_path(&[directory], &args, false));
+    }
+    /// A holds a directory `docker.exe`, B a file `docker.exe`.
+    fn same_named_directory(scratch: &Scratch) -> (PathBuf, PathBuf) {
+        let a = scratch.directory("a");
+        std::fs::create_dir(a.join("docker.exe")).unwrap();
+        let b = scratch.directory("b");
+        std::fs::write(b.join("docker.exe"), "").unwrap();
+        (a, b)
+    }
+    #[test]
+    fn rust_spawn_search_stops_at_a_same_named_directory() {
+        let scratch = Scratch::new("spawn-directory");
+        let (a, b) = same_named_directory(&scratch);
+        let names = rust_spawn_names("docker");
+        let finds = |list: &[PathBuf]| windows_search_finds(list, &names, Lookup::RustSpawn);
+        assert!(!finds(&[a.clone(), b.clone()]));
+        assert!(finds(&[b, a]));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rust_spawn_search_stops_at_a_broken_link() {
+        let scratch = Scratch::new("spawn-broken-link");
+        let a = scratch.directory("a");
+        std::os::unix::fs::symlink(a.join("missing"), a.join("docker.exe")).unwrap();
+        let b = scratch.directory("b");
+        std::fs::write(b.join("docker.exe"), "").unwrap();
+        let names = rust_spawn_names("docker");
+        assert!(!windows_search_finds(&[a, b], &names, Lookup::RustSpawn));
+    }
+    #[test]
+    fn go_lookpath_skips_a_same_named_directory() {
+        let scratch = Scratch::new("lookpath-directory");
+        let (a, b) = same_named_directory(&scratch);
+        let names = go_lookpath_names("docker", None);
+        assert!(windows_search_finds(&[a, b], &names, Lookup::GoLookPath));
+    }
     #[test]
     fn windows_rust_spawn_adds_exe_only_to_a_name_without_an_extension() {
         assert_eq!(rust_spawn_names("docker"), ["docker.exe"]);
