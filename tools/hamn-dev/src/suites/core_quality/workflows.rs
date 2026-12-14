@@ -223,6 +223,9 @@ pub fn ci_workflow_runs_gates_in_nix_shells() {
             r"          nix develop .#ci --command cargo test --locked -p hamn-dev -- \",
             r#"            release::publish:: release::hosted:: release::files:: 2>&1 | tee "$log""#,
             "          grep -Fxq 'test release::publish::tests::without_the_client_the_accepted_record_is_required_byte_for_byte ... ok' \"$log\"",
+            "      - name: Build release tooling as release publication does",
+            "        if: matrix.runner == 'ubuntu-24.04'",
+            "        run: cargo build --locked -p hamn-dev",
             "        run: make -s --no-print-directory -C guest image-tool",
             "      - name: Run macOS regression gates with the system Apple SDK",
             "        run: sudo sh -c 'cat /etc/zshrc >/etc/zshrc.hamn-ci && mv /etc/zshrc.hamn-ci /etc/zshrc'",
@@ -613,7 +616,11 @@ pub fn linux_publication_uses_the_candidate_jobs_attested_records() {
     }
     let (attested, attestation) = named_step(candidate, "Attest hosted validation evidence");
     let subjects = attestation["with"]["subject-path"].as_str().map(lines).unwrap_or_default();
-    let (uploaded, _) = named_step(candidate, "Upload hosted validation evidence");
+    let (uploaded, upload) = named_step(candidate, "Upload hosted validation evidence");
+    assert!(
+        upload["with"]["path"] == "${{ runner.temp }}/hamn-evidence",
+        "the candidate job must upload its whole evidence directory, the acceptance record included"
+    );
     assert!(
         subjects.contains(&format!("${{{{ runner.temp }}}}/hamn-evidence/{ACCEPTED_MANIFEST}").as_str())
             && validated < accepted
