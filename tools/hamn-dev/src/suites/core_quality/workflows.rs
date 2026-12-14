@@ -3,6 +3,7 @@
 //! the flake shell; Release Please; and the release workflow's automated,
 //! GitHub-hosted, keyless and immutable promotion.
 use super::search::{any_line_matches, assert_absent, has_line, lines, read};
+use crate::release::publish::ACCEPTED_MANIFEST;
 use crate::support::exec::output_within;
 use crate::support::tmp::TempDir;
 use crate::support::upgrade::write_executable;
@@ -219,6 +220,10 @@ pub fn ci_workflow_runs_gates_in_nix_shells() {
             "        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1",
             "        run: nix flake check --print-build-logs",
             "        run: nix develop .#ci --command make -j1 test-portable",
+            r"          nix develop .#ci --command cargo test --locked -p hamn-dev -- \",
+            r#"            release::publish:: release::hosted:: release::files:: 2>&1 | tee "$log""#,
+            "          grep -Fxq 'test release::publish::tests::without_the_client_the_accepted_record_is_required_byte_for_byte ... ok' \"$log\"",
+            "        run: make -s --no-print-directory -C guest image-tool",
             "      - name: Run macOS regression gates with the system Apple SDK",
             "        run: sudo sh -c 'cat /etc/zshrc >/etc/zshrc.hamn-ci && mv /etc/zshrc.hamn-ci /etc/zshrc'",
             "        run: nix develop .#ci --command make -j1 ci-macos-shard-${{ matrix.shard }}",
@@ -485,6 +490,7 @@ pub fn candidate_job_runs_hosted_validation() {
             "          nix develop .#ci --command make -j1 test-local-macos",
             r"          nix develop .#ci --command make release-candidate \",
             r"          nix develop .#ci --command make release-hosted-validation \",
+            "      - name: Record the candidate client's acceptance of the update manifest",
             "      - name: Attest exact candidate artifact provenance",
             "      - name: Attest hosted validation evidence",
         ],
@@ -500,6 +506,7 @@ pub fn publish_job_promotes_a_keyless_immutable_release() {
         &[
             "    name: Publish immutable keyless release",
             "    needs: [prepare, candidate]",
+            "    runs-on: ubuntu-24.04",
             "    environment: hamn-promotion",
             "      attestations: write",
             "      contents: write",
@@ -526,6 +533,117 @@ pub fn publish_job_promotes_a_keyless_immutable_release() {
     assert!(has("--deny-self-hosted-runners"), "keyless promotion accepts provenance from self-hosted runners");
     assert!(has(r#""$publish/hamn-update-manifest-v3.json""#), "promotion omits the v3 manifest asset");
     assert!(!has("hamn-update-manifest.json"), "promotion still publishes the removed schema v2 manifest");
+}
+
+/// The step of `job` named `name`, with its position.
+fn named_step<'a>(job: &'a Value, name: &str) -> (usize, &'a Value) {
+    let steps = job["steps"].as_sequence().unwrap_or_else(|| panic!("{RELEASE}: a job has no steps"));
+    let mut named = steps.iter().enumerate().filter(|(_, step)| step["name"] == name);
+    let found = named.next().unwrap_or_else(|| panic!("{RELEASE}: no step {name:?}"));
+    assert!(named.next().is_none(), "{RELEASE}: more than one step {name:?}");
+    found
+}
+
+/// The `run` script of `step`.
+fn script(step: &Value) -> &str {
+    step["run"].as_str().unwrap_or_else(|| panic!("{RELEASE}: step {:?} runs no script", step["name"]))
+}
+
+/// `gh attestation verify PATH` with the flags that accept only this
+/// workflow at the release commit on a GitHub-hosted runner, as a `run`
+/// script holds it.
+fn attestation_check(path: &str) -> String {
+    [
+        r"gh attestation verify \".to_owned(),
+        format!(r#"  "{path}" \"#),
+        r#"  --repo "$GITHUB_REPOSITORY" \"#.to_owned(),
+        r#"  --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \"#.to_owned(),
+        r#"  --source-digest "$GITHUB_SHA" \"#.to_owned(),
+        "  --deny-self-hosted-runners\n".to_owned(),
+    ]
+    .join("\n")
+}
+
+/// Publication runs on GitHub-hosted Linux, where the darwin-arm64
+/// candidate client cannot run. The candidate job therefore records the
+/// client's acceptance of the exact manifest publication generates, with
+/// the same artifact base, before attesting and uploading its evidence;
+/// publication verifies that record's attestation before promoting. The
+/// hosted evidence names the candidate job's attempt, which publication
+/// expects in place of its own, so rerunning only the failed publish job
+/// keeps the exact run and attempt binding.
+pub fn linux_publication_uses_the_candidate_jobs_attested_records() {
+    let workflow: Value = serde_yaml::from_str(&read(RELEASE)).unwrap_or_else(|error| panic!("{RELEASE}: {error}"));
+    let candidate = &workflow["jobs"]["candidate"];
+    let record = format!("$RUNNER_TEMP/hamn-evidence/{ACCEPTED_MANIFEST}");
+
+    assert!(
+        candidate["outputs"]["run_attempt"] == "${{ steps.validate.outputs.run_attempt }}",
+        "the candidate job must output the attempt that recorded its hosted evidence"
+    );
+    let (validated, validation) = named_step(candidate, "Test source, build candidate, and record hosted validation");
+    let validation_script = lines(script(validation));
+    assert!(
+        validation["id"] == "validate"
+            && validation_script.iter().any(|line| line.contains("make release-hosted-validation"))
+            && validation_script.last() == Some(&r#"echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT""#),
+        "the hosted validation step must output its attempt once the evidence is recorded"
+    );
+    let (accepted, acceptance) =
+        named_step(candidate, "Record the candidate client's acceptance of the update manifest");
+    let mut publication_base = Mapping::new();
+    publication_base.insert("HAMN_RELEASE_REPOSITORY".into(), "${{ github.repository }}".into());
+    publication_base.insert("STABLE_TAG".into(), "${{ needs.prepare.outputs.stable_tag }}".into());
+    assert_eq!(
+        acceptance["env"],
+        Value::Mapping(publication_base),
+        "the candidate client must accept the manifest for publication's canonical artifact base"
+    );
+    let acceptance_script = lines(script(acceptance));
+    let output = format!(r#"  OUTPUT_FILE="{record}""#);
+    for requirement in [
+        r"nix develop .#ci --command make release-validate-manifest \",
+        r#"  STABLE_TAG="$STABLE_TAG" \"#,
+        r#"  RELEASE_REF="$GITHUB_SHA" \"#,
+        r#"  CANDIDATE_DIR="$RUNNER_TEMP/hamn-candidate" \"#,
+        output.as_str(),
+    ] {
+        let recorded = acceptance_script.contains(&requirement);
+        assert!(recorded, "manifest acceptance is not recorded as evidence: {requirement}");
+    }
+    let (attested, attestation) = named_step(candidate, "Attest hosted validation evidence");
+    let subjects = attestation["with"]["subject-path"].as_str().map(lines).unwrap_or_default();
+    let (uploaded, _) = named_step(candidate, "Upload hosted validation evidence");
+    assert!(
+        subjects.contains(&format!("${{{{ runner.temp }}}}/hamn-evidence/{ACCEPTED_MANIFEST}").as_str())
+            && validated < accepted
+            && accepted < attested
+            && attested < uploaded,
+        "the candidate job must attest and upload the acceptance record after recording it"
+    );
+
+    let publish = &workflow["jobs"]["publish"];
+    assert!(publish["runs-on"] == "ubuntu-24.04", "publication must run on a GitHub-hosted Linux runner");
+    let (verified, verification) = named_step(publish, "Verify keyless build provenance");
+    let input_record = format!("$RUNNER_TEMP/hamn-release-input/hamn-evidence/{ACCEPTED_MANIFEST}");
+    assert!(
+        script(verification).contains(&attestation_check(&input_record)),
+        "publication must verify that the acceptance record comes from this workflow at the release commit"
+    );
+    let (promoted, promotion) = named_step(publish, "Verify hosted evidence and generate immutable manifest");
+    let promotion_script = lines(script(promotion));
+    assert!(
+        verified < promoted
+            && promotion["env"]["CANDIDATE_ATTEMPT"] == "${{ needs.candidate.outputs.run_attempt }}"
+            && promotion_script.contains(&r#"HAMN_EXPECTED_WORKFLOW_RUN="$GITHUB_RUN_ID" \"#)
+            && promotion_script.contains(&r#"HAMN_EXPECTED_WORKFLOW_ATTEMPT="$CANDIDATE_ATTEMPT" \"#),
+        "publication must expect this run and the candidate job's attempt"
+    );
+    let publish_text = section(&read(RELEASE), "  publish:", None).join("\n");
+    assert!(
+        !publish_text.contains("GITHUB_RUN_ATTEMPT"),
+        "publication must not expect its own attempt: a rerun of the publish job alone could never match"
+    );
 }
 
 pub fn release_workflow_needs_no_manual_tag() {

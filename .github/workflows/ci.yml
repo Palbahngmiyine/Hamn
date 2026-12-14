@@ -81,6 +81,24 @@ jobs:
           log="$RUNNER_TEMP/platform-tests.log"
           nix develop .#ci --command cargo test --locked -p hamn platform:: 2>&1 | tee "$log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+      # The release workflow publishes on ubuntu-24.04, where tar is GNU tar
+      # and the darwin-arm64 candidate client cannot run: publication must
+      # then require the candidate job's record of the client's acceptance.
+      - name: Run the release publisher tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/release-publisher-tests.log"
+          nix develop .#ci --command cargo test --locked -p hamn-dev -- \
+            release::publish:: release::hosted:: release::files:: 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
+          grep -Fxq 'test release::publish::tests::only_macos_runs_the_candidate_client ... ok' "$log"
+          grep -Fxq 'test release::publish::tests::without_the_client_the_accepted_record_is_required_byte_for_byte ... ok' "$log"
+          grep -Fxq 'test release::publish::tests::the_candidate_client_runs_and_a_present_record_must_match_too ... ok' "$log"
+      # Publication checks the guest image size evidence with this tool,
+      # which it builds with the runner's own compiler, outside Nix.
+      - name: Build the guest image tool as release publication does
+        run: make -s --no-print-directory -C guest image-tool
 
   # Windows has no Nix, so the runner's preinstalled rustup installs the
   # toolchain rust-toolchain.toml pins (rustup checks its digests). build.rs

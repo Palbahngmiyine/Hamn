@@ -34,6 +34,7 @@ const COMMANDS: &[(&str, &str, Command)] = &[
     ("gate", "(env)", physical::gate),
     ("validate-candidate", "DIR TAG COMMIT TREE", validate_candidate),
     ("publish", "STABLE_TAG RC_TAG COMMIT INPUT_DIR OUTPUT_DIR (env)", publish::publish),
+    ("validate-manifest", "STABLE_TAG COMMIT CANDIDATE_DIR OUTPUT_FILE (env)", publish::validate_manifest_command),
     ("verify-draft-release", "RELEASE_JSON TAG COMMIT", hosted::verify_draft_release),
     ("physical-e2e", "[--help]", physical::main),
     ("validate-physical-evidence", "CANDIDATE_JSON SHA256SUMS EVIDENCE RUN ATTEMPT", validate_physical_evidence),

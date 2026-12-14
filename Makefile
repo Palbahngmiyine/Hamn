@@ -87,7 +87,7 @@ RAW_CACHE_TEST_CFLAGS := -std=c11 -Wall -Wextra -Werror=implicit-function-declar
 	$(test-control_PARTS) $(test-install_PARTS) $(test-update_PARTS) \
 	check-ci-macos-shards print-ci-macos-shards test-control-tui test-workspace-live \
 	test-update-ux-redirected test-update-ux-pty \
-	release-candidate release-gate release-hosted-validation
+	release-candidate release-gate release-hosted-validation release-validate-manifest
 
 FORCE:
 
@@ -667,6 +667,11 @@ release-candidate: hamn-dev
 
 release-hosted-validation: hamn-dev
 	$(HAMN_DEV) release hosted-validation
+
+# Records, in the candidate job, that the candidate's own client accepts the
+# update manifest publication will generate (see release/publish.rs).
+release-validate-manifest: hamn-dev
+	$(HAMN_DEV) release validate-manifest "$(STABLE_TAG)" "$(RELEASE_REF)" "$(CANDIDATE_DIR)" "$(OUTPUT_FILE)"
 
 # The physical harness is hamn-dev built here from the checkout that the
 # gate then requires to be clean and to match the candidate's source.

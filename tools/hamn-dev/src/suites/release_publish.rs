@@ -7,12 +7,17 @@
 //! hosted-validation` to workflow run 417123456 attempt 2, as the release
 //! workflow does. Its guest image size evidence is synthetic and accepted
 //! only through the explicit local test budget, and its published manifest
-//! is consumed by the release-publisher-consumer suite. The archive case
-//! promotes synthetic candidates of this checkout; run from the repository
-//! root. The remaining cases promote synthetic candidates of disposable
-//! checkouts, where valid inputs stop at the size gate: those checkouts
-//! have no guest image tool to build.
+//! is consumed by the release-publisher-consumer suite. The real candidate
+//! also shows that the manifest `release validate-manifest` records, as the
+//! candidate job does, is exactly the one promotion generates and requires
+//! when present. The archive case promotes synthetic candidates of this
+//! checkout; run from the repository root. The remaining cases promote (or
+//! validate the manifest of) synthetic candidates of disposable checkouts,
+//! where valid inputs stop at the size gate (or the client): those
+//! checkouts have no guest image tool to build, and their host archive is
+//! not an archive.
 use crate::release::files::{canonical_json, sha256_file};
+use crate::release::publish::ACCEPTED_MANIFEST;
 use crate::runner::{self, case};
 use crate::support::exec::output_within;
 use crate::support::release_driver::{
@@ -23,7 +28,7 @@ use crate::support::tmp::TempDir;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -47,6 +52,11 @@ pub fn main(filters: &[String]) -> ExitCode {
             ),
             case("foreign_or_overstated_evidence_is_rejected", on_built(foreign_or_overstated_evidence_is_rejected)),
             case("candidate_client_must_accept_the_manifest", on_built(candidate_client_must_accept_the_manifest)),
+            case("recorded_manifest_is_the_one_published", on_built(recorded_manifest_is_the_one_published)),
+            case(
+                "recorded_manifest_needs_the_client_and_the_publication_base",
+                on_built(recorded_manifest_needs_the_client_and_the_publication_base),
+            ),
             case("host_archive_must_hold_one_executable", host_archive_must_hold_one_executable),
             case("arguments_and_tags_are_checked", arguments_and_tags_are_checked),
             case("provenance_is_a_workflow_run_or_solo_local", provenance_is_a_workflow_run_or_solo_local),
@@ -56,6 +66,10 @@ pub fn main(filters: &[String]) -> ExitCode {
             case(
                 "test_size_budget_is_forbidden_in_release_workflows",
                 test_size_budget_is_forbidden_in_release_workflows,
+            ),
+            case(
+                "manifest_validation_checks_inputs_before_running_the_client",
+                manifest_validation_checks_inputs_before_running_the_client,
             ),
         ],
         filters,
@@ -73,6 +87,10 @@ const MANIFEST: &str = "hamn-update-manifest-v3.json";
 /// Where promotion fails once every earlier input was accepted, when the
 /// size evidence (or, in a disposable checkout, the image tool) is missing.
 const SIZE_GATE: &str = "guest image size evidence or reviewed release budget is missing or invalid";
+/// Where manifest validation fails in a disposable checkout once every
+/// earlier input was accepted: its synthetic host archive is not one.
+const NO_CLIENT: &str = "cannot list the candidate host archive";
+const VALIDATE_USAGE: &str = "usage: hamn-dev release validate-manifest vX.Y.Z COMMIT CANDIDATE_DIR OUTPUT_FILE";
 /// The minimum savings a release image must show, 64 MiB.
 const SAVED_BYTES: u64 = 64 * 1024 * 1024;
 /// Release driver inputs that the caller's environment must not supply.
@@ -262,6 +280,20 @@ impl Published {
 
     fn publish(&self, output: &Path, environment: &[(String, String)]) -> Outcome {
         self.inputs.publish(&self.release_ref, output, environment)
+    }
+
+    /// `release validate-manifest v0.0.1 COMMIT CANDIDATE_DIR OUTPUT_FILE` in
+    /// this checkout, as the candidate job runs it, plus `environment` and a
+    /// private TMPDIR, which it must leave empty whether or not it succeeds.
+    fn validate_manifest(&self, output_file: &Path, environment: &[(&str, &str)]) -> Outcome {
+        let tmp = TempDir::new("hamn-validate-manifest-tmp-");
+        let tmp_text = text(tmp.path());
+        let mut command = driver(&[environment, &[("TMPDIR", tmp_text.as_str())][..]].concat());
+        let (candidate, output_file) = (text(&self.inputs.candidate()), text(output_file));
+        command.args(["release", "validate-manifest", STABLE, &self.release_ref, &candidate, &output_file]);
+        let validated = outcome(output_within(&mut command, Duration::from_secs(300)));
+        assert!(is_empty_directory(tmp.path()), "validate-manifest left {:?} in TMPDIR", entries(tmp.path()));
+        validated
     }
 
     /// Promotion into the new OUTPUT_DIR `name` fails with `message` and
@@ -457,6 +489,90 @@ fn candidate_client_must_accept_the_manifest(published: &Published) {
     assert_eq!(manifest["artifacts"]["guestImage"]["url"], format!("{base}/{GUEST}"));
 }
 
+/// The candidate job records the manifest the candidate's own client
+/// accepts; promotion generates exactly those bytes and, when the record is
+/// present, refuses any other record. (On Linux, where the client cannot
+/// run, the record is required; that branch is the publish unit tests'.)
+fn recorded_manifest_is_the_one_published(published: &Published) {
+    let inputs = &published.inputs;
+    let record = inputs.evidence().join(ACCEPTED_MANIFEST);
+    let _record = Restore::new(&record);
+    let canonical = [("HAMN_RELEASE_REPOSITORY", REPOSITORY)];
+    let recorded = published.validate_manifest(&record, &canonical);
+    let line =
+        format!("the candidate client accepts the {STABLE} update manifest; recorded it in {}", record.display());
+    assert!(recorded.succeeded().stdout.lines().any(|output| output == line), "{recorded:#?}");
+    let info = fs::symlink_metadata(&record).unwrap();
+    assert!(
+        info.file_type().is_file() && info.nlink() == 1 && info.permissions().mode() & 0o7777 == 0o644,
+        "the record is not a single-link 0644 file: {info:?}"
+    );
+    let accepted = fs::read(&record).unwrap();
+    let again = published.validate_manifest(&record, &canonical);
+    again.failed_with("hamn validate-manifest: OUTPUT_FILE already exists");
+    assert_eq!(fs::read(&record).unwrap(), accepted, "a second validation replaced the record");
+
+    // Promotion publishes the recorded bytes, and no other file than
+    // without the record.
+    let environment = inputs.environment();
+    let output = inputs.output("with-record");
+    published.publish(&output, &environment).succeeded();
+    assert_eq!(fs::read(output.join(MANIFEST)).unwrap(), accepted, "the published manifest is not the recorded one");
+    assert_eq!(
+        entries(&output),
+        ["SHA256SUMS", "candidate.json", MANIFEST, "hosted-validation-evidence.json", "promoted-from-rc"]
+    );
+
+    // Any other record fails closed: only the generated manifest is left.
+    let refused = |name: &str, message: &str| {
+        let output = inputs.output(name);
+        published.publish(&output, &environment).failed_with(&format!("hamn publish: {message}"));
+        assert_eq!(entries(&output), [MANIFEST], "{name}");
+    };
+    let mut tampered = accepted.clone();
+    let middle = tampered.len() / 2;
+    tampered[middle] ^= 1;
+    fs::write(&record, &tampered).unwrap();
+    refused("tampered-record", "the candidate-accepted manifest differs from the generated v3 manifest");
+    fs::write(&record, &accepted).unwrap();
+    let unsafe_record = format!("unsafe candidate-accepted manifest: {}", record.display());
+    // A link is refused even to the exact bytes, and a second name would
+    // let another path change the record.
+    let (copy, moved) = (inputs.path("record-copy.json"), inputs.path("record-moved.json"));
+    fs::write(&copy, &accepted).unwrap();
+    fs::rename(&record, &moved).unwrap();
+    std::os::unix::fs::symlink(&copy, &record).unwrap();
+    refused("linked-record", &unsafe_record);
+    fs::remove_file(&record).unwrap();
+    fs::rename(&moved, &record).unwrap();
+    let second = inputs.path("record-second-name.json");
+    fs::hard_link(&record, &second).unwrap();
+    refused("hard-linked-record", &unsafe_record);
+    fs::remove_file(&second).unwrap();
+    published.publish(&inputs.output("restored-record"), &environment).succeeded();
+}
+
+/// A manifest the candidate's client rejects is never recorded, and a
+/// record of another artifact base does not stand for publication's.
+fn recorded_manifest_needs_the_client_and_the_publication_base(published: &Published) {
+    let inputs = &published.inputs;
+    let record = inputs.evidence().join(ACCEPTED_MANIFEST);
+    let _record = Restore::new(&record);
+    // The base passes the driver's HTTPS check, but the candidate's parser
+    // refuses user information in artifact URLs.
+    let user = [("HAMN_RELEASE_BASE_URL", "https://user@downloads.example.test/hamn")];
+    let rejected = published.validate_manifest(&record, &user);
+    rejected.failed_with("hamn validate-manifest: the candidate client rejects the generated v3 manifest");
+    assert!(fs::symlink_metadata(&record).is_err(), "a rejected manifest was recorded");
+    let base = "https://downloads.example.test/hamn/v0.0.1";
+    published.validate_manifest(&record, &[("HAMN_RELEASE_BASE_URL", base)]).succeeded();
+    assert_eq!(read_json(&record)["artifacts"]["host"]["url"], format!("{base}/{HOST}"));
+    let output = inputs.output("other-base-record");
+    let promoted = published.publish(&output, &inputs.environment());
+    promoted.failed_with("hamn publish: the candidate-accepted manifest differs from the generated v3 manifest");
+    assert_eq!(entries(&output), [MANIFEST]);
+}
+
 /// A gzip tar archive of `members`, each a regular file with mode 0755.
 fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -585,6 +701,49 @@ impl Disposable {
     fn changed(&self, name: &str, value: Option<&str>) -> Vec<(String, String)> {
         with(&self.environment, name, value)
     }
+
+    /// `validate-manifest`'s `v0.0.1 COMMIT CANDIDATE_DIR OUTPUT_FILE`, with
+    /// argument `index` replaced by `value` when given. OUTPUT_FILE is the
+    /// absent `record.json`.
+    fn validation_arguments(&self, replaced: Option<(usize, &str)>) -> Vec<String> {
+        let (candidate, record) = (text(&self.path("input/hamn-candidate")), text(&self.path("record.json")));
+        let mut args = [STABLE, &self.commit, &candidate, &record].map(str::to_owned).to_vec();
+        if let Some((index, value)) = replaced {
+            args[index] = value.to_owned();
+        }
+        args
+    }
+
+    /// Manifest validation fails with `message`, records nothing and leaves
+    /// its private TMPDIR empty.
+    fn refused(&self, args: &[String], environment: &[(String, String)], message: &str) {
+        let tmp = self.path("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let mut words = vec!["release", "validate-manifest"];
+        words.extend(args.iter().map(String::as_str));
+        let tmp_text = text(&tmp);
+        let environment = [pairs(environment), vec![("TMPDIR", tmp_text.as_str())]].concat();
+        let validated = hamn_dev(&words, self.repo.root(), &environment);
+        validated.failed_with(&format!("hamn validate-manifest: {message}"));
+        assert!(fs::symlink_metadata(self.path("record.json")).is_err(), "{message}: OUTPUT_FILE was written");
+        assert!(is_empty_directory(&tmp), "{message}: TMPDIR holds {:?}", entries(&tmp));
+    }
+}
+
+/// Rewrites candidate.json in `candidate` with `field` set to `value`, and
+/// SHA256SUMS to match it, so that only the candidate's identity is wrong.
+fn misname_candidate(candidate: &Path, field: &str, value: &str) {
+    let path = candidate.join("candidate.json");
+    let mut identity = read_json(&path);
+    identity[field] = json!(value);
+    fs::write(&path, canonical_json(&identity)).unwrap();
+    let checksums: String = candidate_artifacts(RC)
+        .iter()
+        .map(String::as_str)
+        .chain(["candidate.json"])
+        .map(|name| format!("{}  {name}\n", sha256_file(&candidate.join(name)).unwrap()))
+        .collect();
+    fs::write(candidate.join("SHA256SUMS"), checksums).unwrap();
 }
 
 fn arguments_and_tags_are_checked() {
@@ -753,4 +912,111 @@ fn test_size_budget_is_forbidden_in_release_workflows() {
     // An empty test budget is no test budget.
     let unset = with(&fixture.changed("HAMN_TEST_RELEASE_SIZE_BUDGET", Some("")), "GITHUB_ACTIONS", Some("true"));
     fixture.reaches_size_gate(&args, &unset);
+}
+
+/// `validate-manifest` checks its arguments, artifact base, paths,
+/// candidate files and identity before it runs the candidate client; valid
+/// inputs of a disposable checkout stop at the client ([`NO_CLIENT`]).
+fn manifest_validation_checks_inputs_before_running_the_client() {
+    let fixture = Disposable::new();
+    let environment = vec![("HAMN_RELEASE_REPOSITORY".to_owned(), REPOSITORY.to_owned())];
+    let args = fixture.validation_arguments(None);
+    let refused = |args: &[String], message: &str| fixture.refused(args, &environment, message);
+    for count in 0..args.len() {
+        refused(&args[..count], VALIDATE_USAGE);
+    }
+    refused(&[args.clone(), vec!["extra".into()]].concat(), VALIDATE_USAGE);
+    for index in 0..args.len() {
+        refused(&fixture.validation_arguments(Some((index, ""))), VALIDATE_USAGE);
+    }
+    for stable in ["0.0.1", "v0.0", "v0.0.1.1", "v0.0.1-rc.1", "V0.0.1"] {
+        refused(&fixture.validation_arguments(Some((0, stable))), "stable tag is invalid");
+    }
+
+    // The artifact base is promotion's: the canonical GitHub Release base,
+    // which nothing overrides, or else a configured HTTPS base.
+    let invalid = with(&environment, "HAMN_RELEASE_REPOSITORY", Some("example/hamn/extra"));
+    fixture.refused(&args, &invalid, "HAMN_RELEASE_REPOSITORY is invalid");
+    let canonical = "https://github.com/example/hamn/releases/download/v0.0.1";
+    let overridden = with(&environment, "HAMN_RELEASE_BASE_URL", Some(canonical));
+    fixture.refused(&args, &overridden, "HAMN_RELEASE_BASE_URL must not override the canonical GitHub Release base");
+    let local = with(&environment, "HAMN_RELEASE_REPOSITORY", None);
+    fixture.refused(&args, &local, "HAMN_RELEASE_BASE_URL is required outside GitHub Actions");
+    let insecure = with(&local, "HAMN_RELEASE_BASE_URL", Some("http://downloads.example.invalid/v0.0.1"));
+    fixture.refused(&args, &insecure, "release base URL must use HTTPS");
+    let configured = with(&local, "HAMN_RELEASE_BASE_URL", Some("https://downloads.example.invalid/v0.0.1"));
+    fixture.refused(&args, &configured, NO_CLIENT);
+
+    // CANDIDATE_DIR is a directory, not a link; OUTPUT_FILE never exists,
+    // and an existing one is left as it was.
+    let candidate = fixture.path("input/hamn-candidate");
+    let link = fixture.path("candidate-link");
+    std::os::unix::fs::symlink(&candidate, &link).unwrap();
+    for directory in [fixture.path("missing"), link, candidate.join("install.sh")] {
+        refused(&fixture.validation_arguments(Some((2, &text(&directory)))), "CANDIDATE_DIR is unsafe");
+    }
+    let kept = fixture.path("kept.json");
+    fs::write(&kept, "kept").unwrap();
+    let dangling = fixture.path("dangling.json");
+    std::os::unix::fs::symlink(fixture.path("absent.json"), &dangling).unwrap();
+    for existing in [&kept, &dangling, &candidate] {
+        refused(&fixture.validation_arguments(Some((3, &text(existing)))), "OUTPUT_FILE already exists");
+    }
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    assert!(!fixture.path("absent.json").exists(), "validate-manifest wrote through a link");
+
+    // Every candidate file it reads is a regular file with one name, not a
+    // link, and matches SHA256SUMS.
+    let moved = fixture.path("moved");
+    for name in ["candidate.json", "SHA256SUMS", HOST, GUEST] {
+        let file = candidate.join(name);
+        let unsafe_input = format!("unsafe candidate input: {}", file.display());
+        fs::rename(&file, &moved).unwrap();
+        refused(&args, &unsafe_input);
+        std::os::unix::fs::symlink(&moved, &file).unwrap();
+        refused(&args, &unsafe_input);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        refused(&args, &unsafe_input);
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&moved, &file).unwrap();
+        let second = fixture.path("second-name");
+        fs::hard_link(&file, &second).unwrap();
+        refused(&args, &unsafe_input);
+        fs::remove_file(&second).unwrap();
+    }
+    let guest = candidate.join(GUEST);
+    let original = fs::read(&guest).unwrap();
+    fs::write(&guest, b"tampered\n").unwrap();
+    refused(&args, "candidate artifact hashes do not match");
+    fs::write(&guest, original).unwrap();
+
+    // COMMIT is the checked-out commit, even against one of the same source
+    // tree, and candidate.json names it, its tree and a candidate of the
+    // stable tag.
+    let commit = |value: &str| fixture.validation_arguments(Some((1, value)));
+    refused(&commit("no-such-ref"), "COMMIT is not a commit");
+    refused(&commit(&fixture.repo.tree()), "COMMIT is not a commit");
+    let elsewhere = "COMMIT does not match the checked-out commit";
+    refused(&commit(&fixture.parent), elsewhere);
+    let tree = fixture.repo.tree();
+    let sibling = git(fixture.repo.root(), &["commit-tree", &tree, "-p", &fixture.commit, "-m", "same tree"]);
+    refused(&commit(&sibling), elsewhere);
+    let parent_tree = git(fixture.repo.root(), &["rev-parse", &format!("{}^{{tree}}", fixture.parent)]);
+    let misnamed = "candidate.json does not name the stable tag, COMMIT and its source tree";
+    for (field, value) in [
+        ("version", "v0.0.2"),
+        ("tag", "v0.0.2-rc.417123456"),
+        ("tag", STABLE),
+        ("commit", fixture.parent.as_str()),
+        ("sourceTree", parent_tree.as_str()),
+    ] {
+        // One wrong field at a time, each alone refused.
+        bind_candidate(&candidate, RC, &fixture.commit, &tree);
+        misname_candidate(&candidate, field, value);
+        refused(&args, misnamed);
+    }
+    bind_candidate(&candidate, RC, &fixture.commit, &tree);
+    refused(&commit("HEAD"), NO_CLIENT);
+    refused(&args, NO_CLIENT);
 }

@@ -183,6 +183,11 @@ jobs:
     needs: [prepare, guest-image]
     runs-on: macos-15
     timeout-minutes: 60
+    # The attempt that recorded the hosted evidence. Publication expects
+    # exactly this run and attempt, so "Re-run failed jobs" can publish this
+    # candidate again without rebuilding it.
+    outputs:
+      run_attempt: ${{ steps.validate.outputs.run_attempt }}
     permissions:
       artifact-metadata: write
       attestations: write
@@ -223,6 +228,7 @@ jobs:
             --source-digest "$GITHUB_SHA" \
             --deny-self-hosted-runners
       - name: Test source, build candidate, and record hosted validation
+        id: validate
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
@@ -247,6 +253,22 @@ jobs:
             "$RUNNER_TEMP/hamn-evidence/guest-image-packages-before.tsv"
           cp "$RUNNER_TEMP/hamn-guest/hamn-guest.img.packages-after.tsv" \
             "$RUNNER_TEMP/hamn-evidence/guest-image-packages-after.tsv"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      # Publication runs on Linux, where this darwin-arm64 client cannot run.
+      # Record here that it accepts exactly the manifest publication will
+      # generate; publication requires these attested bytes.
+      - name: Record the candidate client's acceptance of the update manifest
+        shell: bash
+        env:
+          HAMN_RELEASE_REPOSITORY: ${{ github.repository }}
+          STABLE_TAG: ${{ needs.prepare.outputs.stable_tag }}
+        run: |
+          set -euo pipefail
+          nix develop .#ci --command make release-validate-manifest \
+            STABLE_TAG="$STABLE_TAG" \
+            RELEASE_REF="$GITHUB_SHA" \
+            CANDIDATE_DIR="$RUNNER_TEMP/hamn-candidate" \
+            OUTPUT_FILE="$RUNNER_TEMP/hamn-evidence/candidate-manifest-v3.json"
       - name: Attest exact candidate artifact provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -257,6 +279,7 @@ jobs:
           subject-path: |
             ${{ runner.temp }}/hamn-evidence/hosted-validation-evidence.json
             ${{ runner.temp }}/hamn-evidence/guest-image-size-report.json
+            ${{ runner.temp }}/hamn-evidence/candidate-manifest-v3.json
       - name: Upload exact candidate bytes
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -276,7 +299,10 @@ jobs:
     if: needs.prepare.outputs.should_release == 'true'
     name: Publish immutable keyless release
     needs: [prepare, candidate]
-    runs-on: macos-15
+    # Nothing here runs the darwin-arm64 candidate: its acceptance of the
+    # manifest is the candidate job's attested record, so publication does
+    # not wait for macOS runner capacity.
+    runs-on: ubuntu-24.04
     environment: hamn-promotion
     timeout-minutes: 30
     permissions:
@@ -331,6 +357,14 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-digest "$GITHUB_SHA" \
             --deny-self-hosted-runners
+          gh attestation verify \
+            "$RUNNER_TEMP/hamn-release-input/hamn-evidence/candidate-manifest-v3.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners
+      # The evidence names this run and the candidate job's attempt, which a
+      # rerun of this job alone does not change.
       - name: Verify hosted evidence and generate immutable manifest
         shell: bash
         env:
@@ -338,11 +372,12 @@ jobs:
           HAMN_RELEASE_REPOSITORY: ${{ github.repository }}
           STABLE_TAG: ${{ needs.prepare.outputs.stable_tag }}
           CANDIDATE_TAG: ${{ needs.prepare.outputs.candidate_tag }}
+          CANDIDATE_ATTEMPT: ${{ needs.candidate.outputs.run_attempt }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/hamn-publish"
           HAMN_EXPECTED_WORKFLOW_RUN="$GITHUB_RUN_ID" \
-          HAMN_EXPECTED_WORKFLOW_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+          HAMN_EXPECTED_WORKFLOW_ATTEMPT="$CANDIDATE_ATTEMPT" \
           "$HAMN_DEV" release publish \
             "$STABLE_TAG" "$CANDIDATE_TAG" "$GITHUB_SHA" \
             "$RUNNER_TEMP/hamn-release-input" "$RUNNER_TEMP/hamn-publish"
