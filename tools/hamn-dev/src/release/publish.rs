@@ -919,6 +919,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_parent_root_member_is_never_extracted_outside_the_directory() {
+        let directory = TempDir::new("hamn-publish-parent-");
+        let root = directory.path();
+        let seen = root.join("seen.json");
+        let manifest = root.join("hamn-update-manifest-v3.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+        // `..` is an artifact name, so a listing may name `../bin/hamn`;
+        // the tar crate refuses to write such a path, so set it directly.
+        let member = "../bin/hamn";
+        let client = accepting_client(&seen);
+        let mut header = tar::Header::new_ustar();
+        header.as_ustar_mut().unwrap().name[..member.len()].copy_from_slice(member.as_bytes());
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(client.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+        builder.append(&header, client.as_slice()).unwrap();
+        let host = root.join("host.tar.gz");
+        fs::write(&host, builder.into_inner().unwrap().finish().unwrap()).unwrap();
+        let client_directory = root.join("validator");
+        fs::create_dir(&client_directory).unwrap();
+        // tar strips both leading components or refuses the member; either
+        // way nothing is written beside the directory, and a client runs
+        // only from directory/hamn.
+        match run_client(&host, member, &client_directory, &manifest) {
+            Ok(()) => assert_eq!(fs::read(&seen).unwrap(), MANIFEST),
+            Err(error) => {
+                assert!(error.starts_with("cannot extract the candidate executable"), "{error}");
+                assert!(!seen.exists(), "a client ran although extraction failed");
+            }
+        }
+        assert!(!root.join("bin").exists(), "tar wrote outside the directory");
+        let entries: Vec<_> = fs::read_dir(&client_directory).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert!(entries.iter().all(|name| name == "hamn"), "{entries:?}");
+    }
+
     /// Forks one child, the holder, on the watching thread as soon as an
     /// entry is created in a watched directory. The kernel raises dnotify's
     /// signal inside the creating `open` (or, when another process creates
