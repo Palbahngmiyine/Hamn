@@ -176,9 +176,24 @@ GUESTFISH_RESIZE_COMMANDS
 then
     fail "cannot check and force-expand the resized guest root filesystem"
 fi
+# The TCG appliance boots with its clock at 1970-01-01, and apt rejects any
+# InRelease whose Date is later than that clock as "not valid yet". Ubuntu
+# republishes -updates, -security and -backports several times a day, so only
+# the build host's current time is at least every Date apt can fetch; the
+# source commit's time is not once Ubuntu has published after it (release run
+# 49471184055). It is read here, just before apt runs, so that a freshly
+# published InRelease is as rarely as possible newer than the clock. A host
+# clock earlier than the source commit is unsynchronized, so it fails here
+# rather than as an apt error.
+BUILD_EPOCH=$(date -u +%s) ||
+    fail "cannot read the build host clock"
+[[ "$BUILD_EPOCH" =~ ^[1-9][0-9]*$ ]] ||
+    fail "build host clock is invalid"
+[ "$BUILD_EPOCH" -ge "$COMMIT_EPOCH" ] ||
+    fail "build host clock is earlier than the guest image source commit"
 # The dpkg path filters must be in place before the first package unpacks.
 "$VIRT_CUSTOMIZE" -a "$STAGE" \
-    --run-command "date -u -s '@$COMMIT_EPOCH'" \
+    --run-command "date -u -s '@$BUILD_EPOCH'" \
     --run-command 'timeout 30 getent ahostsv4 ports.ubuntu.com' \
     --upload "$ROOT/guest/image/dpkg-excludes:/etc/dpkg/dpkg.cfg.d/hamn-excludes" \
     --chmod '0644:/etc/dpkg/dpkg.cfg.d/hamn-excludes' \
