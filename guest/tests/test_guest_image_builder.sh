@@ -148,7 +148,14 @@ git -C "$REPO" init -q
 git -C "$REPO" config user.name hamn-test
 git -C "$REPO" config user.email hamn-test@example.invalid
 git -C "$REPO" add guest vendor host
-git -C "$REPO" commit -qm 'guest image source fixture'
+# Release run 49471184055: Ubuntu republished noble-updates after the release
+# commit and before the build, and apt rejected it with the commit-time clock.
+FIXTURE_COMMIT_EPOCH=1797297946 # 2026-12-15T01:25:46Z, the release commit
+ARCHIVE_DATE_EPOCH=1797306281   # 2026-12-15T03:44:41Z, the republished InRelease
+HOST_EPOCH=1797312644           # 2026-12-15T05:30:44Z, the build
+GIT_AUTHOR_DATE="$FIXTURE_COMMIT_EPOCH +0000" \
+GIT_COMMITTER_DATE="$FIXTURE_COMMIT_EPOCH +0000" \
+    git -C "$REPO" commit -qm 'guest image source fixture'
 mkdir "$REPO/shared"
 printf 'must not be archived\n' >"$REPO/shared/untracked-input"
 
@@ -165,6 +172,18 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
+# The builder reads the host clock only as `date -u +%s`; each run chooses that
+# time, or `fail` for a clock that cannot be read.
+cat >"$WORK/bin/date" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+if [ "$#" -ne 2 ] || [ "$1" != -u ] || [ "$2" != +%s ]; then
+    echo "unexpected host date call: $*" >&2
+    exit 2
+fi
+[ "$HAMN_TEST_HOST_EPOCH" != fail ] || exit 1
+printf '%s\n' "$HAMN_TEST_HOST_EPOCH"
+EOF
 cat >"$WORK/virt-customize" <<'EOF'
 #!/bin/bash
 set -euo pipefail
@@ -180,6 +199,21 @@ for argument in "$@"; do
                 "$HAMN_TEST_ROOT_FSTAB_SCRIPT"
             ;;
     esac
+done
+# apt rejects an InRelease whose Date is later than the appliance clock as not
+# valid yet. The appliance clock is 1970-01-01 until a command sets it.
+clock=0
+clock_pattern="^date -u -s '@([0-9]+)'\$"
+previous=
+for argument in "$@"; do
+    if [ "$previous" = --run-command ] && [[ $argument =~ $clock_pattern ]]; then
+        clock=${BASH_REMATCH[1]}
+    fi
+    if [ "$argument" = --install ] && [ "$clock" -lt "$HAMN_TEST_ARCHIVE_DATE" ]; then
+        echo "E: Release file for http://ports.ubuntu.com/ubuntu-ports/dists/noble-updates/InRelease is not valid yet" >&2
+        exit 100
+    fi
+    previous=$argument
 done
 exit 0
 EOF
@@ -237,11 +271,43 @@ case "$commands" in
     *) exit 1 ;;
 esac
 EOF
-chmod 0755 "$WORK/bin/sha256sum" "$WORK/bin/ssh-keygen" \
+chmod 0755 "$WORK/bin/sha256sum" "$WORK/bin/ssh-keygen" "$WORK/bin/date" \
     "$WORK/virt-customize" "$WORK/qemu-img" "$WORK/virt-resize" \
     "$WORK/guestfish"
 
 BASE=$WORK/base.img
+printf 'base image fixture\n' >"$BASE"
+BASE_SHA256=$(shasum -a 256 "$BASE" | awk '{print $1}')
+# Runs the builder with its outputs and the fake tools' records in RUN_DIR.
+# The host clock reads HOST_CLOCK, and the archive's newest InRelease is dated
+# ARCHIVE_DATE (both in seconds since the epoch).
+run_builder() {
+    local run_dir=$1 host_clock=$2 archive_date=$3
+    PATH="$WORK/bin:$PATH" \
+    HAMN_GUEST_BASE_IMAGE="$BASE" \
+    HAMN_GUEST_BASE_SHA256="$BASE_SHA256" \
+    HAMN_GUEST_OUTPUT="$run_dir/guest.img" \
+    HAMN_GUEST_BASELINE_OUTPUT="$run_dir/baseline.img" \
+    HAMN_VIRT_CUSTOMIZE="$WORK/virt-customize" \
+    HAMN_QEMU_IMG="$WORK/qemu-img" \
+    HAMN_VIRT_RESIZE="$WORK/virt-resize" \
+    HAMN_GUESTFISH="$WORK/guestfish" \
+    HAMN_TEST_HOST_EPOCH="$host_clock" \
+    HAMN_TEST_ARCHIVE_DATE="$archive_date" \
+    HAMN_TEST_ARCHIVE_LIST="$run_dir/archive.list" \
+    HAMN_TEST_VIRT_ARGUMENTS="$run_dir/virt-arguments" \
+    HAMN_TEST_QEMU_ARGUMENTS="$run_dir/qemu-arguments" \
+    HAMN_TEST_RESIZE_ARGUMENTS="$run_dir/resize-arguments" \
+    HAMN_TEST_GUESTFISH_LABEL_ARGUMENTS="$run_dir/guestfish-label-arguments" \
+    HAMN_TEST_GUESTFISH_LABEL_COMMANDS="$run_dir/guestfish-label-commands" \
+    HAMN_TEST_GUESTFISH_RESIZE_ARGUMENTS="$run_dir/guestfish-resize-arguments" \
+    HAMN_TEST_GUESTFISH_RESIZE_COMMANDS="$run_dir/guestfish-resize-commands" \
+    HAMN_TEST_GUESTFISH_TRIM_ARGUMENTS="$run_dir/guestfish-trim-arguments" \
+    HAMN_TEST_ROOT_FSTAB_SCRIPT="$run_dir/root-fstab.sh" \
+    "$REPO/guest/image/build-ubuntu-24.04-arm64.sh" \
+        >"$run_dir/build.out" 2>"$run_dir/build.err"
+}
+
 OUTPUT=$WORK/guest.img
 ARCHIVE_LIST=$WORK/archive.list
 VIRT_ARGUMENTS=$WORK/virt-arguments
@@ -253,29 +319,13 @@ GUESTFISH_RESIZE_ARGUMENTS=$WORK/guestfish-resize-arguments
 GUESTFISH_RESIZE_COMMANDS=$WORK/guestfish-resize-commands
 GUESTFISH_TRIM_ARGUMENTS=$WORK/guestfish-trim-arguments
 ROOT_FSTAB_SCRIPT=$WORK/root-fstab.sh
-printf 'base image fixture\n' >"$BASE"
-BASE_SHA256=$(shasum -a 256 "$BASE" | awk '{print $1}')
-if PATH="$WORK/bin:$PATH" \
-HAMN_GUEST_BASE_IMAGE="$BASE" \
-HAMN_GUEST_BASE_SHA256="$BASE_SHA256" \
-HAMN_GUEST_OUTPUT="$OUTPUT" \
-HAMN_GUEST_BASELINE_OUTPUT="$WORK/baseline.img" \
-HAMN_VIRT_CUSTOMIZE="$WORK/virt-customize" \
-HAMN_QEMU_IMG="$WORK/qemu-img" \
-HAMN_VIRT_RESIZE="$WORK/virt-resize" \
-HAMN_GUESTFISH="$WORK/guestfish" \
-HAMN_TEST_ARCHIVE_LIST="$ARCHIVE_LIST" \
-HAMN_TEST_VIRT_ARGUMENTS="$VIRT_ARGUMENTS" \
-HAMN_TEST_QEMU_ARGUMENTS="$QEMU_ARGUMENTS" \
-HAMN_TEST_RESIZE_ARGUMENTS="$RESIZE_ARGUMENTS" \
-HAMN_TEST_GUESTFISH_LABEL_ARGUMENTS="$GUESTFISH_LABEL_ARGUMENTS" \
-HAMN_TEST_GUESTFISH_LABEL_COMMANDS="$GUESTFISH_LABEL_COMMANDS" \
-HAMN_TEST_GUESTFISH_RESIZE_ARGUMENTS="$GUESTFISH_RESIZE_ARGUMENTS" \
-HAMN_TEST_GUESTFISH_RESIZE_COMMANDS="$GUESTFISH_RESIZE_COMMANDS" \
-HAMN_TEST_GUESTFISH_TRIM_ARGUMENTS="$GUESTFISH_TRIM_ARGUMENTS" \
-HAMN_TEST_ROOT_FSTAB_SCRIPT="$ROOT_FSTAB_SCRIPT" \
-"$REPO/guest/image/build-ubuntu-24.04-arm64.sh" >"$WORK/build.out" 2>"$WORK/build.err"; then
+if run_builder "$WORK" "$HOST_EPOCH" "$ARCHIVE_DATE_EPOCH"; then
     echo "FAIL: empty synthetic image passed actual extraction validation" >&2
+    exit 1
+fi
+if grep -Fq 'is not valid yet' "$WORK/build.err"; then
+    echo "FAIL: apt rejected an InRelease published after the source commit; the appliance clock must come from the build host" >&2
+    cat "$WORK/build.err" >&2
     exit 1
 fi
 grep -Fq 'qcow2: file too small' "$WORK/build.err" || {
@@ -321,8 +371,12 @@ awk -v reset="$JOURNAL_RESET" '
     exit 1
 }
 
-FIXTURE_EPOCH=$(git -C "$REPO" show -s --format=%ct HEAD)
-EXPECTED_CLOCK_COMMAND="date -u -s '@$FIXTURE_EPOCH'"
+[ "$(git -C "$REPO" show -s --format=%ct HEAD)" = "$FIXTURE_COMMIT_EPOCH" ]
+if grep -Fxq "date -u -s '@$FIXTURE_COMMIT_EPOCH'" "$VIRT_ARGUMENTS"; then
+    echo "FAIL: the appliance clock must come from the build host, not the source commit" >&2
+    exit 1
+fi
+EXPECTED_CLOCK_COMMAND="date -u -s '@$HOST_EPOCH'"
 awk -v expected="$EXPECTED_CLOCK_COMMAND" '
     $0 == "--run-command" {
         getline
@@ -339,6 +393,68 @@ awk -v expected="$EXPECTED_CLOCK_COMMAND" '
     END { exit !(clock > 0 && dns > clock && excludes > dns && install > excludes) }
 ' "$VIRT_ARGUMENTS" || {
     echo "FAIL: guest image builder must set its clock, check DNS and install its dpkg path filters before package installation" >&2
+    exit 1
+}
+
+# A host clock that cannot be read, is not a positive decimal, or is earlier
+# than the source commit stops the build before virt-customize runs apt. The
+# clock is read after the resize, so virt-resize and guestfish have already run.
+reject_host_clock() {
+    local case_name=$1 host_clock=$2 message=$3
+    local run_dir=$WORK/host-clock-$case_name
+    mkdir "$run_dir"
+    if run_builder "$run_dir" "$host_clock" 0; then
+        echo "FAIL: guest image builder accepted host clock case $case_name" >&2
+        exit 1
+    fi
+    grep -Fq "$message" "$run_dir/build.err" || {
+        echo "FAIL: host clock case $case_name was not rejected with: $message" >&2
+        cat "$run_dir/build.err" >&2
+        exit 1
+    }
+    [ ! -e "$run_dir/virt-arguments" ] || {
+        echo "FAIL: virt-customize ran in host clock case $case_name" >&2
+        exit 1
+    }
+    if compgen -G "$run_dir/.hamn-guest-image.*" >/dev/null; then
+        echo "FAIL: host clock case $case_name left the image stage behind" >&2
+        exit 1
+    fi
+}
+reject_host_clock unreadable fail 'cannot read the build host clock'
+reject_host_clock empty '' 'build host clock is invalid'
+reject_host_clock zero 0 'build host clock is invalid'
+reject_host_clock fractional "$HOST_EPOCH.5" 'build host clock is invalid'
+# The message names both times, since a future committer date fails the same way.
+reject_host_clock pre-commit "$((FIXTURE_COMMIT_EPOCH - 1))" \
+    "build host clock $((FIXTURE_COMMIT_EPOCH - 1)) is earlier than the guest image source commit time $FIXTURE_COMMIT_EPOCH"
+
+# A host clock equal to the source commit is accepted and used as is.
+RUN_DIR=$WORK/host-clock-at-commit
+mkdir "$RUN_DIR"
+if run_builder "$RUN_DIR" "$FIXTURE_COMMIT_EPOCH" "$FIXTURE_COMMIT_EPOCH"; then
+    echo "FAIL: empty synthetic image passed actual extraction validation" >&2
+    exit 1
+fi
+grep -Fq 'qcow2: file too small' "$RUN_DIR/build.err" &&
+    grep -Fxq "date -u -s '@$FIXTURE_COMMIT_EPOCH'" "$RUN_DIR/virt-arguments" || {
+    echo "FAIL: a host clock equal to the source commit was not used" >&2
+    cat "$RUN_DIR/build.err" >&2
+    exit 1
+}
+
+# The fake archive's check is live: an InRelease published after the host
+# clock is still rejected, as apt does when Ubuntu publishes between the clock
+# read and apt's fetch.
+RUN_DIR=$WORK/host-clock-before-archive
+mkdir "$RUN_DIR"
+if run_builder "$RUN_DIR" "$((ARCHIVE_DATE_EPOCH - 1))" "$ARCHIVE_DATE_EPOCH"; then
+    echo "FAIL: an InRelease newer than the appliance clock was accepted" >&2
+    exit 1
+fi
+grep -Fq 'is not valid yet' "$RUN_DIR/build.err" || {
+    echo "FAIL: an InRelease newer than the appliance clock was not rejected by apt" >&2
+    cat "$RUN_DIR/build.err" >&2
     exit 1
 }
 
