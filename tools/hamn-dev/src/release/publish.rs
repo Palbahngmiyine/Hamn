@@ -6,9 +6,10 @@
 //! Arguments: the stable tag `vX.Y.Z` and its candidate tag `vX.Y.Z-rc.N`
 //! (each number `[0-9]+`); `COMMIT`, a ref naming the release commit in the
 //! checkout of the working directory; `INPUT_DIR`, holding `hamn-candidate/`
-//! (exactly the candidate files) and `hamn-evidence/` (the hosted evidence
-//! and `guest-image-size-report.json`); and `OUTPUT_DIR`, an existing empty
-//! directory. Environment:
+//! (exactly the candidate files) and `hamn-evidence/` (the hosted evidence,
+//! `guest-image-size-report.json` and, from the release workflow,
+//! [`ACCEPTED_MANIFEST`]); and `OUTPUT_DIR`, an existing empty directory.
+//! Environment:
 //! - `HAMN_RELEASE_PROVENANCE`: `workflow` (unset or empty) requires the run
 //!   that recorded the hosted evidence, as positive decimal
 //!   `HAMN_EXPECTED_WORKFLOW_RUN` and `HAMN_EXPECTED_WORKFLOW_ATTEMPT`;
@@ -28,23 +29,55 @@
 //! verify-release-size`, which `make -C guest image-tool` builds into the
 //! checkout, accepts the guest image, its size report and the budget for
 //! COMMIT. OUTPUT_DIR then receives the schema 3 update manifest, which the
-//! candidate's own `hamn` must accept, then copies of candidate.json,
-//! SHA256SUMS and the hosted evidence and `promoted-from-rc` (the candidate
-//! tag), each mode 0644. When the candidate client rejects the manifest, the
-//! manifest stays in OUTPUT_DIR and nothing else is written; the release
+//! candidate's own `hamn` must accept (see below), then copies of
+//! candidate.json, SHA256SUMS and the hosted evidence and `promoted-from-rc`
+//! (the candidate tag), each mode 0644. When the manifest is not shown to be
+//! accepted, it stays in OUTPUT_DIR and nothing else is written; the release
 //! workflow publishes nothing from a failed run. Every child runs under a
 //! deadline with our environment plus `LC_ALL=C` (see [`super::checkout`]).
+//!
+//! Manifest acceptance: the candidate host archive must hold exactly one
+//! `ROOT/bin/hamn` (`tar -tzf`, bsdtar or GNU tar). That client is a
+//! darwin-arm64 executable, so
+//! - on macOS, publish runs it on the generated manifest, and an
+//!   [`ACCEPTED_MANIFEST`] in `hamn-evidence/`, if there is one, must also be
+//!   an owned, single-link regular file with exactly the manifest's bytes;
+//! - on any other host (the release workflow publishes on Linux), that file
+//!   is required and must hold exactly the manifest's bytes. The candidate
+//!   job wrote it with `validate-manifest` below once the client had
+//!   accepted those bytes, and the workflow verified its attestation (from
+//!   this workflow, at COMMIT, on a GitHub-hosted runner) before publishing.
+//!
+//! `validate-manifest STABLE_TAG COMMIT CANDIDATE_DIR OUTPUT_FILE` (run on
+//! macOS, in the candidate job): records that the candidate's own client
+//! accepts the update manifest that `publish` will generate. STABLE_TAG is
+//! `vX.Y.Z`; COMMIT must name the checked-out commit; CANDIDATE_DIR is a
+//! directory, not a link, whose candidate.json, SHA256SUMS, host archive and
+//! guest image are owned, single-link regular files matching `SHA256SUMS`,
+//! and whose candidate.json names STABLE_TAG (its version and a candidate
+//! tag of it), COMMIT and COMMIT's source tree; OUTPUT_FILE must not exist.
+//! The artifact base comes from the same environment as `publish`'s. The
+//! manifest is generated in a private temporary directory and the client
+//! runs on it there; only then does OUTPUT_FILE receive exactly those bytes,
+//! mode 0644. On any failure OUTPUT_FILE is not written, and the temporary
+//! directory is removed either way.
 use super::checkout::{Checkout, environment, existing_directory, is_positive_decimal, variable};
-use super::files::{Workspace, copy_new, owned_regular, set_mode, write_new};
+use super::files::{Workspace, copy_new, owned_regular, read_json, set_mode, write_new};
 use super::hosted::{Promotion, checksums_match, verify_hosted, write_manifest};
 use super::process::{self, Spec};
 use super::syntax::{is_artifact_name, is_digits, is_repository};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const USAGE: &str = "usage: hamn-dev release publish vX.Y.Z vX.Y.Z-rc.N COMMIT INPUT_DIR OUTPUT_DIR";
+const VALIDATE_USAGE: &str = "usage: hamn-dev release validate-manifest vX.Y.Z COMMIT CANDIDATE_DIR OUTPUT_FILE";
+/// The candidate job's record of the update manifest that the candidate's
+/// own client accepted, in INPUT_DIR's `hamn-evidence/`.
+pub const ACCEPTED_MANIFEST: &str = "candidate-manifest-v3.json";
 /// Building the small C image tool from source.
 const MAKE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Hashing and checking a guest image below the 2 GiB release asset limit.
@@ -59,6 +92,11 @@ type Lookup<'a> = &'a dyn Fn(&str) -> Result<String, String>;
 /// `publish`; see the module documentation.
 pub fn publish(args: &[String]) -> Result<(), String> {
     promote(args, &variable).map_err(|error| format!("hamn publish: {error}"))
+}
+
+/// `validate-manifest`; see the module documentation.
+pub fn validate_manifest_command(args: &[String]) -> Result<(), String> {
+    record_acceptance(args, &variable).map_err(|error| format!("hamn validate-manifest: {error}"))
 }
 
 /// The arguments and environment, checked before any file is read.
@@ -232,7 +270,8 @@ fn promote(args: &[String], lookup: Lookup) -> Result<(), String> {
     // the removed v2 manifest and must reinstall with install.sh.
     let manifest = output_dir.join("hamn-update-manifest-v3.json");
     write_manifest(&manifest, stable_tag, &commit, &request.base_url, &candidate_dir, &host, &guest)?;
-    validate_manifest(&candidate_dir.join(&host), &manifest)?;
+    let accepted = evidence_dir.join(ACCEPTED_MANIFEST);
+    accept_manifest(Acceptance::of_this_host(), &candidate_dir.join(&host), &manifest, &accepted)?;
     set_mode(&manifest, 0o644)?;
     copy_new(&candidate, &output_dir.join("candidate.json"), 0o644)?;
     copy_new(&checksums, &output_dir.join("SHA256SUMS"), 0o644)?;
@@ -242,6 +281,99 @@ fn promote(args: &[String], lookup: Lookup) -> Result<(), String> {
     set_mode(&promoted, 0o644)?;
     println!("verified hosted candidate {}; publish exact bytes without rebuilding", request.candidate_tag);
     Ok(())
+}
+
+/// The arguments and environment of `validate-manifest`, checked before any
+/// candidate file is read.
+#[derive(Debug, PartialEq, Eq)]
+struct Validation<'a> {
+    stable_tag: &'a str,
+    reference: &'a str,
+    candidate_dir: &'a Path,
+    output: &'a Path,
+    base_url: String,
+}
+
+fn validation<'a>(args: &'a [String], lookup: Lookup) -> Result<Validation<'a>, String> {
+    let [stable_tag, reference, candidate_dir, output] = args else {
+        return Err(VALIDATE_USAGE.into());
+    };
+    if args.iter().any(String::is_empty) {
+        return Err(VALIDATE_USAGE.into());
+    }
+    if !is_release_tag(stable_tag) {
+        return Err("stable tag is invalid".into());
+    }
+    let base_url = base_url(stable_tag, lookup)?;
+    let candidate_dir = existing_directory(candidate_dir, "CANDIDATE_DIR is unsafe")?;
+    let output = Path::new(output);
+    if is_present(output) {
+        return Err("OUTPUT_FILE already exists".into());
+    }
+    Ok(Validation { stable_tag, reference, candidate_dir, output, base_url })
+}
+
+/// `validate-manifest`: see the module documentation.
+fn record_acceptance(args: &[String], lookup: Lookup) -> Result<(), String> {
+    let Validation { stable_tag, reference, candidate_dir, output, base_url } = validation(args, lookup)?;
+    let host = format!("hamn-{stable_tag}-darwin-arm64.tar.gz");
+    let guest = format!("hamn-{stable_tag}-ubuntu-24.04-arm64.img");
+    let candidate = candidate_dir.join("candidate.json");
+    let inputs =
+        [candidate.clone(), candidate_dir.join("SHA256SUMS"), candidate_dir.join(&host), candidate_dir.join(&guest)];
+    for path in &inputs {
+        owned_regular(path).map_err(|_| format!("unsafe candidate input: {}", path.display()))?;
+    }
+    if !checksums_match(candidate_dir) {
+        return Err("candidate artifact hashes do not match".into());
+    }
+    let checkout = Checkout::current()?;
+    let commit = checkout.commit(reference).map_err(|_| "COMMIT is not a commit")?;
+    if commit != checkout.head()? {
+        return Err("COMMIT does not match the checked-out commit".into());
+    }
+    let tree = checkout.tree(&commit).map_err(|_| "cannot resolve release source tree")?;
+    let identity = read_json(&candidate)?;
+    if identity["version"] != stable_tag
+        || !identity["tag"].as_str().is_some_and(|tag| is_candidate_of(tag, stable_tag))
+        || identity["commit"] != commit.as_str()
+        || identity["sourceTree"] != tree.as_str()
+    {
+        return Err("candidate.json does not name the stable tag, COMMIT and its source tree".into());
+    }
+
+    let workspace = Workspace::create(&std::env::temp_dir(), "hamn-manifest-acceptance.")
+        .map_err(|error| format!("cannot create manifest acceptance workspace: {error}"))?;
+    let manifest = workspace.path().join("hamn-update-manifest-v3.json");
+    write_manifest(&manifest, stable_tag, &commit, &base_url, candidate_dir, &host, &guest)?;
+    validate_manifest(&candidate_dir.join(&host), &manifest)?;
+    let accepted = fs::read(&manifest).map_err(|error| format!("{}: {error}", manifest.display()))?;
+    workspace.remove()?;
+    write_whole_new(output, &accepted)?;
+    println!("the candidate client accepts the {stable_tag} update manifest; recorded it in {}", output.display());
+    Ok(())
+}
+
+/// Writes `data` to the new file `path` with mode 0644. An existing path is
+/// never replaced, and a file this call created is removed again when
+/// writing it fails, so `path` holds all of `data` or nothing of ours.
+fn write_whole_new(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("{}: {error}", path.display()))
+        .and_then(|()| set_mode(path, 0o644));
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 /// Builds the guest image tool with `make -C ROOT/guest image-tool`, then
@@ -263,20 +395,84 @@ fn verify_size(root: &Path, image: &Path, report: &Path, budget: &Path, commit: 
     Ok(())
 }
 
+/// How publication shows that the candidate's own client accepts the
+/// generated manifest; see "Manifest acceptance" in the module
+/// documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acceptance {
+    /// Run the darwin-arm64 client here; a present [`ACCEPTED_MANIFEST`]
+    /// must match too.
+    CandidateClient,
+    /// The client cannot run here: the candidate job's
+    /// [`ACCEPTED_MANIFEST`] is required and must match.
+    AcceptedRecord,
+}
+
+impl Acceptance {
+    /// Only macOS can run the candidate client.
+    const fn of_this_host() -> Self {
+        if cfg!(target_os = "macos") { Self::CandidateClient } else { Self::AcceptedRecord }
+    }
+}
+
+/// Shows that the candidate's own client accepts `manifest`, the manifest
+/// generated for `host_archive`, as `acceptance` requires. Either way the
+/// archive must hold exactly one executable. `accepted` is the candidate
+/// job's record ([`ACCEPTED_MANIFEST`]): it counts as present when it names
+/// anything at all, a dangling link included, and a present record must be
+/// an owned, single-link regular file holding exactly the bytes of
+/// `manifest`.
+fn accept_manifest(
+    acceptance: Acceptance,
+    host_archive: &Path,
+    manifest: &Path,
+    accepted: &Path,
+) -> Result<(), String> {
+    match acceptance {
+        Acceptance::CandidateClient => {
+            validate_manifest(host_archive, manifest)?;
+            if is_present(accepted) { matches_accepted(manifest, accepted) } else { Ok(()) }
+        }
+        Acceptance::AcceptedRecord => {
+            host_executable(host_archive)?;
+            if !is_present(accepted) {
+                return Err(format!("the candidate-accepted manifest is missing: {}", accepted.display()));
+            }
+            matches_accepted(manifest, accepted)
+        }
+    }
+}
+
+/// Whether `path` names anything, a dangling link included. Only a definite
+/// absence reads as absent; any other error reads as present, so the
+/// caller's checks of a present path refuse it.
+fn is_present(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// `accepted` is an owned, single-link regular file with exactly the bytes
+/// of `manifest`.
+fn matches_accepted(manifest: &Path, accepted: &Path) -> Result<(), String> {
+    owned_regular(accepted).map_err(|_| format!("unsafe candidate-accepted manifest: {}", accepted.display()))?;
+    let read = |path: &Path| fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
+    if read(accepted)? != read(manifest)? {
+        return Err("the candidate-accepted manifest differs from the generated v3 manifest".into());
+    }
+    Ok(())
+}
+
 /// Validates the manifest with the exact candidate client's parser (schema,
 /// HTTPS URLs and compatibility) instead of a second implementation:
 /// `hamn __install-support upgrade fields MANIFEST` must succeed. The
 /// archive's digest was verified; only its executable is extracted, as
-/// install.sh does, into a private directory that is always removed.
+/// install.sh does, into a private directory that is always removed. The
+/// client is a darwin-arm64 executable, so this succeeds only there.
 fn validate_manifest(host_archive: &Path, manifest: &Path) -> Result<(), String> {
+    let member = host_executable(host_archive)?;
     let validator = Workspace::create(&std::env::temp_dir(), "hamn-publish-validator.")
         .map_err(|error| format!("cannot create manifest validator workspace: {error}"))?;
     let environment = environment(&[])?;
     let spec = Spec { environment: Some(&environment), ..Spec::default() };
-    let list: [&OsStr; 2] = ["-tzf".as_ref(), host_archive.as_os_str()];
-    let listing = process::run(OsStr::new("tar"), &list, &spec, TAR_TIMEOUT)
-        .map_err(|error| format!("cannot list the candidate host archive: {error}"))?;
-    let member = executable_member(&listing)?;
     let extract: [&OsStr; 4] = ["-xzOf".as_ref(), host_archive.as_os_str(), "--".as_ref(), member.as_ref()];
     let unreadable = |detail: &str| format!("cannot read the candidate executable: {detail}");
     let executable =
@@ -291,6 +487,17 @@ fn validate_manifest(host_archive: &Path, manifest: &Path) -> Result<(), String>
     process::run_passing_stderr(client.as_os_str(), &fields, &spec, CLIENT_TIMEOUT)
         .map_err(|error| format!("the candidate client rejects the generated v3 manifest: {error}"))?;
     validator.remove()
+}
+
+/// The host archive's one executable member, from its `tar -tzf` listing
+/// (bsdtar on macOS, GNU tar on Linux); see [`executable_member`].
+fn host_executable(host_archive: &Path) -> Result<String, String> {
+    let environment = environment(&[])?;
+    let spec = Spec { environment: Some(&environment), ..Spec::default() };
+    let list: [&OsStr; 2] = ["-tzf".as_ref(), host_archive.as_os_str()];
+    let listing = process::run(OsStr::new("tar"), &list, &spec, TAR_TIMEOUT)
+        .map_err(|error| format!("cannot list the candidate host archive: {error}"))?;
+    executable_member(&listing).map(str::to_owned)
 }
 
 /// The one `ROOT/bin/hamn` member, ROOT a plain name, of a `tar -t`
@@ -308,7 +515,9 @@ fn executable_member(listing: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::tmp::TempDir;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     const RC: &str = "v0.0.1-rc.7";
 
@@ -465,5 +674,230 @@ mod tests {
         }
         let duplicate = "a/bin/hamn\nb/bin/hamn\n";
         assert_eq!(executable_member(duplicate).unwrap_err(), "candidate host archive has duplicate executables");
+    }
+
+    const ROOT: &str = "hamn-v0.0.1-darwin-arm64";
+    const MANIFEST: &[u8] = b"{\"schemaVersion\":3,\"version\":\"v0.0.1\"}\n";
+
+    /// Writes a gzip ustar archive, as macOS tar writes the candidate's: the
+    /// directories ROOT/ and ROOT/bin/, then `members`, each a regular file
+    /// with mode 0755.
+    fn archive(path: &Path, members: &[(&str, &[u8])]) {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for directory in [format!("{ROOT}/"), format!("{ROOT}/bin/")] {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            builder.append_data(&mut header, &directory, io::empty()).unwrap();
+        }
+        for (name, data) in members {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+        fs::write(path, builder.into_inner().unwrap().finish().unwrap()).unwrap();
+    }
+
+    /// A host archive whose only executable is `client`.
+    fn host_archive(path: &Path, client: &[u8]) {
+        archive(path, &[(&format!("{ROOT}/bin/hamn"), client), (&format!("{ROOT}/share/hamn/url"), b"x\n")]);
+    }
+
+    /// A client script that accepts exactly `__install-support upgrade
+    /// fields MANIFEST` and copies MANIFEST to `seen`, so a test sees which
+    /// bytes it accepted.
+    fn accepting_client(seen: &Path) -> Vec<u8> {
+        let fields = r#"[ "$#" = 4 ] && [ "$1 $2 $3" = "__install-support upgrade fields" ]"#;
+        format!("#!/bin/sh\n{fields} && cp \"$4\" '{}'\n", seen.display()).into_bytes()
+    }
+
+    /// `check` refuses every way `accepted` (holding exactly MANIFEST) can
+    /// differ by a byte or be other than an owned, single-link regular file;
+    /// afterwards `accepted` holds exactly MANIFEST again and is accepted.
+    fn assert_refuses_bad_records(accepted: &Path, check: &dyn Fn() -> Result<(), String>) {
+        let unsafe_record = format!("unsafe candidate-accepted manifest: {}", accepted.display());
+        let differs = "the candidate-accepted manifest differs from the generated v3 manifest";
+        let mut flipped = MANIFEST.to_vec();
+        flipped[1] ^= 1;
+        let longer = [MANIFEST, b" "].concat();
+        let shorter = &MANIFEST[..MANIFEST.len() - 1];
+        for bytes in [&flipped[..], &longer[..], shorter, &[]] {
+            fs::write(accepted, bytes).unwrap();
+            assert_eq!(check().unwrap_err(), differs, "{:?}", String::from_utf8_lossy(bytes));
+        }
+        fs::write(accepted, MANIFEST).unwrap();
+        let parent = accepted.parent().unwrap();
+        // A link, even to the exact bytes or to nothing, is refused.
+        let exact = parent.join("exact-copy.json");
+        fs::write(&exact, MANIFEST).unwrap();
+        let moved = parent.join("moved.json");
+        fs::rename(accepted, &moved).unwrap();
+        for target in [exact.clone(), parent.join("absent.json")] {
+            symlink(&target, accepted).unwrap();
+            assert_eq!(check().unwrap_err(), unsafe_record, "link to {}", target.display());
+            fs::remove_file(accepted).unwrap();
+        }
+        fs::create_dir(accepted).unwrap();
+        assert_eq!(check().unwrap_err(), unsafe_record, "directory");
+        fs::remove_dir(accepted).unwrap();
+        fs::rename(&moved, accepted).unwrap();
+        // A second name lets another path change the record.
+        let second = parent.join("second-name.json");
+        fs::hard_link(accepted, &second).unwrap();
+        assert_eq!(check().unwrap_err(), unsafe_record, "hard link");
+        fs::remove_file(&second).unwrap();
+        fs::remove_file(&exact).unwrap();
+        check().unwrap();
+    }
+
+    #[test]
+    fn only_macos_runs_the_candidate_client() {
+        let expected =
+            if std::env::consts::OS == "macos" { Acceptance::CandidateClient } else { Acceptance::AcceptedRecord };
+        assert_eq!(Acceptance::of_this_host(), expected);
+    }
+
+    #[test]
+    fn without_the_client_the_accepted_record_is_required_byte_for_byte() {
+        let directory = TempDir::new("hamn-publish-accepted-");
+        let root = directory.path();
+        let host = root.join("host.tar.gz");
+        // This client fails if it runs: acceptance here never runs it.
+        host_archive(&host, b"#!/bin/sh\nexit 9\n");
+        let manifest = root.join("hamn-update-manifest-v3.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+        let accepted = root.join(ACCEPTED_MANIFEST);
+        let check = || accept_manifest(Acceptance::AcceptedRecord, &host, &manifest, &accepted);
+        let missing = format!("the candidate-accepted manifest is missing: {}", accepted.display());
+        assert_eq!(check().unwrap_err(), missing);
+        fs::write(&accepted, MANIFEST).unwrap();
+        check().unwrap();
+        assert_refuses_bad_records(&accepted, &check);
+        // The archive must still hold exactly one executable.
+        let (bin, other) = (format!("{ROOT}/bin/hamn"), format!("{ROOT}/bin/other"));
+        archive(&host, &[(&other, b"x")]);
+        assert_eq!(check().unwrap_err(), "candidate host archive has no executable");
+        archive(&host, &[(&bin, b"x"), ("b/bin/hamn", b"x")]);
+        assert_eq!(check().unwrap_err(), "candidate host archive has duplicate executables");
+        fs::write(&host, b"not a gzip tar archive\n").unwrap();
+        let error = check().unwrap_err();
+        assert!(error.starts_with("cannot list the candidate host archive"), "{error}");
+        assert_eq!(fs::read(&manifest).unwrap(), MANIFEST, "acceptance changed the manifest");
+    }
+
+    #[test]
+    fn the_candidate_client_runs_and_a_present_record_must_match_too() {
+        let directory = TempDir::new("hamn-publish-client-");
+        let root = directory.path();
+        let host = root.join("host.tar.gz");
+        let seen = root.join("seen.json");
+        host_archive(&host, &accepting_client(&seen));
+        let manifest = root.join("hamn-update-manifest-v3.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+        let accepted = root.join(ACCEPTED_MANIFEST);
+        let check = || accept_manifest(Acceptance::CandidateClient, &host, &manifest, &accepted);
+        // Without a record, the client alone decides.
+        check().unwrap();
+        assert_eq!(fs::read(&seen).unwrap(), MANIFEST, "the client did not see the generated manifest");
+        fs::write(&accepted, MANIFEST).unwrap();
+        check().unwrap();
+        assert_refuses_bad_records(&accepted, &check);
+        // A matching record never stands in for a client that rejects.
+        let rejected = "the candidate client rejects the generated v3 manifest";
+        host_archive(&host, b"#!/bin/sh\nexit 3\n");
+        assert!(check().unwrap_err().starts_with(rejected));
+        fs::remove_file(&accepted).unwrap();
+        assert!(check().unwrap_err().starts_with(rejected));
+        // No client runs from an archive without exactly one executable.
+        fs::remove_file(&seen).unwrap();
+        archive(&host, &[(&format!("{ROOT}/bin/hamn"), &accepting_client(&seen)), ("b/bin/hamn", b"x")]);
+        assert_eq!(check().unwrap_err(), "candidate host archive has duplicate executables");
+        assert!(!seen.exists(), "a client ran from an archive with two executables");
+    }
+
+    /// `validation` with repository example/hamn unless `changes` replaces
+    /// (or, with "", unsets) it; the artifact base it chose.
+    fn validated(args: &[String], changes: &[(&str, &str)]) -> Result<String, String> {
+        let mut values: BTreeMap<&str, &str> = BTreeMap::from([("HAMN_RELEASE_REPOSITORY", "example/hamn")]);
+        values.extend(changes.iter().copied());
+        let lookup = |name: &str| Ok(values.get(name).copied().unwrap_or("").to_owned());
+        validation(args, &lookup).map(|validation| validation.base_url)
+    }
+
+    #[test]
+    fn manifest_validation_checks_arguments_base_and_paths_before_reading_files() {
+        let directory = TempDir::new("hamn-publish-validation-");
+        let root = directory.path();
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let candidate = root.join("candidate");
+        fs::create_dir(&candidate).unwrap();
+        let output = root.join(ACCEPTED_MANIFEST);
+        let arguments = |stable: &str, candidate: &Path, output: &Path| -> Vec<String> {
+            vec![stable.into(), "HEAD".into(), text(candidate), text(output)]
+        };
+        let valid = arguments("v0.0.1", &candidate, &output);
+        let canonical = "https://github.com/example/hamn/releases/download/v0.0.1";
+        assert_eq!(validated(&valid, &[]).unwrap(), canonical);
+        for count in [0, 1, 3] {
+            assert_eq!(validated(&valid[..count], &[]).unwrap_err(), VALIDATE_USAGE);
+        }
+        assert_eq!(validated(&[valid.clone(), vec!["more".into()]].concat(), &[]).unwrap_err(), VALIDATE_USAGE);
+        for index in 0..valid.len() {
+            let mut empty = valid.clone();
+            empty[index].clear();
+            assert_eq!(validated(&empty, &[]).unwrap_err(), VALIDATE_USAGE, "argument {index}");
+        }
+        for stable in ["0.0.1", "v0.0", "v0.0.1-rc.1", "V0.0.1", "v0.0.1 "] {
+            let error = validated(&arguments(stable, &candidate, &output), &[]).unwrap_err();
+            assert_eq!(error, "stable tag is invalid", "{stable}");
+        }
+        // The same artifact base as publish: canonical, never overridden.
+        let error = validated(&valid, &[("HAMN_RELEASE_BASE_URL", canonical)]).unwrap_err();
+        assert_eq!(error, "HAMN_RELEASE_BASE_URL must not override the canonical GitHub Release base");
+        let invalid = [("HAMN_RELEASE_REPOSITORY", "example/hamn/extra")];
+        assert_eq!(validated(&valid, &invalid).unwrap_err(), "HAMN_RELEASE_REPOSITORY is invalid");
+        let local = |base: &str| validated(&valid, &[("HAMN_RELEASE_REPOSITORY", ""), ("HAMN_RELEASE_BASE_URL", base)]);
+        assert_eq!(local("").unwrap_err(), "HAMN_RELEASE_BASE_URL is required outside GitHub Actions");
+        assert_eq!(local("http://example.invalid/r").unwrap_err(), "release base URL must use HTTPS");
+        assert_eq!(local("https://example.invalid/r").unwrap(), "https://example.invalid/r");
+        // CANDIDATE_DIR is a directory, not a link.
+        let link = root.join("candidate-link");
+        symlink(&candidate, &link).unwrap();
+        let file = root.join("file");
+        fs::write(&file, "x").unwrap();
+        for unsafe_directory in [root.join("missing"), link, file] {
+            let error = validated(&arguments("v0.0.1", &unsafe_directory, &output), &[]).unwrap_err();
+            assert_eq!(error, "CANDIDATE_DIR is unsafe", "{}", unsafe_directory.display());
+        }
+        // OUTPUT_FILE is never replaced: a file, a directory or a link, even
+        // a dangling one, is refused and left as it was.
+        fs::write(&output, "kept").unwrap();
+        assert_eq!(validated(&valid, &[]).unwrap_err(), "OUTPUT_FILE already exists");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "kept");
+        let dangling = root.join("dangling.json");
+        symlink(root.join("absent.json"), &dangling).unwrap();
+        for existing in [dangling, candidate.clone()] {
+            let error = validated(&arguments("v0.0.1", &candidate, &existing), &[]).unwrap_err();
+            assert_eq!(error, "OUTPUT_FILE already exists", "{}", existing.display());
+        }
+        assert!(!root.join("absent.json").exists());
+    }
+
+    #[test]
+    fn whole_new_files_get_exact_modes_and_never_replace_a_path() {
+        let directory = TempDir::new("hamn-publish-write-");
+        let path = directory.path().join("record.json");
+        write_whole_new(&path, MANIFEST).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), MANIFEST);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o644);
+        assert!(write_whole_new(&path, b"replaced").unwrap_err().contains("exists"));
+        assert_eq!(fs::read(&path).unwrap(), MANIFEST);
+        let missing = directory.path().join("missing/record.json");
+        assert!(write_whole_new(&missing, MANIFEST).is_err());
+        assert!(!missing.exists());
     }
 }

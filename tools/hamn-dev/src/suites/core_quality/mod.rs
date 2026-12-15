@@ -73,6 +73,10 @@ pub fn main(filters: &[String]) -> ExitCode {
                 workflows::publish_job_promotes_a_keyless_immutable_release,
             ),
             case(
+                "linux_publication_uses_the_candidate_jobs_attested_records",
+                workflows::linux_publication_uses_the_candidate_jobs_attested_records,
+            ),
+            case(
                 "hosted_evidence_does_not_overstate_validation",
                 release::hosted_evidence_does_not_overstate_validation,
             ),
