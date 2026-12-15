@@ -397,7 +397,8 @@ awk -v expected="$EXPECTED_CLOCK_COMMAND" '
 }
 
 # A host clock that cannot be read, is not a positive decimal, or is earlier
-# than the source commit stops the build before the appliance starts.
+# than the source commit stops the build before virt-customize runs apt. The
+# clock is read after the resize, so virt-resize and guestfish have already run.
 reject_host_clock() {
     local case_name=$1 host_clock=$2 message=$3
     local run_dir=$WORK/host-clock-$case_name
@@ -412,7 +413,7 @@ reject_host_clock() {
         exit 1
     }
     [ ! -e "$run_dir/virt-arguments" ] || {
-        echo "FAIL: the appliance started in host clock case $case_name" >&2
+        echo "FAIL: virt-customize ran in host clock case $case_name" >&2
         exit 1
     }
     if compgen -G "$run_dir/.hamn-guest-image.*" >/dev/null; then
@@ -424,8 +425,9 @@ reject_host_clock unreadable fail 'cannot read the build host clock'
 reject_host_clock empty '' 'build host clock is invalid'
 reject_host_clock zero 0 'build host clock is invalid'
 reject_host_clock fractional "$HOST_EPOCH.5" 'build host clock is invalid'
+# The message names both times, since a future committer date fails the same way.
 reject_host_clock pre-commit "$((FIXTURE_COMMIT_EPOCH - 1))" \
-    'build host clock is earlier than the guest image source commit'
+    "build host clock $((FIXTURE_COMMIT_EPOCH - 1)) is earlier than the guest image source commit time $FIXTURE_COMMIT_EPOCH"
 
 # A host clock equal to the source commit is accepted and used as is.
 RUN_DIR=$WORK/host-clock-at-commit

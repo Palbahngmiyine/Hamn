@@ -183,14 +183,15 @@ fi
 # source commit's time is not once Ubuntu has published after it (release run
 # 49471184055). It is read here, just before apt runs, so that a freshly
 # published InRelease is as rarely as possible newer than the clock. A host
-# clock earlier than the source commit is unsynchronized, so it fails here
-# rather than as an apt error.
+# clock earlier than the source commit is unsynchronized (or the commit's
+# committer date is in the future), so it fails here, before apt runs, with
+# both times rather than as an apt error.
 BUILD_EPOCH=$(date -u +%s) ||
     fail "cannot read the build host clock"
 [[ "$BUILD_EPOCH" =~ ^[1-9][0-9]*$ ]] ||
     fail "build host clock is invalid"
 [ "$BUILD_EPOCH" -ge "$COMMIT_EPOCH" ] ||
-    fail "build host clock is earlier than the guest image source commit"
+    fail "build host clock $BUILD_EPOCH is earlier than the guest image source commit time $COMMIT_EPOCH; check the host clock and the commit's committer date"
 # The dpkg path filters must be in place before the first package unpacks.
 "$VIRT_CUSTOMIZE" -a "$STAGE" \
     --run-command "date -u -s '@$BUILD_EPOCH'" \
