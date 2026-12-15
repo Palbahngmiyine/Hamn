@@ -525,7 +525,9 @@ fn merged_published_release_branch_behind_main_is_not_stranded() {
 /// contain, or a version not published (missing, draft, or newer than the
 /// published one) still leaves commits nobody released.
 fn unreleased_release_branch_stays_stranded() {
-    let older = json!([{"number": 105, "headRefOid": COMMIT, "mergeCommit": {"oid": HEAD}}]);
+    // Every other step would call this older PR finished; only its head,
+    // which is not the branch's head, says it does not speak for the branch.
+    let older = json!([{"number": 105, "headRefOid": COMMIT, "mergeCommit": {"oid": MERGE}}]);
     let draft = json!({"tag_name": "v0.1.0", "draft": true, "prerelease": false, "immutable": false});
     for (case, report) in [
         ("no merged PR", Report { merged: json!([]), ..released("identical") }),
