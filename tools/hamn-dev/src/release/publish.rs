@@ -471,6 +471,15 @@ fn validate_manifest(host_archive: &Path, manifest: &Path) -> Result<(), String>
     let member = host_executable(host_archive)?;
     let validator = Workspace::create(&std::env::temp_dir(), "hamn-publish-validator.")
         .map_err(|error| format!("cannot create manifest validator workspace: {error}"))?;
+    run_client(host_archive, &member, validator.path(), manifest)?;
+    validator.remove()
+}
+
+/// Puts `member`, the executable of `host_archive`, at `directory/hamn` with
+/// mode 0700 and runs `hamn __install-support upgrade fields MANIFEST`, which
+/// must succeed. `directory` is an empty private directory that the caller
+/// removes.
+fn run_client(host_archive: &Path, member: &str, directory: &Path, manifest: &Path) -> Result<(), String> {
     let environment = environment(&[])?;
     let spec = Spec { environment: Some(&environment), ..Spec::default() };
     let extract: [&OsStr; 4] = ["-xzOf".as_ref(), host_archive.as_os_str(), "--".as_ref(), member.as_ref()];
@@ -480,13 +489,13 @@ fn validate_manifest(host_archive: &Path, manifest: &Path) -> Result<(), String>
     if !executable.status.success() {
         return Err(unreadable(executable.stderr_lossy().trim()));
     }
-    let client = validator.path().join("hamn");
+    let client = directory.join("hamn");
     write_new(&client, &executable.stdout)?;
     set_mode(&client, 0o700)?;
     let fields: [&OsStr; 4] = ["__install-support".as_ref(), "upgrade".as_ref(), "fields".as_ref(), manifest.as_ref()];
     process::run_passing_stderr(client.as_os_str(), &fields, &spec, CLIENT_TIMEOUT)
         .map_err(|error| format!("the candidate client rejects the generated v3 manifest: {error}"))?;
-    validator.remove()
+    Ok(())
 }
 
 /// The host archive's one executable member, from its `tar -tzf` listing
@@ -817,6 +826,164 @@ mod tests {
         archive(&host, &[(&format!("{ROOT}/bin/hamn"), &accepting_client(&seen)), ("b/bin/hamn", b"x")]);
         assert_eq!(check().unwrap_err(), "candidate host archive has duplicate executables");
         assert!(!seen.exists(), "a client ran from an archive with two executables");
+    }
+
+    /// Another test thread's spawn forks a child that holds copies of all of
+    /// this process's descriptors until it execs. If the client's writable
+    /// descriptor is among them, Linux refuses to start the client with
+    /// ETXTBSY ("Text file busy") even after this process closed its own. Here
+    /// such a child is forked exactly when the client file is created and is
+    /// kept until the client has run, so the outcome does not depend on timing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_forked_as_the_client_is_created_cannot_make_it_busy() {
+        let directory = TempDir::new("hamn-publish-fork-");
+        let root = directory.path();
+        let host = root.join("host.tar.gz");
+        let seen = root.join("seen.json");
+        host_archive(&host, &accepting_client(&seen));
+        let manifest = root.join("hamn-update-manifest-v3.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+        let client_directory = root.join("validator");
+        fs::create_dir(&client_directory).unwrap();
+        let holder = fork_on_create::Holder::watch(&client_directory);
+        let ran = run_client(&host, &format!("{ROOT}/bin/hamn"), &client_directory, &manifest);
+        let forked = holder.release();
+        assert!(forked, "no child was forked when the client was created");
+        ran.unwrap();
+        assert_eq!(fs::read(&seen).unwrap(), MANIFEST, "the client did not see the manifest");
+    }
+
+    /// Forks one child, the holder, on the watching thread as soon as an
+    /// entry is created in a watched directory. The kernel raises dnotify's
+    /// signal inside the creating `open` (or, when another process creates
+    /// the entry, while this thread waits for it) and delivers it to the
+    /// watching thread before that thread returns to its caller, so the
+    /// holder copies exactly the descriptors open at that moment.
+    #[cfg(target_os = "linux")]
+    mod fork_on_create {
+        use std::ffi::{CString, c_int, c_long, c_void};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        // The libc crate does not export these for glibc. Values from
+        // include/uapi/asm-generic/fcntl.h (F_SETSIG, F_SETOWN_EX,
+        // F_OWNER_TID, struct f_owner_ex) and include/uapi/linux/fcntl.h
+        // (DN_CREATE), which x86_64 and aarch64 use.
+        const F_SETSIG: c_int = 10;
+        const F_SETOWN_EX: c_int = 15;
+        const F_OWNER_TID: c_int = 0;
+        const DN_CREATE: c_int = 0x4;
+
+        #[repr(C)]
+        struct FOwnerEx {
+            kind: c_int,
+            pid: libc::pid_t,
+        }
+
+        /// The holder's process ID once it is forked.
+        static HOLDER: AtomicI32 = AtomicI32::new(0);
+        /// The release pipe: the holder exits when it reads end of file.
+        static RELEASE_READ: AtomicI32 = AtomicI32::new(-1);
+        static RELEASE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+        /// The signal handler: only async-signal-safe calls. A raw clone,
+        /// unlike glibc's fork, runs no atfork handlers and takes no locks.
+        extern "C" fn fork_holder(_: c_int) {
+            if HOLDER.load(Ordering::SeqCst) != 0 {
+                return;
+            }
+            let none: c_long = 0;
+            // SAFETY: SIGCHLD alone makes clone a plain fork; the child only
+            // closes, reads and exits.
+            let pid = unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD as c_long, none, none, none, none) };
+            if pid == 0 {
+                let mut byte = 0u8;
+                // SAFETY: descriptors and a byte buffer of this stack frame.
+                unsafe {
+                    libc::close(RELEASE_WRITE.load(Ordering::SeqCst));
+                    libc::read(RELEASE_READ.load(Ordering::SeqCst), (&raw mut byte).cast::<c_void>(), 1);
+                    libc::_exit(0);
+                }
+            }
+            HOLDER.store(pid as i32, Ordering::SeqCst);
+        }
+
+        /// One armed watch, disarmed with its holder ended and reaped by
+        /// [`Holder::release`] or, on a panic, when dropped.
+        pub struct Holder {
+            directory: c_int,
+            previous: libc::sigaction,
+            forked: Option<bool>,
+        }
+
+        impl Holder {
+            /// Watches `directory` for the first entry created in it, on
+            /// the calling thread. Only one watch exists at a time.
+            pub fn watch(directory: &Path) -> Self {
+                assert_eq!(HOLDER.load(Ordering::SeqCst), 0, "a holder is already armed");
+                let path = CString::new(directory.as_os_str().as_bytes()).unwrap();
+                let signal = libc::SIGRTMIN();
+                // SAFETY: plain system calls on owned descriptors and on
+                // structures that live through each call.
+                unsafe {
+                    let mut pipe = [-1; 2];
+                    assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC), 0, "pipe2");
+                    RELEASE_READ.store(pipe[0], Ordering::SeqCst);
+                    RELEASE_WRITE.store(pipe[1], Ordering::SeqCst);
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = fork_holder as extern "C" fn(c_int) as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&raw mut action.sa_mask);
+                    let mut previous: libc::sigaction = std::mem::zeroed();
+                    assert_eq!(libc::sigaction(signal, &raw const action, &raw mut previous), 0, "sigaction");
+                    let directory = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+                    assert!(directory >= 0, "open {}", std::io::Error::last_os_error());
+                    assert_eq!(libc::fcntl(directory, F_SETSIG, signal), 0, "F_SETSIG");
+                    // F_NOTIFY makes the whole process the owner; the owner
+                    // set afterwards directs the signal to this thread alone.
+                    assert_eq!(libc::fcntl(directory, libc::F_NOTIFY, DN_CREATE), 0, "F_NOTIFY");
+                    let owner = FOwnerEx { kind: F_OWNER_TID, pid: libc::gettid() };
+                    assert_eq!(libc::fcntl(directory, F_SETOWN_EX, &raw const owner), 0, "F_SETOWN_EX");
+                    Self { directory, previous, forked: None }
+                }
+            }
+
+            /// Disarms the watch, ends and reaps the holder, and says
+            /// whether one was forked.
+            pub fn release(mut self) -> bool {
+                self.disarm()
+            }
+
+            fn disarm(&mut self) -> bool {
+                if let Some(forked) = self.forked {
+                    return forked;
+                }
+                // SAFETY: closes the descriptors `watch` opened, restores the
+                // handler it replaced and reaps the child it forked.
+                let holder = unsafe {
+                    libc::close(self.directory);
+                    libc::sigaction(libc::SIGRTMIN(), &raw const self.previous, std::ptr::null_mut());
+                    libc::close(RELEASE_WRITE.swap(-1, Ordering::SeqCst));
+                    let holder = HOLDER.swap(0, Ordering::SeqCst);
+                    if holder > 0 {
+                        let mut status = 0;
+                        libc::waitpid(holder, &raw mut status, 0);
+                    }
+                    libc::close(RELEASE_READ.swap(-1, Ordering::SeqCst));
+                    holder
+                };
+                self.forked = Some(holder > 0);
+                holder > 0
+            }
+        }
+
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                self.disarm();
+            }
+        }
     }
 
     /// `validation` with repository example/hamn unless `changes` replaces
