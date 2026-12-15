@@ -464,8 +464,8 @@ fn matches_accepted(manifest: &Path, accepted: &Path) -> Result<(), String> {
 /// Validates the manifest with the exact candidate client's parser (schema,
 /// HTTPS URLs and compatibility) instead of a second implementation:
 /// `hamn __install-support upgrade fields MANIFEST` must succeed. The
-/// archive's digest was verified; only its executable is extracted, as
-/// install.sh does, into a private directory that is always removed. The
+/// archive's digest was verified; only its executable is extracted, into a
+/// private directory that is always removed (see [`run_client`]). The
 /// client is a darwin-arm64 executable, so this succeeds only there.
 fn validate_manifest(host_archive: &Path, manifest: &Path) -> Result<(), String> {
     let member = host_executable(host_archive)?;
@@ -475,22 +475,37 @@ fn validate_manifest(host_archive: &Path, manifest: &Path) -> Result<(), String>
     validator.remove()
 }
 
-/// Puts `member`, the executable of `host_archive`, at `directory/hamn` with
-/// mode 0700 and runs `hamn __install-support upgrade fields MANIFEST`, which
-/// must succeed. `directory` is an empty private directory that the caller
-/// removes.
+/// Puts `member` (`ROOT/bin/hamn`, see [`executable_member`]), the executable
+/// of `host_archive`, at `directory/hamn` with mode 0700 and runs `hamn
+/// __install-support upgrade fields MANIFEST`, which must succeed.
+/// `directory` is an empty private directory that the caller removes.
+///
+/// tar, not this process, creates and writes the client. A child forked by
+/// another thread of this process keeps copies of our descriptors until it
+/// execs, and Linux refuses to start a file that any process holds open for
+/// writing (ETXTBSY), so a writer of ours could outlive our own close. tar's
+/// writer is its own and closed when it exits, before the client starts.
+/// tar strips both leading components, so it writes only `directory/hamn`;
+/// that must then be a regular, single-link file of ours, never a link that
+/// would run something else.
 fn run_client(host_archive: &Path, member: &str, directory: &Path, manifest: &Path) -> Result<(), String> {
     let environment = environment(&[])?;
     let spec = Spec { environment: Some(&environment), ..Spec::default() };
-    let extract: [&OsStr; 4] = ["-xzOf".as_ref(), host_archive.as_os_str(), "--".as_ref(), member.as_ref()];
-    let unreadable = |detail: &str| format!("cannot read the candidate executable: {detail}");
-    let executable =
-        process::capture(OsStr::new("tar"), &extract, &spec, TAR_TIMEOUT).map_err(|error| unreadable(&error))?;
-    if !executable.status.success() {
-        return Err(unreadable(executable.stderr_lossy().trim()));
-    }
+    let extract: [&OsStr; 9] = [
+        "-xzf".as_ref(),
+        host_archive.as_os_str(),
+        "-C".as_ref(),
+        directory.as_os_str(),
+        "--no-same-owner".as_ref(),
+        "--strip-components".as_ref(),
+        "2".as_ref(),
+        "--".as_ref(),
+        member.as_ref(),
+    ];
+    process::run(OsStr::new("tar"), &extract, &spec, TAR_TIMEOUT)
+        .map_err(|error| format!("cannot extract the candidate executable: {error}"))?;
     let client = directory.join("hamn");
-    write_new(&client, &executable.stdout)?;
+    owned_regular(&client).map_err(|_| "the candidate executable is not a regular file".to_owned())?;
     set_mode(&client, 0o700)?;
     let fields: [&OsStr; 4] = ["__install-support".as_ref(), "upgrade".as_ref(), "fields".as_ref(), manifest.as_ref()];
     process::run_passing_stderr(client.as_os_str(), &fields, &spec, CLIENT_TIMEOUT)
@@ -834,6 +849,10 @@ mod tests {
     /// ETXTBSY ("Text file busy") even after this process closed its own. Here
     /// such a child is forked exactly when the client file is created and is
     /// kept until the client has run, so the outcome does not depend on timing.
+    /// When this process wrote the client (`tar -xzO` into a file of ours),
+    /// the child forked inside our `open` kept that writer and the client
+    /// never started; now tar creates the file, the child is forked while
+    /// tar runs, and no writer of the client is ever ours to copy.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_forked_as_the_client_is_created_cannot_make_it_busy() {
@@ -852,6 +871,52 @@ mod tests {
         assert!(forked, "no child was forked when the client was created");
         ran.unwrap();
         assert_eq!(fs::read(&seen).unwrap(), MANIFEST, "the client did not see the manifest");
+    }
+
+    /// An archive whose executable member is a link of `kind` to `target`.
+    fn linked_archive(path: &Path, kind: tar::EntryType, target: &Path) {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        header.set_mode(0o755);
+        builder.append_link(&mut header, format!("{ROOT}/bin/hamn"), target).unwrap();
+        fs::write(path, builder.into_inner().unwrap().finish().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_client_member_that_is_a_link_never_runs() {
+        let directory = TempDir::new("hamn-publish-linked-");
+        let root = directory.path();
+        let seen = root.join("seen.json");
+        // An accepting client outside the extraction directory, which a
+        // followed link would run.
+        let outside = root.join("outside-client");
+        fs::write(&outside, accepting_client(&seen)).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest = root.join("hamn-update-manifest-v3.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+        let host = root.join("host.tar.gz");
+        let member = format!("{ROOT}/bin/hamn");
+        for (index, kind) in [tar::EntryType::Symlink, tar::EntryType::Link].into_iter().enumerate() {
+            linked_archive(&host, kind, &outside);
+            // The listing still names exactly one executable.
+            assert_eq!(host_executable(&host).unwrap(), member, "{kind:?}");
+            let client_directory = root.join(format!("validator-{index}"));
+            fs::create_dir(&client_directory).unwrap();
+            let error = run_client(&host, &member, &client_directory, &manifest).unwrap_err();
+            // tar makes the symbolic link, which is refused; it cannot make
+            // the hard link, whose target it never extracts or strips away.
+            let refused = match kind {
+                tar::EntryType::Symlink => error == "the candidate executable is not a regular file",
+                _ => error.starts_with("cannot extract the candidate executable")
+                    || error == "the candidate executable is not a regular file",
+            };
+            assert!(refused, "{kind:?}: {error}");
+            assert!(!seen.exists(), "{kind:?}: a linked client ran");
+            assert_eq!(fs::read(&outside).unwrap(), accepting_client(&seen), "{kind:?}: the link target changed");
+        }
     }
 
     /// Forks one child, the holder, on the watching thread as soon as an
