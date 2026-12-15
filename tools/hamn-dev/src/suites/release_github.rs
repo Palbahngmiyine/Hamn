@@ -339,7 +339,7 @@ struct Report {
     suites: Value,
     /// `git/matching-refs` under the release branch prefix.
     branches: Value,
-    /// `compare/main...BRANCH`.
+    /// `compare/main...TIP`: how the release branch's head relates to `main`.
     status: Value,
     /// `pr list --state merged` for the release branch.
     merged: Value,
@@ -446,7 +446,7 @@ impl Report {
                     Ok(exited(0, &self.branches.to_string(), ""))
                 }
                 ("gh", ["api", path]) if path.contains("/compare/") => {
-                    assert_eq!(*path, format!("repos/example/hamn/compare/main...{BRANCH}"));
+                    assert_eq!(*path, format!("repos/example/hamn/compare/main...{TIP}"));
                     Ok(exited(0, &json!({"status": self.status}).to_string(), ""))
                 }
                 _ => panic!("unexpected command {program} {args:?}"),
