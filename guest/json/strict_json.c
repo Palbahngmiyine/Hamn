@@ -437,8 +437,10 @@ static struct json_value *parse_container(struct parser *p, enum json_type type)
                 syntax_error(p, "expected a string key");
                 goto fail;
             }
-            if (parse_string_bytes(p, &key) != 0)
+            if (parse_string_bytes(p, &key) != 0) {
+                json_buffer_free(&key);
                 goto fail;
+            }
             skip_whitespace(p);
             if (peek(p) != ':') {
                 json_buffer_free(&key);
