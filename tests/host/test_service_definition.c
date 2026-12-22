@@ -1457,6 +1457,44 @@ static void the_set_is_what_the_directories_hold(void)
     service_set_free(&set);
 }
 
+/* Any file of a service beside a config.yaml that holds nothing valid. */
+static void a_service_is_one_without_its_kind_too(void)
+{
+    static const char *const damaged[] = { "apiVersion: hamn/v1\n", "[", "" };
+    static const char *const files[] = { "root-0a.img", "data.img",
+        "service-result.json", "service.plist" };
+    char path[64];
+    REQUIRE(mkdir(at_home(".hamn/lost"), 0700) == 0);
+    REQUIRE(!service_kind_lost("lost", reason) &&
+            !service_kind_lost("none", reason));
+    for (size_t i = 0; i < 3; i++) {
+        write_file(at_home(".hamn/lost/config.yaml"), damaged[i]);
+        write_file(at_home(".hamn/lost/disk.img"), "");
+        REQUIRE(!service_kind_lost("lost", reason));
+        for (size_t j = 0; j < 4; j++) {
+            struct service_set set;
+            snprintf(path, sizeof(path), ".hamn/lost/%s", files[j]);
+            write_file(at_home(path), "");
+            REQUIRE(service_kind_lost("lost", reason) == 1 && reason[0]);
+            REQUIRE(service_set_read(&set, reason) == 0);
+            REQUIRE(entry_of(&set, "lost")->state == SERVICE_ENTRY_UNREADABLE &&
+                    entry_of(&set, "lost")->reason[0]);
+            service_set_free(&set);
+            REQUIRE(unlink(at_home(path)) == 0);
+        }
+    }
+    /* A valid file counts, whatever lies beside it. */
+    write_file(at_home(".hamn/lost/data.img"), "");
+    write_file(at_home(".hamn/lost/config.yaml"), "cpus: 2\n");
+    REQUIRE(!service_kind_lost("lost", reason));
+    write_file(at_home(".hamn/lost/config.yaml"), "kind: Service\nport: x\n");
+    REQUIRE(!service_kind_lost("lost", reason));
+    REQUIRE(unlink(at_home(".hamn/lost/data.img")) == 0 &&
+            unlink(at_home(".hamn/lost/disk.img")) == 0 &&
+            unlink(at_home(".hamn/lost/config.yaml")) == 0 &&
+            rmdir(at_home(".hamn/lost")) == 0);
+}
+
 /* Only what has a config.yaml is a profile. The rest of ~/.hamn, whoever may
  * write to it, says nothing about services. */
 static void a_directory_without_a_configuration_is_no_profile(void)
@@ -1582,6 +1620,7 @@ static void cases(uint32_t seed)
     services_are_checked_beside_each_other();
     targets_and_users_are_found();
     the_set_is_what_the_directories_hold();
+    a_service_is_one_without_its_kind_too();
     a_directory_without_a_configuration_is_no_profile();
     a_long_directory_has_no_room_for_sockets();
     the_registration_lock_excludes_and_can_be_cancelled();

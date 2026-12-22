@@ -380,6 +380,35 @@ static void expect_only(const char *there, const char *gone)
     assert(!exists(gone));
 }
 
+static void login_files_of_this_home_name_their_services(void)
+{
+    struct service_list names;
+    char agents[PATH_MAX], path[PATH_MAX], hash[SERVICE_HOME_HASH_CAP];
+    begin("home");
+    assert(service_job_login_names(&names) == 0 && names.count == 0);
+    *strrchr(strcpy(agents, job.login_plist), '/') = '\0';
+    assert(!exists(agents) && fs_mkdirs(agents, 0700) == 0);
+    assert(service_home_hash(hash) == 0);
+    static const char *const others[] = {
+        "dev.hamn.service.00000000.web.plist", "com.example.plist",
+        "dev.hamn.service.%s.web", "dev.hamn.service.%s..plist",
+        "dev.hamn.service.%s.a b.plist",
+    };
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        const char *mark = strstr(others[i], "%s");
+        snprintf(path, sizeof(path), "%s/%.*s%s%s", agents,
+                 (int)(mark ? mark - others[i] : 0), others[i],
+                 mark ? hash : "", mark ? mark + 2 : others[i]);
+        write_text(path, "");
+    }
+    assert(service_job_login_names(&names) == 0 && names.count == 0);
+    write_text(job.login_plist, "");
+    assert(service_job_login_names(&names) == 0 && names.count == 1 &&
+           strcmp(names.items[0], job.name) == 0);
+    service_list_free(&names);
+    expect_calls("");
+}
+
 static void a_registration_replaces_what_is_left(void)
 {
     begin("home");
@@ -728,6 +757,7 @@ static const struct {
     CASE(names_follow_the_real_home),
     CASE(a_hamn_directory_that_others_can_write_is_named),
     CASE(the_property_list_says_what_was_meant),
+    CASE(login_files_of_this_home_name_their_services),
     CASE(a_registration_replaces_what_is_left),
     CASE(nothing_but_a_socket_is_replaced),
     CASE(a_refused_registration_is_undone),

@@ -55,7 +55,10 @@ fn prepare(root: &Path, manifest_dir: &Path, runtime: &Path) -> (PathBuf, Enviro
     ] {
         environment.insert(key.into(), value);
     }
-    environment.remove(&OsString::from("HAMN_VERSION"));
+    // What the caller builds with is not what these builds are asked for.
+    for key in ["HAMN_VERSION", "HAMN_BOOT_KIT_DIR"] {
+        environment.remove(&OsString::from(key));
+    }
     (script, environment)
 }
 

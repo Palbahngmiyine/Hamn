@@ -64,7 +64,7 @@ pub async fn run(request: Request) -> i32 {
         let mut value = envelope(&request, &id, result);
         if request.watch
             || request.follow
-            || request.words.last().is_some_and(|word| word == "logs")
+            || request.streams_logs()
         {
             value["type"] = if request.watch { "snapshot" } else { "result" }.into();
             value["sequence"] = sequence.into();

@@ -759,6 +759,81 @@ static void a_held_lock_ends_in_busy(void)
     require_kit(&kit);
 }
 
+/* A service that wakes: its answer, and whether the kit's lock was held when
+ * it was asked, so that a later wake has to wait. */
+struct waking {
+    int answer, asked;
+};
+
+static int is_waking(void *context)
+{
+    struct waking *waking = context;
+    char lock[160];
+    snprintf(lock, sizeof(lock), ".%s.lock", other.name);
+    int fd = open(in_cache(lock), O_RDWR);
+    REQUIRE(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0 &&
+            errno == EWOULDBLOCK);
+    close(fd);
+    waking->asked++;
+    return waking->answer;
+}
+
+static void only_unused_kits_of_other_builds_are_swept(void)
+{
+    struct service_bootkit_sections one = sections_of(&kit),
+                                    two = sections_of(&other);
+    struct waking waking = { 0 };
+    char lock[160], kernel[160];
+    fresh();
+    /* No cache, nothing to sweep, nothing made. */
+    service_bootkit_test_sections(&one);
+    service_bootkit_sweep(is_waking, &waking);
+    REQUIRE(!exists(in_cache("")) && waking.asked == 0);
+    REQUIRE(prepare() == SERVICE_BOOTKIT_READY);
+    service_bootkit_sweep(is_waking, &waking);
+    REQUIRE(waking.asked == 0);
+    service_bootkit_test_sections(&two);
+    REQUIRE(prepare() == SERVICE_BOOTKIT_READY);
+    service_bootkit_test_sections(&one);
+    snprintf(kernel, sizeof(kernel), "%s/kernel", other.name);
+    snprintf(lock, sizeof(lock), ".%s.lock", other.name);
+    /* What only looks like a kit. */
+    char odd[160];
+    snprintf(odd, sizeof(odd), "%s0", other.name);
+    REQUIRE(mkdir(in_cache(odd), 0700) == 0);
+    REQUIRE(mkdir(in_cache("service-boot-notes"), 0700) == 0);
+    snprintf(odd, sizeof(odd), "service-boot-%064d", 0);
+    REQUIRE(symlink(in_cache(kit.name), in_cache(odd)) == 0);
+
+    waking.answer = 1;
+    service_bootkit_sweep(is_waking, &waking);
+    REQUIRE(waking.asked == 1 && exists(in_cache(kernel)));
+    waking.answer = 0;
+    int held = open(in_cache(lock), O_RDWR);
+    REQUIRE(held >= 0 && flock(held, LOCK_EX) == 0);
+    service_bootkit_sweep(is_waking, &waking);
+    REQUIRE(waking.asked == 1 && exists(in_cache(kernel)));
+    close(held);
+    /* A build without a kit does not know which one counts. */
+    struct service_bootkit_sections none = { 0 };
+    service_bootkit_test_sections(&none);
+    service_bootkit_sweep(is_waking, &waking);
+    REQUIRE(waking.asked == 1 && exists(in_cache(kernel)));
+
+    service_bootkit_test_sections(&one);
+    service_bootkit_sweep(is_waking, &waking);
+    REQUIRE(waking.asked == 2 && !exists(in_cache(other.name)));
+    REQUIRE(prepare() == SERVICE_BOOTKIT_READY);
+    require_kit(&kit);
+    REQUIRE(exists(in_cache(odd)) && exists(in_cache("service-boot-notes")));
+    snprintf(odd, sizeof(odd), "%s0", other.name);
+    REQUIRE(exists(in_cache(odd)));
+    /* The other build makes its kit again. */
+    service_bootkit_test_sections(&two);
+    REQUIRE(prepare() == SERVICE_BOOTKIT_READY);
+    require_kit(&other);
+}
+
 /* Whatever the embedded bytes become, READY means the original contents. */
 static void random_damage_to_the_embedded_kit_is_never_accepted(uint32_t seed)
 {
@@ -848,6 +923,7 @@ int main(int argc, char **argv)
     a_process_killed_at_any_step_leaves_a_repairable_cache();
     concurrent_calls_write_each_file_once();
     a_held_lock_ends_in_busy();
+    only_unused_kits_of_other_builds_are_swept();
     random_damage_to_the_embedded_kit_is_never_accepted(seed);
     puts("PASS: boot kit digests, damage repair, refusals, faults, crashes and concurrency");
     return 0;

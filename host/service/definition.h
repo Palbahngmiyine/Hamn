@@ -268,6 +268,18 @@ struct service_set {
     size_t count;
 };
 
+/* Whether file, the name of something in a profile's directory, is one that
+ * Hamn makes for a service and never for a Docker VM: a disk of a service, or
+ * what service/record.h and service/launchd.h write. Without logs. */
+int service_file_name(const char *file);
+
+/* Whether profile name is a service although its config.yaml does not say so
+ * any more, with the reason why it cannot be read. The file was damaged: it is
+ * no valid Docker configuration either, and beside it is a file of
+ * service_file_name. 0 for a definition that says its kind, whether or not the
+ * rest is valid, and without a config.yaml. Reads only. */
+int service_kind_lost(const char *name, char reason[SERVICE_REASON_CAP]);
+
 /* Every profile directory of ~/.hamn that has a config.yaml or is deleted,
  * under the spelling the directory has. Creates nothing; no ~/.hamn is an
  * empty set. An answer to rely on needs the registration lock. -1 only when

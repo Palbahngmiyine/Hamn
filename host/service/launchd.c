@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <launch.h>
@@ -19,6 +20,9 @@
 #include "core/log.h"
 #include "util/fs.h"
 #include "util/proc.h"
+
+/* Then the hash of the HOME, a dot and the name of the service. */
+#define LABEL_PREFIX "dev.hamn.service."
 
 #define SOCKET_LISTEN "listen"
 #define SOCKET_MESH "mesh"
@@ -89,7 +93,7 @@ int service_job_init(struct service_job *job, const char *name)
     char root[PROFILE_PATH_CAP], dir[PROFILE_PATH_CAP];
     if (home_and_hash(job->home, job->hash) != 0)
         return -1;
-    snprintf(job->label, sizeof(job->label), "dev.hamn.service.%s.%s",
+    snprintf(job->label, sizeof(job->label), LABEL_PREFIX "%s.%s",
              job->hash, name);
     struct {
         char *path;
@@ -276,6 +280,51 @@ char *service_job_plist(const struct service_job *job,
     if (!text)
         errno = data ? ENOMEM : EINVAL;
     return text;
+}
+
+int service_job_login_names(struct service_list *names)
+{
+    char hash[SERVICE_HOME_HASH_CAP], prefix[64], path[PROFILE_PATH_CAP];
+    const char *home = getenv("HOME");
+    *names = (struct service_list){ 0 };
+    if (service_home_hash(hash) != 0)
+        return -1;
+    snprintf(prefix, sizeof(prefix), LABEL_PREFIX "%s.", hash);
+    if (snprintf(path, sizeof(path), "%s/Library/LaunchAgents", home) >=
+        (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    DIR *directory = opendir(path);
+    if (!directory)
+        return errno == ENOENT ? 0 : -1;
+    int rc = 0;
+    for (struct dirent *entry; rc == 0 && (entry = readdir(directory));) {
+        size_t length = strlen(entry->d_name), start = strlen(prefix),
+               end = strlen(".plist");
+        char name[PROFILE_NAME_CAP];
+        if (strncmp(entry->d_name, prefix, start) != 0 ||
+            length <= start + end || length - start - end >= sizeof(name) ||
+            strcmp(entry->d_name + length - end, ".plist") != 0)
+            continue;
+        memcpy(name, entry->d_name + start, length - start - end);
+        name[length - start - end] = '\0';
+        if (!profile_name_valid(name))
+            continue;
+        char **items = realloc(names->items,
+                               (names->count + 1) * sizeof(*items));
+        if (items)
+            names->items = items;
+        if (!items || !(items[names->count] = strdup(name))) {
+            rc = -1;
+        } else {
+            names->count++;
+        }
+    }
+    closedir(directory);
+    if (rc != 0)
+        errno = ENOMEM;
+    return rc;
 }
 
 /* Both property lists are gone. */

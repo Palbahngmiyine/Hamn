@@ -7,6 +7,7 @@
 #include "core/operation.h"
 #include "core/mutation_lock.h"
 #include "core/profile.h"
+#include "service/control.h"
 
 int control_stop_locked(const char *profile_name)
 {
@@ -41,6 +42,8 @@ int hamn_control_stop(const char *profile_name)
 {
     if (!profile_name_valid(profile_name))
         return 2;
+    if (service_control_applies(profile_name))
+        return service_control_stop(profile_name);
     struct vm_lifecycle_lock lock;
     if (vm_lifecycle_lock_acquire(profile_name, &lock) != 0) {
         logerr("cannot lock the %s profile lifecycle", profile_name);

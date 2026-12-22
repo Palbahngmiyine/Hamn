@@ -118,8 +118,10 @@ const char *hamn_home(char *buf, size_t cap);
 int hamn_home_open(char root[PROFILE_PATH_CAP]);
 
 /* The kind of profile name from its config.yaml, and nothing else of it: the
- * only place that decides it. Creates nothing and takes no lock, so a caller
- * that acts on the answer asks again under the profile's lifecycle lock.
+ * only place that reads it. For a damaged file that has lost its kind the
+ * other files of the profile tell (service_kind_lost in service/definition.h).
+ * Creates nothing and takes no lock, so a caller that acts on the answer asks
+ * again under the profile's lifecycle lock.
  *   0   *kind is set. A file whose later part is damaged still has its kind,
  *       since a service writes it first; a file without one is a Docker
  *       profile's, whether or not its settings are valid.
@@ -155,6 +157,12 @@ int profile_read_existing_reason(struct profile *profile, const char *name,
 #define PROFILE_UNREADABLE_FORMAT \
     "cannot read the configuration of profile %s: %s"
 
+/* What a command for Docker VMs says about a service: a printf format that
+ * takes the profile name. */
+#define PROFILE_IS_SERVICE_FORMAT \
+    "profile %s is a service, not a Docker VM; its settings are in its " \
+    "definition and change with vm apply"
+
 /* Capacity, with the terminating NUL, of the sentence below: its longest
  * text, the longest name and the longest reason. */
 #define PROFILE_FAILURE_CAP (PROFILE_NAME_CAP + PROFILE_REASON_CAP + 64)
@@ -164,6 +172,7 @@ int profile_read_existing_reason(struct profile *profile, const char *name,
  * report, NUL-terminated printable ASCII:
  *   "invalid profile name" for a name that names no profile;
  *   "profile <name> does not exist" when it has no config.yaml (ENOENT);
+ *   PROFILE_IS_SERVICE_FORMAT for a service;
  *   PROFILE_UNREADABLE_FORMAT, with the reason of
  *   profile_read_existing_reason, for every other failure.
  * On 0 failure is empty. */

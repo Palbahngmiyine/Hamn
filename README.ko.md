@@ -95,6 +95,60 @@ Containers 화면에서 **A**를 누르면 작업 폴더별 프로필과 VM 상�
 조회는 VM을 시작하거나 정리하지 않습니다. Hamn은 명령을 실행한 사용자의 환경에서 조회하며
 에이전트별 신원이나 쓰기 권한을 확인하지 않습니다. 같은 폴더를 쓰는 에이전트는 구별되지 않습니다.
 
+## macOS에서 이미지 하나를 서비스로 실행하기
+
+서비스는 이미지 하나만 실행하는 작은 VM입니다. Docker Engine, SSH, 공유
+디렉터리가 없습니다. `idleSeconds`를 적으면 연결이 없을 때 잠들고, 그 주소로
+다음 연결이 오면 깨어납니다. 파일에 정의를 적고 적용합니다. 이미지는
+`image.profile`에 적은 프로필의 Docker Engine에 있어야 하고, 그 VM이 실행 중이어야
+합니다.
+
+```yaml
+apiVersion: hamn/v1
+kind: Service
+metadata:
+  name: web
+spec:
+  image:
+    profile: work
+    reference: nginx:1.27
+  port: 80
+  listen: 127.0.0.1:20080
+  protocol: http
+  cpus: 1
+  memoryMiB: 256
+  rootGiB: 4
+  idleSeconds: 600
+```
+
+```sh
+hamn --headless vm schema
+hamn --headless vm apply --profile web --file web.yaml --yes
+hamn --headless vm start --profile web --yes
+hamn --headless vm status --profile web
+hamn --headless vm logs --profile web --tail 50
+```
+
+- `vm schema`는 정의 파일의 JSON Schema와 예시를 출력합니다. 프로필이 없어도
+  됩니다.
+- `vm apply`는 멈춘 서비스만 바꿉니다. 이미지나 `rootGiB`가 달라지면 루트
+  디스크를 새로 만들므로, 데이터 디스크 밖에 쓴 파일은 모두 사라집니다. 같은 태그가
+  새 이미지를 가리켜도 다른 이미지입니다. `--dry-run`은 파일에서 `image`나
+  `rootGiB`가 바뀌면 경고하지만 이미지를 확인하지는 않습니다.
+- `vm list`와 `vm status`는 상태(`asleep`은 연결이 오면 깨어난다는 뜻), 마지막
+  시작이 실패한 이유, 열린 연결 수, 지금 깨울 여유가 있는지를 알려 줍니다. 어느
+  서비스가 연결했는지는 `vm status`가 알려 줍니다. 두 명령과 `vm logs`는 서비스를
+  깨우지 않습니다.
+- `vm logs`는 서비스가 출력한 마지막 줄들을 보여 줍니다. 이어서 보여 주지는
+  않으므로 `--watch`로 반복하세요.
+- `vm delete`는 데이터 디스크를 남깁니다. `vm delete --purge`는 지웁니다.
+- `secretEnv`에 적은 이름의 값은 `vm apply`의 환경변수에서 가져옵니다. 어떤 명령도
+  그 값을 보여 주지 않으며, `vm diagnostics`는 서비스가 출력한 내용을 넣지 않습니다.
+- Docker 명령, `vm env`, `vm access`는 서비스에 쓸 수 없습니다.
+
+VM 패널(**v**)에서 **s**는 서비스를 시작하고, **t**는 멈추고, **l**은 로그를
+보여 줍니다.
+
 ## 개발
 
 `rust-toolchain.toml`의 Rust 툴체인과 호스트용 C 도구가 필요합니다.

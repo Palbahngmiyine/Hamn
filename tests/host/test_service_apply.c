@@ -1,8 +1,8 @@
 /*
  * vm apply of a service (host/core/apply.h). The Makefile compiles
- * host/core/apply.c into this test with HAMN_SERVICE_KIND set, and with its
- * calls of service_definition_save and vm_process_probe renamed to the two
- * functions below, which fail or answer on request.
+ * host/core/apply.c into this test with its calls of service_definition_save
+ * and vm_process_probe renamed to the two functions below, which fail or answer
+ * on request.
  */
 #undef service_definition_save
 #undef vm_process_probe
@@ -97,8 +97,15 @@ static struct world {
     int marker_is_stuck;           /* the mark `deleted` cannot be removed */
     int prepares, sweeps, unconfirmed; /* no sweep after the last ones */
     int had_current;
+    int resolves;          /* requests without an image that asked for one */
+    int resolve_result;    /* what resolve returns */
+    const char *change_in_resolve; /* text for the definition file */
+    enum { NO_WAKE, WAKE_WRITES, WAKE_ENDS } wake_in_prepare;
     unsigned next_disk;
 } world;
+
+/* Of the next requests. */
+static const struct service_registration_lock *callers_lock;
 
 static const char *in_hamn(const char *file)
 {
@@ -139,6 +146,21 @@ static int is_registered(void *context, const char *name)
     return world.registered;
 }
 
+static int resolve(void *context, const struct service_definition *desired,
+                   char image_id[SERVICE_IMAGE_ID_CAP])
+{
+    REQUIRE(context == &world && !desired->image_id && desired->dir[0] &&
+            strcmp(desired->image_reference, "nginx") == 0);
+    REQUIRE(callers_lock || !is_locked(".locks/.services.lock"));
+    world.resolves++;
+    if (world.resolve_result != OK)
+        logerr("injected");
+    if (world.change_in_resolve)
+        write_path(definition_path, world.change_in_resolve);
+    snprintf(image_id, SERVICE_IMAGE_ID_CAP, "%s", NEW_IMAGE);
+    return world.resolve_result;
+}
+
 static int prepare(void *context, const struct service_definition *desired,
                    const struct service_definition *current,
                    char root_disk[128])
@@ -175,6 +197,16 @@ static int prepare(void *context, const struct service_definition *desired,
         world.registered = 1;
     if (world.run_in_prepare)
         vm_state = VM_PROCESS_VERIFIED;
+    /* It runs and has stopped again before the lifecycle lock is taken. */
+    if (world.wake_in_prepare == WAKE_WRITES) {
+        int disk;
+        snprintf(path, sizeof(path), "%s/%s", desired->dir, current->root_disk);
+        REQUIRE((disk = open(path, O_WRONLY)) >= 0 &&
+                pwrite(disk, "D", 1, 0) == 1 && close(disk) == 0);
+    } else if (world.wake_in_prepare == WAKE_ENDS) {
+        snprintf(path, sizeof(path), "%s/service-result.json", desired->dir);
+        write_path(path, "{}");
+    }
     return world.prepare_fails || world.cancel_in_prepare ? -1 : 0;
 }
 
@@ -208,6 +240,7 @@ static void sweep(void *context)
 
 static const struct service_apply_ops ops = {
     .context = &world,
+    .resolve = resolve,
     .registered = is_registered,
     .prepare = prepare,
     .sweep = sweep,
@@ -228,7 +261,6 @@ static void define(const char *name, const char *extra)
 }
 
 static char *result;
-static const struct service_registration_lock *callers_lock;
 static const char *definition_version; /* for the next requests */
 
 static void has_no_secret(const char *text)
@@ -373,7 +405,15 @@ static void refusals_and_dry_runs_create_nothing(void)
     REQUIRE(apply(name) == INVALID && strstr(log_last_error(), "Unix sockets"));
     define("web", "");
     REQUIRE(apply_as("web", IMAGE, 0, "0123") == CONFLICT);
-    REQUIRE(apply_as("web", NULL, 0, NULL) == FAILED); /* no image */
+    REQUIRE(world.resolves == 0);
+    static const int refusals[] = { FAILED, INVALID, CANCELLED };
+    for (int index = 0; index < 3; index++) {
+        world.resolve_result = refusals[index];
+        REQUIRE(apply_as("web", NULL, 0, NULL) == refusals[index] &&
+                strcmp(log_last_error(), "injected") == 0);
+    }
+    REQUIRE(world.resolves == 3);
+    world.resolve_result = OK;
 
     REQUIRE(apply_as("web", NULL, 1, NULL) == OK);
     result_is("create", "[]");
@@ -661,6 +701,55 @@ static void a_start_during_the_conversion_wins(void)
     REQUIRE(apply("web") == OK);
 }
 
+/* The copy of the root disk is torn, or older than what the service wrote,
+ * and nothing can be seen of its VM any more. */
+static void a_service_that_ran_during_the_copy_is_not_replaced(void)
+{
+    define("web", "  memoryMiB: 711\n");
+    for (int wake = WAKE_WRITES; wake <= WAKE_ENDS; wake++) {
+        reset_world();
+        world.wake_in_prepare = wake;
+        web_refuses(CONFLICT, "ran while its root disk was copied");
+        REQUIRE(world.prepares == 1 && world.sweeps == 1);
+    }
+    reset_world();
+    REQUIRE(apply("web") == OK);
+    REQUIRE(unlink(in_hamn("web/service-result.json")) == 0);
+    define("web", "  memoryMiB: 710\n");
+    REQUIRE(apply("web") == OK);
+}
+
+/* A request without an image: the one that the reference means now counts. */
+static void the_reference_is_resolved_once(void)
+{
+    struct service_definition web;
+    char version[SERVICE_VERSION_CAP];
+    reset_world();
+    REQUIRE(apply_as("web", NULL, 1, NULL) == OK && world.resolves == 0);
+    REQUIRE(apply_as("web", NULL, 0, NULL) == OK && world.resolves == 1);
+    result_is("configure", "[{\"key\":\"image.id\",\"from\":\"" IMAGE
+              "\",\"to\":\"" NEW_IMAGE "\"}]");
+    stored("web", &web, version);
+    REQUIRE(strcmp(web.image_id, NEW_IMAGE) == 0);
+    service_definition_free(&web);
+    REQUIRE(apply_as("web", NULL, 0, NULL) == OK && world.resolves == 2);
+    result_is("none", "[]");
+    REQUIRE(world.prepares == 1);
+    /* What was read before the image was looked up is what is applied. */
+    char later[4096];
+    define("web", "  memoryMiB: 999\n");
+    snprintf(later, sizeof(later), "%s", contents(definition_path));
+    define("web", "  memoryMiB: 712\n");
+    world.change_in_resolve = later;
+    REQUIRE(apply_as("web", NULL, 0, NULL) == OK);
+    world.change_in_resolve = NULL;
+    stored("web", &web, version);
+    REQUIRE(web.mem_mib == 712);
+    service_definition_free(&web);
+    define("web", "  memoryMiB: 710\n");
+    REQUIRE(apply("web") == OK);
+}
+
 static void the_file_of_the_dry_run_is_applied(void)
 {
     char version[65];
@@ -907,6 +996,7 @@ static void overlapping_registrations_do_not_make_a_cycle(void)
         close(gate[0]);
         close(gate[1]);
         int first = wait_for(children[0]), second = wait_for(children[1]);
+        world.next_disk++; /* the children took this name */
         REQUIRE((first == OK && second == CONFLICT) ||
                 (first == CONFLICT && second == OK));
         define(first == OK ? "a" : "b", "");
@@ -933,6 +1023,8 @@ int main(void)
         a_failure_leaves_the_definition();
         a_replacement_applies_under_the_lock_it_holds();
         a_start_during_the_conversion_wins();
+        a_service_that_ran_during_the_copy_is_not_replaced();
+        the_reference_is_resolved_once();
         the_file_of_the_dry_run_is_applied();
         a_failure_takes_back_a_new_data_disk();
         a_name_has_one_spelling();

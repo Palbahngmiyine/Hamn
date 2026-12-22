@@ -7,17 +7,25 @@
  * `kind: Profile`, see hamn_control_apply in core/control.h, which shares the
  * return values.
  *
- * The caller builds or finds the image first (it can take minutes, and Rust
- * does it) and passes what this module cannot know as functions. Nothing here
+ * The caller passes what this module cannot know as functions; the real ones
+ * are in service/prepare.h. An image that takes minutes to build is built
+ * first, and its ID given. Nothing here
  * starts, stops or signals a VM, talks to launchd or reads an image.
  */
 
-struct service_definition;
-struct service_registration_lock;
+#include "service/image.h"
 
 /* All functions run on the calling thread, one at a time. */
 struct service_apply_ops {
     void *context; /* passed to each function */
+
+    /* For a request without image_id: finds the image that desired names, and
+     * stores its "sha256:<64 hex digits>" in image_id. Changes nothing, and is
+     * called once, without a lock, after desired was accepted in every other
+     * respect. Returns 0, or with logerr what service_apply is to return: 1,
+     * 2 or 130. */
+    int (*resolve)(void *context, const struct service_definition *desired,
+                   char image_id[SERVICE_IMAGE_ID_CAP]);
 
     /* Whether launchd has the service: 1 or 0, or -1 when that cannot be told
      * (with logerr). A registered service is not stopped even when no VM
@@ -52,8 +60,9 @@ struct service_apply_request {
     const char *profile;   /* must be the name in the definition */
     const char *path;      /* of the definition file */
     int dry_run;
-    /* "sha256:<64 hex digits>". NULL only for a dry run, whose result then
-     * says nothing about the image. */
+    /* "sha256:<64 hex digits>" of an image that the caller has made or found.
+     * NULL: a dry run says nothing about the image then, and any other call
+     * asks ops->resolve. */
     const char *image_id;
     /* The version that an earlier dry run reported, "" when it reported none.
      * When the stored one differs, another command changed the service in the
@@ -85,7 +94,8 @@ struct service_apply_request {
  *   2    the arguments, the file or the definition are refused, or a name of
  *        secretEnv has a value neither in the environment nor stored;
  *   4    the state of this Mac forbids it: a Docker profile has the name, the
- *        service is not stopped, the data disk has another size, the rules
+ *        service is not stopped or ran while its root disk was copied, the
+ *        data disk has another size, the rules
  *        between services (service_set_check), or another version of the
  *        stored definition or of the file;
  *   130  cancelled while waiting for a lock;

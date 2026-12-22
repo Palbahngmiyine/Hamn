@@ -391,15 +391,15 @@ fn binary_runs_and_help_describes_data_semantics() {
     assert!(output.status.success(), "hamn --help failed: {output:?}");
     let help = String::from_utf8(output.stdout).expect("UTF-8 help");
     assert!(
-        help.contains("vm delete preserves the VM disk and Docker data."),
+        help.contains("vm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk."),
         "help does not describe profile deletion semantics"
     );
     assert!(
-        help.contains("vm delete --purge permanently deletes one profile with its disk."),
+        help.contains("vm delete --purge permanently deletes one profile with every disk."),
         "help does not describe profile purge data deletion"
     );
     assert!(
-        help.contains("vm reset permanently deletes one profile's VM disk."),
+        help.contains("vm reset permanently deletes one profile's VM disk; a service keeps its data disk."),
         "help does not describe disk reset data deletion"
     );
     assert!(

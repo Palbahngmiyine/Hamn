@@ -16,6 +16,8 @@ pub mod real_cli;
 pub mod release_driver;
 pub mod released;
 pub mod screen;
+#[cfg(target_os = "macos")]
+pub mod services;
 pub mod termios;
 pub mod tmp;
 pub mod tui;

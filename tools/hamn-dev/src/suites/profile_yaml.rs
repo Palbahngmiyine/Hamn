@@ -299,7 +299,7 @@ fn a_service_is_not_changed_as_a_docker_vm() {
             assert_eq!(code, expected, "{arguments:?} {message}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text, "{arguments:?}");
             if name == "web" && arguments[1] != "create" {
-                assert_eq!(message, "cannot read the configuration of profile web: it is a service, not a Docker VM");
+                assert_eq!(message, "profile web is a service, not a Docker VM; its settings are in its definition and change with vm apply");
             }
         }
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name()).collect();

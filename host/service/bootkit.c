@@ -1,10 +1,12 @@
 #include "service/bootkit.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <removefile.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "core/log.h"
 #include "core/profile.h"
 #include "util/fs.h"
 
@@ -552,4 +555,55 @@ enum service_bootkit_status service_bootkit_prepare(struct service_bootkit *kit,
         memcpy(kit->initrd, initrd, sizeof(initrd));
     }
     return status;
+}
+
+/* "service-boot-" and 64 lowercase hex digits. */
+static int is_kit(const char *name)
+{
+    size_t prefix = strlen("service-boot-");
+    return strncmp(name, "service-boot-", prefix) == 0 &&
+        strlen(name) == prefix + DIGEST_CAP - 1 &&
+        strspn(name + prefix, "0123456789abcdef") == DIGEST_CAP - 1;
+}
+
+void service_bootkit_sweep(int (*in_use)(void *context), void *context)
+{
+    char error[256], path[PATH_MAX];
+    struct call call = { .error = error, .cap = sizeof(error) };
+    if (embedded_kit(&call) != SERVICE_BOOTKIT_READY ||
+        !hamn_home(path, sizeof(path)) || strlen(path) + 7 > sizeof(path))
+        return;
+    strcat(path, "/cache");
+    int cache = -1;
+    if (open_directory(&call, AT_FDCWD, path, "cache", 022, &cache) !=
+        SERVICE_BOOTKIT_READY)
+        return;
+    DIR *directory = fdopendir(cache);
+    if (!directory) {
+        close(cache);
+        return;
+    }
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        char name[sizeof(".service-boot-.lock") + DIGEST_CAP];
+        struct stat st;
+        if (!is_kit(entry->d_name) || strcmp(entry->d_name, call.directory) == 0 ||
+            fstatat(cache, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISDIR(st.st_mode) || st.st_uid != geteuid())
+            continue;
+        snprintf(name, sizeof(name), ".%s.lock", entry->d_name);
+        int lock = open_lock(cache, name);
+        if (lock < 0)
+            continue;
+        if (flock(lock, LOCK_EX | LOCK_NB) == 0 && !in_use(context)) {
+            if (removefileat(cache, entry->d_name, NULL,
+                             REMOVEFILE_RECURSIVE) == 0)
+                logmsg("removed the boot kit of another version: %s/%s", path,
+                       entry->d_name);
+            else
+                logmsg("cannot remove the boot kit of another version, %s/%s: "
+                       "%s", path, entry->d_name, strerror(errno));
+        }
+        close(lock);
+    }
+    closedir(directory);
 }

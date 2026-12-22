@@ -1290,6 +1290,8 @@ static int profile_explain(int rc, const char *name, const char *reason,
     else if (saved == ENOENT)
         snprintf(failure, PROFILE_FAILURE_CAP, "profile %s does not exist",
                  name);
+    else if (strcmp(reason, SERVICE_REFUSED) == 0)
+        snprintf(failure, PROFILE_FAILURE_CAP, PROFILE_IS_SERVICE_FORMAT, name);
     else
         snprintf(failure, PROFILE_FAILURE_CAP, PROFILE_UNREADABLE_FORMAT, name,
                  reason);

@@ -24,7 +24,7 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("omitted_settings_return_to_defaults_and_every_change_is_listed", omitted_settings_return_to_defaults_and_every_change_is_listed),
             case("a_dry_run_needs_no_confirmation_and_writes_nothing", a_dry_run_needs_no_confirmation_and_writes_nothing),
             case("refused_requests_and_definitions_create_nothing", refused_requests_and_definitions_create_nothing),
-            case("a_release_refuses_a_service_until_it_can_make_its_disk", a_release_refuses_a_service_until_it_can_make_its_disk),
+            case("a_service_without_its_docker_vm_creates_nothing", a_service_without_its_docker_vm_creates_nothing),
             case("states_that_forbid_a_change_leave_the_configuration", states_that_forbid_a_change_leave_the_configuration),
             case("an_unreadable_profile_recovers_only_after_its_configuration_is_restored", an_unreadable_profile_recovers_only_after_its_configuration_is_restored),
             case("a_failed_write_is_reported_by_what_it_left", a_failed_write_is_reported_by_what_it_left),
@@ -296,19 +296,21 @@ fn refused_requests_and_definitions_create_nothing() {
     assert!(!home.path().join(".hamn").exists());
 }
 
-/// `kind: Service` is read by this version, but an image cannot become a disk
-/// yet, so the released binary takes no such definition, wherever its kind
-/// stands. HAMN_SERVICE_KIND in host/core/apply.c lifts this; the refusal of
-/// an invalid service is then for tests/host/test_service_apply.c.
-fn a_release_refuses_a_service_until_it_can_make_its_disk() {
+/// A service is recognized wherever its kind stands. Its image comes from a
+/// Docker VM, so without one it is refused, and nothing is created. The other
+/// rules are for tests/host/test_service_apply.c and test_service_control.c.
+fn a_service_without_its_docker_vm_creates_nothing() {
     let home = Home::new();
     let service = "apiVersion: hamn/v1\nkind: Service\nmetadata: {name: web}\nspec:\n  \
          image: {profile: default, reference: nginx}\n  port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n";
     let last = format!("{}kind: Service\n", service.replace("kind: Service\n", ""));
     for text in [service, &last] {
-        for extra in [&["--yes"][..], &["--dry-run"]] {
-            home.refused("web", text, extra, "invalidRequest", "kind must be Profile; this version of Hamn does not support kind Service yet");
-        }
+        let value = home.applied("web", text, &["--dry-run"]);
+        assert_eq!((&value["kind"], &value["action"]), (&json!("Service"), &json!("create")), "{value}");
+        home.refused("web", text, &["--yes"], "operationFailed", "profile default does not exist");
+        home.refused("web", &text.replace("port: 80", "port: 0"), &["--yes"], "invalidRequest", "invalid service definition");
+        let build = text.replace("reference: nginx", "build: {context: .}");
+        home.refused("web", &build, &["--yes"], "invalidRequest", "invalid service definition: spec.image.build");
     }
     assert!(!home.path().join(".hamn").exists());
 }

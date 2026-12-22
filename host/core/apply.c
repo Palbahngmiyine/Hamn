@@ -18,6 +18,7 @@
 #include "core/mutation_lock.h"
 #include "core/profile.h"
 #include "service/definition.h"
+#include "service/prepare.h"
 #include "util/proc.h"
 
 /* Declarative profile configuration: `vm apply` makes config.yaml equal to a
@@ -25,16 +26,6 @@
  * this module decides what that takes (create, configure or nothing) and
  * writes it under the same locks as every other profile mutation. It never
  * starts, stops or signals a VM. */
-
-/* Whether a definition file may say `kind: Service`. A release refuses it
- * until vm apply can turn an image into a disk (task 8 of the service VM spec).
- * To lift that, make this 1, or drop it with its one use in
- * hamn_control_apply, and call service_apply with its functions from there.
- * The tests compile this file with -DHAMN_SERVICE_KIND=1. Stored services are
- * read either way. */
-#ifndef HAMN_SERVICE_KIND
-#define HAMN_SERVICE_KIND 0
-#endif
 
 /* The return values of hamn_control_apply; core/control.h states the
  * contract of each. */
@@ -134,10 +125,7 @@ static int precedes_configuration(const char *name)
  * holds nothing yet, or what a service of this name had. */
 static int precedes_service(const char *name)
 {
-    return has_prefix(name, SERVICE_ROOT_DISK_PREFIX) ||
-           has_prefix(name, SERVICE_DATA_DISK) ||
-           has_prefix(name, "service-") || has_prefix(name, "service.plist") ||
-           strcmp(name, "logs") == 0;
+    return service_file_name(name) || strcmp(name, "logs") == 0;
 }
 
 /* What a profile directory holds, for one in which config.yaml could not be
@@ -726,6 +714,10 @@ static int service_stored(const struct service_definition *desired,
     enum profile_kind kind;
     char reason[SERVICE_REASON_CAP] = "";
     if (profile_kind_read(desired->name, &kind, reason) == 0) {
+        if (service_kind_lost(desired->name, reason)) {
+            logerr(PROFILE_UNREADABLE_FORMAT, desired->name, reason);
+            return APPLY_FAILED;
+        }
         if (kind == PROFILE_KIND_DOCKER) {
             logerr("profile %s is a Docker VM, also when it was deleted; use "
                    "another name for the service", desired->name);
@@ -859,6 +851,36 @@ static int service_report(const struct service_apply_request *request,
     return APPLY_OK;
 }
 
+/* What tells whether a service ran while prepare copied its root disk, which
+ * no lock prevents: the file of its last result, which every wake replaces,
+ * and the disk itself, for a wake that was cut off before its result. */
+struct service_run_traces {
+    struct stat disk, result; /* st_ino 0: no such file */
+};
+
+static void service_run_traces(const struct service_plan *plan,
+                               struct service_run_traces *traces)
+{
+    char path[PROFILE_PATH_CAP + 256];
+    memset(traces, 0, sizeof(*traces));
+    if (!plan->stored || !plan->current.root_disk)
+        return;
+    snprintf(path, sizeof(path), "%s/%s", plan->current.dir,
+             plan->current.root_disk);
+    if (lstat(path, &traces->disk) != 0)
+        memset(&traces->disk, 0, sizeof(traces->disk));
+    snprintf(path, sizeof(path), "%s/service-result.json", plan->current.dir);
+    if (lstat(path, &traces->result) != 0)
+        memset(&traces->result, 0, sizeof(traces->result));
+}
+
+static int file_unchanged(const struct stat *a, const struct stat *b)
+{
+    return a->st_ino == b->st_ino && a->st_size == b->st_size &&
+        a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec &&
+        a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
+}
+
 static int service_stopped(const struct service_apply_ops *ops,
                            const struct service_definition *desired)
 {
@@ -946,6 +968,7 @@ static int service_write(const struct service_definition *desired,
 /* The part of a change under the lifecycle lock. desired is complete. */
 static int service_replace(const struct service_apply_request *request,
                            const struct service_apply_ops *ops,
+                           const struct service_run_traces *before,
                            struct service_definition *desired,
                            struct service_plan *plan)
 {
@@ -961,6 +984,14 @@ static int service_replace(const struct service_apply_request *request,
     }
     if (rc == APPLY_OK)
         rc = service_stopped(ops, desired);
+    struct service_run_traces after;
+    service_run_traces(plan, &after);
+    if (rc == APPLY_OK && !(file_unchanged(&before->disk, &after.disk) &&
+                            file_unchanged(&before->result, &after.result))) {
+        logerr("service %s ran while its root disk was copied; nothing was "
+               "changed; run vm apply again", desired->name);
+        rc = APPLY_CONFLICT;
+    }
     if (rc != APPLY_OK)
         return rc;
     struct profile handle;
@@ -1000,6 +1031,8 @@ static int service_change(const struct service_apply_request *request,
         return APPLY_FAILED;
     }
     int new_data_disk = service_data_disk_is_new(desired, plan);
+    struct service_run_traces before;
+    service_run_traces(plan, &before);
     char disk[128] = "";
     rc = ops->prepare(ops->context, desired,
                       plan->stored ? &plan->current : NULL, disk) == 0 ?
@@ -1012,7 +1045,7 @@ static int service_change(const struct service_apply_request *request,
     if (rc == APPLY_OK)
         rc = service_lifecycle_lock(desired->name, &lifecycle);
     if (rc == APPLY_OK)
-        rc = service_replace(request, ops, desired, plan);
+        rc = service_replace(request, ops, &before, desired, plan);
     vm_lifecycle_lock_release(&lifecycle);
     /* After an unconfirmed write a power failure can bring the old definition
      * back, which needs its disk. The next sweep decides. */
@@ -1092,12 +1125,19 @@ static int service_apply_text(const struct service_apply_request *request,
     struct service_plan plan;
     memset(&plan, 0, sizeof(plan));
     int rc = service_desired(request, text, length, &desired);
-    if (rc == APPLY_OK && !request->dry_run && (!ops || !request->image_id)) {
-        logerr("vm apply has no image for service %s", desired.name);
-        rc = APPLY_FAILED;
-    }
     if (rc == APPLY_OK)
         rc = service_evaluate(request, &desired, &plan);
+    if (rc == APPLY_OK && !request->dry_run && !desired.image_id) {
+        char image_id[SERVICE_IMAGE_ID_CAP];
+        rc = ops->resolve(ops->context, &desired, image_id);
+        if (rc == APPLY_OK && !(desired.image_id = strdup(image_id))) {
+            logerr("%s", strerror(ENOMEM));
+            rc = APPLY_FAILED;
+        }
+        /* Whether the image is another one shows only now. */
+        if (rc == APPLY_OK)
+            rc = service_evaluate(request, &desired, &plan);
+    }
     if (rc != APPLY_OK)
         goto out;
     /* As for a Docker VM, equal settings need no lock and no stop. */
@@ -1169,14 +1209,15 @@ int hamn_control_apply(const char *profile_name, const char *path, int dry_run,
         return APPLY_FAILED;
     }
     if (root.kind == PROFILE_KIND_SERVICE) {
-        if (!HAMN_SERVICE_KIND) {
-            logerr("invalid profile definition: kind must be Profile; this "
-                   "version of Hamn does not support kind Service yet");
-            return APPLY_INVALID;
-        }
+        char version[SERVICE_VERSION_CAP];
+        service_text_version(text, length, version);
         const struct service_apply_request request = {
-            .profile = profile_name, .path = path, .dry_run = dry_run };
-        return service_apply_text(&request, NULL, text, length, result);
+            .profile = profile_name, .path = path, .dry_run = dry_run,
+            /* The file is read again. */
+            .definition_version = version };
+        return dry_run ? service_apply_text(&request, NULL, text, length,
+                                            result) :
+            service_register(&request, result);
     }
     if (profile_definition_parse(text, length, &desired, reason) != 0) {
         logerr("invalid profile definition: %s", reason);

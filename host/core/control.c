@@ -23,6 +23,9 @@
 #include "core/state.h"
 #include "core/workspace.h"
 #include "fwd/ports.h"
+#include "service/log_tail.h"
+#include "service/observe.h"
+#include "service/schema.h"
 #include "util/fs.h"
 
 static int append_shared_directory(cJSON *shares, const char *host_path,
@@ -93,7 +96,29 @@ static int recovery_required(const cJSON *operation)
            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(operation, "recoveryRequired"));
 }
 
-/* The status of a profile whose configuration was read. */
+/* The VM disk is a sparse file on this volume; null when unmeasurable. */
+static int add_host_free(cJSON *value, const struct profile *profile)
+{
+    unsigned long long host_free_mib = 0;
+    return (fs_free_mib(profile->dir, &host_free_mib) == 0 ?
+            cJSON_AddNumberToObject(value, "hostFreeMiB",
+                                    (double)host_free_mib) :
+            cJSON_AddNullToObject(value, "hostFreeMiB")) ? 0 : -1;
+}
+
+/* The operation record, or one that says that it cannot be validated. */
+static cJSON *last_operation(const struct profile *profile)
+{
+    cJSON *operation = operation_snapshot(profile);
+    if (!operation) {
+        operation = cJSON_CreateObject();
+        cJSON_AddStringToObject(operation, "status", "outcomeUnknown");
+        cJSON_AddStringToObject(operation, "error", "cannot validate operation record");
+    }
+    return operation;
+}
+
+/* The status of a Docker profile whose configuration was read. */
 static cJSON *profile_status(const struct profile *profile)
 {
     struct vm_state state;
@@ -116,30 +141,19 @@ static cJSON *profile_status(const struct profile *profile)
         cJSON_Delete(value);
         return NULL;
     }
-    /* The VM disk is a sparse file on this volume; null when unmeasurable. */
-    unsigned long long host_free_mib = 0;
-    if (!(fs_free_mib(profile->dir, &host_free_mib) == 0 ?
-          cJSON_AddNumberToObject(value, "hostFreeMiB", (double)host_free_mib) :
-          cJSON_AddNullToObject(value, "hostFreeMiB"))) {
+    if (add_host_free(value, profile) != 0) {
         cJSON_Delete(value);
         return NULL;
     }
-    cJSON *operation = operation_snapshot(profile);
+    cJSON *operation = last_operation(profile);
+    const cJSON *status = cJSON_GetObjectItem(operation, "status");
     const char *docker_status = "unavailable";
-    if (!operation) {
-        operation = cJSON_CreateObject();
-        cJSON_AddStringToObject(operation, "status", "outcomeUnknown");
-        cJSON_AddStringToObject(operation, "error", "cannot validate operation record");
+    if (recovery_required(operation))
         docker_status = "recoveryRequired";
-    } else {
-        const cJSON *status = cJSON_GetObjectItem(operation, "status");
-        if (recovery_required(operation))
-            docker_status = "recoveryRequired";
-        else if (!strcmp(live, "running"))
-            docker_status = guest_deployment_docker_ready(profile) ? "ready" :
-                cJSON_IsString(status) && !strcmp(status->valuestring, "running") ?
-                "preparing" : "unavailable";
-    }
+    else if (!strcmp(live, "running"))
+        docker_status = guest_deployment_docker_ready(profile) ? "ready" :
+            cJSON_IsString(status) && !strcmp(status->valuestring, "running") ?
+            "preparing" : "unavailable";
     cJSON_AddStringToObject(value, "dockerStatus", docker_status);
     cJSON_AddItemToObject(value, "lastOperation", operation);
     /* The record is the running VM's port observer's; a file left by a VM
@@ -172,9 +186,46 @@ static cJSON *profile_status(const struct profile *profile)
     return value;
 }
 
+/* The members that both kinds have, after those of service/observe.h. */
+static cJSON *service_snapshot(const struct profile *profile)
+{
+    char reason[SERVICE_REASON_CAP];
+    cJSON *value = service_status(profile->name, reason);
+    if (!value) {
+        int saved = errno;
+        log_set_error(PROFILE_UNREADABLE_FORMAT, profile->name, reason);
+        errno = saved;
+        return NULL;
+    }
+    cJSON *operation = last_operation(profile);
+    if (add_host_free(value, profile) != 0 ||
+        !cJSON_AddItemToObject(value, "lastOperation", operation)) {
+        cJSON_Delete(operation);
+        cJSON_Delete(value);
+        return NULL;
+    }
+    return value;
+}
+
+/* Whether name is a profile that says it is a service. A profile that cannot
+ * be read is left to the reader of Docker profiles, which says why. */
+static int is_service(const char *name)
+{
+    enum profile_kind kind;
+    char reason[PROFILE_REASON_CAP];
+    return profile_kind_read(name, &kind, reason) == 0 &&
+           kind == PROFILE_KIND_SERVICE;
+}
+
 static cJSON *profile_snapshot(const char *name)
 {
     struct profile profile;
+    if (is_service(name)) {
+        memset(&profile, 0, sizeof(profile));
+        snprintf(profile.name, sizeof(profile.name), "%s", name);
+        return profile_locate(&profile) == 0 ? service_snapshot(&profile) :
+                                               NULL;
+    }
     char failure[PROFILE_FAILURE_CAP];
     if (profile_read_existing_explained(&profile, name, failure) != 0) {
         /* Recorded, not printed: this query also follows a failed operation
@@ -189,16 +240,20 @@ static cJSON *profile_snapshot(const char *name)
 
 /* The list row of a profile whose configuration cannot be read: what does
  * not depend on the configuration. Its VM can run all the same, started
- * before the file was changed, and the list is where that shows, because the
- * status of such a profile fails. located holds the name and the directory. */
+ * before the file was changed, and launchd can still wake such a service. The
+ * list is where that shows, because the status of such a profile fails.
+ * located holds the name and the directory. */
 static cJSON *unreadable_profile_row(const struct profile *located,
-                                     const char *reason)
+                                     int service, const char *reason)
 {
     char live[32];
-    vm_live_state(located, live, sizeof(live));
+    const char *state = service ? service_state_word(located) :
+                                  vm_live_state(located, live, sizeof(live));
     cJSON *value = cJSON_CreateObject();
-    if (!value || !cJSON_AddStringToObject(value, "name", located->name) ||
-        !cJSON_AddStringToObject(value, "state", live) ||
+    if (!value ||
+        (service && !cJSON_AddStringToObject(value, "kind", "Service")) ||
+        !cJSON_AddStringToObject(value, "name", located->name) ||
+        !cJSON_AddStringToObject(value, "state", state) ||
         !cJSON_AddStringToObject(value, "directory", located->dir) ||
         !cJSON_AddStringToObject(value, "configurationError", reason)) {
         cJSON_Delete(value);
@@ -291,12 +346,22 @@ fail:
  * profile would fare the same; and a profile directory that is not this
  * user's alone is not looked into, not even for the state of a VM. */
 static int profile_list_row(const char *name, const struct access_filter *filter,
-                            cJSON **row)
+                            struct service_host *host, cJSON **row)
 {
     struct profile profile;
-    char reason[PROFILE_REASON_CAP];
+    char reason[SERVICE_REASON_CAP];
     *row = NULL;
-    if (profile_read_existing_reason(&profile, name, reason) == 0) {
+    /* Asked first: the reader of Docker profiles has other reasons why the
+     * configuration of a service cannot be read. */
+    int service = is_service(name);
+    if (service) {
+        /* vm access is about Docker, which a service does not have. */
+        if (filter)
+            return 0;
+        *row = service_row(name, host, reason);
+        if (*row)
+            return 1;
+    } else if (profile_read_existing_reason(&profile, name, reason) == 0) {
         if (filter)
             return access_row(&profile, 1, filter->directory, row);
         *row = profile_status(&profile);
@@ -317,7 +382,7 @@ static int profile_list_row(const char *name, const struct access_filter *filter
     }
     if (filter)
         return access_row(&located, 0, filter->directory, row);
-    *row = unreadable_profile_row(&located, reason);
+    *row = unreadable_profile_row(&located, service, reason);
     return *row ? 1 : -1;
 }
 
@@ -329,6 +394,7 @@ static cJSON *profiles_snapshot(const struct access_filter *filter)
     cJSON *values = cJSON_CreateArray();
     if (!values)
         return NULL;
+    struct service_host host = { 0 };
     DIR *directory = opendir(root);
     if (!directory) {
         if (errno == ENOENT)
@@ -368,7 +434,7 @@ static cJSON *profiles_snapshot(const struct access_filter *filter)
         }
         if (errno != ENOENT) goto fail;
         cJSON *value = NULL;
-        int listed = profile_list_row(entry->d_name, filter, &value);
+        int listed = profile_list_row(entry->d_name, filter, &host, &value);
         if (listed < 0)
             goto fail;
         if (listed > 0 && !cJSON_AddItemToArray(values, value)) {
@@ -379,13 +445,17 @@ static cJSON *profiles_snapshot(const struct access_filter *filter)
          * its VM probe, is not the reason of a later failure of the list. */
         log_clear_error();
     }
+    service_host_release(&host);
     if (closedir(directory) != 0) {
         cJSON_Delete(values);
         return NULL;
     }
     return values;
-fail:
+fail:;
+    int error = errno;
+    service_host_release(&host);
     closedir(directory);
+    errno = error;
     cJSON_Delete(values);
     return NULL;
 }
@@ -420,6 +490,11 @@ int hamn_control_access(const char *profile, const char *path, char **result)
     if ((profile && (path || !profile_name_valid(profile))) ||
         (path && workspace_identify(path, &directory) != 0))
         return 2;
+    if (profile && is_service(profile)) {
+        log_set_error("profile %s is a service, and a service VM has no Docker",
+                      profile);
+        return 2;
+    }
     struct access_filter filter = { profile, path ? directory.path : NULL };
     cJSON *rows = profiles_snapshot(&filter);
     if (!rows)
@@ -427,6 +502,68 @@ int hamn_control_access(const char *profile, const char *path, char **result)
     *result = cJSON_PrintUnformatted(rows);
     cJSON_Delete(rows);
     return *result ? 0 : -1;
+}
+
+int hamn_control_is_service(const char *profile)
+{
+    return profile && is_service(profile);
+}
+
+int hamn_control_logs(const char *profile, unsigned lines, char **result)
+{
+    if (!result)
+        return 2;
+    *result = NULL;
+    if (!profile_name_valid(profile) || lines < 1 ||
+        lines > SERVICE_LOG_LINES_MAX) {
+        log_set_error("vm logs needs a profile and 1 to %d lines",
+                      SERVICE_LOG_LINES_MAX);
+        return 2;
+    }
+    struct profile located;
+    enum profile_kind kind;
+    char reason[PROFILE_REASON_CAP];
+    if (profile_kind_read(profile, &kind, reason) != 0) {
+        /* The sentence that every other command has for it. */
+        char failure[PROFILE_FAILURE_CAP];
+        if (profile_read_existing_explained(&located, profile, failure) == 0)
+            snprintf(failure, sizeof(failure), PROFILE_UNREADABLE_FORMAT,
+                     profile, reason);
+        log_set_error("%s", failure);
+        return 1;
+    }
+    if (kind != PROFILE_KIND_SERVICE) {
+        log_set_error("profile %s is a Docker VM; vm logs shows what a service "
+                      "printed, and vm diagnostics collects the logs of a "
+                      "Docker VM", profile);
+        return 2;
+    }
+    memset(&located, 0, sizeof(located));
+    snprintf(located.name, sizeof(located.name), "%s", profile);
+    cJSON *value = profile_locate(&located) == 0 ?
+        service_log_tail(located.dir, lines) : NULL;
+    if (value && cJSON_AddStringToObject(value, "profile", profile))
+        *result = cJSON_PrintUnformatted(value);
+    int error = value && !*result ? ENOMEM : errno;
+    cJSON_Delete(value);
+    if (*result)
+        return 0;
+    log_set_error("cannot read the log of service %s: %s", profile,
+                  strerror(error));
+    return 1;
+}
+
+int hamn_control_schema(char **result)
+{
+    if (!result)
+        return 2;
+    cJSON *value = service_schema();
+    *result = value ? cJSON_PrintUnformatted(value) : NULL;
+    cJSON_Delete(value);
+    if (*result)
+        return 0;
+    log_set_error("%s", strerror(ENOMEM));
+    return 1;
 }
 
 void hamn_control_free(char *result)

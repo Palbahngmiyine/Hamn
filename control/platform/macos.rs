@@ -3,7 +3,7 @@
 
 use crate::{
     core,
-    model::{Failure, Request, Result},
+    model::{Failure, Request, Result, is_service, no_docker},
 };
 use serde_json::{Value, json};
 use std::ffi::CString;
@@ -24,7 +24,8 @@ pub(super) async fn call(request: &Request) -> Result<Value> {
         // back to the caller's Docker context or DOCKER_HOST.
         for row in rows {
             row["resources"] = Value::Null;
-            if row["state"] != "running" || row["dockerStatus"] == "recoveryRequired"
+            // C lists no service here; one would have no socket to ask.
+            if is_service(row) || row["state"] != "running" || row["dockerStatus"] == "recoveryRequired"
                 || row["configurationError"] == true
             {
                 continue;
@@ -58,6 +59,10 @@ pub(super) async fn call_control(
     core::call_control(request, cancel, events).await
 }
 
+pub(super) fn is_service_profile(profile: &str) -> bool {
+    core::is_service_profile(profile)
+}
+
 /// The profile VM's forwarded Docker socket, from `vm status`.
 pub(super) async fn docker_endpoint(request: &Request) -> Result<String> {
     let mut status_request = request.clone();
@@ -65,6 +70,9 @@ pub(super) async fn docker_endpoint(request: &Request) -> Result<String> {
     status_request.follow = false;
     status_request.watch = false;
     let status = core::call(&status_request).await?;
+    if is_service(&status) {
+        return Err(no_docker(request.profile.as_deref().unwrap_or_default()));
+    }
     let socket = status["dockerSocket"]
         .as_str()
         .ok_or_else(|| Failure::new("coreProtocol", "Docker socket missing"))?;

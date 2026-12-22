@@ -71,14 +71,25 @@ enum service_bootkit_status {
  * thread, and several at once. Uses HOME; creates ~/.hamn/cache if needed.
  *
  * Kits of other builds are not removed here. Each stays in its own directory
- * (about 60 MB for the Ubuntu kernel) until a later sweep, because a file in
- * use cannot be told from here: Virtualization opens it by path, in another
- * process, after this call has returned. A sweep must take the lock of a
- * digest, and know that no service of an older Hamn is between this call and
- * its VM's start, before it removes that digest's directory.
+ * (about 60 MB for the Ubuntu kernel) until service_bootkit_sweep, because a
+ * file in use cannot be told from here: Virtualization opens it by path, in
+ * another process, after this call has returned.
  */
 enum service_bootkit_status service_bootkit_prepare(struct service_bootkit *kit,
                                                     char *error, size_t cap);
+
+/*
+ * Removes the kits of other builds from the cache; a build without a kit
+ * removes none, since it cannot tell which one counts. in_use(context) says
+ * whether a service may be between service_bootkit_prepare and the start of
+ * its VM: nonzero keeps the kits for now. It is asked for each kit while the
+ * lock of its digest is held, so a wake that begins later waits for that lock
+ * and writes the kit again. A wake holds the lifecycle lock of its service
+ * from before the one until after the other, so whether any of those is held
+ * is the answer. Does not wait for a lock, reports with logmsg, and does
+ * nothing without another kit; in_use is not called then.
+ */
+void service_bootkit_sweep(int (*in_use)(void *context), void *context);
 
 #ifdef HAMN_TEST
 struct service_bootkit_section {

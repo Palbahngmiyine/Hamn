@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, Default, Parser, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[command(name = "hamn", version = crate::platform::version(), about = "VM, Docker and Kubernetes console",
-    long_about = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nvm delete preserves the VM disk and Docker data. vm delete --purge permanently deletes one profile with its disk. vm reset permanently deletes one profile's VM disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.",
+    long_about = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.",
     after_help = "Operations and their arguments: hamn --headless capabilities")]
 pub struct Request {
     #[arg(long)]
@@ -68,7 +68,7 @@ pub struct Request {
     // Left out of the worker request unless set, as the vm apply arguments.
     #[arg(
         long,
-        help = "Permanently delete the profile with vm delete: its disk, settings and Docker data"
+        help = "Permanently delete the profile with vm delete: every disk, its settings and everything in the VM"
     )]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub purge: bool,
@@ -109,14 +109,20 @@ pub struct Request {
     pub timeout: u64,
     #[arg(long)]
     pub name: Option<String>,
+    /// The profile is known to be a service: `impact` then says what the
+    /// operation does to one. Only the TUI sets it, for its confirmation.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub service: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Failure {
     pub code: String,
     pub message: String,
-    /// What a caller needs to act on the failure, beyond the message. Only
-    /// `admissionRefused` carries it: the refusal object of core/admission.h.
+    /// What a caller needs to act on the failure, beyond the message:
+    /// the refusal object of core/admission.h with `admissionRefused`, and
+    /// what the C core returned beside a failed `vm apply` or service start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }
@@ -133,6 +139,17 @@ impl Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
+/// Whether a row of `vm list`, or a `vm status`, is a service (kind Service):
+/// a VM that runs one image, without a Docker Engine, SSH or shares.
+pub fn is_service(row: &Value) -> bool {
+    row["kind"] == "Service"
+}
+
+/// The refusal of an operation that needs the Docker Engine of `profile`.
+pub fn no_docker(profile: &str) -> Failure {
+    Failure::new("invalidRequest", format!("profile {profile} is a service, and a service VM has no Docker"))
+}
+
 // Both frontends and capabilities use this registry.
 pub const OPERATIONS: &[(&str, bool)] = &[
     ("vm list", false),
@@ -147,6 +164,8 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("vm reset", true),
     ("vm up", true),
     ("vm down", true),
+    ("vm logs", false),
+    ("vm schema", false),
     ("vm diagnostics", true),
     ("vm env", false),
     ("system upgrade", true),
@@ -209,6 +228,11 @@ impl Request {
     pub fn operation(&self) -> String {
         self.words.join(" ")
     }
+    /// Whether the operation answers with a stream of log events. `vm logs`
+    /// is one answer, as every other `vm` operation.
+    pub fn streams_logs(&self) -> bool {
+        self.words.len() > 2 && self.words.last().is_some_and(|word| word == "logs")
+    }
     /// `vm up` and `vm down` select their VM by `--workspace`, not `--profile`.
     pub fn selects_workspace(&self) -> bool {
         matches!(self.operation().as_str(), "vm up" | "vm down")
@@ -230,7 +254,23 @@ impl Request {
             .any(|(op, mutation)| *op == self.operation() && *mutation)
     }
     pub fn impact(&self) -> String {
-        self.impact_for(crate::platform::CURRENT)
+        match self.service_impact().filter(|_| self.service) {
+            Some(impact) => impact.into(),
+            None => self.impact_for(crate::platform::CURRENT),
+        }
+    }
+    /// As `impact`, for an operation on a service whose effect differs from
+    /// that on a Docker VM.
+    pub fn service_impact(&self) -> Option<&'static str> {
+        Some(match self.operation().as_str() {
+            "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker VM of image.profile converts the image and must run. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost. The service is not started.",
+            "vm start" => "Start the service, wait until it answers, and open its address. The services it connects to are opened first. With idleSeconds it sleeps when unused, and a connection wakes it.",
+            "vm stop" => "Stop the service: its open connections end, and no connection wakes it until the next vm start. Its data disk and settings are kept.",
+            "vm delete" if self.purge => "Stop the service and permanently delete it: its settings, stored secrets, logs, root disk and data disk with everything on it. Its open connections end.",
+            "vm delete" => "Stop the service and remove it from active listings, with its root disk. Its open connections end. Its data disk and settings are kept, and vm apply brings it back.",
+            "vm reset" => "Stop the service and replace its root disk with a new copy of its image: every file written outside the data disk is lost. Its open connections end. Its data disk and settings are kept.",
+            _ => return None,
+        })
     }
     pub(crate) fn impact_for(&self, platform: crate::platform::Platform) -> String {
         use crate::platform::Platform::*;
@@ -255,6 +295,8 @@ impl Request {
             "vm down" => "Stop the workspace's VM and interrupt its running containers. Its disk and Docker data are preserved.".into(),
             "vm list" => "List the profiles. Each profile that vm up made whose workspace path no longer exists and whose VM is stopped is permanently deleted first, with its disk and Docker data; no other profile changes.".into(),
             "vm access" => "Show this user's profiles, verified workspaces, configured VM capacity and shares, and readable Docker resources. Use --workspace . for an agent's current directory. Does not start or reclaim VMs or grant agent permissions.".into(),
+            "vm logs" => "Show the last lines that a service printed. Reads files only, and does not wake the service.".into(),
+            "vm schema" => "Show the JSON Schema of a service definition, with an example. Reads no profile.".into(),
             "vm diagnostics" =>"Write a redacted diagnostic archive to the selected path.".into(),
             "system upgrade" => "Download and publish a verified Hamn release and managed guest image.".into(),
             "system uninstall" => "Permanently remove ALL Hamn profiles, VM disks, Docker data and the managed installation.".into(),
@@ -338,7 +380,7 @@ impl Request {
             return Err(invalid("--no-git-mount is only supported for vm up"));
         }
         if self.words.first().is_some_and(|word| word == "vm")
-            && !matches!(self.operation().as_str(), "vm list" | "vm access")
+            && !matches!(self.operation().as_str(), "vm list" | "vm access" | "vm schema")
             && !self.selects_workspace()
             && self.profile.is_none()
         {
@@ -480,6 +522,12 @@ impl Request {
             return Err(invalid(
                 "--follow is only supported for logs and cannot be combined with --watch",
             ));
+        }
+        if self.follow && self.operation() == "vm logs" {
+            return Err(invalid("vm logs reads the last lines and does not follow; repeat it with --watch"));
+        }
+        if self.tail == 0 && self.operation() == "vm logs" {
+            return Err(invalid("vm logs requires --tail 1..10000"));
         }
         if self.mutates()
             && self.words.first().is_some_and(|v| v == "k8s")
@@ -868,6 +916,45 @@ mod tests {
                 "--file and --dry-run are only supported for vm apply"
             );
         }
+    }
+    #[test]
+    fn vm_logs_and_vm_schema_are_reads_with_one_answer() {
+        let valid = |arguments: &[&str]| {
+            let request = Request::try_parse_from([&["hamn", "--headless"][..], arguments].concat()).unwrap();
+            request.validate_for(crate::platform::Platform::MacVm).map(|()| request)
+        };
+        let logs = valid(&["vm", "logs", "--profile", "web", "--tail", "5"]).unwrap();
+        assert!(!logs.mutates() && !logs.streams_logs());
+        assert!(valid(&["vm", "schema"]).is_ok_and(|request| !request.mutates()));
+        assert!(valid(&["vm", "logs", "--profile", "web", "--watch"]).is_ok());
+        for arguments in [
+            &["vm", "logs"][..],
+            &["vm", "logs", "--profile", "web", "--follow"],
+            &["vm", "logs", "--profile", "web", "--tail", "0"],
+            &["vm", "logs", "--profile", "web", "--tail", "10001"],
+            &["vm", "schema", "--follow"],
+        ] {
+            assert_eq!(valid(arguments).unwrap_err().code, "invalidRequest", "{arguments:?}");
+        }
+        for words in ["docker containers logs", "k8s pods logs"] {
+            let request = Request { words: words.split(' ').map(Into::into).collect(), ..Default::default() };
+            assert!(request.streams_logs(), "{words}");
+        }
+    }
+    #[test]
+    fn the_impact_on_a_service_is_told_only_for_a_known_service() {
+        for operation in ["apply", "start", "stop", "delete", "reset"] {
+            let mut request = Request { words: vec!["vm".into(), operation.into()], ..Default::default() };
+            let docker = request.impact();
+            request.service = true;
+            assert!(request.impact() != docker && request.impact().contains("service"), "{operation}");
+            // The worker takes its request as before.
+            assert!(!serde_json::to_string(&request).unwrap().contains("\"service\""));
+        }
+        let apply = Request { words: vec!["vm".into(), "apply".into()], service: true, ..Default::default() };
+        assert!(apply.impact().contains("every file written outside the data disk is lost"), "{}", apply.impact());
+        let status = Request { words: vec!["vm".into(), "status".into()], service: true, ..Default::default() };
+        assert_eq!(status.impact(), "Read the selected resource without changing it.");
     }
     #[test]
     fn only_vm_apply_adds_its_arguments_to_the_worker_request() {

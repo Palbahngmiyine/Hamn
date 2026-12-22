@@ -32,6 +32,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let upgrade = matches!(name, "system upgrade");
     let apply = name == "vm apply";
     let access = name == "vm access";
+    let vm_logs = name == "vm logs";
     let workspace = matches!(name, "vm up" | "vm down");
     let namespaced = domain == "k8s" && !matches!(resource, "contexts" | "namespaces" | "nodes");
     let mut properties = serde_json::Map::new();
@@ -61,7 +62,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
             json!({"type":"boolean","const":true,"description":"Use DOCKER_HOST or the host default. Reads use this engine unless a context is selected."}),
             false,
         );
-    } else if matches!(domain, "vm" | "docker") && name != "vm list" && !workspace {
+    } else if matches!(domain, "vm" | "docker") && !matches!(name, "vm list" | "vm schema") && !workspace {
         add(
             "profile",
             if platform == Platform::Wsl {
@@ -146,12 +147,12 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if apply {
         add(
             "file",
-            json!({"type":"string", "minLength":1, "description":"Profile definition file: one YAML document with apiVersion hamn/v1, kind Profile, metadata.name equal to profile, and spec holding the config.yaml settings (omitted keys take their defaults); a regular file of at most 65536 bytes, standard input is not read"}),
+            json!({"type":"string", "minLength":1, "description":"Definition file: one YAML document with apiVersion hamn/v1, metadata.name equal to profile, and kind Profile (a Docker VM: spec holds the config.yaml settings, and omitted keys take their defaults) or Service (a VM that runs one image and sleeps when unused: vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read"}),
             true,
         );
         add(
             "dry-run",
-            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing; no --yes required; the VM is not looked at"}),
+            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing; no --yes required; the VM and the image of a service are not looked at. warnings says when a service would lose its root disk or be refused"}),
             false,
         );
     }
@@ -186,7 +187,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with its disk, settings and Docker data instead of hiding it; a profile that does not exist is reported as alreadyAbsent"}),
+            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; a profile that does not exist is reported as alreadyAbsent"}),
             false,
         );
     }
@@ -220,10 +221,12 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if action == "logs" {
         add(
             "tail",
-            json!({"type":"integer", "minimum":0, "maximum":10000, "default":200}),
+            json!({"type":"integer", "minimum": i32::from(vm_logs), "maximum":10000, "default":200}),
             false,
         );
-        add("follow", json!({"type":"boolean", "default":false}), false);
+        if !vm_logs {
+            add("follow", json!({"type":"boolean", "default":false}), false);
+        }
         if domain == "k8s" {
             add(
                 "container",
@@ -272,9 +275,13 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         arguments["if"] = json!({"required":["dry-run"],"properties":{"dry-run":{"const":true}}});
         arguments["else"] = json!({"required":["yes"]});
     }
-    json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
+    let mut operation = json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
         "arguments":arguments,
-        "output": if action == "logs" {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}})
+        "output": if request.streams_logs() {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}});
+    if platform == Platform::MacVm && let Some(impact) = request.service_impact() {
+        operation["serviceImpact"] = impact.into();
+    }
+    operation
 }
 
 #[cfg(test)]
@@ -325,6 +332,20 @@ mod tests {
             op["arguments"]["dependentRequired"]["docker-config"],
             json!(["context"])
         );
+    }
+    #[test]
+    fn service_operations_describe_what_they_accept() {
+        let logs = operation_for("vm logs", false, Platform::MacVm);
+        let arguments = &logs["arguments"]["properties"];
+        assert!(arguments["follow"].is_null() && arguments["tail"]["minimum"] == 1, "{logs}");
+        assert_eq!(logs["arguments"]["required"], json!(["profile"]));
+        assert_eq!(logs["output"], "json result; ndjson snapshots with --watch");
+        let schema = operation_for("vm schema", false, Platform::MacVm);
+        assert!(schema["arguments"]["required"] == json!([]) && schema["arguments"]["properties"]["profile"].is_null(), "{schema}");
+        let stop = operation_for("vm stop", true, Platform::MacVm);
+        assert!(stop["impact"].as_str().unwrap().contains("containers"));
+        assert!(stop["serviceImpact"].as_str().unwrap().contains("connections end"));
+        assert!(operation_for("vm stop", true, Platform::Wsl)["serviceImpact"].is_null());
     }
     #[test]
     fn schema_names_and_mandatory_arguments_match_the_registry() {

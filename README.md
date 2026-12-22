@@ -101,6 +101,62 @@ The query never starts or reclaims a VM. It runs as the calling user and
 does not check individual agent identities or permission to make changes.
 Agents using the same directory cannot be distinguished.
 
+## Run one image as a service on macOS
+
+A service is a small VM that runs one image and nothing else. It has no
+Docker Engine, SSH or shared directory. With `idleSeconds` it goes to sleep
+when nobody is connected, and the next connection to its address wakes it.
+Describe it in a file and apply it. The image has to be in the Docker Engine
+of the profile that `image.profile` names, and that VM has to run.
+
+```yaml
+apiVersion: hamn/v1
+kind: Service
+metadata:
+  name: web
+spec:
+  image:
+    profile: work
+    reference: nginx:1.27
+  port: 80
+  listen: 127.0.0.1:20080
+  protocol: http
+  cpus: 1
+  memoryMiB: 256
+  rootGiB: 4
+  idleSeconds: 600
+```
+
+```sh
+hamn --headless vm schema
+hamn --headless vm apply --profile web --file web.yaml --yes
+hamn --headless vm start --profile web --yes
+hamn --headless vm status --profile web
+hamn --headless vm logs --profile web --tail 50
+```
+
+- `vm schema` prints the JSON Schema of the file and an example. It needs no
+  profile.
+- `vm apply` changes only a stopped service. With another image or `rootGiB` it
+  replaces the root disk, and every file written outside the data disk is
+  lost. A tag that names a newer image counts as another image. `--dry-run`
+  warns when `image` or `rootGiB` changes in the file, but does not look at
+  the image.
+- `vm list` and `vm status` tell the state (`asleep` means that a connection
+  wakes it), why the last start failed, how many connections are open and
+  whether the Mac has room for a wake now. `vm status` also tells which
+  services are connected. Neither they nor `vm logs` wake a service.
+- `vm logs` shows the last lines that the service printed. It does not
+  follow. Repeat it with `--watch`.
+- `vm delete` keeps the data disk. `vm delete --purge` removes it.
+- The value of a name in `secretEnv` comes from the environment of `vm apply`.
+  No command shows it, and `vm diagnostics` leaves out what the service
+  printed.
+- Docker commands, `vm env` and `vm access` do not apply to a service.
+
+In the VM panel (**v**), **s** starts a service, **t** stops it and **l**
+shows its logs.
+
 ## Development
 
 Use the Rust toolchain in `rust-toolchain.toml` and a native C toolchain.

@@ -948,7 +948,8 @@ static int definition_read_text(const char *text, size_t length, int stored,
         goto fail;
     }
     if (root.kind != PROFILE_KIND_SERVICE) {
-        fail(reason, EINVAL, stored ? "it is a Docker VM, not a service" :
+        fail(reason, EINVAL, stored ?
+             "without kind: Service it is that of a Docker VM" :
              "kind must be Service");
         goto fail;
     }
@@ -1576,6 +1577,40 @@ void service_set_free(struct service_set *set)
     memset(set, 0, sizeof(*set));
 }
 
+static int has_prefix(const char *text, const char *prefix)
+{
+    return strncmp(text, prefix, strlen(prefix)) == 0;
+}
+
+int service_file_name(const char *file)
+{
+    return has_prefix(file, SERVICE_ROOT_DISK_PREFIX) ||
+        has_prefix(file, SERVICE_DATA_DISK) || has_prefix(file, "service-") ||
+        has_prefix(file, "service.plist");
+}
+
+int service_kind_lost(const char *name, char reason[SERVICE_REASON_CAP])
+{
+    struct profile profile;
+    enum profile_kind kind;
+    if (profile_kind_read(name, &kind, reason) == 0 ?
+            kind == PROFILE_KIND_SERVICE : errno == ENOENT)
+        return 0;
+    if (profile_read_existing_reason(&profile, name, reason) == 0)
+        return 0;
+    memset(&profile, 0, sizeof(profile));
+    snprintf(profile.name, sizeof(profile.name), "%s", name);
+    DIR *directory = profile_locate(&profile) == 0 ? opendir(profile.dir) :
+        NULL;
+    if (!directory)
+        return 0;
+    int found = 0;
+    for (struct dirent *entry; !found && (entry = readdir(directory));)
+        found = service_file_name(entry->d_name);
+    closedir(directory);
+    return found;
+}
+
 /* One directory entry of ~/.hamn. *found says whether it is a profile. */
 static int read_entry(const char *name, struct service_entry *entry,
                       int *found, char *reason)
@@ -1612,9 +1647,13 @@ static int read_entry(const char *name, struct service_entry *entry,
         rc = profile_kind_read(name, &kind, why);
     }
     if (rc == 0 && kind == PROFILE_KIND_DOCKER) {
-        entry->state = SERVICE_ENTRY_DOCKER;
-        *found = 1;
-        return 0;
+        if (!service_kind_lost(name, why)) {
+            entry->state = SERVICE_ENTRY_DOCKER;
+            *found = 1;
+            return 0;
+        }
+        errno = EINVAL;
+        rc = -1;
     }
     if (rc == 0)
         rc = service_definition_read(name, &entry->definition, NULL, why);

@@ -142,6 +142,27 @@ impl Drop for Job {
     }
 }
 
+/// What a change has to say besides its end, as lines of the operation log:
+/// what became of each service that a start opened first, and warnings. With
+/// the first of them that needs attention, or None.
+fn completion_notes(value: &Value) -> (String, Option<String>) {
+    let text = |value: &Value| crate::tui_failure::single_line(value.as_str().unwrap_or_default());
+    let (mut notes, mut problem) = (String::new(), None);
+    let targets = value["startedTargets"].as_array().into_iter().flatten().map(|target| {
+        let result = text(&target["result"]);
+        let reason = target["message"].as_str().map(|_| format!(": {}", text(&target["message"]))).unwrap_or_default();
+        (format!("{} {result}{reason}", text(&target["name"])), matches!(result.as_str(), "refused" | "failed"))
+    });
+    let warnings = value["warnings"].as_array().into_iter().flatten().map(|warning| (text(warning), true));
+    for (note, attention) in targets.chain(warnings) {
+        notes.push_str(&format!("{note}\n"));
+        if attention {
+            problem.get_or_insert(format!("{note} (! shows the log)"));
+        }
+    }
+    (notes, problem)
+}
+
 impl Job {
     // Normal completion and shutdown draining must consume the same result.
     fn finish_mutation(&mut self, result: Result<Value>, state: &mut State, other: &mut State) {
@@ -149,6 +170,15 @@ impl Job {
             return;
         };
         let progress = mutation_progress(&request, state, other);
+        // A start that failed names the services it opened first as well; its
+        // own error is what needs attention then.
+        let said = result.as_ref().map_or_else(|error| error.details.as_ref(), Some);
+        if let Some((notes, problem)) = said.map(completion_notes) {
+            progress.operation_log.push_str(&notes);
+            if let Some(problem) = problem.filter(|_| result.is_ok()) {
+                progress.warn(problem);
+            }
+        }
         let (status, error) = match result {
             Ok(_) => ("Operation completed".into(), None),
             Err(error) => (format!("{}: {}", error.code, error.message), Some(error)),
@@ -290,7 +320,13 @@ impl Job {
     }
     fn dispatch(&mut self, request: Result<Request>, state: &mut State) {
         match request {
-            Ok(request) if request.mutates() => state.pending = Some(request),
+            Ok(mut request) if request.mutates() => {
+                // A typed command can name a service that no list showed.
+                if !request.service && request.words[0] == "vm" {
+                    request.service = request.profile.as_deref().is_some_and(crate::platform::is_service_profile);
+                }
+                state.pending = Some(request);
+            }
             Ok(request) => self.start(request, state),
             Err(error) => state.fail(error),
         }
@@ -1741,6 +1777,38 @@ mod tests {
             };
             assert_eq!(dry_run_answer(&read, refusal()).unwrap_err().code, "conflict");
         }
+    }
+
+    #[test]
+    fn a_start_names_the_targets_that_need_attention() {
+        assert_eq!(completion_notes(&serde_json::json!({"state": "running"})), (String::new(), None));
+        let (notes, problem) = completion_notes(&serde_json::json!({
+            "startedTargets": [{"name": "db", "result": "registered", "message": null},
+                {"name": "cache2", "result": "refused", "message": "no memory\n\u{1b}[31mnow"}],
+            "warnings": ["/var/lib is a VOLUME"]}));
+        assert_eq!(notes, "db registered\ncache2 refused: no memory [31mnow\n/var/lib is a VOLUME\n");
+        assert_eq!(problem.as_deref(), Some("cache2 refused: no memory [31mnow (! shows the log)"));
+    }
+
+    #[test]
+    fn a_failed_start_still_logs_what_became_of_its_targets() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut job = Job {
+            generation: 1,
+            cancel: CancellationToken::new(),
+            task: None,
+            reload: None,
+            sender,
+            mutation: Some(Request { words: vec!["vm".into(), "start".into()], ..Default::default() }),
+        };
+        let (mut state, mut other) = (State::new(Default::default()), State::new(Default::default()));
+        let mut failure = crate::model::Failure::new("operationFailed", "service web did not answer");
+        failure.details = Some(serde_json::json!({
+            "startedTargets": [{"name": "db", "result": "failed", "message": "no room"}]}));
+        job.finish_mutation(Err(failure), &mut state, &mut other);
+        assert!(state.operation_log.contains("db failed: no room\n"), "{}", state.operation_log);
+        assert_eq!(state.operation_status, "operationFailed: service web did not answer");
+        assert!(state.message.is_empty(), "{}", state.message);
     }
 
     #[test]

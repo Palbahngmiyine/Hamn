@@ -22,10 +22,18 @@
  * config.yaml and no marker of a deleted profile. A profile whose
  * config.yaml cannot be read does not fail the list: its object holds only
  * "name", "state" (of its VM, which can run), "directory" and
- * "configurationError", the reason. The list still fails as a whole when
+ * "configurationError", the reason, and that of a service "kind" besides,
+ * with the state of service/observe.h. The list still fails as a whole when
  * ~/.hamn or a profile directory is not this user's alone, when a profile
  * directory cannot be entered, when a state file or a deletion marker is
  * not what it should be, and when memory or descriptors run out.
+ *
+ * The object of a service (kind: Service) is that of service_row in the list,
+ * and of service_status with "hostFreeMiB" and "lastOperation" besides as the
+ * status (both in service/observe.h). It has "kind"; the object of a Docker
+ * profile has not. Neither call wakes a service or puts off its sleep. A
+ * service without a process costs one run of launchctl, which no Docker
+ * profile does.
  *
  * The status of one profile runs neither sweep below. The list is not a
  * pure read:
@@ -45,9 +53,25 @@ int hamn_control_query(const char *profile, char **result);
  * input or -1 on failure (*result NULL). Rows have the verified workspace
  * path (null otherwise), verification status, VM state and configured resources, or
  * configurationError when unreadable. The caller queries Docker separately.
+ * A service VM has no Docker: services are left out, and the profile of one is
+ * refused with 2 and the reason in log_last_error().
  * No sweep, profile writes or identity recovery. No lifecycle lock: the
  * worker deadline bounds the snapshot and a concurrent change can date it. */
 int hamn_control_access(const char *profile, const char *path, char **result);
+/* 1 when the config.yaml of profile says that it is a service, 0 when it does
+ * not or cannot tell. Reads that file only and keeps no state, so unlike the
+ * other calls it may run in any thread of the frontend. */
+int hamn_control_is_service(const char *profile);
+/* vm logs: the last `lines` (1 to 10000) lines that a service printed, also
+ * when it is stopped or asleep. 0 with *result owning {"profile", "lines",
+ * "truncated"} (service/log_tail.h, which says what a line can hold);
+ * otherwise *result is NULL, log_last_error() says why, and the value is 2 for
+ * invalid arguments and for a Docker profile, and 1 for any other failure.
+ * Changes nothing, takes no lock and does not wake the service. */
+int hamn_control_logs(const char *profile, unsigned lines, char **result);
+/* vm schema: 0 with *result owning the JSON of service/schema.h, or 1 without
+ * memory. Needs neither HOME nor a profile, and changes nothing. */
+int hamn_control_schema(char **result);
 void hamn_control_free(char *result);
 /* Start the VM of profile, or bring a running one back to ready. A zero
  * resource keeps the profile's value. Returns 0; 2 for invalid arguments;
@@ -68,13 +92,22 @@ void hamn_control_free(char *result);
  * was started, *refusal owns the refusal JSON that admission_admit
  * describes (release it with hamn_control_free), and log_last_error() says
  * the same in a sentence. refusal must not be NULL; *refusal is NULL after
- * every other return. */
+ * every other return for a Docker VM.
+ *
+ * A service takes no resources here: any other than 0 is refused with 1. Its
+ * returns are those of service_control_start (service/start.h). *refusal can
+ * then own JSON after every return: after 0 the vm status of the service,
+ * after HAMN_CONTROL_ADMISSION_REFUSED the refusal, after another failure an
+ * object of its own, each with "startedTargets", what became of each service
+ * that was opened first, and "warnings", as in struct service_start_report.
+ * Without either it is NULL, or the bare refusal. */
 #define HAMN_CONTROL_GUEST_FILESYSTEM_DAMAGED 6
 #define HAMN_CONTROL_ADMISSION_REFUSED 7
 int hamn_control_start(const char *profile, unsigned cpus,
                        unsigned memory_gib, unsigned disk_gib,
                        char **refusal);
-/* A zero resource keeps the profile's value. rosetta is -1 to keep the
+/* For Docker profiles only: a service is refused with 1, and vm apply changes
+ * it. A zero resource keeps the profile's value. rosetta is -1 to keep the
  * setting or 0 to clear the rosetta: true that an earlier Hamn stored
  * (core/profile.h). Returns 0; 2 for invalid arguments, rosetta 1 included,
  * since Rosetta support was removed; 4 when create finds that the profile
@@ -119,7 +152,12 @@ int hamn_control_configure(const char *profile, unsigned cpus,
  *
  * Equal settings need no lock: such a call succeeds while the VM runs or
  * another operation holds the profile. A change takes the lifecycle lock,
- * then the mutation lock, and requires a VM that is known to be stopped. */
+ * then the mutation lock, and requires a VM that is known to be stopped.
+ *
+ * A definition file of kind Service makes a service; service_apply in
+ * core/apply.h has the result and the return values for it, and a change can
+ * add "warnings" (service_register in service/prepare.h). The "definition"
+ * of its dry run holds the values of image.build.args: do not print those. */
 int hamn_control_apply(const char *profile, const char *path, int dry_run,
                        char **result);
 int hamn_control_stop(const char *profile);
@@ -128,7 +166,9 @@ int hamn_control_delete(const char *profile);
  * with its disk, configuration, keys, logs and Docker data, as
  * core/purge.h describes. Shared host directories are not touched. A
  * soft-deleted profile is purged all the same, and a directory without
- * config.yaml is purged as a profile with the default settings. Every call
+ * config.yaml is purged as a profile with the default settings. A service is
+ * purged with its launchd registration, its converted image if no other uses
+ * it, and all of the above. Every call
  * first removes what interrupted purges left (purge_sweep). profile is a
  * borrowed NUL-terminated string; absent is written on every return.
  *
@@ -140,6 +180,8 @@ int hamn_control_delete(const char *profile);
  *   HAMN_CONTROL_STOP_UNCERTAIN  the VM or its host port forwards are not
  *      known to be stopped: nothing was deleted and the state of the VM is
  *      unknown, as when vm delete refuses for the same reason;
+ *   4  other services connect to this one, and nothing was changed;
+ *   130  cancelled before anything was deleted; a service may be stopped;
  *   1  any other failure. The configuration cannot be read (the sentences
  *      of the note above), another mutation holds the profile, or its
  *      directory could not be moved aside: nothing was deleted. Or the
@@ -229,6 +271,16 @@ int hamn_control_down(const char *path, int purge, int *absent,
  * earlier operation whose outcome was unknown: no guest state of it is left.
  * Takes the lifecycle lock, then the mutation lock. */
 int hamn_control_reset(const char *profile);
+/* Write a new archive for a bug report to path, or below ~/.hamn/diagnostics
+ * when path is NULL: allowlisted metadata, and the redacted last 128 KiB of
+ * each log. Never replaces a file. Of a service it holds status.json (its vm
+ * status, with the last result), operation.json, logs/serial.log and
+ * logs/service-run.log, and nothing that can hold a value of its env, its
+ * secrets or what it printed: not logs/service.log, config.yaml or the
+ * replacement record. When the definition of a service cannot be read, its
+ * status holds only "kind", "name", "state" and "configurationError", the
+ * sentence with which vm status fails, and operation.json is null. Returns 0 with *result owning the JSON that names the archive, or 1
+ * with the reason in log_last_error(). */
 int hamn_control_diagnostics(const char *profile, const char *path, char **result);
 /* manifest is optional borrowed NUL-terminated UTF-8. check_only and force are
  * booleans and cannot both be true. Result owns at most 16 KiB of UTF-8 JSON;

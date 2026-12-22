@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "core/log.h"
+#include "service/control.h"
 
 #define PURGE_PREFIX ".purge-"
 #define PURGE_SUFFIX_HEX 16
@@ -121,7 +122,7 @@ enum purge_result purge_retire(const struct profile *profile)
     return result;
 }
 
-void purge_sweep(void)
+static void sweep_purged(void)
 {
     char root[PROFILE_PATH_CAP];
     int home = hamn_home_open(root);
@@ -161,4 +162,10 @@ void purge_sweep(void)
                    "--purge: %s", root, entry->d_name, strerror(errno));
     }
     closedir(directory);
+}
+
+void purge_sweep(void)
+{
+    sweep_purged();
+    service_control_sweep();
 }

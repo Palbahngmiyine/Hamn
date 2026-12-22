@@ -61,6 +61,10 @@ SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
 SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
 SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
 SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
+SERVICE_CONTROL_TEST := $(BUILD)/tests/test_service_control
+# What vm list, vm status, vm logs and vm schema tell about services.
+SERVICE_VIEW_TESTS := $(BUILD)/tests/test_service_observe \
+	$(BUILD)/tests/test_service_log_tail $(BUILD)/tests/test_service_schema
 FS_TEST := $(BUILD)/tests/test_fs
 SEED_MOUNTS_TEST := $(BUILD)/tests/test_cloudinit_mounts
 PROVISION_TEST := $(BUILD)/tests/test_provision
@@ -267,12 +271,46 @@ $(SERVICE_RUN_TEST): tests/host/test_service_run.c $(SERVICE_RUN_SRCS) \
 		$(filter-out $(SERVICE_RUN_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
-# apply.c is compiled into this test a second time: it accepts services, and
-# the save and the VM probe are functions of the test.
+# The log reader is compiled with its HAMN_TEST hook, the others for the
+# sanitizers.
+SERVICE_VIEW_SRCS := host/service/observe.c host/service/log_tail.c \
+	host/service/schema.c host/core/control.c
+$(SERVICE_VIEW_TESTS): $(BUILD)/tests/%: tests/host/%.c \
+		$(SERVICE_VIEW_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang -DHAMN_TEST $(filter-out -MMD -MP,$(CFLAGS)) $(VERSION_CFLAGS) \
+		$(SERVICE_TEST_CFLAGS) \
+		$< $(SERVICE_VIEW_SRCS) \
+		$(filter-out $(SERVICE_VIEW_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The test is image.c, bootkit.c and launchctl itself, and the sources that ask
+# for a VM get its answer. Their deadlines are shorter.
+SERVICE_CONTROL_SRCS := host/service/start.c host/service/control.c \
+	host/service/prepare.c host/core/apply.c
+$(SERVICE_CONTROL_TEST): tests/host/test_service_control.c \
+		$(SERVICE_CONTROL_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		-Dvm_process_probe=fake_vm_process_probe \
+		-Dvm_live_state=fake_vm_live_state \
+		-Dvm_process_wait_gone=fake_vm_process_wait_gone \
+		-Dproc_start_identity=fake_proc_start_identity \
+		-DSTART_SERVICE_MS=20000 -DSTART_MARGIN_MS=20000 \
+		-DSTOPPING_MS=3000 -DCONNECT_MS=1000 -DUNDO_LOCK_MS=10000 \
+		-DIDENTIFY_MS=500 \
+		-DLOCK_LOOK_MS=50 -DEND_MS=30000 -DVM_END_MS=200 \
+		$< $(SERVICE_CONTROL_SRCS) \
+		$(filter-out $(SERVICE_CONTROL_SRCS:%.c=$(BUILD)/%.o) \
+			$(BUILD)/host/service/image.o \
+			$(BUILD)/host/service/bootkit.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# apply.c is compiled into this test a second time: the save and the VM probe
+# are functions of the test.
 $(SERVICE_APPLY_TEST): tests/host/test_service_apply.c host/core/apply.c $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
-		-DHAMN_SERVICE_KIND=1 \
 		-Dservice_definition_save=fault_service_definition_save \
 		-Dvm_process_probe=fault_vm_process_probe \
 		tests/host/test_service_apply.c host/core/apply.c \
@@ -477,7 +515,7 @@ test-control-rust: host
 	@test "$$(cargo tree --locked --prefix none --format '{p}' | sed -n '/^crossterm v/p' | cut -d ' ' -f 1,2 | sort -u | wc -l | tr -d ' ')" = 1
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui
 
-test-control-native: host $(PROFILE_READ_TEST) $(BUILD)/tests/test_docker_readiness $(BUILD)/tests/test_proc_deadline $(BUILD)/tests/test_ssh_deadline
+test-control-native: host $(PROFILE_READ_TEST) $(SERVICE_VIEW_TESTS) $(BUILD)/tests/test_docker_readiness $(BUILD)/tests/test_proc_deadline $(BUILD)/tests/test_ssh_deadline
 	$(HAMN_DEV) test control-signed-bootstrap
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-create-plugins
 	clang $(filter-out -MMD -MP,$(CFLAGS)) tests/host/test_operation.c host/core/operation.c host/core/log.c host/util/fs.c vendor/cjson/cJSON.c -o $(BUILD)/tests/test_operation
@@ -500,6 +538,8 @@ test-control-native: host $(PROFILE_READ_TEST) $(BUILD)/tests/test_docker_readin
 	SSH_DEADLINE_TEST=$(BUILD)/tests/test_ssh_deadline $(HAMN_DEV) test ssh-deadline
 	$(HAMN_DEV) test docker-readiness
 	$(PROFILE_READ_TEST)
+	set -e; for test in $(SERVICE_VIEW_TESTS); do $$test; done
+	HAMN=$(HOST_BIN) $(HAMN_DEV) test service-views
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test core-worker
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test docker-api
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test docker-context
@@ -510,6 +550,7 @@ test-control-native: host $(PROFILE_READ_TEST) $(BUILD)/tests/test_docker_readin
 test-control-tui: host
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-navigation
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-review-improvements
+	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-services
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-session-management
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-workspaces
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-outcomes
@@ -681,6 +722,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
+		$(SERVICE_CONTROL_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
@@ -707,6 +749,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_DEFINITION_TEST)
 	$(SERVICE_RECORD_TEST)
 	$(SERVICE_APPLY_TEST)
+	$(SERVICE_CONTROL_TEST)
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)
