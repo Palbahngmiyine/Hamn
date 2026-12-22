@@ -18,9 +18,10 @@
  * Each part is optional, and a part that was not opened needs nothing.
  *
  * One struct vm_owner serves one VM of this process. It must be
- * zero-initialized, have static storage duration and not be reused: timers
- * and the console relay refer to it until the process ends. Its fields are
- * private to owner.c. The paths given to the functions below are kept by
+ * zero-initialized, stay valid until the process ends (static, or allocated
+ * and never freed), because timers and the console relay refer to it, and not
+ * be reused: a process that creates another VM uses another owner. Its fields
+ * are private to owner.c. The paths given to the functions below are kept by
  * reference and must live as long. The functions are for one thread at a
  * time.
  */
