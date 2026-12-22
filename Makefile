@@ -30,7 +30,7 @@ OBJCFLAGS  := $(filter-out -std=c11,$(CFLAGS)) -fobjc-arc
 
 HOST_C_SRCS := $(wildcard host/*.c host/cmd/*.c host/core/*.c host/image/*.c \
                           host/seed/*.c host/sshmgr/*.c host/fwd/*.c \
-                          host/vmrun/*.c host/util/*.c) \
+                          host/vmrun/*.c host/service/*.c host/util/*.c) \
                vendor/cjson/cJSON.c $(wildcard vendor/libyaml/src/*.c)
 HOST_M_SRCS := $(wildcard host/vz/*.m)
 HOST_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(HOST_C_SRCS)) \
@@ -48,6 +48,8 @@ VMRUN_IDENTITY_TEST := $(BUILD)/tests/test_vmrun_identity
 CTLSOCK_TEST := $(BUILD)/tests/test_ctlsock
 CONSOLE_TEST := $(BUILD)/tests/test_console
 VM_OWNER_TEST := $(BUILD)/tests/test_vm_owner
+SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
+SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
 FS_TEST := $(BUILD)/tests/test_fs
 SEED_MOUNTS_TEST := $(BUILD)/tests/test_cloudinit_mounts
 PROVISION_TEST := $(BUILD)/tests/test_provision
@@ -69,11 +71,13 @@ PROFILE_YAML_FAULTS_TEST := $(BUILD)/tests/test_profile_yaml_faults
 START_DOCKER_CONTEXT_RETRY_TEST := $(BUILD)/tests/test_start_docker_context_retry
 GUEST_WAIT_DEADLINES_TEST := $(BUILD)/tests/test_guest_wait_deadlines
 RAW_CACHE_TEST := $(BUILD)/tests/test_raw_cache
-# HAMN_TEST_SANITIZERS=1 builds the raw cache test with ASan and UBSan.
+# HAMN_TEST_SANITIZERS=1 builds the raw cache test and the service tests
+# with ASan and UBSan.
 SANITIZER_CFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
 RAW_CACHE_TEST_CFLAGS := -std=c11 -Wall -Wextra -Werror=implicit-function-declaration \
 	-Wno-deprecated-declarations -DHAMN_TEST -Ihost \
 	$(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLAGS))
+SERVICE_TEST_CFLAGS := $(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLAGS))
 
 -include $(HOST_DEPS)
 
@@ -157,6 +161,18 @@ $(VM_OWNER_TEST): tests/host/test_vm_owner.c host/vmrun/ctlsock.c $(HOST_TEST_OB
 	clang $(filter-out -MMD -MP,$(CFLAGS)) -Dvz_vm_state=fake_vz_vm_state \
 		tests/host/test_vm_owner.c host/vmrun/ctlsock.c \
 		$(filter-out $(BUILD)/host/vmrun/ctlsock.o,$(HOST_TEST_OBJS)) $(LDFLAGS) -o $@
+
+$(SERVICE_MACHINE_TEST): tests/host/test_service_machine.c host/service/machine.c \
+		host/service/machine.h
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		host/service/machine.c -o $@
+
+# The test includes relay.c, to make its system calls fail.
+$(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
+		host/service/relay.h host/service/machine.h
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< -o $@
 
 $(FS_TEST): tests/host/test_fs.c host/util/fs.c host/util/fs.h
 	@mkdir -p $(dir $@)
@@ -537,6 +553,7 @@ test-qcow2: host
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test qcow2 $(HAMN_QCOW2_IMAGE)
 
 test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) $(FS_TEST) \
+		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
@@ -550,6 +567,8 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(CTLSOCK_TEST)
 	$(CONSOLE_TEST)
 	$(VM_OWNER_TEST)
+	$(SERVICE_MACHINE_TEST)
+	$(SERVICE_RELAY_TEST)
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)
