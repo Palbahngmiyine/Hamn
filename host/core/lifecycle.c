@@ -349,7 +349,7 @@ static int pid_file_write(const struct profile *p, int pid)
 /*
  * vmrun.identity is one line, "pid start_sec start_usec executable_uuid\n"
  * (the UUID as 32 lowercase hex digits), written by vmrun
- * (cmd_vmrun.c identity_files_write) or by stored_identity_write() when a
+ * (vm_owner_write_identity) or by stored_identity_write() when a
  * verified control socket is adopted; v0.0.1 already writes this form. Any
  * other content, including the pre-release form without the UUID, is not an
  * identity: callers treat it like a missing or corrupt file and never adopt,

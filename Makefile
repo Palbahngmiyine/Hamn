@@ -47,6 +47,7 @@ LIFECYCLE_LOCK_TEST := $(BUILD)/tests/test_lifecycle_lock
 VMRUN_IDENTITY_TEST := $(BUILD)/tests/test_vmrun_identity
 CTLSOCK_TEST := $(BUILD)/tests/test_ctlsock
 CONSOLE_TEST := $(BUILD)/tests/test_console
+VM_OWNER_TEST := $(BUILD)/tests/test_vm_owner
 FS_TEST := $(BUILD)/tests/test_fs
 SEED_MOUNTS_TEST := $(BUILD)/tests/test_cloudinit_mounts
 PROVISION_TEST := $(BUILD)/tests/test_provision
@@ -148,6 +149,14 @@ $(CONSOLE_TEST): tests/host/test_console.c host/vmrun/console.c \
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $< host/vmrun/console.c \
 		host/core/log.c vendor/cjson/cJSON.c -o $@
+
+# ctlsock.c is compiled into this test a second time, asking the test for the
+# state of its VM.
+$(VM_OWNER_TEST): tests/host/test_vm_owner.c host/vmrun/ctlsock.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) -Dvz_vm_state=fake_vz_vm_state \
+		tests/host/test_vm_owner.c host/vmrun/ctlsock.c \
+		$(filter-out $(BUILD)/host/vmrun/ctlsock.o,$(HOST_TEST_OBJS)) $(LDFLAGS) -o $@
 
 $(FS_TEST): tests/host/test_fs.c host/util/fs.c host/util/fs.h
 	@mkdir -p $(dir $@)
@@ -527,7 +536,7 @@ test-qcow2: host
 	}
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test qcow2 $(HAMN_QCOW2_IMAGE)
 
-test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(FS_TEST) \
+test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) $(FS_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
@@ -540,6 +549,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	rm -rf $(BUILD)/tests/raw-cache-data
 	$(CTLSOCK_TEST)
 	$(CONSOLE_TEST)
+	$(VM_OWNER_TEST)
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)

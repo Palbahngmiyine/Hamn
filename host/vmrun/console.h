@@ -11,7 +11,7 @@
  * to the profile's serial log, and watches the same bytes for the Linux
  * kernel's panic banner. The guest image boots with `oops=panic panic=0`, so
  * a damaged kernel panics and then waits; vmrun stops the VM after the banner
- * (cmd_vmrun.c has the timing; a reboot would restart the guest inside the
+ * (owner.h has the timing; a reboot would restart the guest inside the
  * same VM, unseen by Hamn).
  *
  * The banner is the kernel's own text, printed on every console:
