@@ -50,9 +50,11 @@ CONSOLE_TEST := $(BUILD)/tests/test_console
 VM_OWNER_TEST := $(BUILD)/tests/test_vm_owner
 CAPPED_LOG_TEST := $(BUILD)/tests/test_capped_log
 SERVICE_LIFECYCLE_TEST := $(BUILD)/tests/test_service_lifecycle
+SERVICE_LAUNCHD_TEST := $(BUILD)/tests/test_service_launchd
 SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
 SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
 SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
+SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
 SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
 SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
 SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
@@ -179,6 +181,14 @@ $(SERVICE_LIFECYCLE_TEST): tests/host/test_service_lifecycle.c \
 		$(filter-out $(BUILD)/host/core/lifecycle.o,$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
+# The test includes launchd.c, with deadlines and a launchd of its own.
+$(SERVICE_LAUNCHD_TEST): tests/host/test_service_launchd.c \
+		host/service/launchd.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< \
+		$(filter-out $(BUILD)/host/service/launchd.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
 $(SERVICE_MACHINE_TEST): tests/host/test_service_machine.c host/service/machine.c \
 		host/service/machine.h
 	@mkdir -p $(dir $@)
@@ -196,6 +206,14 @@ $(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) -Iguest \
 		$< $(SERVICE_RELAY_TEST_SRCS) -o $@
+
+# The test includes image.c, so that its system calls can be made to fail.
+$(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
+		host/service/image.h $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(filter-out $(BUILD)/host/service/image.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
 
 # The sources that parse are compiled into these two tests a second time, for
 # the sanitizers.
@@ -618,8 +636,9 @@ test-qcow2: host
 
 test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) \
 		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
-		$(FS_TEST) \
+		$(SERVICE_LAUNCHD_TEST) $(FS_TEST) \
 		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
+		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
@@ -636,10 +655,12 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(VM_OWNER_TEST)
 	$(CAPPED_LOG_TEST)
 	$(SERVICE_LIFECYCLE_TEST)
+	$(SERVICE_LAUNCHD_TEST)
 	$(SERVICE_MACHINE_TEST)
 	$(SERVICE_RELAY_TEST)
 	$(SERVICE_BOOTKIT_TEST)
 	$(SERVICE_BOOTKIT_TEST)-embedded --embedded
+	$(SERVICE_IMAGE_TEST)
 	$(SERVICE_DEFINITION_TEST)
 	$(SERVICE_RECORD_TEST)
 	$(SERVICE_APPLY_TEST)
