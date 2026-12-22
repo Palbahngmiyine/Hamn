@@ -1,0 +1,1324 @@
+/*
+ * Runs hamn-init as process 1 of new namespaces and plays the host, the
+ * router and the image. Checks what design 7.2, 7.2.1 and 7.4 promise from
+ * the outside: the messages, the packets that get through, and what the
+ * service can reach.
+ *
+ *   test_init_linux HAMN_INIT SERVICE_FIXTURE
+ *
+ * Needs root, cgroup v2, `ip` and `nft`. Moves this process and its
+ * neighbours in the current cgroup to a child group while it runs, when the
+ * memory controller is not yet available below it. Everything it makes is below one
+ * fresh temporary directory and one cgroup, removed at the end; the processes
+ * it starts die with it.
+ */
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <linux/sched.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define WAIT_MS 15000          /* a bound, never an expected duration */
+#define READY "{\"type\":\"ready\"}"
+
+static int failures, failures_before; /* before this guest */
+static const char *scenario = "";
+static const char *init_path, *fixture_path;
+static char work[128];
+static char cgroup_base[300];
+static char cgroup_parent[280];
+static int moved;              /* the neighbours are in the child group */
+
+static void fail_at(int line, const char *text)
+{
+    fprintf(stderr, "FAIL: %s:%d (%s): %s\n", __FILE__, line, scenario, text);
+    failures++;
+}
+
+#define CHECK(condition)                                                     \
+    do {                                                                     \
+        if (!(condition))                                                    \
+            fail_at(__LINE__, #condition);                                   \
+    } while (0)
+
+static void must(int condition, const char *what)
+{
+    if (condition)
+        return;
+    fprintf(stderr, "test_init_linux: %s: %s\n", what, strerror(errno));
+    exit(2);
+}
+
+static int64_t now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int wait_for(int fd, short events, int64_t deadline)
+{
+    struct pollfd wait = { .fd = fd, .events = events };
+    for (;;) {
+        int64_t left = deadline - now_ms();
+        int n = poll(&wait, 1, left > 0 ? (int)left : 0);
+        if (n >= 0 || errno != EINTR)
+            return n > 0;
+    }
+}
+
+static __attribute__((format(printf, 1, 2))) int run(const char *format, ...)
+{
+    char command[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(command, sizeof(command), format, arguments);
+    va_end(arguments);
+    int status = system(command);
+    if (status != 0)
+        fprintf(stderr, "test_init_linux: failed: %s\n", command);
+    return status;
+}
+
+static int write_text(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+    ssize_t n = write(fd, text, strlen(text));
+    close(fd);
+    return n == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+static char *read_text(const char *path)
+{
+    static char text[1 << 20];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    size_t used = 0;
+    ssize_t n;
+    while (fd >= 0 && used < sizeof(text) - 1 &&
+           (n = read(fd, text + used, sizeof(text) - 1 - used)) > 0)
+        used += (size_t)n;
+    if (fd >= 0)
+        close(fd);
+    text[used] = '\0';
+    return text;
+}
+
+static void copy_file(const char *from, const char *to)
+{
+    char buffer[65536];
+    ssize_t n;
+    int in = open(from, O_RDONLY | O_CLOEXEC);
+    int out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
+    must(in >= 0 && out >= 0, to);
+    while ((n = read(in, buffer, sizeof(buffer))) > 0)
+        must(write(out, buffer, (size_t)n) == n, to);
+    close(in);
+    close(out);
+}
+
+/* ---- the router ---- */
+
+enum router_mode {
+    ROUTER_NORMAL,
+    ROUTER_SILENT,        /* until told otherwise */
+    ROUTER_MOVES,         /* no answer to renewals; then another address */
+};
+
+/* Shared with the router's process. */
+struct router {
+    volatile int mode;
+    volatile int discovers, requests, renewals;
+    volatile int sourced;      /* first requests that claimed an address */
+    volatile uint32_t seconds;
+    volatile uint8_t host;
+};
+
+static size_t option(uint8_t *at, uint8_t code, const void *value, uint8_t size)
+{
+    at[0] = code;
+    at[1] = size;
+    memcpy(at + 2, value, size);
+    return 2 + (size_t)size;
+}
+
+static void route(struct router *router)
+{
+    const uint8_t mask[4] = { 255, 255, 255, 0 }, self[4] = { 10, 77, 0, 1 };
+    const int on = 1;
+    struct sockaddr_in local = { .sin_family = AF_INET, .sin_port = htons(67) };
+    struct sockaddr_in all = { .sin_family = AF_INET, .sin_port = htons(68),
+                               .sin_addr.s_addr = INADDR_BROADCAST };
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "out0", 5);
+    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0)
+        _exit(2);
+    for (;;) {
+        uint8_t packet[600];
+        struct sockaddr_in from = { 0 };
+        socklen_t size = sizeof(from);
+        ssize_t n = recvfrom(fd, packet, sizeof(packet), 0,
+                             (struct sockaddr *)&from, &size);
+        if (n < 244 || packet[0] != 1)
+            continue;
+        uint8_t kind = 0;
+        for (ssize_t i = 240; i + 2 < n && packet[i] != 255;
+             i += packet[i] ? 2 + packet[i + 1] : 1)
+            if (packet[i] == 53)
+                kind = packet[i + 2];
+        int renewal = kind == 3 && packet[12] != 0;
+        if (kind == 1)
+            router->discovers++;
+        else if (renewal)
+            router->renewals++;
+        else if (kind == 3)
+            router->requests++;
+        router->sourced += !renewal && from.sin_addr.s_addr != 0;
+        if (router->mode == ROUTER_SILENT ||
+            (router->mode == ROUTER_MOVES && renewal))
+            continue;
+        uint32_t seconds = htonl(router->seconds);
+        uint8_t type = kind == 1 ? 2 : 5;
+        uint8_t dns[4] = { 10, 77, 0, router->host };
+        size_t at = 240;
+        packet[0] = 2;
+        memcpy(packet + 16, self, 3);
+        packet[19] = router->host;
+        at += option(packet + at, 53, &type, 1);
+        at += option(packet + at, 54, self, 4);
+        at += option(packet + at, 51, &seconds, 4);
+        at += option(packet + at, 1, mask, 4);
+        at += option(packet + at, 3, self, 4);
+        at += option(packet + at, 6, dns, 4);
+        packet[at++] = 255;
+        sendto(fd, packet, at, 0, (struct sockaddr *)&all, sizeof(all));
+    }
+}
+
+/* ---- one guest ---- */
+
+struct guest {
+    char directory[192];
+    char cgroup[400];
+    pid_t pid, router_pid;
+    struct router *router;
+    int go;                    /* write end: lets the guest start init */
+    int control_listener, connect_listener, control;
+    char line[8192];
+    size_t used;
+};
+
+static int listen_unix(const char *directory, const char *name)
+{
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    snprintf(address.sun_path, sizeof(address.sun_path), "%.80s/host/%s",
+             directory, name);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    must(fd >= 0 && bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+             listen(fd, 300) == 0, address.sun_path);
+    return fd;
+}
+
+static void become_init(const struct guest *guest, int go)
+{
+    static const char *const directories[] = { "dev", "proc", "cgroup", "root",
+                                               "data", "files" };
+    char byte;
+    if (read(go, &byte, 1) != 1 ||
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
+        mount(guest->directory, guest->directory, NULL, MS_BIND, NULL) != 0 ||
+        chdir(guest->directory) != 0)
+        _exit(120);
+    for (size_t i = 0; i < 6; i++)
+        if (mkdir(directories[i], 0755) != 0)
+            _exit(121);
+    if (mount("/dev", "dev", NULL, MS_BIND, NULL) != 0 ||
+        mount(guest->cgroup, "cgroup", NULL, MS_BIND, NULL) != 0 ||
+        mount("proc", "proc", "proc", 0, NULL) != 0 ||
+        syscall(SYS_pivot_root, ".", ".") != 0 ||
+        umount2(".", MNT_DETACH) != 0 || chdir("/") != 0)
+        _exit(122);
+    syscall(SYS_close_range, 3U, ~0U, 0U);
+    execl("/init", "/init", (char *)NULL);
+    _exit(123);
+}
+
+static const char *in_guest_network(const struct guest *guest,
+                                    const char *command);
+
+/* Everything up to the moment before init runs; the caller may then change
+ * the directory and the router. */
+static void guest_prepare(struct guest *guest, const char *name)
+{
+    static int number;
+    char path[512];
+    int go[2];
+    scenario = name;
+    failures_before = failures;
+    printf("test_init_linux: %s\n", name);
+    fflush(stdout);
+    memset(guest, 0, sizeof(*guest));
+    guest->control = -1;
+    snprintf(guest->directory, sizeof(guest->directory), "%s/%d", work, ++number);
+    must(mkdir(guest->directory, 0755) == 0, guest->directory);
+    const char *const parts[] = { "host", "host/image", "host/data" };
+    for (size_t i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s", guest->directory, parts[i]);
+        must(mkdir(path, 0755) == 0, path);
+    }
+    snprintf(path, sizeof(path), "%s/init", guest->directory);
+    copy_file(init_path, path);
+    snprintf(path, sizeof(path), "%s/host/image/svc", guest->directory);
+    copy_file(fixture_path, path);
+    guest->control_listener = listen_unix(guest->directory, "control");
+    guest->connect_listener = listen_unix(guest->directory, "connect");
+    snprintf(guest->cgroup, sizeof(guest->cgroup), "%s/%d", cgroup_base, number);
+    must(mkdir(guest->cgroup, 0755) == 0, guest->cgroup);
+
+    guest->router = mmap(NULL, sizeof(*guest->router), PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    must(guest->router != MAP_FAILED && pipe2(go, O_CLOEXEC) == 0, "guest");
+    guest->router->seconds = 3600;
+    guest->router->host = 9;
+    guest->go = go[1];
+    fflush(NULL);
+    guest->pid = (pid_t)syscall(SYS_clone,
+                                CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET |
+                                    CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD,
+                                0, 0, 0, 0);
+    must(guest->pid >= 0, "clone");
+    if (guest->pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        close(go[1]);
+        become_init(guest, go[0]);
+    }
+    close(go[0]);
+    must(run("ip link add out0 type veth peer name eth0 netns %d && "
+             "ip addr add 10.77.0.1/24 dev out0 && ip link set out0 up",
+             (int)guest->pid) == 0, "veth");
+    /* A new namespace copies these from the machine; a VM's kernel starts
+     * with 0. The reverse path check would drop every DHCP answer. */
+    in_guest_network(guest, "for d in all default eth0; do echo 0 "
+                            ">/proc/sys/net/ipv4/conf/$d/rp_filter; done");
+    guest->router_pid = fork();
+    must(guest->router_pid >= 0, "fork");
+    if (guest->router_pid == 0)
+        route(guest->router);
+}
+
+static const char *next_line(struct guest *guest, int64_t milliseconds);
+
+static void guest_go(struct guest *guest)
+{
+    must(write(guest->go, "x", 1) == 1, "start init");
+    close(guest->go);
+    if (!wait_for(guest->control_listener, POLLIN, now_ms() + WAIT_MS)) {
+        fail_at(__LINE__, "init did not connect");
+        kill(guest->pid, SIGKILL);
+        return;
+    }
+    guest->control = accept4(guest->control_listener, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(strcmp(next_line(guest, WAIT_MS),
+                 "{\"type\":\"hello\",\"protocol\":1}") == 0);
+}
+
+/* The next line from init, "<end>" after its last, "<nothing>" in time. */
+static const char *next_line(struct guest *guest, int64_t milliseconds)
+{
+    static char line[8192];
+    int64_t deadline = now_ms() + milliseconds;
+    for (;;) {
+        char *end = memchr(guest->line, '\n', guest->used);
+        if (end) {
+            size_t length = (size_t)(end - guest->line);
+            memcpy(line, guest->line, length);
+            line[length] = '\0';
+            guest->used -= length + 1;
+            memmove(guest->line, end + 1, guest->used);
+            return line;
+        }
+        if (guest->control < 0)
+            return "<end>";
+        if (!wait_for(guest->control, POLLIN, deadline))
+            return "<nothing>";
+        ssize_t n = read(guest->control, guest->line + guest->used,
+                         sizeof(guest->line) - guest->used);
+        if (n <= 0)
+            return "<end>";
+        guest->used += (size_t)n;
+    }
+}
+
+static int expect_line(struct guest *guest, const char *want, int line)
+{
+    const char *got = next_line(guest, WAIT_MS);
+    if (strcmp(got, want) == 0)
+        return 1;
+    fprintf(stderr, "FAIL: %s:%d (%s): expected %s, got %s\n", __FILE__, line,
+            scenario, want, got);
+    failures++;
+    return 0;
+}
+#define EXPECT(guest, want) expect_line(guest, want, __LINE__)
+
+static void say(struct guest *guest, const char *line)
+{
+    size_t length = strlen(line);
+    must(write(guest->control, line, length) == (ssize_t)length &&
+             write(guest->control, "\n", 1) == 1, "write to init");
+}
+
+/* ARGV and EXTRA are JSON; EXTRA starts with a comma or is empty. */
+static void configure(struct guest *guest, const char *argv, const char *user,
+                      const char *connects, int grace, const char *extra)
+{
+    char line[8192];
+    snprintf(line, sizeof(line),
+             "{\"type\":\"config\",\"name\":\"web\",\"argv\":%s,"
+             "\"env\":[\"MARK=do-not-print\"],\"user\":\"%s\",\"workdir\":\"\","
+             "\"port\":8080,\"connects\":%s,\"stopGraceMs\":%d,"
+             "\"timeMs\":1797900000000%s}",
+             argv, user, connects, grace, extra);
+    say(guest, line);
+}
+
+static const char *guest_file(const struct guest *guest, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", guest->directory, name);
+    return read_text(path);
+}
+
+static int console_has(const struct guest *guest, const char *text)
+{
+    const char *console = guest_file(guest, "host/console");
+    if (strstr(console, text))
+        return 1;
+    fprintf(stderr, "--- console without \"%s\":\n%s---\n", text, console);
+    return 0;
+}
+
+/* Lets init finish and checks that process 1 ended by its own decision. */
+static void guest_end(struct guest *guest)
+{
+    int status = 0;
+    if (guest->control >= 0)
+        close(guest->control);
+    int64_t deadline = now_ms() + WAIT_MS;
+    pid_t pid;
+    int fd = (int)syscall(SYS_pidfd_open, guest->pid, 0);
+    must(fd >= 0, "pidfd");
+    if (!wait_for(fd, POLLIN, deadline)) {
+        fail_at(__LINE__, "init did not power off");
+        kill(guest->pid, SIGKILL);
+    }
+    close(fd);
+    pid = waitpid(guest->pid, &status, 0);
+    CHECK(pid == guest->pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(!strstr(guest_file(guest, "host/kernel"), "do-not-print"));
+    CHECK(guest->router->sourced == 0); /* RFC 2131, 4.1 */
+    kill(guest->router_pid, SIGKILL);
+    waitpid(guest->router_pid, NULL, 0);
+    close(guest->control_listener);
+    close(guest->connect_listener);
+    munmap(guest->router, sizeof(*guest->router));
+    /* The cable usually went with the guest's namespace already. */
+    int gone = system("ip link delete out0 2>/dev/null");
+    (void)gone;
+    if (failures != failures_before)
+        fprintf(stderr, "--- kernel console:\n%s", guest_file(guest,
+                                                              "host/kernel"));
+}
+
+static void guest_run(struct guest *guest, const char *name, const char *argv)
+{
+    guest_prepare(guest, name);
+    guest_go(guest);
+    configure(guest, argv, "", "[]", 3000, "");
+}
+
+static void stop(struct guest *guest, const char *exited)
+{
+    say(guest, "{\"type\":\"stop\"}");
+    EXPECT(guest, exited);
+    EXPECT(guest, "<end>");
+}
+#define ENDED "{\"type\":\"exited\",\"code\":0,\"signal\":15,\"oom\":false}"
+
+/* Runs COMMAND in init's network namespace; its output, errors included. */
+static const char *in_guest_network(const struct guest *guest,
+                                    const char *command)
+{
+    static char output[65536];
+    int out[2];
+    size_t used = 0;
+    ssize_t n;
+    must(pipe(out) == 0, "pipe");
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/ns/net", (int)guest->pid);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0 || setns(fd, CLONE_NEWNET) != 0 || dup2(out[1], 1) < 0 ||
+            dup2(out[1], 2) < 0)
+            _exit(126);
+        close(out[0]);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    close(out[1]);
+    while (used < sizeof(output) - 1 &&
+           (n = read(out[0], output + used, sizeof(output) - 1 - used)) > 0)
+        used += (size_t)n;
+    output[used] = '\0';
+    close(out[0]);
+    waitpid(pid, NULL, 0);
+    return output;
+}
+
+/* ---- connections ---- */
+
+static int dial(const struct guest *guest)
+{
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    snprintf(address.sun_path, sizeof(address.sun_path), "%.80s/host/service",
+             guest->directory);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0)
+        return fd;
+    close(fd);
+    return -1;
+}
+
+/* Reads to the end. "<reset>" and "<nothing>" stand for the other endings. */
+static const char *read_end(int fd)
+{
+    static char text[1 << 16];
+    size_t used = 0;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (used < sizeof(text) - 16) {
+        if (!wait_for(fd, POLLIN, deadline)) {
+            strcpy(text + used, "<nothing>");
+            return text;
+        }
+        ssize_t n = read(fd, text + used, sizeof(text) - 16 - used);
+        if (n < 0) {
+            strcpy(text + used, "<reset>");
+            return text;
+        }
+        if (n == 0)
+            break;
+        used += (size_t)n;
+    }
+    text[used] = '\0';
+    return text;
+}
+
+/* The echo service answers only after the client ended its half. */
+static int echo_works(const struct guest *guest)
+{
+    int fd = dial(guest);
+    if (fd < 0)
+        return 0;
+    int sent = write(fd, "abc", 3) == 3 && shutdown(fd, SHUT_WR) == 0;
+    /* ((97 * 31) + 98) * 31 + 99 */
+    int same = sent && strcmp(read_end(fd), "3 96354\nabc") == 0;
+    close(fd);
+    return same;
+}
+
+/* connect(2) through the wire: 0, an errno, or ETIMEDOUT after a second. */
+static int knock(int family, const char *address, int port)
+{
+    struct sockaddr_in6 six = { .sin6_family = AF_INET6,
+                                .sin6_port = htons((uint16_t)port),
+                                .sin6_scope_id = if_nametoindex("out0") };
+    struct sockaddr_in four = { .sin_family = AF_INET,
+                                .sin_port = htons((uint16_t)port) };
+    int error = 0;
+    socklen_t size = sizeof(error);
+    int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (family == AF_INET6) {
+        inet_pton(family, address, &six.sin6_addr);
+        connect(fd, (struct sockaddr *)&six, sizeof(six));
+    } else {
+        inet_pton(family, address, &four.sin_addr);
+        connect(fd, (struct sockaddr *)&four, sizeof(four));
+    }
+    if (!wait_for(fd, POLLOUT, now_ms() + 1000))
+        error = ETIMEDOUT;
+    else
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size);
+    close(fd);
+    return error;
+}
+
+/* ---- scenarios ---- */
+
+static void test_life(void)
+{
+    struct guest g;
+    guest_run(&g, "start, relay and stop", "[\"/svc\",\"echo\",\"8080\"]");
+    EXPECT(&g, READY);
+    CHECK(echo_works(&g) && echo_works(&g));
+    say(&g, "{\"type\":\"ports\"}");
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[8080]}");
+    say(&g, "{\"type\":\"time\",\"timeMs\":1797900005000}");
+    stop(&g, ENDED);
+    CHECK(strcmp(guest_file(&g, "host/clock"),
+                 "1797900000000\n1797900005000\n") == 0);
+    guest_end(&g);
+}
+
+static void test_ends(void)
+{
+    static const struct { const char *argv, *exited; } cases[] = {
+        { "[\"/svc\",\"exit\",\"0\"]",
+          "{\"type\":\"exited\",\"code\":0,\"signal\":0,\"oom\":false}" },
+        { "[\"/svc\",\"exit\",\"42\"]",
+          "{\"type\":\"exited\",\"code\":42,\"signal\":0,\"oom\":false}" },
+        { "[\"/svc\",\"signal\",\"11\"]",
+          "{\"type\":\"exited\",\"code\":0,\"signal\":11,\"oom\":false}" },
+        { "[\"/svc\",\"signal\",\"9\"]",
+          "{\"type\":\"exited\",\"code\":0,\"signal\":9,\"oom\":false}" },
+        { "[\"/svc\",\"oom\"]",
+          "{\"type\":\"exited\",\"code\":0,\"signal\":9,\"oom\":true}" },
+        { "[\"/svc\",\"oom-child\"]",
+          "{\"type\":\"exited\",\"code\":3,\"signal\":0,\"oom\":true}" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct guest g;
+        char path[512];
+        guest_prepare(&g, cases[i].argv);
+        snprintf(path, sizeof(path), "%s/memory.max", g.cgroup);
+        must(write_text(path, "50331648") == 0, path);
+        snprintf(path, sizeof(path), "%s/memory.swap.max", g.cgroup);
+        (void)write_text(path, "0"); /* absent without swap */
+        guest_go(&g);
+        configure(&g, cases[i].argv, "", "[]", 1000, "");
+        EXPECT(&g, cases[i].exited);
+        EXPECT(&g, "<end>");
+        guest_end(&g);
+    }
+}
+
+static void test_stop(void)
+{
+    struct guest g;
+    guest_prepare(&g, "a service that ignores the request to end");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"stubborn\",\"8080\"]", "", "[]", 700, "");
+    EXPECT(&g, READY);
+    int64_t start = now_ms();
+    say(&g, "{\"type\":\"stop\"}");
+    say(&g, "{\"type\":\"ports\"}"); /* still answers while it waits */
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[8080]}");
+    EXPECT(&g, "{\"type\":\"exited\",\"code\":0,\"signal\":9,\"oom\":false}");
+    CHECK(now_ms() - start >= 700);
+    guest_end(&g);
+
+    guest_run(&g, "a service that ends in order", "[\"/svc\",\"polite\",\"8080\"]");
+    EXPECT(&g, READY);
+    stop(&g, "{\"type\":\"exited\",\"code\":7,\"signal\":0,\"oom\":false}");
+    CHECK(console_has(&g, "ending\n"));
+    guest_end(&g);
+
+    guest_run(&g, "the host goes away", "[\"/svc\",\"echo\",\"8080\"]");
+    EXPECT(&g, READY);
+    guest_end(&g);
+
+    guest_prepare(&g, "stop before the configuration");
+    guest_go(&g);
+    say(&g, "{\"type\":\"stop\"}");
+    EXPECT(&g, "<end>");
+    guest_end(&g);
+}
+
+static void test_failures(void)
+{
+    static const struct {
+        const char *name, *argv, *user, *extra, *want;
+    } cases[] = {
+        { "a missing command", "[\"/none\"]", "", "", "exec" },
+        { "a missing command on PATH", "[\"none\"]", "", "", "exec" },
+        { "a directory as command", "[\"/etc\"]", "", "", "exec" },
+        { "an unknown user", "[\"/svc\"]", "nobody-here", "", "exec" },
+        { "an unknown field", "[\"/svc\"]", "", ",\"more\":1", "config" },
+    };
+    struct guest g;
+    char want[96];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        guest_prepare(&g, cases[i].name);
+        guest_go(&g);
+        configure(&g, cases[i].argv, cases[i].user, "[]", 1000, cases[i].extra);
+        snprintf(want, sizeof(want),
+                 "{\"type\":\"failed\",\"stage\":\"%s\",\"detail\":\"",
+                 cases[i].want);
+        const char *got = next_line(&g, WAIT_MS);
+        CHECK(strncmp(got, want, strlen(want)) == 0);
+        CHECK(!strstr(got, "do-not-print"));
+        EXPECT(&g, "<end>");
+        guest_end(&g);
+    }
+
+    guest_run(&g, "a malformed line while the service runs",
+              "[\"/svc\",\"echo\",\"8080\"]");
+    EXPECT(&g, READY);
+    say(&g, "{\"type\":\"nonsense\"}");
+    EXPECT(&g, ENDED);
+    guest_end(&g);
+}
+
+static void test_ready(void)
+{
+    struct guest g;
+    guest_run(&g, "only another port listens", "[\"/svc\",\"echo\",\"9090\"]");
+    CHECK(strcmp(next_line(&g, 1000), "<nothing>") == 0);
+    say(&g, "{\"type\":\"ports\"}");
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[9090]}");
+    CHECK(!echo_works(&g));
+    stop(&g, ENDED);
+    guest_end(&g);
+
+    guest_run(&g, "an address the host cannot use comes first",
+              "[\"/svc\",\"late\",\"8080\"]");
+    EXPECT(&g, READY);
+    CHECK(console_has(&g, "other address"));
+    CHECK(echo_works(&g));
+    stop(&g, ENDED);
+    guest_end(&g);
+
+    guest_run(&g, "both address families", "[\"/svc\",\"dual\",\"8080\"]");
+    EXPECT(&g, READY);
+    CHECK(echo_works(&g));
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
+/* The rule text nft itself decodes from the kernel, not our messages. */
+static void check_rules(const char *rules)
+{
+    static const char *const wanted[] = {
+        "table inet hamn", "type filter hook input priority filter; policy drop;",
+        "iifname \"lo\" accept", "ct state established,related accept",
+        "iifname \"eth0\"", "udp sport 67", "udp dport 68",
+    };
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++)
+        if (!strstr(rules, wanted[i])) {
+            fprintf(stderr, "FAIL: (%s) no \"%s\" in\n%s", scenario, wanted[i],
+                    rules);
+            failures++;
+        }
+}
+
+static void test_filter(void)
+{
+    struct guest g;
+    char address[64] = "", command[256];
+    guest_prepare(&g, "the filter precedes the network");
+    g.router->mode = ROUTER_SILENT;
+    guest_go(&g);
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (g.router->discovers == 0 && now_ms() < deadline)
+        poll(NULL, 0, 5);
+    CHECK(g.router->discovers > 0);
+    check_rules(in_guest_network(&g, "nft list ruleset"));
+    /* No address yet, so no service; the configuration alone starts none. */
+    configure(&g, "[\"/svc\",\"dual\",\"8080\"]", "", "[]", 1000, "");
+    CHECK(strcmp(next_line(&g, 300), "<nothing>") == 0);
+    g.router->mode = ROUTER_NORMAL;
+    EXPECT(&g, READY);
+
+    CHECK(knock(AF_INET, "10.77.0.9", 8080) == ETIMEDOUT);
+    CHECK(knock(AF_INET, "10.77.0.9", 81) == ETIMEDOUT);
+    deadline = now_ms() + WAIT_MS;
+    const char *found = NULL;
+    while (!found && now_ms() < deadline) {
+        const char *text = in_guest_network(
+            &g, "ip -6 addr show dev eth0 scope link -tentative");
+        found = strstr(text, "fe80:");
+        if (found)
+            snprintf(address, sizeof(address), "%.*s",
+                     (int)strcspn(found, "/ "), found);
+        else
+            poll(NULL, 0, 50);
+    }
+    CHECK(address[0]);
+    CHECK(knock(AF_INET6, address, 8080) == ETIMEDOUT);
+    CHECK(system("ping -c 1 -W 1 10.77.0.9 >/dev/null 2>&1") != 0);
+    CHECK(echo_works(&g));
+    /* Without the filter the same attempts succeed: it is what stops them. */
+    in_guest_network(&g, "nft flush ruleset");
+    CHECK(knock(AF_INET, "10.77.0.9", 8080) == 0);
+    CHECK(knock(AF_INET, "10.77.0.9", 81) == ECONNREFUSED);
+    CHECK(knock(AF_INET6, address, 8080) == 0);
+    snprintf(command, sizeof(command), "ping -c 1 -W 1 10.77.0.9 >/dev/null 2>&1");
+    CHECK(system(command) == 0);
+    stop(&g, ENDED);
+    guest_end(&g);
+
+    guest_prepare(&g, "no filter, no network");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/host/no-filter", g.directory);
+    must(write_text(path, "") == 0, path);
+    guest_go(&g);
+    const char *got = next_line(&g, WAIT_MS);
+    CHECK(strstr(got, "\"failed\",\"stage\":\"network\""));
+    CHECK(strstr(in_guest_network(&g, "ip link show eth0"), "state DOWN"));
+    CHECK(g.router->discovers == 0);
+    guest_end(&g);
+}
+
+static void answer_once(int listener, const char *text)
+{
+    if (!wait_for(listener, POLLIN, now_ms() + WAIT_MS))
+        return;
+    int fd = accept(listener, NULL, NULL);
+    CHECK(strcmp(read_end(fd), "out") == 0);
+    CHECK(write(fd, text, strlen(text)) == (ssize_t)strlen(text));
+    close(fd);
+}
+
+static void test_outgoing(void)
+{
+    struct sockaddr_in local = { .sin_family = AF_INET, .sin_port = htons(7000) };
+    struct guest g;
+    guest_prepare(&g, "the service reaches the network");
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), on = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    must(bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0 &&
+             listen(listener, 4) == 0, "listen");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"client\",\"10.77.0.1\",\"7000\",\"out\",\"8080\"]",
+              "", "[]", 1000, "");
+    answer_once(listener, "and back");
+    EXPECT(&g, READY);
+    CHECK(console_has(&g, "client 10.77.0.1: 8 bytes: and back"));
+    stop(&g, ENDED);
+    guest_end(&g);
+    close(listener);
+}
+
+static void test_rights(void)
+{
+    struct guest g;
+    guest_run(&g, "what a root service cannot do", "[\"/svc\",\"attack\"]");
+    EXPECT(&g, "{\"type\":\"exited\",\"code\":0,\"signal\":0,\"oom\":false}");
+    static const char *const refused[] = {
+        "raw socket", "packet socket", "change filter", "write /proc/sys",
+        "write core pattern", "write sysrq", "write /sys", "remount /proc/sys",
+        "unmount /proc/sys", "network namespace", "init root",
+        "init root entry", "init descriptors", "init memory", "kernel memory",
+        "made device", "made device in /dev", "kernel console",
+    };
+    char text[128];
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(text, sizeof(text), "%s: ALLOWED", refused[i]);
+        CHECK(!strstr(guest_file(&g, "host/console"), text));
+        snprintf(text, sizeof(text), "%s: ", refused[i]);
+        CHECK(console_has(&g, text));
+    }
+    CHECK(console_has(&g, "null device: opens\n"));
+    CHECK(console_has(&g, "initial files: hidden\n"));
+    guest_end(&g);
+
+    guest_prepare(&g, "an ordinary user");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/host/image/etc", g.directory);
+    must(mkdir(path, 0755) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc/passwd", g.directory);
+    must(write_text(path, "app:x:1234:55::/home/app:/bin/sh\n") == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc/group", g.directory);
+    must(write_text(path, "app:x:55:\nmore:x:77:app\n") == 0, path);
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"identity\",\"two words\",\"\"]", "app",
+              "[{\"name\":\"db\",\"port\":5432}]", 1000, "");
+    EXPECT(&g, "{\"type\":\"exited\",\"code\":0,\"signal\":0,\"oom\":false}");
+    static const char *const wanted[] = {
+        "uid 1234 gid 55 groups 77\n", "directory /\n", "argument two words\n",
+        "argument \n", "HOME=/home/app\n", "HOSTNAME=web\n",
+        "MARK=do-not-print\n", "terminal no\n", "reopen stdout: opens\n",
+        "CapEff:\t0000000000000000\n", "CapBnd:\t00000000a80405fb\n",
+        "SigBlk:\t0000000000000000\n", "SigIgn:\t0000000000000000\n",
+        "/etc/hosts: 127.0.0.1 web\n", "/etc/hosts: 169.254.77.2 db\n",
+        "/etc/hostname: web\n", "/etc/resolv.conf: nameserver 10.77.0.9\n",
+    };
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++)
+        CHECK(console_has(&g, wanted[i]));
+    CHECK(!strstr(guest_file(&g, "host/console"), "descriptor 3"));
+    guest_end(&g);
+}
+
+/* Children of init now, and how many of them only wait to be collected. */
+static int count_children(const struct guest *guest, int *dead)
+{
+    char path[128], *next;
+    int count = 0;
+    *dead = 0;
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/children", (int)guest->pid,
+             (int)guest->pid);
+    char children[65536];
+    snprintf(children, sizeof(children), "%.65000s", read_text(path));
+    for (char *at = children; *at; at = next) {
+        long pid = strtol(at, &next, 10);
+        if (next == at)
+            break;
+        snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+        const char *state = strrchr(read_text(path), ')');
+        count++;
+        *dead += state && state[1] && state[2] == 'Z';
+        next += strspn(next, " ");
+    }
+    return count;
+}
+
+static void test_orphans(void)
+{
+    struct guest g;
+    int dead, count = 0;
+    guest_run(&g, "orphans are collected",
+              "[\"/svc\",\"orphans\",\"500\",\"8080\"]");
+    EXPECT(&g, READY);
+    int64_t deadline = now_ms() + WAIT_MS;
+    while ((count = count_children(&g, &dead)) != 1 && now_ms() < deadline)
+        poll(NULL, 0, 10);
+    CHECK(count == 1 && dead == 0);
+    CHECK(echo_works(&g));
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
+static void test_lease(void)
+{
+    struct guest g;
+    guest_prepare(&g, "the address is renewed, lost and found again");
+    g.router->seconds = 4;
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (g.router->renewals < 2 && now_ms() < deadline)
+        poll(NULL, 0, 20);
+    CHECK(g.router->renewals >= 2 && g.router->discovers == 1);
+    CHECK(strstr(in_guest_network(&g, "ip -4 addr show dev eth0"),
+                 "10.77.0.9/24"));
+    g.router->host = 23;
+    g.router->mode = ROUTER_MOVES;
+    deadline = now_ms() + WAIT_MS;
+    const char *addresses = "";
+    while (now_ms() < deadline) {
+        addresses = in_guest_network(&g, "ip -4 addr show dev eth0");
+        if (strstr(addresses, "10.77.0.23/24"))
+            break;
+        poll(NULL, 0, 50);
+    }
+    CHECK(strstr(addresses, "10.77.0.23/24") && !strstr(addresses, "10.77.0.9/"));
+    CHECK(strcmp(guest_file(&g, "files/resolv.conf"),
+                 "nameserver 10.77.0.23\n") == 0);
+    CHECK(strstr(in_guest_network(&g, "ip route show default"),
+                 "default via 10.77.0.1 dev eth0"));
+    CHECK(echo_works(&g)); /* the relay never used that address */
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
+/* Links in the image must lead nowhere outside it. */
+static void test_hostile_image(void)
+{
+    struct guest g;
+    char path[512];
+    guest_prepare(&g, "links out of the image");
+    snprintf(path, sizeof(path), "%s/host/secret", g.directory);
+    must(write_text(path, "outside\n") == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc", g.directory);
+    must(mkdir(path, 0755) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc/hosts", g.directory);
+    must(symlink("../../../../host/secret", path) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc/resolv.conf", g.directory);
+    must(symlink("/run/none/resolv.conf", path) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/store", g.directory);
+    must(symlink("/../../host", path) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/host", g.directory);
+    must(mkdir(path, 0755) == 0, path);
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"identity\"]", "", "[]", 1000,
+              ",\"dataMount\":\"/store/deep\"");
+    EXPECT(&g, "{\"type\":\"exited\",\"code\":0,\"signal\":0,\"oom\":false}");
+    CHECK(console_has(&g, "/etc/hosts: 127.0.0.1 web\n"));
+    CHECK(console_has(&g, "/etc/resolv.conf: nameserver 10.77.0.9\n"));
+    CHECK(strcmp(guest_file(&g, "host/secret"), "outside\n") == 0);
+    snprintf(path, sizeof(path), "%s/host/deep", g.directory);
+    CHECK(access(path, F_OK) != 0);
+    snprintf(path, sizeof(path), "%s/host/image/host/deep", g.directory);
+    CHECK(access(path, F_OK) == 0); /* "/host" of the image, not of init */
+    guest_end(&g);
+
+    guest_prepare(&g, "a data directory behind a link to nowhere");
+    snprintf(path, sizeof(path), "%s/host/image/store", g.directory);
+    must(symlink("/../../host", path) == 0, path);
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"identity\"]", "", "[]", 1000,
+              ",\"dataMount\":\"/store/deep\"");
+    CHECK(strstr(next_line(&g, WAIT_MS), "\"failed\",\"stage\":\"mount\""));
+    guest_end(&g);
+
+    guest_prepare(&g, "a link in place of /proc");
+    snprintf(path, sizeof(path), "%s/host/image/proc", g.directory);
+    must(symlink("/etc", path) == 0, path);
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    CHECK(strstr(next_line(&g, WAIT_MS), "\"failed\",\"stage\":\"mount\""));
+    guest_end(&g);
+}
+
+/* Takes one request of init's on the connect port, checking the name. */
+static int take_request(const struct guest *guest, const char *want)
+{
+    char line[600];
+    size_t used = 0;
+    int64_t deadline = now_ms() + WAIT_MS;
+    if (!wait_for(guest->connect_listener, POLLIN, deadline))
+        return -1;
+    int fd = accept4(guest->connect_listener, NULL, NULL, SOCK_CLOEXEC);
+    while (used < sizeof(line) - 1 && wait_for(fd, POLLIN, deadline) &&
+           read(fd, line + used, 1) == 1 && line[used] != '\n')
+        used++;
+    line[used] = '\0';
+    if (strcmp(line, want) != 0) {
+        fprintf(stderr, "FAIL: (%s) request %s\n", scenario, line);
+        failures++;
+    }
+    return fd;
+}
+
+static void test_targets(void)
+{
+    struct guest g;
+    guest_prepare(&g, "connections to targets");
+    g.router->mode = ROUTER_SILENT;
+    guest_go(&g);
+    /* db has the service's own port. */
+    configure(&g, "[\"/svc\",\"client\",\"db\",\"8080\",\"question\","
+                  "\"cache\",\"6379\",\"x\",\"cache\",\"6379\",\"y\","
+                  "\"cache\",\"6379\",\"z\",\"8080\"]", "",
+              "[{\"name\":\"db\",\"port\":8080},{\"name\":\"cache\",\"port\":6379}]",
+              1000, "");
+    /* The cable is there before the address, the harder order for DHCP. */
+    say(&g, "{\"type\":\"ports\"}");
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[]}");
+    CHECK(strstr(in_guest_network(&g, "ip addr"), "169.254.77.1/24"));
+    int before = g.router->discovers;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (g.router->discovers == before && now_ms() < deadline)
+        poll(NULL, 0, 5);
+    g.router->mode = ROUTER_NORMAL;
+    int fd = take_request(&g, "{\"connect\":\"db\"}");
+    /* The answer in pieces, with the target's first bytes behind it. */
+    const char *const pieces[] = { "{\"ok\"", ":true}", "\nwel", "come " };
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(write(fd, pieces[i], strlen(pieces[i])) > 0);
+        poll(NULL, 0, 20);
+    }
+    /* The client's end of input arrives while the other half is open. */
+    CHECK(strcmp(read_end(fd), "question") == 0);
+    CHECK(write(fd, "answer", 6) == 6);
+    close(fd);
+    static const char *const refusals[] = {
+        "{\"ok\":false,\"reason\":\"stopped\"}\n", "nonsense\n", "",
+    };
+    for (size_t i = 0; i < 3; i++) {
+        fd = take_request(&g, "{\"connect\":\"cache\"}");
+        CHECK(write(fd, refusals[i], strlen(refusals[i])) >= 0);
+        if (refusals[i][0])
+            CHECK(strcmp(read_end(fd), "") == 0);
+        close(fd);
+    }
+    EXPECT(&g, READY);
+    CHECK(console_has(&g, "client db: 14 bytes: welcome answer\n"));
+    CHECK(!strstr(guest_file(&g, "host/console"), "nonsense"));
+    CHECK(echo_works(&g));
+    /* The targets' addresses are not the service's own: not in "ports". */
+    say(&g, "{\"type\":\"ports\"}");
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[8080]}");
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
+/* Lets in whoever asks until READY arrives; returns how many asked. */
+static int admit(struct guest *guest, int *held, int capacity)
+{
+    int count = 0;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (now_ms() < deadline) {
+        struct pollfd wait[2] = { { guest->connect_listener, POLLIN, 0 },
+                                  { guest->control, POLLIN, 0 } };
+        if (poll(wait, 2, 1000) <= 0)
+            continue;
+        if (!wait[0].revents)
+            break;
+        int fd = accept4(guest->connect_listener, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0 || count == capacity)
+            break;
+        held[count++] = fd;
+        char byte = 0;
+        while (wait_for(fd, POLLIN, deadline) && read(fd, &byte, 1) == 1 &&
+               byte != '\n')
+            ;
+        CHECK(write(fd, "{\"ok\":true}\n.", 13) == 13);
+    }
+    return count;
+}
+
+static void test_limits(void)
+{
+    static int held[400];
+    struct guest g;
+    guest_prepare(&g, "64 connections to one target");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"crowd\",\"70\",\"a\",\"1\",\"8080\"]", "",
+              "[{\"name\":\"a\",\"port\":1}]", 1000, "");
+    int count = admit(&g, held, 400);
+    CHECK(count == 64);
+    EXPECT(&g, READY);
+    CHECK(console_has(&g, "crowd a: 64 of 70\n"));
+    stop(&g, ENDED);
+    guest_end(&g);
+    for (int i = 0; i < count; i++)
+        close(held[i]);
+
+    guest_prepare(&g, "200 connections in all");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"crowd\",\"60\",\"a\",\"1\",\"b\",\"2\",\"c\","
+                  "\"3\",\"8080\"]", "",
+              "[{\"name\":\"a\",\"port\":1},{\"name\":\"b\",\"port\":2},"
+              "{\"name\":\"c\",\"port\":3}]", 1000, "");
+    count = admit(&g, held, 400);
+    CHECK(count == 180);
+    EXPECT(&g, READY);
+    int before = count;
+    while (count < before + 20 && (held[count] = dial(&g)) >= 0)
+        count++;
+    CHECK(count == 200);
+    /* Whoever is let in stays; init closes one more at once. */
+    int extra = dial(&g);
+    CHECK(extra >= 0);
+    const char *ending = read_end(extra);
+    CHECK(strcmp(ending, "") == 0 || strcmp(ending, "<reset>") == 0);
+    close(extra);
+    int ended = 0;
+    for (int i = 0; i < count; i++)
+        ended += wait_for(held[i], POLLIN, 0);
+    CHECK(ended == 0);
+    /* A place that becomes free is used again. */
+    close(held[--count]);
+    int again = 0;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (!again && now_ms() < deadline)
+        again = echo_works(&g);
+    CHECK(again);
+    stop(&g, ENDED);
+    guest_end(&g);
+    for (int i = 0; i < count; i++)
+        close(held[i]);
+}
+
+static void test_reset(void)
+{
+    struct guest g;
+    guest_run(&g, "a reset is not an orderly end", "[\"/svc\",\"reset\",\"8080\"]");
+    EXPECT(&g, READY);
+    for (int i = 0; i < 20; i++) {
+        int fd = dial(&g);
+        const char *got = read_end(fd);
+        /* The bytes before a reset may be lost, but it must end. */
+        CHECK(!strstr(got, "<nothing>"));
+        close(fd);
+    }
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
+static void test_output(void)
+{
+    struct guest g;
+    guest_run(&g, "all output up to the last line",
+              "[\"/svc\",\"flood\",\"30000\"]");
+    EXPECT(&g, "{\"type\":\"exited\",\"code\":0,\"signal\":0,\"oom\":false}");
+    const char *at = guest_file(&g, "host/console");
+    char line[64];
+    int i = 0;
+    for (; i < 30000; i++) {
+        int length = snprintf(line, sizeof(line), "line %d of 30000\n", i);
+        if (strncmp(at, line, (size_t)length) != 0)
+            break;
+        at += length;
+    }
+    CHECK(i == 30000 && *at == '\0');
+    guest_end(&g);
+}
+
+/* ---- the test's own surroundings ---- */
+
+static int has_word(const char *path, const char *word)
+{
+    const char *found = strstr(read_text(path), word);
+    return found && (found[strlen(word)] == ' ' || found[strlen(word)] == '\n');
+}
+
+#define LEAF "/hamn-init-test-leaf"
+
+static void move_processes(const char *from, const char *to)
+{
+    char all[8192], target[400], number[32], path[400], *next;
+    snprintf(path, sizeof(path), "%s/cgroup.procs", from);
+    snprintf(target, sizeof(target), "%s/cgroup.procs", to);
+    snprintf(all, sizeof(all), "%.8000s", read_text(path));
+    for (char *at = all; *at; at = next + 1) {
+        long pid = strtol(at, &next, 10);
+        if (next == at)
+            break;
+        snprintf(number, sizeof(number), "%ld", pid);
+        (void)write_text(target, number); /* it may have ended */
+    }
+}
+
+/* A place for the guests' cgroups with memory accounting. */
+static void prepare_cgroup(void)
+{
+    static const char mountpoint[] = "/sys/fs/cgroup";
+    char own[256] = "", path[400], leaf[320];
+    char *parent = cgroup_parent;
+    const char *line = strstr(read_text("/proc/self/cgroup"), "0::/");
+    must(line != NULL, "cgroup v2");
+    snprintf(own, sizeof(own), "%.*s", (int)strcspn(line + 3, "\n"), line + 3);
+    snprintf(parent, sizeof(cgroup_parent), "%s%s", mountpoint,
+             strcmp(own, "/") == 0 ? "" : own);
+    snprintf(path, sizeof(path), "%s/cgroup.subtree_control", parent);
+    if (!has_word(path, "memory") && write_text(path, "+memory") != 0) {
+        /* A group with processes cannot also have children with limits. */
+        snprintf(leaf, sizeof(leaf), "%s" LEAF, parent);
+        must(mkdir(leaf, 0755) == 0, leaf);
+        moved = 1;
+        move_processes(parent, leaf);
+        must(write_text(path, "+memory") == 0, path);
+    }
+    snprintf(cgroup_base, sizeof(cgroup_base), "%.250s/hamn-init-test-%d", parent,
+             (int)getpid());
+    must(mkdir(cgroup_base, 0755) == 0, cgroup_base);
+    snprintf(path, sizeof(path), "%.260s/cgroup.subtree_control", cgroup_base);
+    must(write_text(path, "+memory") == 0, path);
+}
+
+static int remove_entry(const char *path, const struct stat *info, int flag,
+                        struct FTW *walk)
+{
+    (void)info;
+    (void)flag;
+    (void)walk;
+    return remove(path);
+}
+
+static int remove_group(const char *path, const struct stat *info, int flag,
+                        struct FTW *walk)
+{
+    (void)info;
+    (void)walk;
+    if (flag == FTW_DP)
+        (void)rmdir(path); /* the files in it cannot be removed */
+    return 0;
+}
+
+static pid_t owner;
+
+static void clean_up(void)
+{
+    if (getpid() != owner)
+        return;
+    if (work[0])
+        nftw(work, remove_entry, 16, FTW_DEPTH | FTW_PHYS | FTW_MOUNT);
+    if (cgroup_base[0])
+        nftw(cgroup_base, remove_group, 16, FTW_DEPTH | FTW_PHYS);
+    if (moved) {
+        char path[400], leaf[320];
+        snprintf(leaf, sizeof(leaf), "%s" LEAF, cgroup_parent);
+        snprintf(path, sizeof(path), "%s/cgroup.subtree_control",
+                 cgroup_parent);
+        (void)write_text(path, "-memory");
+        move_processes(leaf, cgroup_parent);
+        if (rmdir(leaf) != 0)
+            fprintf(stderr, "test_init_linux: %s stays: %s\n", leaf,
+                    strerror(errno));
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 3) {
+        fprintf(stderr, "usage: test_init_linux HAMN_INIT SERVICE_FIXTURE\n");
+        return 2;
+    }
+    if (geteuid() != 0) {
+        fprintf(stderr, "test_init_linux: needs root\n");
+        return 2;
+    }
+    owner = getpid();
+    atexit(clean_up);
+    signal(SIGPIPE, SIG_IGN);
+    init_path = argv[1];
+    fixture_path = argv[2];
+    snprintf(work, sizeof(work), "/tmp/hamn-init-test-XXXXXX");
+    must(mkdtemp(work) != NULL && chmod(work, 0755) == 0, work);
+    prepare_cgroup();
+    /* The "outside" network is the test's own, not the machine's. */
+    must(unshare(CLONE_NEWNET) == 0 &&
+             run("ip link set lo up; for d in all default; do "
+                 "echo 0 >/proc/sys/net/ipv4/conf/$d/rp_filter; done") == 0,
+         "network namespace");
+    test_life();
+    test_ends();
+    test_stop();
+    test_failures();
+    test_ready();
+    test_filter();
+    test_outgoing();
+    test_rights();
+    test_orphans();
+    test_lease();
+    test_hostile_image();
+    test_targets();
+    test_limits();
+    test_reset();
+    test_output();
+    if (failures) {
+        fprintf(stderr, "FAIL: %d checks of hamn-init in namespaces failed\n",
+                failures);
+        return 1;
+    }
+    printf("PASS: hamn-init in namespaces\n");
+    return 0;
+}

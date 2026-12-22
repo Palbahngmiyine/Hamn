@@ -586,7 +586,7 @@ test-guest-deployment: host $(DEPLOYMENT_RECOVERY_TEST)
 	bash guest/tests/test_configure_docker.sh
 	bash guest/tests/test_verify_image_contract.sh
 	bash guest/tests/test_guest_image_builder.sh
-	$(MAKE) -C guest test-strict-json test-image-tools
+	$(MAKE) -C guest test-strict-json test-image-tools test-init
 
 test-diagnostics: host
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test diagnostics

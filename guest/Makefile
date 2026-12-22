@@ -41,6 +41,27 @@ IMAGE_TOOL_TEST := $(TEST_BUILD)/test_image_tool
 IMAGE_TOOL_UNDER_TEST := $(TEST_BUILD)/hamn-image-tool
 GUEST_TEST_FIXTURE := $(TEST_BUILD)/guest-test-fixture
 
+# hamn-init is the first process of a service VM. It never enters the guest
+# image or `install`: the release puts it into the boot kit. The portable part
+# also builds and is tested on macOS; the rest needs Linux.
+INIT_FLAGS := $(CFLAGS) -Werror -I.
+INIT_PORTABLE_SRCS := init/message.c init/lines.c init/relay.c init/dhcp.c \
+                      init/user.c init/netfiles.c init/policy.c \
+                      init/outcome.c json/strict_json.c
+INIT_LINUX_SRCS := init/main.c init/netlink.c init/filter.c init/link.c \
+                   init/mesh.c init/rootfs.c init/service.c init/ready.c
+INIT_HDRS := $(wildcard init/*.h) json/strict_json.h
+INIT_BIN := build/hamn-init
+KIT_TOOL := build/hamn-kit-tool
+KIT_TOOL_SRCS := init/kit_tool.c image/image_util.c image/digest.c \
+                 json/strict_json.c
+INIT_TEST := $(TEST_BUILD)/test_init
+INIT_KIT_TEST := $(TEST_BUILD)/test_init_kit
+INIT_KIT_TOOL_UNDER_TEST := $(TEST_BUILD)/hamn-kit-tool-under-test
+INIT_FIXTURE := $(TEST_BUILD)/init-service-fixture
+INIT_UNDER_TEST := $(TEST_BUILD)/hamn-init-in-namespaces
+INIT_LINUX_TEST := $(TEST_BUILD)/test_init_linux
+
 all: $(AGENT_BIN) $(GUEST_JSON_BIN)
 
 $(AGENT_BIN): $(AGENT_SRCS) Makefile
@@ -133,6 +154,78 @@ test-image-tools: $(IMAGE_TOOL_TEST) $(IMAGE_TOOL_UNDER_TEST)
 	$(IMAGE_TOOL_TEST)
 	bash tests/test_image_tools.sh $(IMAGE_TOOL_UNDER_TEST)
 
-.PHONY: all install install-common clean image-tool test-agent test-cri-status \
+init: $(INIT_BIN)
+
+# Static, because the initial RAM file system has no libraries.
+$(INIT_BIN): init/vm.c $(INIT_LINUX_SRCS) $(INIT_PORTABLE_SRCS) $(INIT_HDRS) \
+		Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(INIT_FLAGS) -static -s init/vm.c $(INIT_LINUX_SRCS) \
+		$(INIT_PORTABLE_SRCS) -lm -o $@
+
+$(KIT_TOOL): $(KIT_TOOL_SRCS) image/image_util.h image/digest.h \
+		json/strict_json.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(INIT_FLAGS) $(KIT_TOOL_SRCS) -lm -o $@
+
+# make boot-kit KERNEL=/boot/vmlinuz-R MODULES=/lib/modules/R OUT=DIR writes
+# DIR/{kernel,initrd,manifest}, which HAMN_BOOT_KIT_DIR gives to a host build.
+# Paths are absolute or relative to this directory. INIT names a hamn-init
+# built elsewhere, for assembling a kit on a machine that cannot build one.
+INIT ?= $(INIT_BIN)
+
+boot-kit: $(KIT_TOOL) $(INIT)
+	@test -n "$(KERNEL)" && test -n "$(MODULES)" && test -n "$(OUT)" || { \
+		echo "boot-kit: set KERNEL, MODULES and OUT" >&2; exit 2; }
+	@mkdir -p "$(OUT)"
+	@rm -f "$(OUT)/manifest"
+	@if gzip -t "$(KERNEL)" 2>/dev/null; then \
+		gzip -dc "$(KERNEL)" >"$(OUT)/.unpacked"; \
+	else cp "$(KERNEL)" "$(OUT)/.unpacked"; fi
+	$(KIT_TOOL) "$(OUT)" "$(OUT)/.unpacked" "$(MODULES)" "$(INIT)"; \
+		status=$$?; rm -f "$(OUT)/.unpacked"; exit $$status
+
+$(INIT_TEST): tests/test_init.c $(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_init.c \
+		$(INIT_PORTABLE_SRCS) -lm -o $@
+
+$(INIT_KIT_TOOL_UNDER_TEST): $(KIT_TOOL_SRCS) image/image_util.h \
+		image/digest.h json/strict_json.h Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) $(KIT_TOOL_SRCS) -lm -o $@
+
+$(INIT_KIT_TEST): tests/test_init_kit.c $(KIT_TOOL_SRCS) image/digest.h \
+		Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_init_kit.c \
+		$(filter-out init/kit_tool.c,$(KIT_TOOL_SRCS)) -lm -o $@
+
+# INIT_TEST_SEED repeats the random parts of an earlier run of test_init.
+test-init: $(INIT_TEST) $(INIT_KIT_TEST) $(INIT_KIT_TOOL_UNDER_TEST)
+	$(INIT_TEST) $(INIT_TEST_SEED)
+	$(INIT_KIT_TEST) $(INIT_KIT_TOOL_UNDER_TEST)
+
+$(INIT_FIXTURE): tests/init_service_fixture.c Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) -static tests/init_service_fixture.c -o $@
+
+$(INIT_UNDER_TEST): tests/init_test_platform.c $(INIT_LINUX_SRCS) \
+		$(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) -static tests/init_test_platform.c \
+		$(INIT_LINUX_SRCS) $(INIT_PORTABLE_SRCS) -lm -o $@
+
+$(INIT_LINUX_TEST): tests/test_init_linux.c Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) tests/test_init_linux.c -o $@
+
+# Root, cgroup v2, ip and nft; tests/test_init_linux.c says what it touches.
+test-init-linux: $(INIT_LINUX_TEST) $(INIT_UNDER_TEST) $(INIT_FIXTURE)
+	$(INIT_LINUX_TEST) $(INIT_UNDER_TEST) $(INIT_FIXTURE)
+
+.PHONY: all install install-common clean init boot-kit test-init \
+	test-init-linux \
+	image-tool test-agent test-cri-status \
 	test-mount-inotify test-deployment-transaction test-strict-json \
 	test-image-tools

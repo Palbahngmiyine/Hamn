@@ -1,0 +1,161 @@
+/*
+ * platform.h for test_init_linux.c: hamn-init's own main.c as process 1 of
+ * new namespaces instead of a virtual machine. The test lays the root
+ * directory out like the initial RAM file system and adds /host:
+ *
+ *   /host/control, /host/connect  unix sockets the test listens on (for the
+ *                                 vsock ports 1024 and 1026)
+ *   /host/service                 unix socket init listens on (port 1025)
+ *   /host/console, /host/kernel   what the service and init print
+ *   /host/clock                   every clock setting, one per line
+ *   /host/image, /host/data       directories in place of the two disks
+ *   /host/no-GROUP                makes loading that module group fail
+ *
+ * Left out, because the machine that runs the test shares them: module
+ * loading, the clock, the limit on user namespaces and the power switch.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "init/limits.h"
+#include "init/platform.h"
+
+const struct platform_paths platform_paths = {
+    .cgroup = "/cgroup",
+    .root = "/root",
+    .data = "/data",
+    .files = "/files",
+};
+const char *const platform_network_device = "eth0";
+
+int platform_prepare(void)
+{
+    int fd = open("/host/kernel", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    return fd >= 0 && dup2(fd, 0) >= 0 && dup2(fd, 1) >= 0 && dup2(fd, 2) >= 0
+               ? 0 : -1;
+}
+
+int platform_load_modules(enum platform_modules group)
+{
+    static const char *const refusals[] = {
+        [MODULES_HOST] = "/host/no-host",
+        [MODULES_FILTER] = "/host/no-filter",
+        [MODULES_CONNECTS] = "/host/no-connects",
+    };
+    if (access(refusals[group], F_OK) != 0)
+        return 0;
+    errno = ENOKEY;
+    return -1;
+}
+
+int platform_restrict_kernel(void)
+{
+    return 0;
+}
+
+static int show(const char *source, const char *target)
+{
+    return mount(source, target, NULL, MS_BIND, NULL) == 0 &&
+           mount(NULL, target, NULL, MS_REMOUNT | MS_BIND | MS_NODEV, NULL) == 0
+               ? 0 : -1;
+}
+
+int platform_mount_root(void)
+{
+    return show("/host/image", platform_paths.root);
+}
+
+int platform_mount_data(void)
+{
+    return show("/host/data", platform_paths.data);
+}
+
+int platform_open_output(void)
+{
+    return open("/host/console", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                0600);
+}
+
+static int host_socket(const char *path, int flags, int listening)
+{
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | flags, 0);
+    int failed = fd < 0;
+    if (!failed && listening)
+        failed = bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+                 listen(fd, INIT_SERVICE_CONNECTIONS_MAX) != 0;
+    else if (!failed)
+        failed = connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0;
+    if (!failed)
+        return fd;
+    if (fd >= 0)
+        close(fd);
+    return -1;
+}
+
+int platform_connect_control(void)
+{
+    int fd = host_socket("/host/control", 0, 0);
+    return fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 ? fd : -1;
+}
+
+int platform_connect_host(uint32_t port)
+{
+    if (port == INIT_CONNECT_PORT)
+        return host_socket("/host/connect", SOCK_NONBLOCK, 0);
+    errno = ECONNREFUSED;
+    return -1;
+}
+
+int platform_listen_service(void)
+{
+    return host_socket("/host/service", SOCK_NONBLOCK, 1);
+}
+
+int platform_accept_service(int listener)
+{
+    return accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+}
+
+int64_t platform_clock_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int platform_set_clock_ms(int64_t now)
+{
+    FILE *file = fopen("/host/clock", "ae");
+    if (!file)
+        return -1;
+    fprintf(file, "%lld\n", (long long)now);
+    return fclose(file);
+}
+
+void platform_remove_initial_files(void)
+{
+    unlink("/init");
+}
+
+/* The end of this process ends the PID namespace. Like the real one, it waits
+ * until the host has read everything, here without a limit. */
+void platform_power_off(int control)
+{
+    char byte;
+    if (control >= 0) {
+        fcntl(control, F_SETFL, 0);
+        shutdown(control, SHUT_WR);
+        while (read(control, &byte, 1) > 0)
+            ;
+    }
+    _exit(0);
+}
