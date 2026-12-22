@@ -1,4 +1,12 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+// The kit's form is shared with the release builder, which tests it.
+#[path = "tools/hamn-dev/src/release/boot_kit.rs"]
+mod boot_kit;
 
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -26,6 +34,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-isysroot");
         println!("cargo:rustc-link-arg={}", sdk.display());
     }
+    embed_boot_kit();
     let version = release_version(&root);
     let native = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("core");
     let mut make = Command::new("make");
@@ -76,6 +85,76 @@ fn main() {
     }
     for key in ["HAMN_VERSION", "SDKROOT", "HAMN_SYSTEM_SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={key}");
+    }
+}
+
+/// Links the boot kit in the directory `HAMN_BOOT_KIT_DIR` into the hamn
+/// executable, as the sections host/service/bootkit.h describes. Unset or
+/// empty, the build succeeds and the executable refuses to start service VMs.
+/// Any other value must be an absolute path to a well-formed kit
+/// (tools/hamn-dev/src/release/boot_kit.rs), or the build fails.
+fn embed_boot_kit() {
+    println!("cargo:rerun-if-env-changed=HAMN_BOOT_KIT_DIR");
+    let Some(kit) = env::var_os("HAMN_BOOT_KIT_DIR").filter(|value| !value.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    assert!(kit.is_absolute(), "HAMN_BOOT_KIT_DIR must be an absolute path");
+    for name in ["manifest", "kernel", "initrd"] {
+        println!("cargo:rerun-if-changed={}", kit.join(name).display());
+    }
+    let (_, manifest) =
+        boot_kit::validate(&kit, &sha256).unwrap_or_else(|error| panic!("HAMN_BOOT_KIT_DIR: {error}"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("boot-kit");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir(&out).expect("cannot create the boot kit output directory");
+    fs::write(out.join("manifest"), manifest).expect("cannot copy the boot kit manifest");
+    fs::copy(kit.join("initrd"), out.join("initrd")).expect("cannot copy the boot kit initrd");
+    // -n leaves out the name and time, so equal kits give equal executables.
+    let packed = fs::File::create(out.join("kernel.gz")).expect("cannot create the compressed kernel");
+    let input = fs::File::open(kit.join("kernel")).expect("cannot open the boot kit kernel");
+    let status = Command::new("/usr/bin/gzip")
+        .args(["-n", "-9", "-c"])
+        .stdin(input)
+        .stdout(Stdio::from(packed))
+        .status()
+        .expect("/usr/bin/gzip is required to embed the boot kit");
+    assert!(status.success(), "cannot compress the boot kit kernel");
+    let sections = [
+        (boot_kit::MANIFEST_SECTION, "manifest"),
+        (boot_kit::KERNEL_SECTION, "kernel.gz"),
+        (boot_kit::INITRD_SECTION, "initrd"),
+    ];
+    let size: u64 = sections.iter().map(|(_, file)| fs::metadata(out.join(file)).unwrap().len()).sum();
+    assert!(size <= boot_kit::EMBEDDED_LIMIT, "the compressed boot kit is {size} bytes, over the limit");
+    let mut arguments = Vec::new();
+    for (section, file) in sections {
+        let path = out.join(file).into_os_string().into_string().expect("OUT_DIR must be UTF-8");
+        arguments.extend(["-sectcreate".into(), boot_kit::SEGMENT.into(), section.to_owned(), path]);
+    }
+    // Data only: never writable or executable.
+    arguments.extend(["-segprot", boot_kit::SEGMENT, "r", "r"].map(str::to_owned));
+    for argument in arguments {
+        println!("cargo:rustc-link-arg-bins=-Xlinker");
+        println!("cargo:rustc-link-arg-bins={argument}");
+    }
+}
+
+/// Lowercase hex SHA-256 of a file, by the system's own tool: the build script
+/// has no dependencies.
+fn sha256(path: &Path) -> Result<String, String> {
+    let output = Command::new("/usr/bin/shasum")
+        .args(["-a", "256", "-b"])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("/usr/bin/shasum: {error}"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let digest = text.split(' ').next().unwrap_or_default();
+    // shasum starts the line with a backslash when it escapes the file name.
+    let digest = digest.strip_prefix('\\').unwrap_or(digest);
+    if output.status.success() && digest.len() == 64 {
+        Ok(digest.to_owned())
+    } else {
+        Err(format!("cannot hash {}: {}", path.display(), String::from_utf8_lossy(&output.stderr)))
     }
 }
 

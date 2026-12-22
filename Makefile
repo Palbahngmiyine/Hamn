@@ -50,6 +50,7 @@ CONSOLE_TEST := $(BUILD)/tests/test_console
 VM_OWNER_TEST := $(BUILD)/tests/test_vm_owner
 SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
 SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
+SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
 FS_TEST := $(BUILD)/tests/test_fs
 SEED_MOUNTS_TEST := $(BUILD)/tests/test_cloudinit_mounts
 PROVISION_TEST := $(BUILD)/tests/test_provision
@@ -173,6 +174,23 @@ $(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
 		host/service/relay.h host/service/machine.h
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< -o $@
+
+# The seam program also writes the fixture kit, which the second program embeds
+# as build.rs embeds a real one.
+$(SERVICE_BOOTKIT_TEST): tests/host/test_service_bootkit.c \
+		host/service/bootkit.c host/service/bootkit.h $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang -DHAMN_TEST $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		$< host/service/bootkit.c \
+		$(filter-out $(BUILD)/host/service/bootkit.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+	rm -rf $@-kit
+	$@ --write $@-kit
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(HOST_TEST_OBJS) $(LDFLAGS) -o $@-embedded \
+		-sectcreate __HAMN_KIT __manifest $@-kit/manifest \
+		-sectcreate __HAMN_KIT __kernel $@-kit/kernel.gz \
+		-sectcreate __HAMN_KIT __initrd $@-kit/initrd
 
 $(FS_TEST): tests/host/test_fs.c host/util/fs.c host/util/fs.h
 	@mkdir -p $(dir $@)
@@ -553,7 +571,7 @@ test-qcow2: host
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test qcow2 $(HAMN_QCOW2_IMAGE)
 
 test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) $(FS_TEST) \
-		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) \
+		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
@@ -569,6 +587,8 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(VM_OWNER_TEST)
 	$(SERVICE_MACHINE_TEST)
 	$(SERVICE_RELAY_TEST)
+	$(SERVICE_BOOTKIT_TEST)
+	$(SERVICE_BOOTKIT_TEST)-embedded --embedded
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)

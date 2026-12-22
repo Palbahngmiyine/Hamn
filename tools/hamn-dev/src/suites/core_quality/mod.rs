@@ -69,6 +69,11 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("guest_image_job_is_complete", workflows::guest_image_job_is_complete),
             case("candidate_job_runs_hosted_validation", workflows::candidate_job_runs_hosted_validation),
             case(
+                "release_candidates_embed_the_attested_boot_kit",
+                workflows::release_candidates_embed_the_attested_boot_kit,
+            ),
+            case("ci_tests_the_service_init_on_arm64_linux", workflows::ci_tests_the_service_init_on_arm64_linux),
+            case(
                 "publish_job_promotes_a_keyless_immutable_release",
                 workflows::publish_job_promotes_a_keyless_immutable_release,
             ),

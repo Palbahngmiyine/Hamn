@@ -104,6 +104,20 @@ jobs:
       - name: Build the guest image tool as release publication does
         if: matrix.runner == 'ubuntu-24.04'
         run: make -s --no-print-directory -C guest image-tool
+      # The first process of a service VM: cgroups, namespaces, nftables and
+      # process reaping exist on Linux only, so no macOS gate covers them.
+      # With the runner's own compiler and static libc, as the release job
+      # builds it; as root, because the test makes namespaces and cgroups.
+      - name: Test the service VM init on Linux
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential iproute2 nftables
+          make -s --no-print-directory -C guest test-init
+          sudo make -s --no-print-directory -C guest test-init-linux
 
   # Windows has no Nix, so the runner's preinstalled rustup installs the
   # toolchain rust-toolchain.toml pins (rustup checks its digests). build.rs

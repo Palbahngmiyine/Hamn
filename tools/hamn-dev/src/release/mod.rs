@@ -8,9 +8,11 @@
 //! arguments) from environment variables, documented on each, and run in
 //! the checkout of the working directory; see [`checkout`].
 pub mod archive;
+pub mod boot_kit;
 pub mod candidate;
 pub mod checkout;
 pub mod contract;
+pub mod embedded_kit;
 pub mod export;
 pub mod files;
 pub mod github;

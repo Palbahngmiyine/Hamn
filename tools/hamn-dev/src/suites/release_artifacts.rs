@@ -10,6 +10,7 @@
 //! touched.
 use crate::release::files::sha256_file;
 use crate::runner::{self, case};
+use crate::support::boot_kit;
 use crate::support::exec::output_within;
 use crate::support::release_driver::{Outcome, git, outcome, private_bin, search_path};
 use crate::support::released;
@@ -83,9 +84,12 @@ impl Drop for RestoreHost {
 }
 
 /// `hamn-dev release build-candidate` in this checkout for `output`, with
-/// our environment minus the hosted workflow's identity, plus `extra`.
+/// our environment minus the hosted workflow's identity, a fixture boot kit
+/// beside `guest`, plus `extra`.
 fn build_candidate(guest: &Path, output: &Path, extra: &[(&str, &OsStr)]) -> Outcome {
     let release_ref = git(Path::new("."), &["rev-parse", "HEAD"]);
+    let kit = guest.with_file_name("boot-kit");
+    boot_kit::fixture(&kit);
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["release", "build-candidate"]).stdin(Stdio::null());
     for name in ["GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"] {
@@ -96,6 +100,7 @@ fn build_candidate(guest: &Path, output: &Path, extra: &[(&str, &OsStr)]) -> Out
         .env("RELEASE_TAG", TAG)
         .env("OUTPUT_DIR", output)
         .env("HAMN_GUEST_IMAGE", guest)
+        .env("HAMN_BOOT_KIT_DIR", kit)
         .env("HAMN_RELEASE_ALLOW_DIRTY", "1")
         .envs(extra.iter().copied());
     outcome(output_within(&mut command, BUILD))
@@ -197,9 +202,10 @@ impl Drop for UntrackedInput {
     }
 }
 
-/// The SBOM's creation metadata is exactly the builder's, and its two
-/// package checksums bind the host and guest artifacts.
-fn assert_sbom_binds(sbom: &Path, host: &str, guest: &str) {
+/// The SBOM's creation metadata is exactly the builder's, and its three
+/// package checksums bind the host and guest artifacts and the boot kit
+/// manifest.
+fn assert_sbom_binds(sbom: &Path, host: &str, guest: &str, kit: &str) {
     let document: Value = serde_json::from_slice(&fs::read(sbom).unwrap()).unwrap();
     let info = document["creationInfo"].as_object().expect("SBOM creationInfo");
     let keys: Vec<&str> = info.keys().map(String::as_str).collect();
@@ -218,7 +224,7 @@ fn assert_sbom_binds(sbom: &Path, host: &str, guest: &str) {
         String::from_utf8_lossy(created)
     );
     let packages = document["packages"].as_array().expect("SBOM packages");
-    assert_eq!(packages.len(), 2);
+    assert_eq!(packages.len(), 3);
     let sums: BTreeMap<&str, &Value> = packages
         .iter()
         .map(|package| (package["name"].as_str().expect("package name"), &package["checksums"]))
@@ -231,6 +237,7 @@ fn assert_sbom_binds(sbom: &Path, host: &str, guest: &str) {
         sums.get("hamn-v0.0.1-ubuntu-24.04-arm64.img"),
         Some(&&json!([{"algorithm": "SHA256", "checksumValue": guest}]))
     );
+    assert_eq!(sums.get("hamn-boot-kit"), Some(&&json!([{"algorithm": "SHA256", "checksumValue": kit}])));
 }
 
 fn local_candidate_bootstraps_exact_bytes_and_refuses_unsafe_installs() {
@@ -275,7 +282,8 @@ fn local_candidate_bootstraps_exact_bytes_and_refuses_unsafe_installs() {
     );
     let host_hash = sha256_file(&host_artifact).unwrap();
     let guest_hash = sha256_file(&guest_artifact).unwrap();
-    assert_sbom_binds(&candidate.join("hamn-v0.0.1.spdx.json"), &host_hash, &guest_hash);
+    let kit_hash = sha256_file(&root.join("boot-kit/manifest")).unwrap();
+    assert_sbom_binds(&candidate.join("hamn-v0.0.1.spdx.json"), &host_hash, &guest_hash, &kit_hash);
     let tree = git(Path::new("."), &["rev-parse", "HEAD^{tree}"]);
     assert!(
         fs::read_to_string(candidate.join("candidate.json")).unwrap().contains(&format!("\"sourceTree\":\"{tree}\""))
@@ -470,6 +478,10 @@ fn candidate_installer_migrates_a_released_install() {
     let work = TempDir::new("hamn-release-artifacts-");
     let root = fs::canonicalize(work.path()).unwrap();
     let guest = guest_fixture(&root);
+    // The size of a release: the installer must take an executable with a
+    // whole kernel in it.
+    let kit = root.join("release-sized-kit");
+    boot_kit::release_sized_fixture(&kit);
     let candidate = root.join("candidate");
     let manifest_url = format!("file://{}", root.join("manifest.json").display());
     build_candidate(
@@ -479,9 +491,12 @@ fn candidate_installer_migrates_a_released_install() {
             ("RELEASE_TAG", OsStr::new("v0.2.0-rc.1")),
             ("HAMN_RELEASE_MANIFEST_URL", OsStr::new(&manifest_url)),
             ("HAMN_RELEASE_ALLOW_LOCAL", OsStr::new("1")),
+            ("HAMN_BOOT_KIT_DIR", kit.as_os_str()),
         ],
     )
     .succeeded();
+    let archive = candidate.join("hamn-v0.2.0-darwin-arm64.tar.gz");
+    assert!(fs::metadata(&archive).unwrap().len() > 20 << 20, "the candidate is not release-sized");
     let home = root.join("home");
     let tmp = root.join("tmp");
     fs::create_dir(&home).unwrap();
