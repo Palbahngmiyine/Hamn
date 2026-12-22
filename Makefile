@@ -53,6 +53,7 @@ SERVICE_LIFECYCLE_TEST := $(BUILD)/tests/test_service_lifecycle
 SERVICE_LAUNCHD_TEST := $(BUILD)/tests/test_service_launchd
 SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
 SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
+SERVICE_MESH_TEST := $(BUILD)/tests/test_service_mesh
 SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
 SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
 SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
@@ -206,6 +207,14 @@ $(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) -Iguest \
 		$< $(SERVICE_RELAY_TEST_SRCS) -o $@
+
+# The test includes mesh.c, so that its system calls can be made to fail.
+$(SERVICE_MESH_TEST): tests/host/test_service_mesh.c host/service/mesh.c \
+		host/service/mesh.h $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(filter-out $(BUILD)/host/service/mesh.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
 
 # The test includes image.c, so that its system calls can be made to fail.
 $(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
@@ -638,6 +647,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
 		$(SERVICE_LAUNCHD_TEST) $(FS_TEST) \
 		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
+		$(SERVICE_MESH_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
@@ -658,6 +668,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_LAUNCHD_TEST)
 	$(SERVICE_MACHINE_TEST)
 	$(SERVICE_RELAY_TEST)
+	$(SERVICE_MESH_TEST)
 	$(SERVICE_BOOTKIT_TEST)
 	$(SERVICE_BOOTKIT_TEST)-embedded --embedded
 	$(SERVICE_IMAGE_TEST)
