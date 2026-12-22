@@ -2,7 +2,8 @@
  * put there is removed, and once; the control socket reports the start time
  * of the identity files; a console that cannot be opened is an error with
  * nothing left open; and a guest kernel panic is recorded and then handed
- * over once, on the main queue, whether or not its report ends.
+ * over once, on the main queue, whether or not its report ends, unless the
+ * owner was released first.
  *
  * ctlsock.c is compiled into this test a second time (Makefile) with
  * vz_vm_state renamed to the test's; no VM is involved. The cases run beside
@@ -157,6 +158,57 @@ static void a_half_written_identity_is_released(void)
     assert(!exists(identity));
 }
 
+/* Makes the next writes of path fail: at "open" with nothing written, at
+ * "fsync" with the new file already in place. */
+static void fail_writes_of(const char *path, const char *stage)
+{
+    assert(setenv("HAMN_TEST_FAIL_ATOMIC_PARENT_PATH", path, 1) == 0 &&
+           setenv("HAMN_TEST_FAIL_ATOMIC_PARENT_STAGE", stage, 1) == 0);
+}
+
+static void stop_failing_writes(void)
+{
+    assert(unsetenv("HAMN_TEST_FAIL_ATOMIC_PARENT_PATH") == 0 &&
+           unsetenv("HAMN_TEST_FAIL_ATOMIC_PARENT_STAGE") == 0);
+}
+
+static void files_in_place_after_a_failed_write_are_released(void)
+{
+    static struct vm_owner by_identity, by_pidfile;
+    char *pidfile = at("unsynced.pid"), *identity = at("unsynced.identity");
+    fail_writes_of(identity, "fsync");
+    assert(vm_owner_write_identity(&by_identity, pidfile, identity) == -1);
+    assert(exists(identity) && !exists(pidfile));
+    vm_owner_release(&by_identity);
+    assert(!exists(identity));
+
+    fail_writes_of(pidfile, "fsync");
+    assert(vm_owner_write_identity(&by_pidfile, pidfile, identity) == -1);
+    assert(exists(identity) && exists(pidfile));
+    vm_owner_release(&by_pidfile);
+    assert(!exists(identity) && !exists(pidfile));
+    stop_failing_writes();
+}
+
+static void files_that_a_failed_write_did_not_replace_stay(void)
+{
+    static struct vm_owner by_identity, by_pidfile;
+    char *pidfile = at("kept.pid"), *identity = at("kept.identity");
+    write_file(identity, "1 2 3 another\n");
+    write_file(pidfile, "1\n");
+    fail_writes_of(identity, "open");
+    assert(vm_owner_write_identity(&by_identity, pidfile, identity) == -1);
+    vm_owner_release(&by_identity);
+    assert(exists(identity) && exists(pidfile));
+
+    fail_writes_of(pidfile, "open");
+    assert(vm_owner_write_identity(&by_pidfile, pidfile, identity) == -1);
+    vm_owner_release(&by_pidfile);
+    assert(!exists(identity) && exists(pidfile));
+    stop_failing_writes();
+    assert(unlink(pidfile) == 0);
+}
+
 static void the_control_socket_reports_the_identitys_start_time(void)
 {
     static struct vm_owner identified, anonymous;
@@ -278,8 +330,8 @@ static void a_console_that_cannot_be_opened_leaves_nothing_open(void)
 #define PANIC "Kernel panic - not syncing: Oops: Fatal exception\n"
 #define PANIC_END "---[ end Kernel panic - not syncing: Oops ]---\n"
 
-/* One guest console each: whose report ends, whose does not, and whose
- * record cannot be written. */
+/* One guest console each: whose report ends, whose does not, whose record
+ * cannot be written, and whose owner is released before the report ends. */
 static struct console_case {
     struct vm_owner owner;
     char *log;
@@ -290,7 +342,7 @@ static struct console_case {
     char reason[CONSOLE_PANIC_REASON_CAP];
     struct timespec at;
     dispatch_semaphore_t called;
-} ended, cut_off, unrecorded;
+} ended, cut_off, unrecorded, released;
 
 static void panicked(struct console_case *one, const char *reason)
 {
@@ -308,6 +360,10 @@ static void cut_off_panicked(const char *reason) { panicked(&cut_off, reason); }
 static void unrecorded_panicked(const char *reason)
 {
     panicked(&unrecorded, reason);
+}
+static void released_panicked(const char *reason)
+{
+    panicked(&released, reason);
 }
 
 static void print(struct console_case *one, const char *text)
@@ -335,12 +391,45 @@ static double seconds_between(struct timespec from, struct timespec to)
            (double)(to.tv_nsec - from.tv_nsec) / 1e9;
 }
 
+static void release_on_the_main_queue(void *owner)
+{
+    vm_owner_release(owner);
+}
+
+/* Until the relay has copied text, its console's whole output, to the log. */
+static void wait_for_log(const struct console_case *one, const char *text)
+{
+    char log[512];
+    for (int ms = 0; ms < FAILURE_DEADLINE_SEC * 1000; ms++) {
+        read_file(one->log, log, sizeof(log));
+        if (strcmp(log, text) == 0)
+            return;
+        usleep(1000);
+    }
+    assert(!"the console's output did not reach its log");
+}
+
 static void a_panic_is_recorded_and_handed_over_once(void)
 {
+    /* With nothing open yet, a release does not keep the panic from being
+     * handed over. */
+    vm_owner_release(&ended.owner);
     open_console(&ended, "ended.log", "ended.json", ended_panicked);
     open_console(&cut_off, "cut-off.log", "cut-off.json", cut_off_panicked);
     open_console(&unrecorded, "unrecorded.log", "absent/record.json",
                  unrecorded_panicked);
+    open_console(&released, "released.log", "released.json",
+                 released_panicked);
+    /* The relay reads on only after it has handled what it copied: once the
+     * second line is in the log, the 2 s after the banner have started. */
+    print(&released, PANIC);
+    wait_for_log(&released, PANIC);
+    print(&released, "Call trace:\n");
+    wait_for_log(&released, PANIC "Call trace:\n");
+    dispatch_sync_f(dispatch_get_main_queue(), &released.owner,
+                    release_on_the_main_queue);
+    print(&released, PANIC_END);
+
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
     print(&cut_off, PANIC);
@@ -363,8 +452,13 @@ static void a_panic_is_recorded_and_handed_over_once(void)
     read_file(ended.record, text, sizeof(text));
     assert(strstr(text, "\"detail\":\"Oops: Fatal exception\""));
 
-    /* Longer than the 2 s that the ended panics' own banners started. */
+    /* Longer than the 2 s that the ended panics' own banners started, and
+     * the released owner's before them. */
     sleep(3);
+    assert(atomic_load(&released.calls) == 0 && !exists(released.record));
+    wait_for_log(&released, PANIC "Call trace:\n" PANIC_END);
+    close(released.console);
+    assert(unlink(released.log) == 0);
     for (size_t i = 0; i < 3; i++) {
         assert(atomic_load(&all[i]->calls) == 1);
         close(all[i]->console);
@@ -382,6 +476,8 @@ static void run_beside_the_main_queue(void *unused)
     releasing_twice_leaves_a_successors_files();
     what_another_process_put_there_stays();
     a_half_written_identity_is_released();
+    files_in_place_after_a_failed_write_are_released();
+    files_that_a_failed_write_did_not_replace_stay();
     the_control_socket_reports_the_identitys_start_time();
     a_panic_is_recorded_and_handed_over_once();
     if (rmdir(root) != 0) {

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -69,14 +70,16 @@ int vm_owner_write_identity(struct vm_owner *owner, const char *pidfile,
         identity_len >= (int)sizeof(owner->identity_text) ||
         pid_len <= 0 || pid_len >= (int)sizeof(owner->pid_text))
         return -1;
+    /* Before each write: one that fails can still have put the file in place,
+     * and release compares the contents anyway. */
+    owner->identity_file = identity_file;
     if (fs_write_file_atomic(identity_file, owner->identity_text,
                              (size_t)identity_len, 0600) != 0)
         return -1;
-    owner->identity_file = identity_file;
+    owner->pidfile = pidfile;
     if (fs_write_file_atomic(pidfile, owner->pid_text, (size_t)pid_len,
                              0600) != 0)
         return -1;
-    owner->pidfile = pidfile;
     owner->start_sec = sec;
     owner->start_usec = usec;
     return 0;
@@ -92,14 +95,14 @@ int vm_owner_serve_control(struct vm_owner *owner, const char *path,
     return 0;
 }
 
-/* Main queue only: the first of the panic's two events is the one handled. */
+/* Main queue only: the first of the panic's two events is the one handled, and
+ * neither once the owner is released. */
 static void handle_panic(void *context)
 {
     struct vm_owner_panic *panic = context;
     struct vm_owner *owner = panic->owner;
-    if (owner->panic_handled)
+    if (!atomic_exchange(&owner->panic_armed, 0))
         return;
-    owner->panic_handled = 1;
     if (owner->panic_record &&
         guest_panic_record(owner->panic_record, panic->reason,
                            (long long)time(NULL)) != 0)
@@ -168,6 +171,7 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
     }
     owner->panic_record = panic_record;
     owner->on_panic = on_panic;
+    atomic_store(&owner->panic_armed, 1);
     /* The relay owns its two descriptors from here on, started or not. */
     if (console_relay_start(pipe_fds[0], log_fd, on_console_panic,
                             owner) != 0) {
@@ -187,6 +191,8 @@ close_all:
 
 void vm_owner_release(struct vm_owner *owner)
 {
+    /* No lock: on_panic itself may end the process, which releases. */
+    atomic_store(&owner->panic_armed, 0);
     if (owner->identity_file &&
         regular_file_matches(owner->identity_file, owner->identity_text)) {
         if (owner->pidfile &&
