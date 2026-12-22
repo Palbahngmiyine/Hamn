@@ -1,0 +1,155 @@
+#ifndef HAMN_SERVICE_RECORD_H
+#define HAMN_SERVICE_RECORD_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include "core/admission.h"
+#include "core/profile.h"
+#include "service/definition.h"
+#include "service/machine.h"
+
+/*
+ * What Hamn remembers about services beside their definition:
+ *
+ *   <dir>/service-result.json       how the last wake ended
+ *   <dir>/service-admission.json    the admission limits of the last vm start
+ *   <dir>/service-replacement.json  the version that a vm apply --start may
+ *                                   have to go back to
+ *   ~/.hamn/.services.json          the names that launchd may know
+ *
+ * dir is a service's directory and exists. Each file is one JSON object with
+ * "schemaVersion": 1, 0600, replaced atomically.
+ *
+ * Every reader returns 1 with the contents, 0 when there is no file, and -1
+ * with errno and a reason in printable ASCII for one that cannot be read or is
+ * not what a writer here makes: another owner, mode, size or version, an
+ * unknown, missing or repeated member, a value out of range. The output is then
+ * empty, never half filled. A wake goes on without such a file; what else to
+ * do about it is said at each one.
+ *
+ * Writers return 0, or -1 with errno. Threads: no global state. Files of a
+ * service have one writer at a time, which its lifecycle lock (or for the
+ * replacement the registration lock) sees to.
+ */
+
+/* A process, so that a reused PID is not taken for it. */
+struct service_process {
+    pid_t pid;
+    uint64_t start_sec, start_usec; /* of proc_start_identity */
+};
+int service_process_self(struct service_process *process);
+/* 1 while that very process exists. */
+int service_process_alive(const struct service_process *process);
+
+/* ---- The result of a wake ---- */
+
+#define SERVICE_DETAIL_CAP 512
+#define SERVICE_LISTENING_MAX 32
+
+struct service_outcome {
+    enum service_result result; /* not NONE */
+    enum service_reason reason;
+    int64_t time_ms;            /* when, since 1970 */
+    struct service_process process; /* the service-run process */
+    /* What went wrong, for a person; "" for nothing to add. Text from a guest
+     * is untrusted: the writer replaces what is not printable ASCII and cuts
+     * the end. It must not hold a secret. */
+    char detail[SERVICE_DETAIL_CAP];
+    /* The service ended: its exit code (0 to 255), or the signal that ended
+     * it (else 0), and whether the guest ran out of memory. */
+    int exited;
+    int exit_code, exit_signal, oom;
+    /* For REFUSED the JSON object of admission_admit, or NULL. Owned after a
+     * read, borrowed by the writer. */
+    char *refusal;
+    /* TCP ports that were open in the guest when it was not ready in time. */
+    uint16_t listening[SERVICE_LISTENING_MAX];
+    size_t listening_count;
+    /* Failures in a row and the time of the last one, 0 and 0 for none. */
+    unsigned failures;
+    int64_t last_failure_ms;
+};
+void service_outcome_free(struct service_outcome *outcome);
+
+/* Writes outcome. As in struct service_output, failures_changed says whether
+ * outcome->failures is new (last_failure_ms becomes time_ms); when clear, the
+ * two values come from the file, and from a damaged one they are lost. A
+ * refusal that is too large or no JSON object is left out rather than losing
+ * the result. */
+int service_outcome_write(const char *dir,
+                          const struct service_outcome *outcome,
+                          int failures_changed);
+int service_outcome_read(const char *dir, struct service_outcome *outcome,
+                         char reason[SERVICE_REASON_CAP]);
+/* What vm start does before a new attempt: no wait after failures any more,
+ * and no old result that could be taken for the new one. */
+int service_outcome_reset(const char *dir);
+
+/* ---- The admission limits of a start ---- */
+
+/* A service-run process has the environment of launchd, not that of the shell
+ * that ran vm start, so vm start stores its HAMN_ADMISSION_* variables. They
+ * are kept as the text they had: core/admission.h reads and judges it. Stores
+ * nothing, and removes an earlier file, when none is set. EINVAL with a reason
+ * for a value that is longer than any valid one. */
+#define SERVICE_ADMISSION_TEXT_MAX 128
+int service_admission_store(const char *dir, char reason[SERVICE_REASON_CAP]);
+/* 1 with the texts, or 0 when nothing is stored, and then every one is NULL:
+ * both are for admission_limits_parse. After -1 the wake must fail rather than
+ * run with limits that the user did not choose. */
+struct service_admission {
+    struct admission_settings settings; /* points into texts: do not copy */
+    char texts[4][SERVICE_ADMISSION_TEXT_MAX + 1];
+};
+int service_admission_load(const char *dir, struct service_admission *stored,
+                           char reason[SERVICE_REASON_CAP]);
+
+/* ---- The names that launchd may know ---- */
+
+/* Written before a registration and cleared after its end, so that uninstall
+ * finds what is left even when a profile directory is gone. A name in it is a
+ * hint, not proof. Adding a name creates the file and its lock; without
+ * services there is neither, and removing the last name removes the file. The
+ * lock (~/.hamn/.locks/.service-list.lock) is held only for the change and
+ * inside of any other lock. Neither function changes a damaged file: -1 with
+ * EINVAL and a reason. */
+int service_registered_add(const char *name, char reason[SERVICE_REASON_CAP]);
+int service_registered_remove(const char *name,
+                              char reason[SERVICE_REASON_CAP]);
+/* names is sorted; release it with service_list_free. */
+int service_registered_read(struct service_list *names,
+                            char reason[SERVICE_REASON_CAP]);
+
+/* ---- A replacement that is not finished ---- */
+
+struct service_replacement {
+    /* The version that answered last: the bytes of its config.yaml, secrets
+     * included, and what they say. To go back, write the bytes to config.yaml
+     * (fs_write_file_atomic, 0600). While the record exists, its root disk
+     * and converted image are in use and must not be removed. */
+    char *config; /* owned, with a terminating NUL */
+    size_t config_length;
+    struct service_definition previous; /* dir is set */
+    int was_stopped; /* before the replacement: do not start it again */
+    struct service_process process; /* the vm apply that replaces it */
+};
+void service_replacement_free(struct service_replacement *replacement);
+
+/* Records the present config.yaml of service name as the version to go back to
+ * and this process as the one that replaces it, before anything is stopped.
+ * When a record is left from a process that ended, its version stays, since
+ * the present one never answered; only the process changes. EBUSY when that
+ * process is still there; EINVAL when the record is damaged, which must not be
+ * overwritten because it may be the only copy. The caller holds the
+ * registration lock. */
+int service_replacement_begin(const char *name, int was_stopped,
+                              char reason[SERVICE_REASON_CAP]);
+int service_replacement_read(const char *name,
+                             struct service_replacement *replacement,
+                             char reason[SERVICE_REASON_CAP]);
+/* The new version answered, or the previous one is back. */
+int service_replacement_finish(const char *dir);
+
+#endif

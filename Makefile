@@ -53,6 +53,9 @@ SERVICE_LIFECYCLE_TEST := $(BUILD)/tests/test_service_lifecycle
 SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
 SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
 SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
+SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
+SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
+SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
 FS_TEST := $(BUILD)/tests/test_fs
 SEED_MOUNTS_TEST := $(BUILD)/tests/test_cloudinit_mounts
 PROVISION_TEST := $(BUILD)/tests/test_provision
@@ -193,6 +196,29 @@ $(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) -Iguest \
 		$< $(SERVICE_RELAY_TEST_SRCS) -o $@
+
+# The sources that parse are compiled into these two tests a second time, for
+# the sanitizers.
+SERVICE_SETTINGS_SRCS := host/service/definition.c host/service/record.c \
+	host/core/profile.c
+$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST): $(BUILD)/tests/%: \
+		tests/host/%.c $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(SERVICE_SETTINGS_SRCS) \
+		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# apply.c is compiled into this test a second time: it accepts services, and
+# the save and the VM probe are functions of the test.
+$(SERVICE_APPLY_TEST): tests/host/test_service_apply.c host/core/apply.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		-DHAMN_SERVICE_KIND=1 \
+		-Dservice_definition_save=fault_service_definition_save \
+		-Dvm_process_probe=fault_vm_process_probe \
+		tests/host/test_service_apply.c host/core/apply.c \
+		$(filter-out $(BUILD)/host/core/apply.o,$(HOST_TEST_OBJS)) $(LDFLAGS) -o $@
 
 # The seam program also writes the fixture kit, which the second program embeds
 # as build.rs embeds a real one.
@@ -594,6 +620,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
 		$(FS_TEST) \
 		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
+		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
@@ -613,6 +640,9 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_RELAY_TEST)
 	$(SERVICE_BOOTKIT_TEST)
 	$(SERVICE_BOOTKIT_TEST)-embedded --embedded
+	$(SERVICE_DEFINITION_TEST)
+	$(SERVICE_RECORD_TEST)
+	$(SERVICE_APPLY_TEST)
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)

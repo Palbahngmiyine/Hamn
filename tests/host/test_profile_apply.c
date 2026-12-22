@@ -151,6 +151,11 @@ static void refused_definitions_create_nothing(void)
           "spec: {}\n", "apiVersion must be hamn/v1" },
         { "apiVersion: hamn/v1\nkind: VirtualMachine\nmetadata:\n"
           "  name: work\nspec: {}\n", "kind must be Profile" },
+        /* HAMN_SERVICE_KIND is 0 in a release (host/core/apply.c). */
+        { "apiVersion: hamn/v1\nkind: Service\nmetadata:\n  name: work\n"
+          "spec:\n  image: {profile: default, reference: nginx}\n"
+          "  port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n",
+          "kind must be Profile" },
         { "apiVersion: hamn/v1\napiVersion: hamn/v1\nkind: Profile\n"
           "metadata:\n  name: work\nspec: {}\n",
           "duplicate or invalid definition key" },
