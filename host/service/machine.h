@@ -18,7 +18,8 @@
  * Owner's duties:
  *   - Call service_machine_step for one event at a time, from one queue, and
  *     carry out an output before the next event: first `listen`, then
- *     `actions` in their order. Replace the one timer with `deadline_ms`.
+ *     `actions` in their order; but WATCH only after them, since it would
+ *     report the connections that FAIL_WAITING is about to answer. Replace the one timer with `deadline_ms`.
  *   - Report the time on both clocks of struct service_time. An unused
  *     service counts the Mac's sleep as idle time, and so does the wait after
  *     a failure. A guest stands still meanwhile, so every deadline for
@@ -142,9 +143,10 @@ enum service_action {
     /* Tell init to stop, or close the control connection, which means the
      * same to it. The answer is VM_OFF. */
     SERVICE_ACTION_STOP_GUEST,
-    /* First cancel what is forwarded (service_relay_cancel_all), because the
-     * end of the VM would make a cut answer look like a whole one. Then turn
-     * the VM off without the guest, even while it is still starting. Also
+    /* First cancel what is forwarded (service_relay_cancel_all) and close
+     * every other connection of the VM: while bytes of the guest lie unread in
+     * one, the VM may not end. Then turn it off without the guest, even while
+     * it is still starting. Also
      * give up every wait of an outgoing connection for its target, report
      * TARGET_WAIT_END for each, and open no connection for this VM any more:
      * one that the relay gets later would not be cancelled. */

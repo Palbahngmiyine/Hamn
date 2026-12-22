@@ -15,6 +15,7 @@
  *
  *   <dir>/service-result.json       how the last wake ended
  *   <dir>/service-admission.json    the admission limits of the last vm start
+ *   <dir>/service-start.json        a vm start asks for a wake
  *   <dir>/service-replacement.json  the version that a vm apply --start may
  *                                   have to go back to
  *   ~/.hamn/.services.json          the names that launchd may know
@@ -46,6 +47,8 @@ int service_process_alive(const struct service_process *process);
 /* ---- The result of a wake ---- */
 
 #define SERVICE_DETAIL_CAP 512
+/* 32 lower-case hex digits and the NUL. */
+#define SERVICE_START_TOKEN_CAP 33
 #define SERVICE_LISTENING_MAX 32
 
 struct service_outcome {
@@ -53,6 +56,9 @@ struct service_outcome {
     enum service_reason reason;
     int64_t time_ms;            /* when, since 1970 */
     struct service_process process; /* the service-run process */
+    /* The token of the vm start that asked for this wake, or "" for a wake
+     * that a connection, a login or an earlier failure brought about. */
+    char request[SERVICE_START_TOKEN_CAP];
     /* What went wrong, for a person; "" for nothing to add. Text from a guest
      * is untrusted: the writer replaces what is not printable ASCII and cuts
      * the end. It must not hold a secret. */
@@ -86,6 +92,30 @@ int service_outcome_read(const char *dir, struct service_outcome *outcome,
 /* What vm start does before a new attempt: no wait after failures any more,
  * and no old result that could be taken for the new one. */
 int service_outcome_reset(const char *dir);
+
+/* ---- The request of a start ---- */
+
+/* launchd starts the process of a service also when nothing asked for its VM,
+ * so vm start leaves a request before it registers or restarts the service,
+ * and service-run takes it once it holds the lifecycle lock. The result that
+ * carries its token is the answer; any other result is of another wake. */
+
+/* Writes a request with a new random token, in place of an earlier one. The
+ * caller holds the lifecycle lock. After -1 token is "", and a request may be
+ * there. */
+int service_start_request_write(const char *dir,
+                                char token[SERVICE_START_TOKEN_CAP]);
+/* 1 when a request is there, whatever it holds, 0 when none is, -1 with errno
+ * when that cannot be told. Changes nothing and needs no lock. */
+int service_start_request_present(const char *dir);
+/* Removes the request: 1 with its token, 0 when none was there. -1 with errno
+ * and "" for a damaged one, which is removed too, or when it could not be
+ * removed; the wake goes on, but no vm start can recognize its result. The
+ * caller holds the lifecycle lock. */
+int service_start_request_take(const char *dir,
+                               char token[SERVICE_START_TOKEN_CAP]);
+/* What a vm start that gives up and vm stop do. 0 also without a request. */
+int service_start_request_clear(const char *dir);
 
 /* ---- The admission limits of a start ---- */
 

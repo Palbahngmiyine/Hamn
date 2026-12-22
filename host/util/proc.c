@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +23,9 @@ extern char **environ;
 
 static const int forwarded_signals[] = { SIGINT, SIGTERM, SIGHUP };
 static volatile sig_atomic_t supervised_process_group = -1;
-static volatile sig_atomic_t cancellation_requested;
+/* Set by a signal handler and read by any thread. */
+static atomic_int cancellation_requested;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "a handler may not wait for a lock");
 static volatile sig_atomic_t cancellation_enabled;
 /* The last SIGINT/SIGTERM/SIGHUP a run_supervised() supervisor child
  * received from its owner's forwarding, or 0. Only that child sets it. */

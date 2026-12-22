@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 /// Process modes that run the C core instead of the CLI (Requirement 3.4).
-const INTERNAL_MODES: [&str; 7] = [
+const INTERNAL_MODES: [&str; 8] = [
     "__core-worker",
     "vmrun",
     "port-observer",

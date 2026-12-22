@@ -34,6 +34,7 @@ static char dir[96]; /* of service web */
 
 #define RESULT "web/service-result.json"
 #define ADMISSION "web/service-admission.json"
+#define START "web/service-start.json"
 #define REPLACEMENT "web/service-replacement.json"
 #define LIST ".services.json"
 #define CONFIG "web/config.yaml"
@@ -178,6 +179,7 @@ static void write_all(void)
         .listening = { 3000, 65535 }, .listening_count = 2, .failures = 3,
         .refusal = "{\"admission\":\"refused\",\"reasons\":[1,{\"a\":null}]}",
         .detail = "no answer on port 8080",
+        .request = "00112233445566778899aabbccddeeff",
     };
     REQUIRE(service_outcome_write(dir, &outcome, 1) == 0);
     REQUIRE(setenv("HAMN_ADMISSION_MEMORY_PRESSURE", "warn", 1) == 0);
@@ -433,6 +435,91 @@ static void a_result_is_read_as_written(void)
     }
     REQUIRE(service_outcome_reset(dir) == 0 && !exists(RESULT) &&
             service_outcome_reset(dir) == 0 && read_result() == 0);
+}
+
+static int is_hex_token(const char *token)
+{
+    return strlen(token) == 32 &&
+           strspn(token, "0123456789abcdef") == 32;
+}
+
+static void a_start_request_is_taken_once(void)
+{
+    char first[SERVICE_START_TOKEN_CAP], second[SERVICE_START_TOKEN_CAP];
+    char taken[SERVICE_START_TOKEN_CAP], text[256];
+    REQUIRE(service_start_request_present(dir) == 0);
+    strcpy(taken, "x");
+    REQUIRE(service_start_request_take(dir, taken) == 0 && taken[0] == '\0');
+    REQUIRE(service_start_request_clear(dir) == 0);
+
+    REQUIRE(service_start_request_write(dir, first) == 0);
+    REQUIRE(is_hex_token(first));
+    is_private(START);
+    snprintf(text, sizeof(text), "{\"token\":\"%s\",\"schemaVersion\":1}",
+             first);
+    REQUIRE(strcmp(contents(START), text) == 0);
+    /* A later start replaces the earlier one. */
+    REQUIRE(service_start_request_write(dir, second) == 0);
+    REQUIRE(is_hex_token(second) && strcmp(first, second) != 0);
+    REQUIRE(service_start_request_present(dir) == 1 && exists(START));
+    REQUIRE(service_start_request_take(dir, taken) == 1 &&
+            strcmp(taken, second) == 0);
+    REQUIRE(!exists(START) && service_start_request_present(dir) == 0);
+    REQUIRE(service_start_request_take(dir, taken) == 0);
+    REQUIRE(service_start_request_write(dir, first) == 0 &&
+            service_start_request_clear(dir) == 0 && !exists(START));
+
+    /* What no vm start wrote is present, gives no token and does not stay. */
+    static const char *const bad[] = {
+        "", "{}", "{\"schemaVersion\":1}", "[]", "{\"schemaVersion\":1,\"token\":7}",
+        "{\"schemaVersion\":1,\"token\":\"\"}",
+        "{\"schemaVersion\":1,\"token\":\"00112233445566778899aabbccddeef\"}",
+        "{\"schemaVersion\":1,\"token\":\"00112233445566778899aabbccddeeff0\"}",
+        "{\"schemaVersion\":1,\"token\":\"00112233445566778899AABBCCDDEEFF\"}",
+        "{\"schemaVersion\":2,\"token\":\"00112233445566778899aabbccddeeff\"}",
+        ("{\"schemaVersion\":1,\"token\":\"00112233445566778899aabbccddeeff\","
+         "\"more\":1}"),
+    };
+    for (size_t index = 0; index < sizeof(bad) / sizeof(bad[0]); index++) {
+        write_text(START, bad[index]);
+        REQUIRE(service_start_request_present(dir) == 1);
+        strcpy(taken, "x");
+        errno = 0;
+        REQUIRE(service_start_request_take(dir, taken) == -1 &&
+                errno == EINVAL && taken[0] == '\0' && !exists(START));
+    }
+    snprintf(text, sizeof(text), "%s/elsewhere", home);
+    REQUIRE(symlink(text, in_hamn(START)) == 0 &&
+            service_start_request_present(dir) == 1 &&
+            service_start_request_take(dir, taken) == -1 && !exists(START));
+    /* What cannot be removed gives no token either. */
+    REQUIRE(mkdir(in_hamn(START), 0700) == 0 &&
+            service_start_request_take(dir, taken) == -1 &&
+            taken[0] == '\0' && rmdir(in_hamn(START)) == 0);
+    REQUIRE(chmod(dir, 0500) == 0);
+    REQUIRE(service_start_request_write(dir, taken) == -1 && taken[0] == '\0');
+    REQUIRE(chmod(dir, 0700) == 0 && !exists(START));
+}
+
+static void a_result_names_its_request(void)
+{
+    struct service_outcome outcome = {
+        .result = SERVICE_RESULT_READY, .time_ms = 1,
+        .process = { 1, 1, 1 },
+    }, stored;
+    REQUIRE(service_outcome_write(dir, &outcome, 1) == 0);
+    REQUIRE(service_outcome_read(dir, &stored, reason) == 1 &&
+            stored.request[0] == '\0');
+    service_outcome_free(&stored);
+    REQUIRE(service_start_request_write(dir, outcome.request) == 0 &&
+            service_outcome_write(dir, &outcome, 1) == 0);
+    REQUIRE(service_outcome_read(dir, &stored, reason) == 1 &&
+            strcmp(stored.request, outcome.request) == 0);
+    service_outcome_free(&stored);
+    outcome.request[3] = 'x';
+    REQUIRE(service_outcome_write(dir, &outcome, 1) == -1 && errno == EINVAL);
+    REQUIRE(service_start_request_clear(dir) == 0 &&
+            service_outcome_reset(dir) == 0);
 }
 
 static void a_process_is_not_taken_for_another(void)
@@ -721,6 +808,8 @@ int main(int argc, char **argv)
         alarm(300);
         REQUIRE(mkdir(in_hamn(""), 0700) == 0 && mkdir(dir, 0700) == 0);
         a_result_is_read_as_written();
+        a_start_request_is_taken_once();
+        a_result_names_its_request();
         a_process_is_not_taken_for_another();
         admission_limits_travel_to_the_wake();
         the_list_holds_each_name_once();

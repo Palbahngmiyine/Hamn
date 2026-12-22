@@ -54,6 +54,8 @@ SERVICE_LAUNCHD_TEST := $(BUILD)/tests/test_service_launchd
 SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
 SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
 SERVICE_MESH_TEST := $(BUILD)/tests/test_service_mesh
+# A name that core/lifecycle.c takes for a hamn process.
+SERVICE_RUN_TEST := $(BUILD)/tests/test_service_run/hamn
 SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
 SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
 SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
@@ -234,6 +236,35 @@ $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST): $(BUILD)/tests/%: \
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
 		$(SERVICE_SETTINGS_SRCS) \
 		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The process of a service is compiled for this test a second time, with the
+# VM, launchd, the boot kit, admission and the writes that shall fail renamed
+# to functions of the test, and with shorter times.
+SERVICE_RUN_FAKES := vz_vm_create vz_vm_listen vz_vm_start_async \
+	vz_vm_force_stop_async vz_vm_connect vz_vm_release vz_runloop \
+	service_sockets_take service_job_unregister service_bootkit_prepare \
+	service_image_load admission_admit vm_owner_write_identity \
+	vm_owner_serve_control service_outcome_write IORegisterForSystemPower \
+	IONotificationPortSetDispatchQueue
+SERVICE_RUN_SRCS := host/cmd/cmd_service_run.c host/service/run.c \
+	host/service/run_forward.c host/service/run_guest.c \
+	host/service/run_steps.c
+$(SERVICE_RUN_TEST): tests/host/test_service_run.c $(SERVICE_RUN_SRCS) \
+		$(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	set -e; for source in $(SERVICE_RUN_SRCS); do \
+		clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+			-DSERVICE_RUN_LIMITS=test_limits -DSERVICE_IDLE_UNIT_MS=20 \
+			-DSERVICE_FORWARD_OPEN_MS=3000 -DSERVICE_LEFTOVER_MS=3000 \
+			-DSERVICE_RUN_LINGER_MS=500 \
+			$(foreach name,$(SERVICE_RUN_FAKES),-D$(name)=fake_$(name)) \
+			-c $$source -o $@.$$(basename $$source .c).o; \
+	done
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		tests/host/test_service_run.c \
+		$(foreach source,$(SERVICE_RUN_SRCS),$@.$(basename $(notdir $(source))).o) \
+		$(filter-out $(SERVICE_RUN_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
 # apply.c is compiled into this test a second time: it accepts services, and
@@ -647,7 +678,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
 		$(SERVICE_LAUNCHD_TEST) $(FS_TEST) \
 		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
-		$(SERVICE_MESH_TEST) \
+		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
@@ -669,6 +700,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_MACHINE_TEST)
 	$(SERVICE_RELAY_TEST)
 	$(SERVICE_MESH_TEST)
+	$(SERVICE_RUN_TEST)
 	$(SERVICE_BOOTKIT_TEST)
 	$(SERVICE_BOOTKIT_TEST)-embedded --embedded
 	$(SERVICE_IMAGE_TEST)

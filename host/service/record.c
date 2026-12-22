@@ -19,12 +19,14 @@
 
 #define RESULT_FILE "service-result.json"
 #define ADMISSION_FILE "service-admission.json"
+#define START_FILE "service-start.json"
 #define REPLACEMENT_FILE "service-replacement.json"
 #define LIST_FILE ".services.json"
 #define LIST_LOCK ".service-list.lock"
 
 #define RECORD_CAP (64 * 1024)
 #define REFUSAL_CAP (32 * 1024)
+#define START_CAP 256
 /* A config.yaml of the largest size, in which every byte may need a '\'. */
 #define REPLACEMENT_CAP (2 * PROFILE_DEFINITION_CAP + 1024)
 #define SAFE_INTEGER 9007199254740991.0 /* exact in a JSON number */
@@ -203,6 +205,13 @@ static int get_whole(const cJSON *object, const char *key, double min,
     return whole(cJSON_GetObjectItemCaseSensitive(object, key), min, max, out);
 }
 
+/* 32 lower-case hex digits. */
+static int is_token(const char *text)
+{
+    size_t length = strspn(text, "0123456789abcdef");
+    return length == SERVICE_START_TOKEN_CAP - 1 && text[length] == '\0';
+}
+
 static int get_bool(const cJSON *object, const char *key, int *out)
 {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
@@ -335,6 +344,7 @@ static int outcome_from(const cJSON *value, struct service_outcome *outcome)
     int64_t failures;
     const cJSON *detail = cJSON_GetObjectItemCaseSensitive(value, "detail");
     const cJSON *refusal = cJSON_GetObjectItemCaseSensitive(value, "refusal");
+    const cJSON *request = cJSON_GetObjectItemCaseSensitive(value, "request");
     if (!get_word(value, "result", results, COUNT(results), &result) ||
         !get_word(value, "reason", reasons, COUNT(reasons), &reason) ||
         result == SERVICE_RESULT_NONE ||
@@ -346,13 +356,17 @@ static int outcome_from(const cJSON *value, struct service_outcome *outcome)
         !get_whole(value, "failures", 0, UINT_MAX, &failures) ||
         !get_whole(value, "lastFailureMs", 0, SAFE_INTEGER,
                    &outcome->last_failure_ms) ||
-        (failures == 0) != (outcome->last_failure_ms == 0))
+        (failures == 0) != (outcome->last_failure_ms == 0) ||
+        !cJSON_IsString(request) ||
+        (request->valuestring[0] && !is_token(request->valuestring)))
         return 0;
     outcome->result = (enum service_result)result;
     outcome->reason = (enum service_reason)reason;
     outcome->failures = (unsigned)failures;
     snprintf(outcome->detail, sizeof(outcome->detail), "%s",
              detail->valuestring);
+    snprintf(outcome->request, sizeof(outcome->request), "%s",
+             request->valuestring);
     return !refusal || (outcome->refusal = refusal_text(refusal)) != NULL;
 }
 
@@ -361,8 +375,8 @@ int service_outcome_read(const char *dir, struct service_outcome *outcome,
 {
     static const char *const keys[] = {
         "result", "reason", "timeMs", "pid", "startSec", "startUsec",
-        "detail", "exit", "refusal", "listening", "failures", "lastFailureMs",
-        NULL };
+        "request", "detail", "exit", "refusal", "listening", "failures",
+        "lastFailureMs", NULL };
     char path[PROFILE_PATH_CAP];
     cJSON *value;
     memset(outcome, 0, sizeof(*outcome));
@@ -382,7 +396,9 @@ int service_outcome_read(const char *dir, struct service_outcome *outcome,
 /* The object, or NULL without memory. */
 static cJSON *outcome_json(const struct service_outcome *outcome)
 {
-    char detail[SERVICE_DETAIL_CAP];
+    char detail[SERVICE_DETAIL_CAP], request[SERVICE_START_TOKEN_CAP];
+    snprintf(request, sizeof(request), "%.*s",
+             (int)sizeof(outcome->request) - 1, outcome->request);
     snprintf(detail, sizeof(detail), "%.*s", (int)sizeof(outcome->detail) - 1,
              outcome->detail);
     for (unsigned char *cursor = (unsigned char *)detail; *cursor; cursor++) {
@@ -395,6 +411,7 @@ static cJSON *outcome_json(const struct service_outcome *outcome)
         !cJSON_AddStringToObject(value, "reason", reasons[outcome->reason]) ||
         !cJSON_AddNumberToObject(value, "timeMs", (double)outcome->time_ms) ||
         !add_process(value, &outcome->process) ||
+        !cJSON_AddStringToObject(value, "request", request) ||
         !cJSON_AddStringToObject(value, "detail", detail) ||
         !cJSON_AddNumberToObject(value, "failures", outcome->failures) ||
         !cJSON_AddNumberToObject(value, "lastFailureMs",
@@ -476,6 +493,76 @@ int service_outcome_write(const char *dir,
 int service_outcome_reset(const char *dir)
 {
     return remove_file(dir, RESULT_FILE);
+}
+
+/* ---- The request of a start ---- */
+
+int service_start_request_write(const char *dir,
+                                char token[SERVICE_START_TOKEN_CAP])
+{
+    char path[PROFILE_PATH_CAP];
+    unsigned char random[(SERVICE_START_TOKEN_CAP - 1) / 2];
+    token[0] = '\0';
+    if (path_in(dir, START_FILE, path) != 0)
+        return -1;
+    char text[SERVICE_START_TOKEN_CAP];
+    arc4random_buf(random, sizeof(random));
+    for (size_t index = 0; index < sizeof(random); index++)
+        snprintf(text + 2 * index, 3, "%02x", random[index]);
+    cJSON *value = cJSON_CreateObject();
+    if (!value || !cJSON_AddStringToObject(value, "token", text)) {
+        cJSON_Delete(value);
+        errno = ENOMEM;
+        return -1;
+    }
+    if (record_write(path, START_CAP, value) != 0)
+        return -1;
+    memcpy(token, text, sizeof(text));
+    return 0;
+}
+
+int service_start_request_present(const char *dir)
+{
+    char path[PROFILE_PATH_CAP];
+    struct stat status;
+    if (path_in(dir, START_FILE, path) != 0)
+        return -1;
+    if (lstat(path, &status) == 0)
+        return 1;
+    return errno == ENOENT ? 0 : -1;
+}
+
+int service_start_request_take(const char *dir,
+                               char token[SERVICE_START_TOKEN_CAP])
+{
+    static const char *const keys[] = { "token", NULL };
+    char path[PROFILE_PATH_CAP], reason[SERVICE_REASON_CAP];
+    cJSON *value;
+    token[0] = '\0';
+    if (path_in(dir, START_FILE, path) != 0)
+        return -1;
+    int rc = record_read(path, START_CAP, keys, &value, reason);
+    int error = errno;
+    if (rc == 0)
+        return 0;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(value, "token");
+    int valid = rc == 1 && cJSON_IsString(item) && is_token(item->valuestring);
+    if (rc == 1 && !valid)
+        error = EINVAL;
+    if (fs_unlink_if_exists(path) != 0) {
+        error = errno;
+        valid = 0;
+    }
+    if (valid)
+        memcpy(token, item->valuestring, SERVICE_START_TOKEN_CAP);
+    cJSON_Delete(value);
+    errno = error;
+    return valid ? 1 : -1;
+}
+
+int service_start_request_clear(const char *dir)
+{
+    return remove_file(dir, START_FILE);
 }
 
 /* ---- The admission limits of a start ---- */
