@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <linux/sched.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -515,28 +517,125 @@ static int dial(const struct guest *guest)
     return -1;
 }
 
-/* Reads to the end. "<reset>" and "<nothing>" stand for the other endings. */
+/* The host's end of a connection, in the frames of design 7.2.1. Zeroed but
+ * for fd. */
+struct wire {
+    int fd;
+    int keeps_credit;          /* a client that does not read */
+    size_t sent, may_send;     /* the first 65536 need no CREDIT */
+    size_t uncredited;         /* what init sent and we gave no CREDIT for */
+    unsigned char frame[4 + 65536];
+    size_t size;               /* of the frame's content */
+};
+
+enum { NO_FRAME = -1, CLOSED = 0, DATA = 1, CREDIT = 2, END = 3, RESET = 4 };
+
+static int write_all(int fd, const void *bytes, size_t length)
+{
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = wait_for(fd, POLLOUT, now_ms() + WAIT_MS)
+                        ? write(fd, (const char *)bytes + done, length - done)
+                        : -1;
+        if (n <= 0)
+            return 0;
+        done += (size_t)n;
+    }
+    return 1;
+}
+
+static int send_frame(int fd, int type, const void *content, size_t size)
+{
+    unsigned char frame[4 + 65536] = { (unsigned char)type,
+        (unsigned char)(size >> 16), (unsigned char)(size >> 8),
+        (unsigned char)size };
+    memcpy(frame + 4, content, size);
+    return write_all(fd, frame, 4 + size);
+}
+
+static int read_exactly(int fd, void *bytes, size_t length, int64_t deadline)
+{
+    size_t done = 0;
+    while (done < length) {
+        if (!wait_for(fd, POLLIN, deadline))
+            return NO_FRAME;
+        ssize_t n = read(fd, (char *)bytes + done, length - done);
+        if (n <= 0)
+            return CLOSED;
+        done += (size_t)n;
+    }
+    return 1;
+}
+
+/* The next frame's type, CLOSED, or NO_FRAME in MILLISECONDS. Anything that
+ * breaks the contract fails the test. */
+static int next_frame(struct wire *wire, int64_t milliseconds)
+{
+    int64_t deadline = now_ms() + milliseconds;
+    unsigned char *frame = wire->frame;
+    int got = read_exactly(wire->fd, frame, 4, deadline);
+    if (got != 1)
+        return got;
+    wire->size = (size_t)frame[1] << 16 | (size_t)frame[2] << 8 | frame[3];
+    int sound = frame[0] == DATA     ? wire->size > 0 && wire->size <= 65536
+                : frame[0] == CREDIT ? wire->size == 4
+                                     : (frame[0] == END || frame[0] == RESET) &&
+                                           wire->size == 0;
+    if (sound && read_exactly(wire->fd, frame + 4, wire->size,
+                              now_ms() + WAIT_MS) != 1)
+        return CLOSED;
+    if (frame[0] == DATA) {
+        wire->uncredited += wire->size;
+        sound = sound && wire->uncredited <= 262144;
+        if (!wire->keeps_credit) {
+            uint32_t credit = htonl((uint32_t)wire->uncredited);
+            (void)send_frame(wire->fd, CREDIT, &credit, 4);
+            wire->uncredited = 0;
+        }
+    } else if (sound && frame[0] == CREDIT) {
+        uint32_t credit;
+        memcpy(&credit, frame + 4, 4);
+        wire->may_send += ntohl(credit);
+        sound = credit != 0 && wire->may_send <= wire->sent;
+    }
+    CHECK(sound);
+    return sound ? frame[0] : CLOSED;
+}
+
+/* What init sends to its END. "<cut>" stands for a close without one,
+ * "<reset>" for RESET and "<nothing>" for silence. */
 static const char *read_end(int fd)
 {
     static char text[1 << 16];
+    static struct wire wire;
     size_t used = 0;
-    int64_t deadline = now_ms() + WAIT_MS;
-    while (used < sizeof(text) - 16) {
-        if (!wait_for(fd, POLLIN, deadline)) {
-            strcpy(text + used, "<nothing>");
-            return text;
-        }
-        ssize_t n = read(fd, text + used, sizeof(text) - 16 - used);
-        if (n < 0) {
-            strcpy(text + used, "<reset>");
-            return text;
-        }
-        if (n == 0)
+    memset(&wire, 0, sizeof(wire));
+    wire.fd = fd;
+    wire.sent = 65536; /* the caller may have sent that much */
+    for (;;) {
+        const char *ending = "";
+        switch (next_frame(&wire, WAIT_MS)) {
+        case DATA:
+            must(used + wire.size < sizeof(text) - 16, "a short answer");
+            memcpy(text + used, wire.frame + 4, wire.size);
+            used += wire.size;
+            continue;
+        case CREDIT:
+            continue;
+        case END:
             break;
-        used += (size_t)n;
+        case RESET:
+            ending = "<reset>";
+            break;
+        case CLOSED:
+            ending = "<cut>";
+            break;
+        default:
+            ending = "<nothing>";
+        }
+        strcpy(text + used, ending);
+        return text;
     }
-    text[used] = '\0';
-    return text;
 }
 
 /* The echo service answers only after the client ended its half. */
@@ -545,7 +644,7 @@ static int echo_works(const struct guest *guest)
     int fd = dial(guest);
     if (fd < 0)
         return 0;
-    int sent = write(fd, "abc", 3) == 3 && shutdown(fd, SHUT_WR) == 0;
+    int sent = send_frame(fd, DATA, "abc", 3) && send_frame(fd, END, "", 0);
     /* ((97 * 31) + 98) * 31 + 99 */
     int same = sent && strcmp(read_end(fd), "3 96354\nabc") == 0;
     close(fd);
@@ -727,6 +826,11 @@ static void check_rules(const char *rules)
         "table inet hamn", "type filter hook input priority filter; policy drop;",
         "iifname \"lo\" accept", "ct state established,related accept",
         "iifname \"eth0\"", "udp sport 67", "udp dport 68",
+        "iifname \"hamn0\" accept",
+        "hook output priority raw; policy accept;",
+        "hook prerouting priority raw; policy accept;",
+        "oifname \"lo\" notrack", "oifname \"hamn0\" notrack",
+        "iifname \"hamn0\" notrack",
     };
     for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++)
         if (!strstr(rules, wanted[i])) {
@@ -799,7 +903,9 @@ static void answer_once(int listener, const char *text)
     if (!wait_for(listener, POLLIN, now_ms() + WAIT_MS))
         return;
     int fd = accept(listener, NULL, NULL);
-    CHECK(strcmp(read_end(fd), "out") == 0);
+    char asked[4] = "";
+    CHECK(read_exactly(fd, asked, 3, now_ms() + WAIT_MS) == 1 &&
+          strcmp(asked, "out") == 0);
     CHECK(write(fd, text, strlen(text)) == (ssize_t)strlen(text));
     close(fd);
 }
@@ -1039,14 +1145,17 @@ static void test_targets(void)
     g.router->mode = ROUTER_NORMAL;
     int fd = take_request(&g, "{\"connect\":\"db\"}");
     /* The answer in pieces, with the target's first bytes behind it. */
-    const char *const pieces[] = { "{\"ok\"", ":true}", "\nwel", "come " };
-    for (size_t i = 0; i < 4; i++) {
-        CHECK(write(fd, pieces[i], strlen(pieces[i])) > 0);
+    static const struct { const char *bytes; size_t length; } pieces[] = {
+        { "{\"ok\"", 5 }, { ":true}", 6 }, { "\n\1\0", 3 },
+        { "\0\10wel", 5 }, { "come ", 5 },
+    };
+    for (size_t i = 0; i < 5; i++) {
+        CHECK(write_all(fd, pieces[i].bytes, pieces[i].length));
         poll(NULL, 0, 20);
     }
     /* The client's end of input arrives while the other half is open. */
     CHECK(strcmp(read_end(fd), "question") == 0);
-    CHECK(write(fd, "answer", 6) == 6);
+    CHECK(send_frame(fd, DATA, "answer", 6) && send_frame(fd, END, "", 0));
     close(fd);
     static const char *const refusals[] = {
         "{\"ok\":false,\"reason\":\"stopped\"}\n", "nonsense\n", "",
@@ -1054,8 +1163,9 @@ static void test_targets(void)
     for (size_t i = 0; i < 3; i++) {
         fd = take_request(&g, "{\"connect\":\"cache\"}");
         CHECK(write(fd, refusals[i], strlen(refusals[i])) >= 0);
+        char byte;
         if (refusals[i][0])
-            CHECK(strcmp(read_end(fd), "") == 0);
+            CHECK(read_exactly(fd, &byte, 1, now_ms() + WAIT_MS) == CLOSED);
         close(fd);
     }
     EXPECT(&g, READY);
@@ -1089,8 +1199,18 @@ static int admit(struct guest *guest, int *held, int capacity)
         while (wait_for(fd, POLLIN, deadline) && read(fd, &byte, 1) == 1 &&
                byte != '\n')
             ;
-        CHECK(write(fd, "{\"ok\":true}\n.", 13) == 13);
+        CHECK(write_all(fd, "{\"ok\":true}\n\1\0\0\1.", 17));
     }
+    return count;
+}
+
+/* Connections the kernel remembers in the guest's network. */
+static int tracked(const struct guest *guest)
+{
+    int count = -1;
+    sscanf(in_guest_network(guest,
+                            "cat /proc/sys/net/netfilter/nf_conntrack_count"),
+           "%d", &count);
     return count;
 }
 
@@ -1106,6 +1226,13 @@ static void test_limits(void)
     CHECK(count == 64);
     EXPECT(&g, READY);
     CHECK(console_has(&g, "crowd a: 64 of 70\n"));
+    /* Neither these nor short ones from the host, one after another, take room
+     * in the kernel's table of connections, where they would stay for minutes.
+     * What is left is the DHCP exchange and the like. */
+    for (int i = 0; i < 40; i++)
+        CHECK(echo_works(&g));
+    int remembered = tracked(&g);
+    CHECK(remembered >= 0 && remembered < 20);
     stop(&g, ENDED);
     guest_end(&g);
     for (int i = 0; i < count; i++)
@@ -1127,8 +1254,7 @@ static void test_limits(void)
     /* Whoever is let in stays; init closes one more at once. */
     int extra = dial(&g);
     CHECK(extra >= 0);
-    const char *ending = read_end(extra);
-    CHECK(strcmp(ending, "") == 0 || strcmp(ending, "<reset>") == 0);
+    CHECK(strcmp(read_end(extra), "<cut>") == 0);
     close(extra);
     int ended = 0;
     for (int i = 0; i < count; i++)
@@ -1155,11 +1281,162 @@ static void test_reset(void)
     for (int i = 0; i < 20; i++) {
         int fd = dial(&g);
         const char *got = read_end(fd);
-        /* The bytes before a reset may be lost, but it must end. */
-        CHECK(!strstr(got, "<nothing>"));
+        /* The bytes before a reset may be lost. One that comes before init saw
+         * its own connection open gets no frame, only the close. Both are an
+         * abort; an END would not be. */
+        CHECK(strcmp(got, "partial<reset>") == 0 ||
+              strcmp(got, "<reset>") == 0 || strcmp(got, "<cut>") == 0);
         close(fd);
     }
     stop(&g, ENDED);
+    guest_end(&g);
+}
+
+/* Sends SIZE bytes 'd' as init lets it. Returns SENT, or what came in
+ * MILLISECONDS in place of the CREDIT it needed. */
+enum { SENT = 100 };
+
+static int upload(struct wire *wire, size_t size, int64_t milliseconds)
+{
+    static char data[65536];
+    memset(data, 'd', sizeof(data));
+    if (!wire->sent)
+        wire->may_send = 65536;
+    while (size > 0) {
+        size_t part = size < wire->may_send ? size : wire->may_send;
+        if (part == 0) {
+            int type = next_frame(wire, milliseconds);
+            if (type != CREDIT)
+                return type;
+            continue;
+        }
+        wire->sent += part;
+        wire->may_send -= part;
+        size -= part;
+        if (!send_frame(wire->fd, DATA, data, part))
+            return CLOSED;
+    }
+    return SENT;
+}
+
+static void test_one_sided(void)
+{
+    static struct wire wire;
+    struct guest g;
+    guest_run(&g, "an answer before the end of the request",
+              "[\"/svc\",\"early\",\"8080\"]");
+    EXPECT(&g, READY);
+    memset(&wire, 0, sizeof(wire));
+    wire.fd = dial(&g);
+    CHECK(upload(&wire, 1, WAIT_MS) == SENT);
+    CHECK(next_frame(&wire, WAIT_MS) == DATA && wire.size == 9 &&
+          memcmp(wire.frame + 4, "too large", 9) == 0);
+    CHECK(next_frame(&wire, WAIT_MS) == END);
+    /* Nobody takes this. init says so by ending its side, not with a RESET,
+     * which would put the answer in doubt. */
+    CHECK(upload(&wire, 4 << 20, WAIT_MS) == CLOSED);
+    close(wire.fd);
+    stop(&g, ENDED);
+    guest_end(&g);
+
+    guest_run(&g, "a service that does not read",
+              "[\"/svc\",\"deaf\",\"8080\"]");
+    EXPECT(&g, READY);
+    memset(&wire, 0, sizeof(wire));
+    wire.fd = dial(&g);
+    /* It is held back in the end, with everything taken off the socket: what
+     * init left there would hold up all of a VM's connections. */
+    CHECK(upload(&wire, 1u << 30, 500) == NO_FRAME);
+    int waiting = 1;
+    for (int64_t deadline = now_ms() + WAIT_MS;
+         waiting && now_ms() < deadline; poll(NULL, 0, 1))
+        must(ioctl(wire.fd, SIOCOUTQ, &waiting) == 0, "SIOCOUTQ");
+    CHECK(waiting == 0);
+    CHECK(echo_works(&g));
+    say(&g, "{\"type\":\"ports\"}");
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[8080]}");
+    stop(&g, ENDED);
+    close(wire.fd);
+    guest_end(&g);
+}
+
+/* Until no process of the service is left, or in vain. */
+static void await_service_end(const struct guest *guest)
+{
+    int dead;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (count_children(guest, &dead) != 0 && now_ms() < deadline)
+        poll(NULL, 0, 1);
+    CHECK(count_children(guest, &dead) == 0);
+}
+
+#define ANSWERED "{\"type\":\"exited\",\"code\":5,\"signal\":0,\"oom\":false}"
+
+static void test_drain(void)
+{
+    static struct wire wire;
+    struct guest g;
+    int64_t start;
+    guest_run(&g, "the last answer reaches a client that is slow",
+              "[\"/svc\",\"last\",\"8080\",\"900000\"]");
+    EXPECT(&g, READY);
+    memset(&wire, 0, sizeof(wire));
+    wire.fd = dial(&g);
+    int late = dial(&g);
+    CHECK(upload(&wire, 1, WAIT_MS) == SENT);
+    await_service_end(&g);
+    CHECK(strcmp(next_line(&g, 300), "<nothing>") == 0);
+    CHECK(dial(&g) < 0);
+    say(&g, "{\"type\":\"ports\"}");
+    EXPECT(&g, "{\"type\":\"ports\",\"listening\":[]}");
+    say(&g, "{\"type\":\"stop\"}"); /* changes nothing any more */
+    size_t used = 0;
+    int type, same = 1;
+    while ((type = next_frame(&wire, WAIT_MS)) == DATA) {
+        for (size_t i = 0; i < wire.size; i++)
+            same &= wire.frame[4 + i] == (used + i) % 251;
+        used += wire.size;
+    }
+    CHECK(same && used == 900000 && type == END);
+    /* All is said, but not yet that the client has it. */
+    CHECK(strcmp(next_line(&g, 100), "<nothing>") == 0);
+    close(wire.fd);
+    CHECK(strcmp(read_end(late), "<reset>") == 0);
+    close(late);
+    EXPECT(&g, ANSWERED);
+    EXPECT(&g, "<end>");
+    guest_end(&g);
+
+    guest_run(&g, "a client that never reads costs a bounded time",
+              "[\"/svc\",\"last\",\"8080\",\"900000\"]");
+    EXPECT(&g, READY);
+    memset(&wire, 0, sizeof(wire));
+    wire.fd = dial(&g);
+    wire.keeps_credit = 1;
+    start = now_ms();
+    CHECK(upload(&wire, 1, WAIT_MS) == SENT);
+    EXPECT(&g, ANSWERED);
+    CHECK(now_ms() - start >= 3000 && now_ms() - start < 5000);
+    EXPECT(&g, "<end>");
+    guest_end(&g);
+    while ((type = next_frame(&wire, WAIT_MS)) == DATA)
+        ;
+    CHECK(type == CLOSED); /* and not END */
+    close(wire.fd);
+
+    guest_run(&g, "a client that only stays costs no time",
+              "[\"/svc\",\"hold\",\"8080\"]");
+    EXPECT(&g, READY);
+    int idle = dial(&g);
+    CHECK(send_frame(idle, DATA, "x", 1));
+    CHECK(echo_works(&g) == 0); /* "hold" says nothing, and ends in order */
+    start = now_ms();
+    say(&g, "{\"type\":\"stop\"}");
+    CHECK(strcmp(read_end(idle), "") == 0);
+    close(idle);
+    EXPECT(&g, ENDED);
+    CHECK(now_ms() - start < 1500);
+    EXPECT(&g, "<end>");
     guest_end(&g);
 }
 
@@ -1313,6 +1590,8 @@ int main(int argc, char **argv)
     test_targets();
     test_limits();
     test_reset();
+    test_one_sided();
+    test_drain();
     test_output();
     if (failures) {
         fprintf(stderr, "FAIL: %d checks of hamn-init in namespaces failed\n",

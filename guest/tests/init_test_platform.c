@@ -91,7 +91,7 @@ static int host_socket(const char *path, int flags, int listening)
     int failed = fd < 0;
     if (!failed && listening)
         failed = bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-                 listen(fd, INIT_SERVICE_CONNECTIONS_MAX) != 0;
+                 listen(fd, INIT_CONNECTIONS_MAX) != 0;
     else if (!failed)
         failed = connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0;
     if (!failed)

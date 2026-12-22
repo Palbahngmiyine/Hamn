@@ -169,11 +169,17 @@ $(SERVICE_MACHINE_TEST): tests/host/test_service_machine.c host/service/machine.
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
 		host/service/machine.c -o $@
 
-# The test includes relay.c, to make its system calls fail.
+# The test includes relay.c, to make its system calls fail, and joins it with
+# the relay of hamn-init, the other end of the same frames.
+SERVICE_RELAY_TEST_SRCS := host/service/frame.c guest/init/relay.c \
+		guest/init/frame.c
 $(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
-		host/service/relay.h host/service/machine.h
+		host/service/relay.h host/service/machine.h host/service/frame.h \
+		guest/init/relay.h guest/init/frame.h \
+		guest/tests/init_frame_golden.h $(SERVICE_RELAY_TEST_SRCS)
 	@mkdir -p $(dir $@)
-	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< -o $@
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) -Iguest \
+		$< $(SERVICE_RELAY_TEST_SRCS) -o $@
 
 # The seam program also writes the fixture kit, which the second program embeds
 # as build.rs embeds a real one.

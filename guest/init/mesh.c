@@ -10,7 +10,6 @@
 
 #include "init/link.h"
 
-#define NEAR_DEVICE "hamn0"
 #define FAR_DEVICE "hamn1"
 #define PREFIX 24
 #define BACKLOG 128
@@ -83,9 +82,9 @@ int mesh_open(const struct init_target *targets, size_t count, int *listeners,
     if (setns(own, CLONE_NEWNET) != 0 || far < 0)
         goto out;
     *what = "create the connection cable";
-    if (link_add_veth(NEAR_DEVICE, FAR_DEVICE, far) != 0 ||
-        link_up(NEAR_DEVICE) != 0 ||
-        link_add_address(NEAR_DEVICE, near_address, PREFIX) != 0)
+    if (link_add_veth(MESH_DEVICE, FAR_DEVICE, far) != 0 ||
+        link_up(MESH_DEVICE) != 0 ||
+        link_add_address(MESH_DEVICE, near_address, PREFIX) != 0)
         goto out;
     *what = "enter the connection namespace";
     if (setns(far, CLONE_NEWNET) != 0)

@@ -18,6 +18,9 @@
 
 #include "init/message.h"
 
+/* The service's end of the cable. The filter trusts what comes from it. */
+#define MESH_DEVICE "hamn0"
+
 /*
  * 169.254.77.0/24. Link-local addresses never leave a link and DHCP or DNS do
  * not hand them out, so the range cannot hide a machine on the NAT or behind

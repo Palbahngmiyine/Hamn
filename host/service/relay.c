@@ -14,46 +14,49 @@
 #include <time.h>
 #include <unistd.h>
 
-#define EVENTS_PER_TURN 64
+#include "service/frame.h"
 
-/* A VM's process passes a reset of the guest on in two steps, first the end
- * of output and then the rest: 0.1 ms apart when it was measured, macOS 27.2.
- * So an end of output counts only when it still stands alone after this. */
-#define END_CHECK_MS 5
+#define EVENTS_PER_TURN 64
 
 /* How often a connection that is to be reset looks whether it can be. */
 #define RESET_CHECK_MS 5
 
 struct connection;
 
-/* What is known of the end of a side that promised to end its output before
- * it closes. */
+/* How a side ended, as far as it tells: one that promised to end its output
+ * before it closes, or one that sends frames. */
 enum peer_end {
     END_UNSEEN,
-    END_CHECKING, /* only its output ended, until check_at at least */
     END_PROPER,
-    END_CUT,      /* it closed without ending its output */
+    END_CUT, /* it closed without ending its output, or sent RESET */
 };
 
 enum { FILTER_OFF, FILTER_ON, FILTER_EDGE };
 
 struct peer {
     struct connection *connection;
-    int fd;        /* -1: a failure answer has no server */
+    int fd;        /* -1: closed, or a failure answer, which has no server */
     int reading;   /* its read filter in the kqueue. FILTER_EDGE: nothing is
-                    * read, but its end must still be noticed */
+                    * read, but an abort must still be noticed */
     int writing;
     int no_output; /* it was shut down both ways before we got it */
     int promised;
     enum peer_end end;
-    uint64_t check_at; /* 0: none. For its end, or to reset it */
+    uint64_t check_at; /* 0: none. When to try again to reset it */
 };
 
 /* The direction from peer[i] to peer[1 - i]. */
 struct flow {
-    uint8_t *held; /* read, not written yet; nothing is read meanwhile */
-    size_t held_length;
+    /* What the destination has not taken yet, a ring of held_size bytes that
+     * is allocated only while it is not empty. From a framed side it takes the
+     * whole window. From any other it holds what one read left over, and
+     * nothing is read meanwhile. */
+    uint8_t *held;
+    size_t held_size;
     size_t held_offset;
+    size_t held_length;
+    size_t overhead; /* bytes of a frame to write before its content */
+    int end_sent;    /* the END frame, to a framed side */
     uint64_t bytes;
     int ended;     /* the source sends no more */
     int dropping;  /* the destination reads no more: input is thrown away */
@@ -66,6 +69,8 @@ struct connection {
     struct peer peer[2]; /* client, server */
     struct flow flow[2];
     uint64_t sequence;   /* 0 for a failure answer */
+    int framed;          /* index of the peer that uses frames, or -1 */
+    struct service_frames frames;
 
     char answer[320];    /* waits for the first byte of the request */
     uint64_t deadline;   /* 0: none. Set while input is only drained, and
@@ -101,8 +106,11 @@ struct service_relay {
     struct connection *live;
     struct connection *dead;
     unsigned timed;       /* timers set in live connections */
-    uint8_t buffer[SERVICE_RELAY_CHUNK];
+    uint8_t buffer[SERVICE_FRAME_HEADER + SERVICE_RELAY_CHUNK];
 };
+
+_Static_assert(SERVICE_RELAY_CHUNK <= SERVICE_FRAME_DATA_MAX,
+               "what one read brings fits into one frame");
 
 /* For the timers. It stands still while the Mac sleeps, like the clients that
  * have to read meanwhile. */
@@ -163,6 +171,23 @@ static void live_add(struct service_relay *relay, struct connection *c)
     relay->live = c;
 }
 
+static void peer_close(struct service_relay *relay, struct peer *peer)
+{
+    timer_clear(relay, &peer->check_at);
+    if (peer->fd < 0)
+        return;
+    close(peer->fd); /* also removes its filters */
+    peer->fd = -1;
+    peer->reading = peer->writing = FILTER_OFF;
+}
+
+static void flow_forget(struct flow *flow)
+{
+    free(flow->held);
+    flow->held = NULL;
+    flow->held_length = 0;
+}
+
 /* Closes c. Its memory stays until the turn ends, because events of the same
  * turn may still point to it. */
 static void connection_close(struct service_relay *relay, struct connection *c,
@@ -174,11 +199,8 @@ static void connection_close(struct service_relay *relay, struct connection *c,
     if (!c->end.error)
         c->end.error = error;
     for (int i = 0; i < 2; i++) {
-        if (c->peer[i].fd >= 0)
-            close(c->peer[i].fd); /* also removes its filters */
-        free(c->flow[i].held);
-        c->flow[i].held = NULL;
-        timer_clear(relay, &c->peer[i].check_at);
+        peer_close(relay, &c->peer[i]);
+        flow_forget(&c->flow[i]);
     }
     timer_clear(relay, &c->deadline);
     if (c->previous)
@@ -225,9 +247,7 @@ static void reset_what_can_be(struct service_relay *relay,
             waiting = 1;
             continue;
         }
-        timer_clear(relay, &peer->check_at);
-        close(peer->fd);
-        peer->fd = -1;
+        peer_close(relay, peer);
     }
     if (!waiting)
         connection_close(relay, c, c->end.error);
@@ -246,9 +266,18 @@ static void connection_reset(struct service_relay *relay, struct connection *c,
         return;
     c->resetting = 1;
     c->end.error = error;
+    /* A framed side is told in a frame, unless one is half written, and
+     * closed now: to keep it open unread would hold up its VM. */
+    if (c->framed >= 0) {
+        struct peer *vm = &c->peer[c->framed];
+        uint8_t frame[SERVICE_FRAME_HEADER];
+        service_frames_reset(frame);
+        if (vm->fd >= 0 && !c->flow[1 - c->framed].held)
+            (void)!write(vm->fd, frame, sizeof(frame));
+        peer_close(relay, vm);
+    }
     for (int i = 0; i < 2; i++) {
-        free(c->flow[i].held);
-        c->flow[i].held = NULL;
+        flow_forget(&c->flow[i]);
         if (c->peer[i].fd >= 0)
             setsockopt(c->peer[i].fd, SOL_SOCKET, SO_LINGER, &linger,
                        sizeof(linger));
@@ -283,25 +312,14 @@ static int is_shut_both_ways(int fd)
 /* Peer i has sent its last byte, whether or not that was read yet. Tells an
  * end of output from a close: reading ends with 0 after both, and once the
  * peer has closed after a proper end the two can no longer be told apart. */
-static void note_end(struct service_relay *relay, struct connection *c, int i)
+static void note_end(struct connection *c, int i)
 {
     struct peer *peer = &c->peer[i];
-    if (!peer->promised || peer->end == END_PROPER || peer->end == END_CUT)
+    if (!peer->promised || peer->end != END_UNSEEN)
         return;
-    if (c->flow[1 - i].finished && !c->flow[1 - i].dropping)
-        peer->end = END_PROPER; /* our own shutdown hides the difference */
-    else if (is_shut_both_ways(peer->fd))
-        peer->end = END_CUT;
-    else if (peer->end == END_UNSEEN) {
-        peer->end = END_CHECKING;
-        timer_set(relay, &peer->check_at, awake_ms() + END_CHECK_MS);
-        return;
-    } else if (awake_ms() < peer->check_at) {
-        return;
-    } else {
-        peer->end = END_PROPER;
-    }
-    timer_clear(relay, &peer->check_at);
+    /* Our own shutdown would hide the difference. */
+    int told = c->flow[1 - i].finished && !c->flow[1 - i].dropping;
+    peer->end = !told && is_shut_both_ways(peer->fd) ? END_CUT : END_PROPER;
 }
 
 static void note_activity(struct connection *c)
@@ -312,9 +330,25 @@ static void note_activity(struct connection *c)
         atomic_store(&c->meter->last_activity_ms, c->end.last_activity_ms);
 }
 
+/* The source is a VM that may send as much again. */
+static void give_back(struct connection *c, int direction, size_t bytes)
+{
+    if (direction == c->framed)
+        service_frames_passed_on(&c->frames, bytes);
+}
+
+/* The destination took bytes, the first of which may belong to a frame. */
 static void note_delivered(struct connection *c, int direction, size_t bytes)
 {
-    c->flow[direction].bytes += bytes;
+    struct flow *flow = &c->flow[direction];
+    size_t overhead = bytes < flow->overhead ? bytes : flow->overhead;
+    flow->overhead -= overhead;
+    bytes -= overhead;
+    if (bytes == 0)
+        return;
+    give_back(c, direction, bytes);
+    note_activity(c);
+    flow->bytes += bytes;
     if (c->meter)
         atomic_fetch_add(direction == 0 ? &c->meter->to_server
                                         : &c->meter->to_client, bytes);
@@ -336,8 +370,12 @@ static ssize_t write_some(struct peer *peer, const uint8_t *data,
             done += (size_t)n;
         else if (n == 0 || errno == EAGAIN)
             break;
-        else if (errno != EINTR)
+        else if (errno != EINTR) {
+            /* What macOS says of a Unix socket whose peer closes just now. */
+            if (errno == ENOTCONN)
+                errno = EPIPE;
             return -1;
+        }
     }
     return (ssize_t)done;
 }
@@ -353,11 +391,104 @@ static void flow_drop(struct service_relay *relay, struct connection *c,
         connection_reset(relay, c, error);
         return;
     }
-    free(flow->held);
-    flow->held = NULL;
+    give_back(c, direction, flow->held_length);
+    flow_forget(flow);
     flow->dropping = 1;
+}
+
+static void flow_lost(struct connection *c, int error)
+{
     if (!c->end.error)
         c->end.error = error;
+}
+
+static void flow_write(struct service_relay *relay, struct connection *c,
+                       int direction)
+{
+    struct flow *flow = &c->flow[direction];
+    while (flow->held_length > 0) {
+        size_t part = flow->held_size - flow->held_offset;
+        if (part > flow->held_length)
+            part = flow->held_length;
+        ssize_t n = write_some(&c->peer[1 - direction],
+                               flow->held + flow->held_offset, part);
+        if (n < 0) {
+            int error = errno;
+            if (flow->held_length > flow->overhead)
+                flow_lost(c, error);
+            flow_drop(relay, c, direction, error);
+            return;
+        }
+        note_delivered(c, direction, (size_t)n);
+        flow->held_offset = (flow->held_offset + (size_t)n) % flow->held_size;
+        flow->held_length -= (size_t)n;
+        if ((size_t)n < part)
+            return;
+    }
+    flow_forget(flow);
+}
+
+/* Queues data that the destination does not take yet. */
+static void flow_hold(struct service_relay *relay, struct connection *c,
+                      int direction, const uint8_t *data, size_t length)
+{
+    struct flow *flow = &c->flow[direction];
+    if (!flow->held) {
+        /* The window bounds what a VM may have sent and we still hold. */
+        flow->held_size = direction == c->framed
+                              ? SERVICE_FRAME_WINDOW_FROM_GUEST : length;
+        flow->held_offset = 0;
+        flow->held = malloc(flow->held_size);
+        if (!flow->held) {
+            connection_reset(relay, c, ENOMEM);
+            return;
+        }
+    }
+    size_t at = (flow->held_offset + flow->held_length) % flow->held_size;
+    size_t part = flow->held_size - at < length ? flow->held_size - at
+                                                : length;
+    memcpy(flow->held + at, data, part);
+    memcpy(flow->held, data + part, length - part);
+    flow->held_length += length;
+}
+
+/* Hands data to the destination and queues what it does not take. The first
+ * overhead bytes belong to a frame and not to the stream. */
+static void flow_pass(struct service_relay *relay, struct connection *c,
+                      int direction, const uint8_t *data, size_t length,
+                      size_t overhead)
+{
+    size_t written = 0;
+    if (!c->flow[direction].held) {
+        c->flow[direction].overhead = overhead;
+        ssize_t n = write_some(&c->peer[1 - direction], data, length);
+        if (n < 0) {
+            int error = errno;
+            if (length > overhead)
+                flow_lost(c, error);
+            give_back(c, direction, length);
+            flow_drop(relay, c, direction, error);
+            return;
+        }
+        note_delivered(c, direction, (size_t)n);
+        written = (size_t)n;
+    }
+    if (written < length)
+        flow_hold(relay, c, direction, data + written, length - written);
+}
+
+/* Tells a VM that it may send more, unless something is half written. */
+static void send_credit(struct service_relay *relay, struct connection *c)
+{
+    uint8_t frame[SERVICE_FRAME_CREDIT_SIZE];
+    if (c->framed < 0 || is_over(c))
+        return;
+    const struct flow *flow = &c->flow[1 - c->framed];
+    if (flow->held || flow->dropping || c->peer[c->framed].fd < 0)
+        return;
+    size_t length = service_frames_credit(&c->frames, frame);
+    if (length > 0)
+        flow_pass(relay, c, 1 - c->framed, frame, length, length);
 }
 
 /* Passes the end of input on once everything before it is written. */
@@ -367,74 +498,47 @@ static void flow_finish(struct service_relay *relay, struct connection *c,
     struct flow *flow = &c->flow[direction];
     struct peer *to = &c->peer[1 - direction];
     if (is_over(c) || !flow->ended || flow->held || flow->finished ||
-        c->peer[direction].end == END_CHECKING ||
         c->peer[direction].end == END_CUT)
         return;
-    /* The shutdown below hides how that side ends. */
-    if (to->end == END_CHECKING) {
-        to->end = is_shut_both_ways(to->fd) ? END_CUT : END_PROPER;
-        timer_clear(relay, &to->check_at);
+    if (!flow->dropping && 1 - direction == c->framed && !flow->end_sent) {
+        uint8_t frame[SERVICE_FRAME_HEADER];
+        service_frames_end(frame);
+        flow->end_sent = 1;
+        flow_pass(relay, c, direction, frame, sizeof(frame), sizeof(frame));
+        if (is_over(c) || flow->held)
+            return;
     }
     flow->finished = 1;
-    if (flow->dropping || to->fd < 0 || to->no_output)
+    if (flow->dropping || flow->end_sent || to->fd < 0 || to->no_output)
         return;
     /* ENOTCONN: that side is gone already, and reading from it tells how. */
     if (shutdown(to->fd, SHUT_WR) != 0 && errno != ENOTCONN)
         connection_reset(relay, c, errno);
 }
 
-static void flow_write(struct service_relay *relay, struct connection *c,
-                       int direction)
-{
-    struct flow *flow = &c->flow[direction];
-    ssize_t n = write_some(&c->peer[1 - direction],
-                           flow->held + flow->held_offset,
-                           flow->held_length - flow->held_offset);
-    if (n < 0) {
-        flow_drop(relay, c, direction, errno);
-    } else if (n > 0) {
-        note_delivered(c, direction, (size_t)n);
-        note_activity(c);
-        flow->held_offset += (size_t)n;
-        if (flow->held_offset == flow->held_length) {
-            free(flow->held);
-            flow->held = NULL;
-        }
-    }
-    flow_finish(relay, c, direction);
-}
-
-/* Queues data that the destination does not take yet. */
-static void flow_hold(struct service_relay *relay, struct connection *c,
-                      int direction, const uint8_t *data, size_t length)
-{
-    struct flow *flow = &c->flow[direction];
-    flow->held = malloc(length);
-    if (!flow->held) {
-        connection_reset(relay, c, ENOMEM);
-        return;
-    }
-    memcpy(flow->held, data, length);
-    flow->held_length = length;
-    flow->held_offset = 0;
-}
-
 static void send_answer(struct service_relay *relay, struct connection *c)
 {
-    size_t length = strlen(c->answer);
-    flow_hold(relay, c, 1, (const uint8_t *)c->answer, length);
+    flow_pass(relay, c, 1, (const uint8_t *)c->answer, strlen(c->answer), 0);
     c->answer[0] = '\0';
-    if (!is_over(c))
-        flow_write(relay, c, 1);
+    flow_finish(relay, c, 1);
 }
 
+/* Reads what the peer has, or as much as a framed destination may be sent. */
 static void flow_read(struct service_relay *relay, struct connection *c,
                       int direction)
 {
     struct flow *flow = &c->flow[direction];
+    uint8_t *data = relay->buffer + SERVICE_FRAME_HEADER;
+    int frame = 1 - direction == c->framed && !flow->dropping;
+    size_t most = frame ? service_frames_sendable(&c->frames)
+                        : SERVICE_RELAY_CHUNK;
     ssize_t n;
+    if (most == 0)
+        return;
+    if (most > SERVICE_RELAY_CHUNK)
+        most = SERVICE_RELAY_CHUNK;
     do {
-        n = read(c->peer[direction].fd, relay->buffer, sizeof(relay->buffer));
+        n = read(c->peer[direction].fd, data, most);
     } while (n < 0 && errno == EINTR);
     if (n < 0) {
         if (errno != EAGAIN)
@@ -453,7 +557,7 @@ static void flow_read(struct service_relay *relay, struct connection *c,
             return;
         }
         flow->ended = 1;
-        note_end(relay, c, direction);
+        note_end(c, direction);
         flow_finish(relay, c, direction);
         return;
     }
@@ -462,20 +566,15 @@ static void flow_read(struct service_relay *relay, struct connection *c,
         send_answer(relay, c);
     if (is_over(c))
         return;
-    if (!flow->dropping) {
-        ssize_t written = write_some(&c->peer[1 - direction], relay->buffer,
-                                     (size_t)n);
-        if (written < 0) {
-            flow_drop(relay, c, direction, errno);
-        } else {
-            note_delivered(c, direction, (size_t)written);
-            if (written < n)
-                flow_hold(relay, c, direction, relay->buffer + written,
-                          (size_t)(n - written));
-        }
+    if (frame) {
+        service_frames_data(&c->frames, (size_t)n, relay->buffer);
+        flow_pass(relay, c, direction, relay->buffer,
+                  SERVICE_FRAME_HEADER + (size_t)n, SERVICE_FRAME_HEADER);
+        send_credit(relay, c);
+    } else if (!flow->dropping) {
+        flow_pass(relay, c, direction, data, (size_t)n, 0);
     } else {
-        if (!c->end.error)
-            c->end.error = EPIPE;
+        flow_lost(c, EPIPE);
         if (!c->deadline)
             return;
         if ((uint64_t)n >= c->drain_left)
@@ -485,26 +584,91 @@ static void flow_read(struct service_relay *relay, struct connection *c,
     }
 }
 
-static int filter_change(struct service_relay *relay, struct peer *peer,
-                         int16_t filter, uint16_t flags)
+/* The framed side closed or sent RESET. It takes nothing any more, and
+ * without an END before this its stream is cut. */
+static void frames_over(struct service_relay *relay, struct connection *c)
 {
-    struct kevent change;
-    EV_SET(&change, (uintptr_t)peer->fd, filter, flags, 0, 0, peer);
-    return kevent(relay->kqueue_fd, &change, 1, NULL, 0, NULL);
+    struct flow *from = &c->flow[c->framed];
+    struct flow *to = &c->flow[1 - c->framed];
+    if (!from->ended) {
+        from->ended = 1;
+        c->peer[c->framed].end = END_CUT;
+    }
+    if (to->held_length > to->overhead)
+        flow_lost(c, EPIPE);
+    if (!to->finished)
+        flow_drop(relay, c, 1 - c->framed, EPIPE);
+    peer_close(relay, &c->peer[c->framed]);
+}
+
+/* Reads from the framed side whatever the other side takes. */
+static void frames_read(struct service_relay *relay, struct connection *c)
+{
+    const int direction = c->framed;
+    struct flow *flow = &c->flow[direction];
+    const uint8_t *at = relay->buffer, *data;
+    size_t left, length;
+    ssize_t n;
+    do {
+        n = read(c->peer[direction].fd, relay->buffer, sizeof(relay->buffer));
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == EAGAIN)
+        return;
+    if (n <= 0) {
+        frames_over(relay, c);
+        return;
+    }
+    left = (size_t)n;
+    while (!is_over(c)) {
+        switch (service_frames_next(&c->frames, &at, &left, &data, &length)) {
+        case SERVICE_FRAME_NONE:
+            send_credit(relay, c);
+            return;
+        case SERVICE_FRAME_DATA:
+            note_activity(c);
+            if (!flow->dropping) {
+                flow_pass(relay, c, direction, data, length, 0);
+                break;
+            }
+            give_back(c, direction, length);
+            flow_lost(c, EPIPE);
+            if (!c->deadline)
+                break;
+            if (length >= c->drain_left)
+                connection_close(relay, c, 0);
+            else
+                c->drain_left -= length;
+            break;
+        case SERVICE_FRAME_END:
+            flow->ended = 1;
+            flow_finish(relay, c, direction);
+            break;
+        case SERVICE_FRAME_RESET:
+            frames_over(relay, c);
+            return;
+        case SERVICE_FRAME_ERROR:
+            connection_reset(relay, c, EPROTO);
+            return;
+        }
+    }
 }
 
 static int filter_set(struct service_relay *relay, struct peer *peer,
                       int16_t filter, int *set, int wanted)
 {
+    struct kevent changes[2];
+    int count = 0;
     if (*set == wanted)
         return 0;
     /* EV_CLEAR of a filter that exists cannot be changed. */
-    if (*set != FILTER_OFF && filter_change(relay, peer, filter, EV_DELETE))
-        return -1;
-    *set = FILTER_OFF;
-    if (wanted != FILTER_OFF &&
-        filter_change(relay, peer, filter,
-                      wanted == FILTER_EDGE ? EV_ADD | EV_CLEAR : EV_ADD))
+    if (*set != FILTER_OFF)
+        EV_SET(&changes[count++], (uintptr_t)peer->fd, filter, EV_DELETE, 0, 0,
+               peer);
+    if (wanted != FILTER_OFF)
+        EV_SET(&changes[count++], (uintptr_t)peer->fd, filter,
+               wanted == FILTER_EDGE ? EV_ADD | EV_CLEAR : EV_ADD, 0, 0, peer);
+    *set = FILTER_OFF; /* what is left when adding fails */
+    if (kevent(relay->kqueue_fd, changes, count, NULL, 0, NULL) != 0)
         return -1;
     *set = wanted;
     return 0;
@@ -512,31 +676,17 @@ static int filter_set(struct service_relay *relay, struct peer *peer,
 
 static int read_filter(const struct connection *c, int i)
 {
-    if (c->flow[i].ended)
+    const struct flow *flow = &c->flow[i];
+    if (i == c->framed)
+        return FILTER_ON; /* always, see relay.h */
+    if (c->peer[1 - i].end == END_CUT)
         return FILTER_OFF;
-    if (!c->flow[i].held)
+    if (!flow->ended &&
+        (flow->dropping || (!flow->held &&
+                            (1 - i != c->framed ||
+                             service_frames_sendable(&c->frames) > 0))))
         return FILTER_ON;
-    return c->peer[i].promised && c->peer[i].end == END_UNSEEN ? FILTER_EDGE
-                                                               : FILTER_OFF;
-}
-
-/* The VM is off: a side of it that ended its output and closed takes nothing
- * any more, although no write has told so. */
-static void drop_what_nobody_takes(struct service_relay *relay,
-                                   struct connection *c)
-{
-    for (int i = 0; i < 2; i++) {
-        struct flow *to = &c->flow[1 - i];
-        if (!c->peer[i].promised || !c->flow[i].finished || to->finished ||
-            to->dropping || !is_shut_both_ways(c->peer[i].fd))
-            continue;
-        if (to->held && !c->end.error)
-            c->end.error = EPIPE;
-        free(to->held);
-        to->held = NULL;
-        to->dropping = 1;
-        flow_finish(relay, c, 1 - i);
-    }
+    return FILTER_EDGE;
 }
 
 /* Decides what c waits for next, or that it is over. */
@@ -551,12 +701,17 @@ static void connection_settle(struct service_relay *relay,
             connection_reset(relay, c, ECONNRESET);
             return;
         }
-    if (c->finishing)
-        drop_what_nobody_takes(relay, c);
     if ((c->flow[0].finished && c->flow[1].finished) ||
         (c->flow[0].dropping && c->flow[1].dropping)) {
         connection_close(relay, c, 0);
         return;
+    }
+    /* Both directions of the frames are over. The VM need not wait for a
+     * client that still reads, and learns that everything arrived. */
+    if (c->framed >= 0 && c->flow[c->framed].ended &&
+        c->flow[1 - c->framed].finished) {
+        flow_forget(&c->flow[1 - c->framed]);
+        peer_close(relay, &c->peer[c->framed]);
     }
     /* One side has got everything it will get, and nobody wants what it
      * still sends. */
@@ -618,6 +773,27 @@ static void reap(struct service_relay *relay)
     relay->dead = NULL;
 }
 
+/* Peer i ended while nothing is read from it, which may stay so for as long as
+ * the other side takes nothing. An abort does not wait for that: what is still
+ * unread is given up. error is the socket's, or 0 if a write took it before. */
+static void note_abort(struct service_relay *relay, struct connection *c,
+                       int i, int error)
+{
+    struct flow *flow = &c->flow[i];
+    if (!error && (c->peer[i].end == END_CUT ||
+                   (c->flow[1 - i].dropping && c->end.error == ECONNRESET)))
+        error = ECONNRESET;
+    if (!error)
+        return; /* its end of input, which is read in its turn */
+    if (!flow->held) {
+        connection_reset(relay, c, error);
+        return;
+    }
+    /* What was read still arrives; then connection_settle resets c. */
+    flow->ended = 1;
+    c->peer[i].end = END_CUT;
+}
+
 static void handle_event(struct service_relay *relay,
                          const struct kevent *event)
 {
@@ -627,11 +803,20 @@ static void handle_event(struct service_relay *relay,
     struct connection *c = peer->connection;
     int index = (int)(peer - c->peer);
     if (event->filter == EVFILT_READ && (event->flags & EV_EOF))
-        note_end(relay, c, index);
-    if (event->filter == EVFILT_READ && peer->reading == FILTER_ON)
-        flow_read(relay, c, index);
-    else if (event->filter == EVFILT_WRITE && peer->writing)
+        note_end(c, index);
+    if (event->filter == EVFILT_READ && (event->flags & EV_EOF) &&
+        peer->reading == FILTER_EDGE) {
+        note_abort(relay, c, index, (int)event->fflags);
+    } else if (event->filter == EVFILT_READ && peer->reading == FILTER_ON) {
+        if (index == c->framed)
+            frames_read(relay, c);
+        else
+            flow_read(relay, c, index);
+    } else if (event->filter == EVFILT_WRITE && peer->writing) {
         flow_write(relay, c, 1 - index);
+        send_credit(relay, c);
+        flow_finish(relay, c, 1 - index);
+    }
     connection_settle(relay, c);
 }
 
@@ -653,18 +838,12 @@ static void run_timers(struct service_relay *relay, struct connection *c)
             reset_what_can_be(relay, c);
         return;
     }
-    for (int i = 0; i < 2 && !is_over(c); i++) {
-        if (!c->peer[i].check_at || c->peer[i].check_at > now)
-            continue;
-        note_end(relay, c, i);
-        flow_finish(relay, c, i);
-        connection_settle(relay, c);
-    }
     if (is_over(c) || !c->deadline || c->deadline > now)
         return;
     if (!c->finishing)
         connection_close(relay, c, 0);
     else if (c->flow[0].held || c->flow[1].held ||
+             (c->framed >= 0 && !c->flow[c->framed].ended) ||
              (!c->flow[0].finished && !c->flow[1].finished))
         connection_reset(relay, c, ETIMEDOUT);
     else
@@ -839,9 +1018,17 @@ static void enqueue(struct service_relay *relay, struct connection *c)
 }
 
 int service_relay_open(struct service_relay *relay, int client, int server,
-                       unsigned promised, struct service_relay_meter *meter,
+                       unsigned sides, struct service_relay_meter *meter,
                        service_relay_end_fn ended, void *context)
 {
+    const int framed = sides & SERVICE_RELAY_CLIENT_FRAMED   ? 0
+                       : sides & SERVICE_RELAY_SERVER_FRAMED ? 1 : -1;
+    if ((framed == 0 &&
+         (sides & (SERVICE_RELAY_CLIENT | SERVICE_RELAY_SERVER_FRAMED))) ||
+        (framed == 1 && (sides & SERVICE_RELAY_SERVER))) {
+        errno = EINVAL;
+        return -1;
+    }
     struct connection *c = calloc(1, sizeof(*c));
     if (!c)
         return -1;
@@ -852,8 +1039,10 @@ int service_relay_open(struct service_relay *relay, int client, int server,
         errno = error;
         return -1;
     }
-    c->peer[0].promised = (promised & SERVICE_RELAY_CLIENT) != 0;
-    c->peer[1].promised = (promised & SERVICE_RELAY_SERVER) != 0;
+    c->peer[0].promised = (sides & SERVICE_RELAY_CLIENT) != 0;
+    c->peer[1].promised = (sides & SERVICE_RELAY_SERVER) != 0;
+    c->framed = framed;
+    service_frames_init(&c->frames);
     c->meter = meter;
     c->ended = ended;
     c->context = context;
@@ -912,6 +1101,7 @@ void service_relay_answer(struct service_relay *relay, int fd,
     }
     c->peer[1].connection = c;
     c->peer[1].fd = -1;
+    c->framed = -1;
     write_answer(c->answer, sizeof(c->answer), protocol, reason,
                  retry_after_ms);
     pthread_mutex_lock(&relay->lock);

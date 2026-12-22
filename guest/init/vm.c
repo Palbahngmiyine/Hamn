@@ -211,7 +211,7 @@ int platform_listen_service(void)
                                  .svm_port = INIT_SERVICE_PORT };
     int fd = vsock_open(SOCK_NONBLOCK);
     if (fd >= 0 && (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0 ||
-                    listen(fd, INIT_SERVICE_CONNECTIONS_MAX) != 0))
+                    listen(fd, INIT_CONNECTIONS_MAX) != 0))
         return close_failed(fd);
     return fd;
 }

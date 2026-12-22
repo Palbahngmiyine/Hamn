@@ -27,26 +27,29 @@
 #define INIT_GRACE_MAX_MS 600000
 
 /*
- * Concurrent connections. One more is accepted and closed at once. The two
- * first limits are the design's; the third covers both directions together,
+ * Concurrent connections, to one target and in both directions together. One
+ * more is accepted and closed at once. The second limit is there
  * because the macOS process that runs a VM crashes, and the VM with it, near
  * 250 vsock connections (macOS 27.2: 246 one after another). It crashed
  * earlier, below 200, when init opened 64 at once, but not with 16, so only so
  * many open at once and the rest wait in the listener's queue. The likely
  * cause, not proven, is a limit of 256 descriptors in that process. init sees
  * a host connection only after that process holds it, so the host must keep
- * to the third limit as well.
+ * to the second limit as well.
  */
-#define INIT_SERVICE_CONNECTIONS_MAX 256
 #define INIT_TARGET_CONNECTIONS_MAX 64
 #define INIT_CONNECTIONS_MAX 200
 #define INIT_OPENING_MAX 16
 
 /*
  * Deadlines in milliseconds. The host gives a service 60 s to become ready,
- * so init must give up on the network earlier to report why.
+ * so init must give up on the network earlier to report why. INIT_END_MS runs
+ * from the end of the service's first process: until then its other processes
+ * are to be gone and its last answers read. The host turns the VM off by force
+ * 15 s after "stop"; the usual grace of 10 s, this and the wait for the last
+ * message fit into that.
  */
 #define INIT_NETWORK_DEADLINE_MS 30000
-#define INIT_REAP_DEADLINE_MS 5000
+#define INIT_END_MS 3000
 
 #endif

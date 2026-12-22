@@ -7,6 +7,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include "init/dhcp.h"
+#include "init/frame.h"
 #include "init/lines.h"
 #include "init/message.h"
 #include "init/netfiles.h"
@@ -25,6 +27,7 @@
 #include "init/policy.h"
 #include "init/relay.h"
 #include "init/user.h"
+#include "tests/init_frame_golden.h"
 
 static int failures;
 static uint64_t random_state;
@@ -457,6 +460,198 @@ static void test_random_lines(void)
     }
 }
 
+/* ---- frames ---- */
+
+/* One event of the bytes at *AT, which advance. */
+static enum frame_event next_event(struct frame_reader *reader,
+                                   struct frame_writer *writer,
+                                   const unsigned char **at, size_t *left,
+                                   const char **data, size_t *length)
+{
+    const char *input = (const char *)*at;
+    enum frame_event event = frame_read(reader, writer, &input, left, data,
+                                        length);
+    *at = (const unsigned char *)input;
+    return event;
+}
+
+static void test_golden_frames(void)
+{
+    unsigned char out[FRAME_CREDIT_SIZE];
+    struct frame_writer writer = { 0 };
+    struct frame_reader reader = { 0 };
+    CHECK(FRAME_WINDOW_IN == 65536 && FRAME_WINDOW_OUT == 262144);
+    CHECK(frame_room(&writer) == 65536);
+    frame_data(&writer, 65536, out);
+    CHECK(memcmp(out, GOLDEN_DATA_65536, 4) == 0);
+    frame_data(&writer, 2748, out);
+    CHECK(memcmp(out, GOLDEN_DATA_2748, 4) == 0);
+    frame_end(out);
+    CHECK(memcmp(out, GOLDEN_END, 4) == 0);
+    frame_reset(out);
+    CHECK(memcmp(out, GOLDEN_RESET, 4) == 0);
+
+    /* Cut in two at every place, and one byte at a time. */
+    for (size_t cut = 0; cut <= sizeof(GOLDEN_STREAM); cut++) {
+        char text[32] = "", order[32] = "";
+        writer = (struct frame_writer){ 0 };
+        reader = (struct frame_reader){ 0 };
+        frame_data(&writer, 65536, out);
+        for (size_t at = 0, size; at < sizeof(GOLDEN_STREAM); at += size) {
+            size = cut == 0 ? 1 : at == 0 ? cut : sizeof(GOLDEN_STREAM) - cut;
+            const unsigned char *input = GOLDEN_STREAM + at;
+            const char *data;
+            size_t left = size, length;
+            enum frame_event event;
+            while ((event = next_event(&reader, &writer, &input, &left, &data,
+                                       &length)) != FRAME_NONE) {
+                if (event == FRAME_DATA)
+                    strncat(text, data, length);
+                else
+                    strcat(order, event == FRAME_END     ? "E"
+                                  : event == FRAME_RESET ? "R" : "?");
+                if (event == FRAME_ERROR || event == FRAME_RESET)
+                    break;
+            }
+        }
+        CHECK(strcmp(text, "hello, world") == 0 && strcmp(order, "ER") == 0);
+        CHECK(writer.in_flight == 0);
+    }
+}
+
+static void test_malformed_frames(void)
+{
+    size_t count = sizeof(GOLDEN_MALFORMED) / sizeof(GOLDEN_MALFORMED[0]);
+    for (size_t i = 0; i < count; i++) {
+        unsigned char out[FRAME_HEADER];
+        struct frame_writer writer = { 0 };
+        struct frame_reader reader = { 0 };
+        size_t at = 0;
+        frame_data(&writer, 1, out);
+        for (; at < GOLDEN_MALFORMED[i].length; at++) {
+            const unsigned char *input = GOLDEN_MALFORMED[i].bytes + at;
+            const char *data;
+            size_t left = 1, length;
+            enum frame_event event;
+            while ((event = next_event(&reader, &writer, &input, &left, &data,
+                                       &length)) > FRAME_NONE)
+                ;
+            if (event == FRAME_ERROR)
+                break;
+        }
+        if (at != GOLDEN_MALFORMED[i].length - 1) {
+            fprintf(stderr, "FAIL: %s: error at byte %zu\n",
+                    GOLDEN_MALFORMED[i].what, at);
+            failures++;
+        }
+    }
+}
+
+/* The window from the host, to the byte, and when a credit is due. */
+static void test_frame_window(void)
+{
+    static const unsigned char half[4] = { 1, 0, 0x80, 0 };
+    static const unsigned char one[4] = { 1, 0, 0, 1 };
+    static const char zeros[32768];
+    struct frame_writer writer = { 0 };
+    struct frame_reader reader = { 0 };
+    unsigned char out[FRAME_CREDIT_SIZE];
+    const char *data;
+    size_t left, length;
+    for (int i = 0; i < 2; i++) {
+        const unsigned char *input = half;
+        left = 4;
+        CHECK(next_event(&reader, &writer, &input, &left, &data, &length) ==
+              FRAME_NONE);
+        input = (const unsigned char *)zeros;
+        left = sizeof(zeros);
+        CHECK(next_event(&reader, &writer, &input, &left, &data, &length) ==
+                  FRAME_DATA && length == sizeof(zeros));
+    }
+    struct frame_reader full = reader;
+    const unsigned char *input = one;
+    left = 4;
+    CHECK(next_event(&full, &writer, &input, &left, &data, &length) ==
+          FRAME_ERROR);
+    frame_delivered(&reader, 16383);
+    CHECK(frame_credit(&reader, out) == 0);
+    frame_delivered(&reader, 802);
+    CHECK(frame_credit(&reader, out) == 8 &&
+          memcmp(out, GOLDEN_CREDIT_17185, 8) == 0);
+    CHECK(frame_credit(&reader, out) == 0);
+    input = one;
+    left = 4;
+    CHECK(next_event(&reader, &writer, &input, &left, &data, &length) ==
+          FRAME_NONE);
+
+    /* The other way: no more than the host allowed. */
+    for (int i = 0; i < 4; i++) {
+        CHECK(frame_room(&writer) == 65536);
+        frame_data(&writer, 65536, out);
+    }
+    CHECK(frame_room(&writer) == 0);
+    input = GOLDEN_CREDIT_74565;
+    left = 8;
+    CHECK(next_event(&reader, &writer, &input, &left, &data, &length) ==
+          FRAME_DATA); /* still the content of the frame above */
+    CHECK(next_event(&reader, &writer, &input, &left, &data, &length) ==
+          FRAME_ERROR); /* and what follows is out of step */
+}
+
+/* Any bytes at all: never more content than the window, never a wild pointer,
+ * and an answer to every call. Mostly frames, some of them damaged. */
+static void test_random_frames(void)
+{
+    static unsigned char bytes[200000];
+    int errors = 0, resets = 0;
+    for (int round = 0; round < 2000; round++) {
+        struct frame_writer writer = { .in_flight = random_below(262145) };
+        struct frame_reader reader = { 0 };
+        size_t used = 0, content = 0, at = 0;
+        while (used < 60000 && random_below(12)) {
+            size_t type = random_below(9) ? 1 + random_below(2)
+                                          : random_below(6);
+            size_t size = type == 1 ? 1 + random_below(9000)
+                                    : type == 2 ? 4 : 0;
+            if (!random_below(40))
+                size = random_below(70000);
+            const unsigned char head[4] = { (unsigned char)type,
+                (unsigned char)(size >> 16), (unsigned char)(size >> 8),
+                (unsigned char)size };
+            memcpy(bytes + used, head, 4);
+            memset(bytes + used + 4, 0, size);
+            if (type == 2)
+                bytes[used + 7] = (unsigned char)random_below(200);
+            used += 4 + size;
+        }
+        for (enum frame_event event = FRAME_NONE;
+             at < used && event != FRAME_ERROR && event != FRAME_RESET;) {
+            size_t part = 1 + random_below(random_below(2) ? 5 : 9000);
+            size_t left = part < used - at ? part : used - at, length;
+            unsigned char *exact = malloc(left); /* for the sanitizer */
+            memcpy(exact, bytes + at, left);
+            at += left;
+            const unsigned char *input = exact, *end = exact + left;
+            const char *data;
+            while ((event = next_event(&reader, &writer, &input, &left, &data,
+                                       &length)) > FRAME_NONE &&
+                   event != FRAME_RESET) {
+                if (event != FRAME_DATA)
+                    continue;
+                CHECK(length > 0 && (const unsigned char *)data >= exact &&
+                      (const unsigned char *)data + length <= end);
+                content += length;
+            }
+            CHECK(event == FRAME_ERROR || event == FRAME_RESET || left == 0);
+            errors += event == FRAME_ERROR;
+            resets += event == FRAME_RESET;
+            free(exact);
+        }
+        CHECK(content <= 65536 && writer.in_flight <= 262144);
+    }
+    CHECK(errors > 300 && resets > 50);
+}
+
 /* ---- relay ---- */
 
 struct end {
@@ -481,14 +676,15 @@ static void nonblocking_pair(int pair[2])
     }
 }
 
-static void end_send(struct end *end, int side)
+/* Side 0 is the local one: a TCP peer, here on a Unix socket. */
+static void end_send(struct end *end)
 {
     unsigned char bytes[3000];
     size_t part = random_below(sizeof(bytes)) + 1;
     if (part > end->to_send - end->sent)
         part = end->to_send - end->sent;
     for (size_t i = 0; i < part; i++)
-        bytes[i] = pattern(side, end->sent + i);
+        bytes[i] = pattern(0, end->sent + i);
     ssize_t n = part ? write(end->fd, bytes, part) : 0;
     if (n > 0)
         end->sent += (size_t)n;
@@ -498,12 +694,134 @@ static void end_send(struct end *end, int side)
     }
 }
 
-static void end_receive(struct end *end, const struct end *peer, int side)
+/* Side 1 is the host, as design 7.2.1 describes it, written apart from the
+ * code under test. */
+struct host_end {
+    int fd;
+    size_t to_send, sent, received;
+    size_t may_send;     /* content the relay allowed and that is not sent */
+    size_t uncredited;   /* content received and not yet credited */
+    int said_end, got_end, got_reset, saw_close, broken;
+    int any_bytes;       /* it does not expect the pattern */
+    unsigned char in[4 + 65536];
+    size_t in_length;
+    unsigned char out[4 + 3000];
+    size_t out_length, out_at;
+};
+
+static void host_queue(struct host_end *host, int type, size_t size)
+{
+    const unsigned char head[4] = { (unsigned char)type, 0,
+                                    (unsigned char)(size >> 8),
+                                    (unsigned char)size };
+    memcpy(host->out, head, 4);
+    host->out_length = 4 + size;
+    host->out_at = 0;
+}
+
+static void host_credit(struct host_end *host, size_t credit)
+{
+    host_queue(host, 2, 4);
+    for (int i = 0; i < 4; i++)
+        host->out[4 + i] = (unsigned char)(credit >> (24 - 8 * i));
+    host->uncredited -= credit;
+}
+
+static void host_send(struct host_end *host)
+{
+    if (host->out_at == host->out_length) {
+        size_t part = random_below(3000) + 1;
+        if (part > host->to_send - host->sent)
+            part = host->to_send - host->sent;
+        if (part > host->may_send)
+            part = host->may_send;
+        if (host->uncredited && random_below(2)) {
+            host_credit(host, random_below(host->uncredited) + 1);
+        } else if (part && !host->said_end) {
+            host_queue(host, 1, part);
+            for (size_t i = 0; i < part; i++)
+                host->out[4 + i] = pattern(1, host->sent + i);
+            host->sent += part;
+            host->may_send -= part;
+        } else if (host->sent == host->to_send && !host->said_end) {
+            host_queue(host, 3, 0);
+            host->said_end = 1;
+        }
+    }
+    size_t left = host->out_length - host->out_at;
+    ssize_t n = left ? write(host->fd, host->out + host->out_at,
+                             random_below(left) + 1) : 0;
+    if (n > 0)
+        host->out_at += (size_t)n;
+}
+
+static void host_broken(struct host_end *host, const char *what)
+{
+    fprintf(stderr, "FAIL: the relay sent %s\n", what);
+    failures++;
+    host->broken = 1;
+}
+
+static void host_receive(struct host_end *host)
+{
+    ssize_t n = read(host->fd, host->in + host->in_length,
+                     random_below(sizeof(host->in) - host->in_length) + 1);
+    if (n == 0)
+        host->saw_close = 1;
+    if (n > 0)
+        host->in_length += (size_t)n;
+    while (host->in_length >= 4 && !host->broken) {
+        const unsigned char *in = host->in;
+        size_t size = (size_t)in[1] << 16 | (size_t)in[2] << 8 | in[3];
+        size_t credit = 0;
+        if (size > 65536) {
+            host_broken(host, "an oversized frame");
+            return;
+        }
+        if (host->in_length < 4 + size)
+            return;
+        switch (in[0]) {
+        case 1:
+            if (host->got_end || size == 0 ||
+                host->uncredited + size > 262144)
+                host_broken(host, "DATA beyond the window or END");
+            for (size_t i = 0; i < size && !host->any_bytes; i++)
+                if (in[4 + i] != pattern(0, host->received + i)) {
+                    host_broken(host, "a changed byte");
+                    break;
+                }
+            host->received += size;
+            host->uncredited += size;
+            break;
+        case 2:
+            for (size_t i = 0; i < size; i++)
+                credit = credit << 8 | in[4 + i];
+            if (size != 4 || credit == 0 || credit + host->may_send > 65536)
+                host_broken(host, "a wrong CREDIT");
+            host->may_send += credit;
+            break;
+        case 3:
+            if (host->got_end || size)
+                host_broken(host, "a wrong END");
+            host->got_end = 1;
+            break;
+        case 4:
+            host->got_reset = 1;
+            break;
+        default:
+            host_broken(host, "an unknown frame");
+        }
+        host->in_length -= 4 + size;
+        memmove(host->in, host->in + 4 + size, host->in_length);
+    }
+}
+
+static void end_receive(struct end *end, const struct host_end *host)
 {
     unsigned char bytes[2500];
     ssize_t n = read(end->fd, bytes, random_below(sizeof(bytes)) + 1);
     for (ssize_t i = 0; i < n; i++)
-        if (bytes[i] != pattern(!side, end->received + (size_t)i)) {
+        if (bytes[i] != pattern(1, end->received + (size_t)i)) {
             fprintf(stderr, "FAIL: relay changed byte %zu\n",
                     end->received + (size_t)i);
             failures++;
@@ -513,94 +831,357 @@ static void end_receive(struct end *end, const struct end *peer, int side)
         end->received += (size_t)n;
     if (n == 0) {
         /* An end of input may only follow every byte, and only the peer's own. */
-        CHECK(peer->finished && end->received == peer->to_send);
+        CHECK(host->said_end && end->received == host->to_send);
         end->saw_end = 1;
     }
 }
 
-/* Random schedules of two clients and the relay, one thread, no waiting. */
+struct joined {
+    struct relay relay;
+    struct end local;
+    struct host_end host;
+    int inner[2];
+    enum relay_state state;
+};
+
+static void join(struct joined *j)
+{
+    int local[2], host[2];
+    nonblocking_pair(local);
+    nonblocking_pair(host);
+    *j = (struct joined){ .local.fd = local[0], .host.fd = host[0],
+                          .host.may_send = 65536,
+                          .inner = { local[1], host[1] } };
+    relay_init(&j->relay, local[1], host[1]);
+}
+
+static void part(struct joined *j)
+{
+    relay_free(&j->relay);
+    for (int i = 0; i < 2; i++)
+        if (j->inner[i] >= 0)
+            close(j->inner[i]);
+    if (j->local.fd >= 0)
+        close(j->local.fd);
+    if (j->host.fd >= 0)
+        close(j->host.fd);
+}
+
+static void step(struct joined *j)
+{
+    static char scratch[RELAY_SCRATCH];
+    if (j->state == RELAY_OPEN)
+        j->state = relay_step(&j->relay, scratch);
+}
+
+/* Random schedules of a client, the host and the relay, one thread, no
+ * waiting. */
 static void test_random_relay(void)
 {
-    static char scratch[RELAY_CHUNK];
+    static struct joined j;
     int one_way = 0;
     for (int round = 0; round < 300; round++) {
-        int left[2], right[2];
-        nonblocking_pair(left);
-        nonblocking_pair(right);
-        struct end ends[2] = {
-            { .fd = left[0], .to_send = random_below(3) ? random_below(90000) : 0 },
-            { .fd = right[0], .to_send = random_below(3) ? random_below(90000) : 0 },
-        };
-        struct relay relay;
-        relay_init(&relay, left[1], right[1]);
-        enum relay_state state = RELAY_OPEN;
+        join(&j);
+        j.local.to_send = random_below(3) ? random_below(600000) : 0;
+        j.host.to_send = random_below(3) ? random_below(200000) : 0;
         long steps = 0;
-        while ((!ends[0].saw_end || !ends[1].saw_end) && steps++ < 2000000) {
-            int side = (int)random_below(2);
-            switch (random_below(3)) {
-            case 0: end_send(&ends[side], side); break;
-            case 1: end_receive(&ends[side], &ends[!side], side); break;
-            default:
-                if (state == RELAY_OPEN)
-                    state = relay_step(&relay, scratch, NULL);
-                break;
+        while (j.state == RELAY_OPEN && !j.host.broken && steps++ < 5000000) {
+            switch (random_below(6)) {
+            case 0: end_send(&j.local); break;
+            case 1: end_receive(&j.local, &j.host); break;
+            case 2: host_send(&j.host); break;
+            case 3: host_receive(&j.host); break;
+            default: step(&j); break;
             }
-            /* One side ended while the other still sends: the case a relay
-             * that closes both ways at once would break. */
-            one_way += ends[!side].saw_end && !ends[side].saw_end;
+            one_way += j.local.saw_end != j.host.got_end;
+            /* All was said both ways, and the relay says that it knows. */
+            if (j.host.fd >= 0 && j.host.saw_close) {
+                CHECK(j.host.got_end && j.host.said_end && !j.host.got_reset);
+                close(j.host.fd);
+                j.host.fd = -1;
+            }
         }
-        CHECK(ends[0].saw_end && ends[1].saw_end);
-        CHECK(ends[0].received == ends[1].to_send &&
-              ends[1].received == ends[0].to_send);
-        while (state == RELAY_OPEN && steps++ < 2000100)
-            state = relay_step(&relay, scratch, NULL);
-        CHECK(state == RELAY_FINISHED);
-        relay_free(&relay);
-        for (int i = 0; i < 2; i++) {
-            close(left[i]);
-            close(right[i]);
-        }
+        CHECK(j.state == RELAY_FINISHED);
+        while (!j.local.saw_end && steps++ < 5000000)
+            end_receive(&j.local, &j.host);
+        CHECK(j.local.received == j.host.to_send);
+        CHECK(j.host.received == j.local.to_send);
+        part(&j);
     }
     CHECK(one_way > 1000);
 }
 
-static void test_relay_events(void)
+/* Lets the relay and the host exchange until nothing moves any more. */
+static void settle(struct joined *j)
 {
-    static char scratch[RELAY_CHUNK];
-    char bytes[RELAY_CHUNK] = "x";
-    int left[2], right[2], progress = 0;
-    struct relay relay;
-    nonblocking_pair(left);
-    nonblocking_pair(right);
-    relay_init(&relay, left[1], right[1]);
-    CHECK(relay_events(&relay, 0) == POLLIN && relay_events(&relay, 1) == POLLIN);
-    CHECK(relay_step(&relay, scratch, &progress) == RELAY_OPEN && !progress);
+    for (int i = 0; i < 400; i++) {
+        step(j);
+        if (j->host.fd >= 0 && !j->host.saw_close)
+            host_receive(&j->host);
+    }
+}
 
-    /* Bytes that came with the answer line reach the other side first. */
-    CHECK(relay_preload(&relay, 1, "early ", 6) == 0);
-    CHECK(relay_events(&relay, 0) == (POLLIN | POLLOUT) &&
-          relay_events(&relay, 1) == 0);
-    CHECK(write(right[0], "late", 4) == 4);
-    CHECK(relay_step(&relay, scratch, &progress) == RELAY_OPEN && progress);
-    CHECK(read(left[0], bytes, sizeof(bytes)) == 10 &&
-          memcmp(bytes, "early late", 10) == 0);
+static void host_says(struct joined *j, int type, const char *text)
+{
+    size_t size = strlen(text);
+    host_queue(&j->host, type, size);
+    memcpy(j->host.out + 4, text, size);
+    CHECK(write(j->host.fd, j->host.out, 4 + size) == (ssize_t)(4 + size));
+    j->host.out_at = j->host.out_length = 0;
+}
 
-    /* A receiver that does not read stops the sender, not the other way. */
-    while (write(left[0], bytes, sizeof(bytes)) > 0)
-        CHECK(relay_step(&relay, scratch, NULL) == RELAY_OPEN);
-    CHECK(relay_events(&relay, 0) == 0 &&
-          relay_events(&relay, 1) == (POLLIN | POLLOUT));
-    CHECK(write(right[0], "back", 4) == 4 &&
-          relay_step(&relay, scratch, NULL) == RELAY_OPEN &&
-          read(left[0], bytes, sizeof(bytes)) == 4);
+static int local_gets(const struct joined *j, const char *text)
+{
+    char bytes[64];
+    ssize_t n = read(j->local.fd, bytes, sizeof(bytes));
+    return n == (ssize_t)strlen(text) && memcmp(bytes, text, (size_t)n) == 0;
+}
 
-    /* A receiver that goes away fails the relay instead of losing bytes. */
-    close(right[0]);
-    CHECK(relay_step(&relay, scratch, NULL) == RELAY_FAILED);
-    relay_free(&relay);
-    close(left[0]);
-    close(left[1]);
-    close(right[1]);
+/* A peer that takes nothing stops only its own direction. */
+static void test_blocked_directions(void)
+{
+    static struct joined j;
+    char bytes[4096];
+    join(&j);
+    CHECK(relay_events(&j.relay, RELAY_LOCAL) == POLLIN &&
+          relay_events(&j.relay, RELAY_HOST) == POLLIN);
+
+    /* Bytes that came with the answer line reach the other side first, also
+     * when they end within a frame. */
+    CHECK(relay_feed(&j.relay, "\1\0\0\6ear", 7) == 0);
+    CHECK(write(j.host.fd, "ly \1\0\0\4late", 11) == 11);
+    step(&j);
+    CHECK(local_gets(&j, "early late"));
+    j.host.may_send -= 10;
+
+    /* The local side reads nothing: the host may send its window, is read all
+     * the same, and gets no credit. The other direction, END too, goes on. */
+    j.host.to_send = 1000000;
+    for (int i = 0; i < 100000 && j.host.may_send; i++) {
+        host_send(&j.host);
+        step(&j);
+    }
+    for (int i = 0; i < 100000 && j.host.out_at < j.host.out_length; i++) {
+        host_send(&j.host);
+        step(&j);
+    }
+    settle(&j);
+    CHECK(j.state == RELAY_OPEN && j.host.may_send < 16384);
+    CHECK(relay_events(&j.relay, RELAY_HOST) == POLLIN &&
+          relay_events(&j.relay, RELAY_LOCAL) == (POLLIN | POLLOUT));
+    CHECK(j.relay.input_length > 0 && j.relay.input_length <= 65536);
+    j.local.to_send = 5000;
+    for (int i = 0; i < 100000 && !j.local.finished; i++) {
+        end_send(&j.local);
+        settle(&j);
+    }
+    settle(&j);
+    CHECK(j.host.received == 5000 && j.host.got_end && !j.host.saw_close);
+    CHECK(relay_events(&j.relay, RELAY_LOCAL) == POLLOUT);
+    /* It reads again: the kept bytes arrive, then credit for them. */
+    j.host.to_send = j.host.sent;
+    for (int i = 0; i < 100000 && j.local.received < j.host.sent; i++) {
+        end_receive(&j.local, &j.host);
+        step(&j);
+    }
+    settle(&j);
+    CHECK(j.local.received == j.host.sent && j.host.may_send > 49152);
+    CHECK(relay_events(&j.relay, RELAY_LOCAL) == 0); /* no memory kept */
+    CHECK(!j.relay.input && !j.relay.output);
+    part(&j);
+
+    /* The host gives no credit: one window is read and no more, and what the
+     * host sends still arrives, END included. */
+    join(&j);
+    memset(bytes, 0, sizeof(bytes));
+    size_t taken = 0;
+    ssize_t n;
+    for (int idle = 0; idle < 50;) {
+        n = write(j.local.fd, bytes, sizeof(bytes));
+        taken += n > 0 ? (size_t)n : 0;
+        idle = n > 0 ? 0 : idle + 1;
+        step(&j);
+        char drain[70000];
+        while (read(j.host.fd, drain, sizeof(drain)) > 0)
+            ;
+    }
+    CHECK(j.relay.writer.in_flight == 262144);
+    CHECK(taken < 262144 + 65536);
+    CHECK(relay_events(&j.relay, RELAY_LOCAL) == 0 &&
+          relay_events(&j.relay, RELAY_HOST) == POLLIN);
+    host_says(&j, 1, "still here");
+    host_says(&j, 3, "");
+    step(&j);
+    CHECK(local_gets(&j, "still here") && read(j.local.fd, bytes, 1) == 0);
+    part(&j);
+}
+
+/* What each side sees when the other one ends without an orderly end. */
+static void test_relay_aborts(void)
+{
+    static struct joined j;
+    char bytes[64];
+
+    /* The host is gone before its END, or sends RESET, or no frame. */
+    for (int i = 0; i < 3; i++) {
+        join(&j);
+        host_says(&j, 1, "part");
+        if (i > 0)
+            host_says(&j, i == 1 ? 4 : 9, "");
+        close(j.host.fd);
+        j.host.fd = -1;
+        step(&j);
+        CHECK(j.state == RELAY_FAILED);
+        part(&j);
+    }
+
+    /* It closes after END, taking no more: all it said still arrives. */
+    join(&j);
+    j.host.to_send = 30000;
+    for (int i = 0; i < 100000 && (!j.host.said_end ||
+                                   j.host.out_at < j.host.out_length); i++) {
+        host_send(&j.host);
+        step(&j);
+    }
+    close(j.host.fd);
+    j.host.fd = -1;
+    CHECK(write(j.local.fd, "for nobody", 10) == 10);
+    for (int i = 0; i < 100000 && !j.local.saw_end; i++) {
+        step(&j);
+        if (j.state != RELAY_OPEN)
+            shutdown(j.inner[0], SHUT_RDWR);
+        end_receive(&j.local, &j.host);
+    }
+    CHECK(j.local.saw_end && j.state == RELAY_FAILED);
+    part(&j);
+
+    /* The local side answers, ends and is gone, while the host still sends: a
+     * whole answer, END, and then the news that nothing more is taken. */
+    join(&j);
+    j.host.any_bytes = 1;
+    CHECK(write(j.local.fd, "too large", 9) == 9);
+    close(j.local.fd);
+    j.local.fd = -1;
+    host_says(&j, 1, "more");
+    settle(&j);
+    CHECK(j.host.received == 9 && j.host.got_end && !j.host.got_reset);
+    CHECK(j.host.saw_close && j.state == RELAY_OPEN);
+    host_says(&j, 1, "and more");
+    step(&j);
+    CHECK(j.state == RELAY_OPEN);
+    close(j.host.fd);
+    j.host.fd = -1;
+    step(&j);
+    CHECK(j.state == RELAY_FINISHED);
+    part(&j);
+
+    /* The service's process ended; a client that keeps its side open does not
+     * hold up the relay. */
+    join(&j);
+    j.host.any_bytes = 1;
+    CHECK(write(j.local.fd, "last words", 10) == 10);
+    shutdown(j.local.fd, SHUT_WR);
+    settle(&j);
+    CHECK(j.host.got_end && !j.host.saw_close);
+    relay_local_gone(&j.relay);
+    settle(&j);
+    CHECK(j.host.saw_close && j.host.received == 10);
+    CHECK(read(j.local.fd, bytes, 1) < 0); /* it was not told an end */
+    part(&j);
+}
+
+/* The local side ended first, and the host closes as soon as it has said all.
+ * It takes no CREDIT any more, but a write that fails then says nothing about
+ * the connection: whether the host ended in order does. */
+static void test_host_leaves_first(void)
+{
+    static struct joined j;
+    for (int in_order = 0; in_order < 2; in_order++) {
+        join(&j);
+        shutdown(j.local.fd, SHUT_WR);
+        settle(&j);
+        CHECK(j.host.got_end && !j.host.saw_close);
+        /* From here on a pipe, which the relay can read but not write: every
+         * CREDIT fails before the relay can see the end. */
+        int one_way[2];
+        if (pipe(one_way) != 0)
+            abort();
+        close(j.host.fd);
+        close(j.inner[1]);
+        j.relay.host = j.inner[1] = one_way[0];
+        j.host.fd = one_way[1];
+        fcntl(one_way[0], F_SETFL, O_NONBLOCK);
+        fcntl(one_way[1], F_SETFL, O_NONBLOCK);
+        j.host.to_send = 1000000; /* it stops at the window */
+        for (int i = 0; i < 1000000 && j.local.received < 65536; i++) {
+            host_send(&j.host);
+            step(&j);
+            end_receive(&j.local, &j.host);
+        }
+        CHECK(j.local.received == 65536);
+        CHECK(j.state == RELAY_OPEN && j.relay.host_deaf);
+        j.host.to_send = j.host.sent;
+        j.host.said_end = in_order;
+        if (in_order)
+            host_says(&j, 3, "");
+        close(j.host.fd);
+        j.host.fd = -1;
+        step(&j);
+        CHECK(j.state == (in_order ? RELAY_FINISHED : RELAY_FAILED));
+        if (in_order)
+            end_receive(&j.local, &j.host);
+        CHECK(j.local.saw_end == in_order);
+        part(&j);
+    }
+}
+
+/* Two connected TCP sockets on 127.0.0.1, nonblocking. */
+static void tcp_pair(int pair[2])
+{
+    struct sockaddr_in address = { .sin_family = AF_INET,
+                                   .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t size = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    pair[0] = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0 || pair[0] < 0 ||
+        bind(listener, (struct sockaddr *)&address, size) != 0 ||
+        listen(listener, 1) != 0 ||
+        getsockname(listener, (struct sockaddr *)&address, &size) != 0 ||
+        connect(pair[0], (struct sockaddr *)&address, size) != 0 ||
+        (pair[1] = accept(listener, NULL, NULL)) < 0) {
+        perror("a TCP connection on 127.0.0.1");
+        exit(1);
+    }
+    close(listener);
+    for (int i = 0; i < 2; i++)
+        fcntl(pair[i], F_SETFL, O_NONBLOCK);
+}
+
+/* A service that resets its connection: reading tells it, or a write takes the
+ * error and reading then ends as if in order. The host must hear RESET. */
+static void test_local_reset(void)
+{
+    const struct linger now = { 1, 0 };
+    for (int by_write = 0; by_write < 2; by_write++) {
+        static struct joined j;
+        int tcp[2];
+        join(&j);
+        tcp_pair(tcp);
+        close(j.local.fd);
+        close(j.inner[0]);
+        j.local.fd = tcp[0];
+        j.inner[0] = j.relay.local = tcp[1];
+        setsockopt(tcp[0], SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+        close(tcp[0]);
+        j.local.fd = -1;
+        struct pollfd wait = { tcp[1], POLLIN, 0 };
+        CHECK(poll(&wait, 1, 5000) == 1); /* the reset is here */
+        if (by_write)
+            host_says(&j, 1, "x");
+        settle(&j);
+        CHECK(j.host.got_reset && !j.host.got_end && j.host.saw_close);
+        part(&j);
+    }
 }
 
 /* ---- users ---- */
@@ -1064,8 +1645,15 @@ int main(int argc, char **argv)
     test_writers();
     test_lines();
     test_random_lines();
+    test_golden_frames();
+    test_malformed_frames();
+    test_frame_window();
+    test_random_frames();
     test_random_relay();
-    test_relay_events();
+    test_blocked_directions();
+    test_relay_aborts();
+    test_host_leaves_first();
+    test_local_reset();
     test_users();
     test_netfiles();
     test_ports();
@@ -1078,6 +1666,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "FAIL: %d hamn-init checks failed\n", failures);
         return 1;
     }
-    printf("PASS: hamn-init messages, relay, DHCP, users and policy\n");
+    printf("PASS: hamn-init messages, frames, relay, DHCP, users and policy\n");
     return 0;
 }

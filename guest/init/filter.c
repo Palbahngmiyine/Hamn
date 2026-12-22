@@ -11,10 +11,10 @@
 #include <netinet/in.h>
 #include <string.h>
 
+#include "init/mesh.h"
 #include "init/netlink.h"
 
 #define TABLE "hamn"
-#define CHAIN "input"
 #define CT_STATE_BIT(state) (UINT32_C(1) << ((state) % IP_CT_IS_REPLY + 1))
 
 static void begin(struct netlink_batch *batch, uint16_t message, uint16_t flags)
@@ -88,11 +88,13 @@ static void match_meta(struct netlink_batch *batch, uint32_t key,
     compare(batch, NFT_CMP_EQ, value, length);
 }
 
-static void match_device(struct netlink_batch *batch, const char *device)
+/* DIRECTION is NFT_META_IIFNAME or NFT_META_OIFNAME. */
+static void match_device(struct netlink_batch *batch, uint32_t direction,
+                         const char *device)
 {
     char name[IFNAMSIZ] = "";
     strncpy(name, device, sizeof(name) - 1);
-    match_meta(batch, NFT_META_IIFNAME, name, sizeof(name));
+    match_meta(batch, direction, name, sizeof(name));
 }
 
 static void match_protocol(struct netlink_batch *batch, uint8_t family,
@@ -132,11 +134,11 @@ static void match_known_connection(struct netlink_batch *batch)
     compare(batch, NFT_CMP_NEQ, &none, sizeof(none));
 }
 
-static size_t open_rule(struct netlink_batch *batch)
+static size_t open_rule(struct netlink_batch *batch, const char *chain)
 {
     begin(batch, NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND);
     netlink_put_text(batch, NFTA_RULE_TABLE, TABLE);
-    netlink_put_text(batch, NFTA_RULE_CHAIN, CHAIN);
+    netlink_put_text(batch, NFTA_RULE_CHAIN, chain);
     return netlink_nest(batch, NFTA_RULE_EXPRESSIONS);
 }
 
@@ -153,18 +155,27 @@ static void accept_rule(struct netlink_batch *batch, size_t rule)
     netlink_nest_end(batch, rule);
 }
 
-static void add_table_and_chain(struct netlink_batch *batch)
+/* Packets of DEVICE are not tracked. */
+static void untracked_rule(struct netlink_batch *batch, const char *chain,
+                           uint32_t direction, const char *device)
 {
-    begin(batch, NFT_MSG_NEWTABLE, NLM_F_CREATE | NLM_F_EXCL);
-    netlink_put_text(batch, NFTA_TABLE_NAME, TABLE);
+    size_t rule = open_rule(batch, chain);
+    match_device(batch, direction, device);
+    close_expression(batch, open_expression(batch, "notrack"));
+    netlink_nest_end(batch, rule);
+}
+
+static void add_chain(struct netlink_batch *batch, const char *name,
+                      uint32_t hook_number, int32_t priority, uint32_t policy)
+{
     begin(batch, NFT_MSG_NEWCHAIN, NLM_F_CREATE | NLM_F_EXCL);
     netlink_put_text(batch, NFTA_CHAIN_TABLE, TABLE);
-    netlink_put_text(batch, NFTA_CHAIN_NAME, CHAIN);
+    netlink_put_text(batch, NFTA_CHAIN_NAME, name);
     size_t hook = netlink_nest(batch, NFTA_CHAIN_HOOK);
-    put_be32(batch, NFTA_HOOK_HOOKNUM, NF_INET_LOCAL_IN);
-    put_be32(batch, NFTA_HOOK_PRIORITY, NF_IP_PRI_FILTER);
+    put_be32(batch, NFTA_HOOK_HOOKNUM, hook_number);
+    put_be32(batch, NFTA_HOOK_PRIORITY, (uint32_t)priority);
     netlink_nest_end(batch, hook);
-    put_be32(batch, NFTA_CHAIN_POLICY, NF_DROP);
+    put_be32(batch, NFTA_CHAIN_POLICY, policy);
     netlink_put_text(batch, NFTA_CHAIN_TYPE, "filter");
 }
 
@@ -172,19 +183,33 @@ int filter_install(const char *device)
 {
     struct netlink_batch batch = { 0 };
     boundary(&batch, NFNL_MSG_BATCH_BEGIN);
-    add_table_and_chain(&batch);
+    begin(&batch, NFT_MSG_NEWTABLE, NLM_F_CREATE | NLM_F_EXCL);
+    netlink_put_text(&batch, NFTA_TABLE_NAME, TABLE);
 
-    size_t rule = open_rule(&batch);
-    match_device(&batch, "lo");
+    /* A packet keeps the mark over loopback, but not over the cable. */
+    add_chain(&batch, "output", NF_INET_LOCAL_OUT, NF_IP_PRI_RAW, NF_ACCEPT);
+    untracked_rule(&batch, "output", NFT_META_OIFNAME, "lo");
+    untracked_rule(&batch, "output", NFT_META_OIFNAME, MESH_DEVICE);
+    add_chain(&batch, "prerouting", NF_INET_PRE_ROUTING, NF_IP_PRI_RAW,
+              NF_ACCEPT);
+    untracked_rule(&batch, "prerouting", NFT_META_IIFNAME, MESH_DEVICE);
+
+    add_chain(&batch, "input", NF_INET_LOCAL_IN, NF_IP_PRI_FILTER, NF_DROP);
+    size_t rule = open_rule(&batch, "input");
+    match_device(&batch, NFT_META_IIFNAME, "lo");
     accept_rule(&batch, rule);
 
-    rule = open_rule(&batch);
+    rule = open_rule(&batch, "input");
+    match_device(&batch, NFT_META_IIFNAME, MESH_DEVICE);
+    accept_rule(&batch, rule);
+
+    rule = open_rule(&batch, "input");
     match_known_connection(&batch);
     accept_rule(&batch, rule);
 
     const uint8_t dhcp_ports[4] = { 0, 67, 0, 68 }; /* source, destination */
-    rule = open_rule(&batch);
-    match_device(&batch, device);
+    rule = open_rule(&batch, "input");
+    match_device(&batch, NFT_META_IIFNAME, device);
     match_protocol(&batch, NFPROTO_IPV4, IPPROTO_UDP);
     load_payload(&batch, NFT_PAYLOAD_TRANSPORT_HEADER, 0, sizeof(dhcp_ports));
     compare(&batch, NFT_CMP_EQ, dhcp_ports, sizeof(dhcp_ports));
@@ -192,8 +217,8 @@ int filter_install(const char *device)
 
     /* A router lowers the hop limit, so 255 proves the sender is on the link. */
     const uint8_t hop_limit = 255, first = 134, last = 136;
-    rule = open_rule(&batch);
-    match_device(&batch, device);
+    rule = open_rule(&batch, "input");
+    match_device(&batch, NFT_META_IIFNAME, device);
     match_protocol(&batch, NFPROTO_IPV6, IPPROTO_ICMPV6);
     load_payload(&batch, NFT_PAYLOAD_NETWORK_HEADER, 7, sizeof(hop_limit));
     compare(&batch, NFT_CMP_EQ, &hop_limit, sizeof(hop_limit));

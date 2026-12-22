@@ -17,6 +17,8 @@
  *   without a message: there is no exit to report.
  * - The service ends when its first process ends; what it left behind is
  *   killed. A service that a signal ended reports code 0 and the signal.
+ * - From then on no new connection is taken. What the service had written
+ *   still goes to the host before "exited", for at most INIT_END_MS.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -88,7 +90,8 @@ enum connection_step {
     STEP_CLOSED,    /* freed after the current batch of events */
 };
 
-/* Side 0 accepted the connection, side 1 was opened for it. */
+/* Side 0 accepted the connection, side 1 was opened for it: the host is side 0
+ * of an incoming connection and side 1 of an outgoing one. */
 struct connection {
     struct watch side[2];
     enum connection_step step;
@@ -96,14 +99,14 @@ struct connection {
     size_t target;             /* when outgoing */
     struct line_reader answer; /* when outgoing */
     struct relay relay;
-    struct connection *next_closed;
+    struct connection *next, *previous; /* closed ones use only next */
 };
 
 enum phase {
     PHASE_BOOTING,  /* no service process yet */
     PHASE_RUNNING,
     PHASE_STOPPING, /* asked to end, grace period running */
-    PHASE_REAPING,  /* its first process ended */
+    PHASE_ENDING,   /* its first process ended */
 };
 
 static struct {
@@ -129,7 +132,8 @@ static struct {
     int status;
     int killed;                /* init ended it after the grace period */
     int64_t stop_deadline;
-    int64_t reap_deadline;
+    int reaped;                /* none of its processes is left */
+    int64_t end_deadline;
     struct watch signal_watch;
 
     struct relay_flow output;
@@ -146,10 +150,11 @@ static struct {
     size_t target_connections[INIT_TARGETS_MAX];
     size_t connections;        /* in both directions */
     size_t opening;            /* outgoing ones in STEP_OPENING */
+    struct connection *open;   /* all that are not closed */
     struct connection *closed;
     int64_t resume_at;         /* listeners are paused until then */
 
-    char scratch[RELAY_CHUNK];
+    char scratch[RELAY_SCRATCH];
 } app;
 
 static int64_t now_ms(void)
@@ -328,7 +333,13 @@ static void connection_close(struct connection *c, int failed)
     else
         app.service_connections--;
     app.connections--;
-    c->next_closed = app.closed;
+    if (c->previous)
+        c->previous->next = c->next;
+    else
+        app.open = c->next;
+    if (c->next)
+        c->next->previous = c->previous;
+    c->next = app.closed;
     app.closed = c;
 }
 
@@ -336,37 +347,26 @@ static void free_closed_connections(void)
 {
     while (app.closed) {
         struct connection *c = app.closed;
-        app.closed = c->next_closed;
+        app.closed = c->next;
         free(c);
     }
 }
 
-static uint32_t epoll_events(short events)
+static void connection_relay(struct connection *c)
 {
-    return (events & POLLIN ? (uint32_t)EPOLLIN : 0) |
-           (events & POLLOUT ? (uint32_t)EPOLLOUT : 0);
-}
-
-/* EVENTS are what epoll reported for SIDE. */
-static void connection_relay(struct connection *c, int side, uint32_t events)
-{
-    int progress = 0;
-    enum relay_state state =
-        events & EPOLLERR ? RELAY_FAILED
-                          : relay_step(&c->relay, app.scratch, &progress);
+    enum relay_state state = relay_step(&c->relay, app.scratch);
     if (state != RELAY_OPEN) {
         connection_close(c, state == RELAY_FAILED);
         return;
     }
     for (int i = 0; i < 2; i++) {
-        /* A side closed both ways reports EPOLLHUP forever, although the
-         * other side may still take the last bytes. */
-        if (i == side && (events & EPOLLHUP) && !progress &&
-            !relay_events(&c->relay, i))
-            watch_remove(&c->side[i]);
-        else if ((c->side[i].added || relay_events(&c->relay, i)) &&
-                 watch_set(&c->side[i],
-                           epoll_events(relay_events(&c->relay, i))) != 0) {
+        short events = relay_events(&c->relay, i == c->outgoing ? RELAY_HOST
+                                                                : RELAY_LOCAL);
+        uint32_t wanted = (events & POLLIN ? (uint32_t)EPOLLIN : 0) |
+                          (events & POLLOUT ? (uint32_t)EPOLLOUT : 0);
+        if (!wanted) {
+            watch_remove(&c->side[i]); /* or EPOLLHUP repeats for ever */
+        } else if (watch_set(&c->side[i], wanted) != 0) {
             connection_close(c, 1);
             return;
         }
@@ -405,15 +405,15 @@ static void connection_answered(struct connection *c)
         connection_close(c, 1);
         return;
     }
-    /* A target that speaks first may already have done so. */
+    /* A target that speaks first may already have done so, in frames. */
     length = line_reader_rest(&c->answer, &rest);
-    if (relay_preload(&c->relay, 1, rest, length) != 0) {
+    if (relay_feed(&c->relay, rest, length) != 0) {
         connection_close(c, 1);
         return;
     }
     line_reader_free(&c->answer);
     c->step = STEP_RELAYING;
-    connection_relay(c, 1, 0);
+    connection_relay(c);
 }
 
 static void connection_event(struct watch *watch, uint32_t events)
@@ -422,7 +422,7 @@ static void connection_event(struct watch *watch, uint32_t events)
     int error = 0;
     socklen_t size = sizeof(error);
     if (c->step == STEP_RELAYING) {
-        connection_relay(c, watch->side, events);
+        connection_relay(c);
     } else if (watch->side == 0 && c->step != STEP_CLOSED) {
         if (events & (EPOLLERR | EPOLLHUP))
             connection_close(c, 1);
@@ -434,7 +434,7 @@ static void connection_event(struct watch *watch, uint32_t events)
             connection_ask(c);
         } else {
             c->step = STEP_RELAYING;
-            connection_relay(c, 1, 0);
+            connection_relay(c);
         }
     } else if (c->step == STEP_ASKED) {
         connection_answered(c);
@@ -474,7 +474,7 @@ static void accept_connection(struct watch *listener)
     size_t *open_now = outgoing ? &app.target_connections[listener->target]
                                 : &app.service_connections;
     size_t most = outgoing ? INIT_TARGET_CONNECTIONS_MAX
-                           : INIT_SERVICE_CONNECTIONS_MAX;
+                           : INIT_CONNECTIONS_MAX;
     int other = -1;
     struct connection *c = NULL;
     if (*open_now < most && app.connections < INIT_CONNECTIONS_MAX &&
@@ -499,7 +499,11 @@ static void accept_connection(struct watch *listener)
                                  .side = 0, .owner = c };
     c->side[1] = (struct watch){ .kind = WATCH_CONNECTION, .fd = other,
                                  .side = 1, .owner = c };
-    relay_init(&c->relay, fd, other);
+    relay_init(&c->relay, outgoing ? fd : other, outgoing ? other : fd);
+    c->next = app.open;
+    if (c->next)
+        c->next->previous = c;
+    app.open = c;
     if (watch_set(&c->side[0], 0) != 0 || watch_set(&c->side[1], EPOLLOUT) != 0)
         connection_close(c, 1);
 }
@@ -805,22 +809,43 @@ static void finish(void)
     platform_power_off(app.control);
 }
 
+/* Nobody is left to take a new connection, or input on an old one, or to be
+ * ready. */
+static void end_connections(void)
+{
+    struct connection *next;
+    watch_remove(&app.listening_watch);
+    watch_close(&app.probe_watch);
+    watch_close(&app.service_listener);
+    for (size_t i = 0; i < app.host.config.target_count; i++)
+        watch_close(&app.target_listeners[i]);
+    for (struct connection *c = app.open; c; c = next) {
+        next = c->next;
+        if (c->step == STEP_RELAYING) {
+            relay_local_gone(&c->relay);
+            connection_relay(c);
+        } else {
+            connection_close(c, 1);
+        }
+    }
+}
+
 static void reap(void)
 {
     int status;
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
         if (app.phase == PHASE_BOOTING || pid != app.service.pid ||
-            app.phase == PHASE_REAPING)
+            app.phase == PHASE_ENDING)
             continue;
         app.status = status;
-        app.phase = PHASE_REAPING;
-        app.reap_deadline = now_ms() + INIT_REAP_DEADLINE_MS;
+        app.phase = PHASE_ENDING;
+        app.end_deadline = now_ms() + INIT_END_MS;
         if (service_kill(app.cgroup) != 0)
             log_error("end the remaining processes");
+        end_connections();
     }
-    if (pid < 0 && errno == ECHILD && app.phase == PHASE_REAPING)
-        finish();
+    app.reaped = app.phase == PHASE_ENDING && pid < 0 && errno == ECHILD;
 }
 
 static void output_event(void)
@@ -923,7 +948,7 @@ static void dispatch(struct watch *watch, uint32_t events)
 static int64_t next_deadline(void)
 {
     const int64_t deadlines[] = { app.dhcp.deadline, app.network_deadline,
-                                  app.stop_deadline, app.reap_deadline,
+                                  app.stop_deadline, app.end_deadline,
                                   app.resume_at };
     int64_t next = NEVER;
     for (size_t i = 0; i < sizeof(deadlines) / sizeof(deadlines[0]); i++)
@@ -950,8 +975,9 @@ static void run_deadlines(void)
                 log_error("end the service");
         }
     }
-    if (now >= app.reap_deadline)
-        finish(); /* a process is stuck in the kernel; power off regardless */
+    /* Or a client does not read, or a process is stuck in the kernel. */
+    if ((app.reaped && !app.open) || now >= app.end_deadline)
+        finish();
     if (now >= app.resume_at)
         resume_listeners();
 }
@@ -1000,7 +1026,7 @@ static void set_defaults(void)
     app.control = -1;
     app.host_lines.limit = INIT_HOST_LINE_MAX;
     app.dhcp.deadline = app.network_deadline = NEVER;
-    app.stop_deadline = app.reap_deadline = app.resume_at = NEVER;
+    app.stop_deadline = app.end_deadline = app.resume_at = NEVER;
     app.output.from = app.output.to = -1;
     app.control_watch = (struct watch){ .kind = WATCH_CONTROL, .fd = -1 };
     app.dhcp_watch = (struct watch){ .kind = WATCH_DHCP, .fd = -1 };

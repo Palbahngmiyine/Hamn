@@ -117,6 +117,41 @@ static void reset(int fd)
     close(fd);
 }
 
+/* Answers the first byte of a request, ends and closes, reading nothing more:
+ * a server that refuses a large upload. */
+static void early(int fd)
+{
+    char byte;
+    if (read(fd, &byte, 1) == 1 && write(fd, "too large", 9) == 9)
+        shutdown(fd, SHUT_WR);
+    close(fd);
+}
+
+/* Never reads a request that begins with "d", and echoes any other. */
+static void deaf(int fd)
+{
+    char byte;
+    if (recv(fd, &byte, 1, MSG_PEEK) == 1 && byte == 'd')
+        for (;;)
+            pause();
+    echo_after_end(fd);
+}
+
+/* Answers the first request with SIZE bytes, byte i being i % 251, and ends
+ * the service at once: the answer is then in the kernel only. */
+static int last_answer(int listener, size_t size)
+{
+    char *data = malloc(size), byte;
+    for (size_t i = 0; data && i < size; i++)
+        data[i] = (char)(i % 251);
+    for (;;) {
+        int fd = accept(listener, NULL, NULL);
+        if (read(fd, &byte, 1) == 1)
+            return data && write(fd, data, size) == (ssize_t)size ? 5 : 6;
+        close(fd); /* init's own look whether the service is ready */
+    }
+}
+
 static void report(const char *what, int result)
 {
     printf("%s: %s\n", what, result >= 0 ? "ALLOWED" : strerror(errno));
@@ -355,6 +390,13 @@ int main(int argc, char **argv)
         serve(listen_on(0, INADDR_ANY, port), hold);
     } else if (strcmp(mode, "reset") == 0) {
         serve(listen_on(0, INADDR_ANY, port), reset);
+    } else if (strcmp(mode, "early") == 0) {
+        serve(listen_on(0, INADDR_ANY, port), early);
+    } else if (strcmp(mode, "deaf") == 0) {
+        serve(listen_on(0, INADDR_ANY, port), deaf);
+    } else if (strcmp(mode, "last") == 0) {
+        return last_answer(listen_on(0, INADDR_ANY, port),
+                           (size_t)atol(argv[3]));
     } else if (strcmp(mode, "stubborn") == 0) {
         /* Ignores the request to end and leaves a grandchild that does too. */
         signal(SIGTERM, SIG_IGN);

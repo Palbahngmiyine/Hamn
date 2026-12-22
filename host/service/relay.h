@@ -7,8 +7,8 @@
 
 /*
  * Copies bytes between pairs of connected stream sockets (TCP, Unix, or the
- * host's end of a vsock connection), and answers connections that cannot be
- * served.
+ * host's end of a vsock connection, which carries frames), and answers
+ * connections that cannot be served.
  *
  * Threads: a relay runs one thread of its own with one kqueue. The main queue
  * of service-run answers the control socket and must never wait for a peer, so
@@ -24,31 +24,35 @@
  * Forwarding: a connection has a client, the side that asked for it, and a
  * server. Each direction is independent. What one side sends arrives at the
  * other unchanged, in order and complete, then its end of input as a half
- * close (shutdown SHUT_WR). While a side does not read, at most
- * SERVICE_RELAY_CHUNK bytes are kept for it and nothing more is read from the
- * other, so a slow reader slows only its own connection; a quiet connection
- * keeps no buffer.
- *   - Not so for a VM, which is a limit of Virtualization and not solved here:
- *     while about 8 KiB from the guest lie unread in one of its descriptors,
- *     that framework moves nothing for the VM's other connections, control
- *     included, and does not report that the VM stopped (observed on macOS
- *     27.2; SO_RCVBUF did not help). One client that stops reading a large
- *     answer therefore holds up the whole service until it reads or leaves.
- *   - A side that reset the connection ends it. The other side then gets a
- *     reset if it is TCP, because a plain close would look like a complete
- *     answer. A reset does not arrive reliably while the kernel still has
- *     bytes for that side, so it waits until they are gone, at most
- *     limits.drain_ms; a side that reads nothing until then may never be told.
- *   - Unix sockets, and the host's end of a vsock connection is one, know no
- *     reset: reading ends the same way after an abort. A side that is
- *     promised to end its output with shutdown before it closes (see
- *     service_relay_open) is therefore taken to have reset the connection
- *     when it closes without that. The end of such a side is passed on a few
- *     milliseconds late, because a VM's process reports an abort in two steps.
- *     What cannot be told: an abort by a side to which the other's end of
- *     input was already passed on. It looks like a normal end. An end of
- *     output that the close follows within those milliseconds counts as a
- *     reset.
+ * close (shutdown SHUT_WR, or END in a frame). A slow reader slows only its
+ * own connection, and a quiet connection keeps no buffer.
+ *   - A VM's side uses the frames of service/frame.h, because Virtualization
+ *     moves nothing for the VM's other connections, control included, and does
+ *     not report that it stopped, while about 8 KiB from the guest lie unread
+ *     in one descriptor (macOS 27.2; bytes for the guest that it leaves unread
+ *     held up only their own connection). So the relay always reads that side
+ *     at once, and never keeps it open without reading. It keeps at most
+ *     SERVICE_FRAME_WINDOW_FROM_GUEST bytes that the other side does not take
+ *     yet. The same holds for everybody else who has a descriptor of the VM,
+ *     such as the reader of the line on port 1026.
+ *   - For any other side at most SERVICE_RELAY_CHUNK bytes are kept, and
+ *     nothing more is read from the one that sends them.
+ *   - A side that aborts ends the connection: a reset of a TCP side, and for a
+ *     framed side RESET, bytes that are no frames, or closing before END. The
+ *     other side still gets what came before, then a reset if it is TCP,
+ *     because a plain close would look like a complete answer. While it takes
+ *     nothing, the abort does not wait for it: what the relay had not read yet
+ *     is lost then. A reset does
+ *     not arrive reliably while the kernel still has bytes for that side, so
+ *     it waits until they are gone, at most limits.drain_ms; a side that reads
+ *     nothing until then may never be told.
+ *   - Other Unix sockets know no reset: reading ends the same way after an
+ *     abort. A side that is promised to end its output with shutdown before it
+ *     closes (see service_relay_open) is therefore taken to have reset the
+ *     connection when it closes without that. What cannot be told: an abort by
+ *     a side to which the other's end of input was already passed on, which
+ *     looks like a normal end, and a close that follows the end of output
+ *     before the relay's thread looked, which looks like an abort.
  *   - A side that reads no more but still sends (or has closed after its last
  *     answer) does not end the other direction. What still comes for it is
  *     read and dropped; once its own answer is through, for a bounded amount
@@ -70,7 +74,9 @@ struct service_relay;
  * One group of connections with its own limit, such as those from the listen
  * address or those to one target. Zero-initialize it and set limit; it must
  * live until the end of every connection in it was reported. The counters may
- * be read at any time from any thread.
+ * be read at any time from any thread. A VM bears at most 200 connections in
+ * both directions together (INIT_CONNECTIONS_MAX in guest/init/limits.h says
+ * why), so the owner keeps the sum over all of a VM's meters below that.
  */
 struct service_relay_meter {
     unsigned limit;
@@ -99,8 +105,10 @@ struct service_relay_end {
      * ECANCELED: service_relay_cancel_all or service_relay_destroy.
      * ETIMEDOUT: the time of service_relay_finish_all was over first.
      * EPIPE: a side stopped reading before the other had sent everything.
+     * EPROTO: a VM sent something that is no frame, or more than it may.
      * Otherwise the error that ended it, such as ECONNRESET, which is also
-     * reported for a promised side that closed without ending its output. */
+     * reported for a promised or framed side that closed without ending its
+     * output. */
     int error;
 };
 
@@ -126,27 +134,36 @@ int service_relay_create(dispatch_queue_t queue,
                          const struct service_relay_limits *limits,
                          struct service_relay **relay);
 
-/* Sides that end their output with shutdown(SHUT_WR) before they close,
- * unless they abort. True for a VM, because hamn-init does so, and for
- * mesh.sock, whose other end is a relay like this one. Only for Unix sockets:
- * TCP tells a reset by itself. */
+/*
+ * What the relay may rely on, per side.
+ * CLIENT, SERVER: that side is promised to end its output with
+ * shutdown(SHUT_WR) before it closes, unless it aborts. For mesh.sock, whose
+ * other end is a relay like this one. Only for Unix sockets: TCP tells a reset
+ * by itself.
+ * CLIENT_FRAMED, SERVER_FRAMED: that side is a VM's vsock connection, and every
+ * byte from here on belongs to a frame: from the first on port 1025, and after
+ * the newline of the successful answer on port 1026. Whoever read the line
+ * before that must not have taken more than the line.
+ */
 enum service_relay_side {
     SERVICE_RELAY_CLIENT = 1,
     SERVICE_RELAY_SERVER = 2,
+    SERVICE_RELAY_CLIENT_FRAMED = 4,
+    SERVICE_RELAY_SERVER_FRAMED = 8,
 };
 
 /*
  * Forwards between client and server, two connected stream sockets, in a slot
- * the caller took from meter. promised is 0 or an OR of service_relay_side. On
- * success the relay owns both descriptors and the slot; when the connection
- * has ended it closes them, gives the slot back and calls ended(context, end)
- * once, on the relay's queue. Returns -1 with errno (ENOTSOCK, ENOMEM, ...)
- * when it cannot; then the caller keeps the descriptors and the slot, and
- * ended is not called. Either way both are non-blocking and close-on-exec
- * afterwards.
+ * the caller took from meter. sides is 0 or an OR of service_relay_side; at
+ * most one side is framed. On success the relay owns both descriptors and the
+ * slot; when the connection has ended it closes them, gives the slot back and
+ * calls ended(context, end) once, on the relay's queue. Returns -1 with errno
+ * (EINVAL, ENOTSOCK, ENOMEM, ...) when it cannot; then the caller keeps the
+ * descriptors and the slot, and ended is not called. Except after EINVAL both
+ * are non-blocking and close-on-exec afterwards.
  */
 int service_relay_open(struct service_relay *relay, int client, int server,
-                       unsigned promised, struct service_relay_meter *meter,
+                       unsigned sides, struct service_relay_meter *meter,
                        service_relay_end_fn ended, void *context);
 
 enum service_relay_protocol {
@@ -194,7 +211,7 @@ void service_relay_cancel_all(struct service_relay *relay);
 
 /* For a VM that is off: lets every connection opened before this call finish.
  * What a side had sent before it ended still arrives, then its end, and what
- * the other side sends to a promised side that is gone is dropped. A
+ * the other side sends to the VM's side is dropped. A
  * connection that has not ended after limits.drain_ms is closed with
  * ETIMEDOUT, with a reset if a side did not get everything. So all their ends
  * are reported within about twice that time, and until then the process must

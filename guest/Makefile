@@ -45,8 +45,8 @@ GUEST_TEST_FIXTURE := $(TEST_BUILD)/guest-test-fixture
 # image or `install`: the release puts it into the boot kit. The portable part
 # also builds and is tested on macOS; the rest needs Linux.
 INIT_FLAGS := $(CFLAGS) -Werror -I.
-INIT_PORTABLE_SRCS := init/message.c init/lines.c init/relay.c init/dhcp.c \
-                      init/user.c init/netfiles.c init/policy.c \
+INIT_PORTABLE_SRCS := init/message.c init/lines.c init/frame.c init/relay.c \
+                      init/dhcp.c init/user.c init/netfiles.c init/policy.c \
                       init/outcome.c json/strict_json.c
 INIT_LINUX_SRCS := init/main.c init/netlink.c init/filter.c init/link.c \
                    init/mesh.c init/rootfs.c init/service.c init/ready.c
@@ -185,7 +185,8 @@ boot-kit: $(KIT_TOOL) $(INIT)
 	$(KIT_TOOL) "$(OUT)" "$(OUT)/.unpacked" "$(MODULES)" "$(INIT)"; \
 		status=$$?; rm -f "$(OUT)/.unpacked"; exit $$status
 
-$(INIT_TEST): tests/test_init.c $(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
+$(INIT_TEST): tests/test_init.c tests/init_frame_golden.h \
+		$(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
 	@mkdir -p $(TEST_BUILD)
 	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_init.c \
 		$(INIT_PORTABLE_SRCS) -lm -o $@
