@@ -27,17 +27,19 @@
 #define INIT_GRACE_MAX_MS 600000
 
 /*
- * Concurrent connections, to one target and in both directions together. One
- * more is accepted and closed at once. The second limit is there
- * because the macOS process that runs a VM crashes, and the VM with it, near
- * 250 vsock connections (macOS 27.2: 246 one after another). It crashed
- * earlier, below 200, when init opened 64 at once, but not with 16, so only so
- * many open at once and the rest wait in the listener's queue. The likely
- * cause, not proven, is a limit of 256 descriptors in that process. init sees
- * a host connection only after that process holds it, so the host must keep
- * to the second limit as well.
+ * Concurrent connections, in both directions together. One more is accepted and
+ * closed at once, and the host does not learn of it. How many may go to one
+ * target is not init's business: the host answers "busy" and counts what it
+ * refuses.
+ *
+ * The limit is there because the macOS process that runs a VM crashes, and the
+ * VM with it, near 250 vsock connections (macOS 27.2: 246 one after another).
+ * It crashed earlier, below 200, when init opened 64 at once, but not with 16,
+ * so only so many open at once and the rest wait in the listener's queue. The
+ * likely cause, not proven, is a limit of 256 descriptors in that process. init
+ * sees a host connection only after that process holds it, so the host must
+ * keep to the limit as well.
  */
-#define INIT_TARGET_CONNECTIONS_MAX 64
 #define INIT_CONNECTIONS_MAX 200
 #define INIT_OPENING_MAX 16
 

@@ -36,8 +36,9 @@ enum platform_modules {
     MODULES_CONNECTS,  /* virtual cable; only for a service with targets */
 };
 int platform_load_modules(enum platform_modules group);
-/* Settings the service must not be able to undo; see vm.c. */
-int platform_restrict_kernel(void);
+/* Limits of the whole kernel, which the service cannot change; see vm.c. After
+ * MODULES_FILTER. */
+int platform_set_kernel_limits(void);
 
 int platform_mount_root(void);
 int platform_mount_data(void);

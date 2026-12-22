@@ -1,5 +1,6 @@
 #include "init/message.h"
 
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 
 /* 9999-12-31T23:59:59.999Z: anything later is not a clock reading. */
 #define TIME_MAX_MS 253402300799999LL
+#define SIGNAL_MAX 64 /* the last real-time signal of Linux on arm64 */
 
 /* An object field: its key, and where the caller wants the value. */
 struct field {
@@ -179,7 +181,7 @@ static int parse_config(const struct json_value *object,
                         struct init_config *config, const char **reason)
 {
     enum { TYPE, NAME, ARGV, ENV, USER, WORKDIR, PORT, DATA, CONNECTS, GRACE,
-           TIME, FIELDS };
+           SIGNAL, TIME, FIELDS };
     struct field f[FIELDS] = {
         [TYPE] = { "type", 0, NULL },
         [NAME] = { "name", 0, NULL },
@@ -191,9 +193,10 @@ static int parse_config(const struct json_value *object,
         [DATA] = { "dataMount", 1, NULL },
         [CONNECTS] = { "connects", 0, NULL },
         [GRACE] = { "stopGraceMs", 0, NULL },
+        [SIGNAL] = { "stopSignal", 1, NULL },
         [TIME] = { "timeMs", 0, NULL },
     };
-    long long port, grace, now;
+    long long port, grace, now, signal = SIGTERM;
     if (take_fields(object, f, FIELDS, reason) != 0)
         return -1;
     if (!name_valid(f[NAME].value)) {
@@ -236,12 +239,18 @@ static int parse_config(const struct json_value *object,
         *reason = "stopGraceMs is out of range";
         return -1;
     }
+    if (f[SIGNAL].value &&
+        !integer_between(f[SIGNAL].value, 1, SIGNAL_MAX, &signal)) {
+        *reason = "stopSignal is not from 1 to 64";
+        return -1;
+    }
     if (!integer_between(f[TIME].value, 1, TIME_MAX_MS, &now)) {
         *reason = "timeMs is out of range";
         return -1;
     }
     config->port = (uint16_t)port;
     config->stop_grace_ms = (unsigned)grace;
+    config->stop_signal = (int)signal;
     config->time_ms = now;
     return parse_targets(f[CONNECTS].value, config, reason);
 }

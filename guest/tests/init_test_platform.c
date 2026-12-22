@@ -55,7 +55,7 @@ int platform_load_modules(enum platform_modules group)
     return -1;
 }
 
-int platform_restrict_kernel(void)
+int platform_set_kernel_limits(void)
 {
     return 0;
 }

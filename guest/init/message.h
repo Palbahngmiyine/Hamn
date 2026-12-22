@@ -35,6 +35,7 @@ struct init_config {
     struct init_target targets[INIT_TARGETS_MAX];
     size_t target_count;
     unsigned stop_grace_ms;   /* 0 to INIT_GRACE_MAX_MS */
+    int stop_signal;          /* Linux number, 1 to 64; SIGTERM if absent */
     int64_t time_ms;          /* wall clock, milliseconds since 1970 */
 };
 

@@ -64,6 +64,11 @@ static size_t random_below(size_t limit)
     "\"connects\":[{\"name\":\"db\",\"port\":5432}],\"stopGraceMs\":10000,"  \
     "\"timeMs\":1797900000000}"
 
+#define OTHER_SIGNAL                                                         \
+    "{\"type\":\"config\",\"name\":\"web\",\"argv\":[\"nginx\"],\"env\":[],"    \
+    "\"user\":\"\",\"workdir\":\"\",\"port\":80,\"connects\":[],"            \
+    "\"stopGraceMs\":10000,\"stopSignal\":3,\"timeMs\":1797900000000}"
+
 static int parses(const char *text)
 {
     struct host_message message;
@@ -107,6 +112,11 @@ static void test_config(void)
     CHECK(c->target_count == 1 && strcmp(c->targets[0].name, "db") == 0 &&
           c->targets[0].port == 5432);
     CHECK(c->stop_grace_ms == 10000 && c->time_ms == INT64_C(1797900000000));
+    CHECK(c->stop_signal == 15); /* SIGTERM without a stopSignal */
+    host_message_clear(&message);
+    CHECK(host_message_parse(OTHER_SIGNAL, strlen(OTHER_SIGNAL), &message,
+                             &reason) == 0);
+    CHECK(message.config.stop_signal == 3);
     host_message_clear(&message);
     host_message_clear(&message);
 
@@ -120,6 +130,8 @@ static void test_config(void)
     CHECK(parses_with("\"/data\"", "\"/var/lib/my data\""));
     CHECK(parses_with("\"/data\"", "\"/process\""));
     CHECK(parses_with(":8080", ":1") && parses_with(":8080", ":65535"));
+    CHECK(parses_with(":10000", ":10000,\"stopSignal\":1") &&
+          parses_with(":10000", ":10000,\"stopSignal\":64"));
 }
 
 static void test_config_refusals(void)
@@ -135,6 +147,13 @@ static void test_config_refusals(void)
         { "\"server.js\"", "null" }, { "\"K=V\"", "\"KV\"" },
         { "\"K=V\"", "\"=V\"" }, { "\"K=V\"", "\"\"" }, { "\"K=V\"", "{}" },
         { ":10000", ":600001" }, { ":10000", ":-1" }, { ":10000", ":true" },
+        { ":10000", ":10000,\"stopSignal\":0" },
+        { ":10000", ":10000,\"stopSignal\":65" },
+        { ":10000", ":10000,\"stopSignal\":-3" },
+        { ":10000", ":10000,\"stopSignal\":3.5" },
+        { ":10000", ":10000,\"stopSignal\":\"SIGQUIT\"" },
+        { ":10000", ":10000,\"stopSignal\":null" },
+        { ":10000", ":10000,\"stopSignal\":3,\"stopSignal\":3" },
         { ":1797900000000", ":0" }, { ":1797900000000", ":-5" },
         { ":1797900000000", ":253402300800000" },
         /* characters that cannot survive a C string */

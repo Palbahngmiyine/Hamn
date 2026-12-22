@@ -146,8 +146,6 @@ static struct {
 
     struct watch service_listener;
     struct watch target_listeners[INIT_TARGETS_MAX];
-    size_t service_connections;
-    size_t target_connections[INIT_TARGETS_MAX];
     size_t connections;        /* in both directions */
     size_t opening;            /* outgoing ones in STEP_OPENING */
     struct connection *open;   /* all that are not closed */
@@ -240,7 +238,8 @@ static void begin_stop(void)
         return;
     app.phase = PHASE_STOPPING;
     app.stop_deadline = now_ms() + app.host.config.stop_grace_ms;
-    kill(app.service.pid, SIGTERM);
+    app.killed = app.host.config.stop_signal == SIGKILL;
+    kill(app.service.pid, app.host.config.stop_signal);
 }
 
 static void lose_control(void)
@@ -328,10 +327,6 @@ static void connection_close(struct connection *c, int failed)
     }
     relay_free(&c->relay);
     line_reader_free(&c->answer);
-    if (c->outgoing)
-        app.target_connections[c->target]--;
-    else
-        app.service_connections--;
     app.connections--;
     if (c->previous)
         c->previous->next = c->next;
@@ -471,13 +466,9 @@ static void accept_connection(struct watch *listener)
             pause_listeners();
         return;
     }
-    size_t *open_now = outgoing ? &app.target_connections[listener->target]
-                                : &app.service_connections;
-    size_t most = outgoing ? INIT_TARGET_CONNECTIONS_MAX
-                           : INIT_CONNECTIONS_MAX;
     int other = -1;
     struct connection *c = NULL;
-    if (*open_now < most && app.connections < INIT_CONNECTIONS_MAX &&
+    if (app.connections < INIT_CONNECTIONS_MAX &&
         (c = calloc(1, sizeof(*c))) != NULL)
         other = outgoing ? platform_connect_host(INIT_CONNECT_PORT)
                          : connect_service();
@@ -487,7 +478,6 @@ static void accept_connection(struct watch *listener)
         free(c);
         return;
     }
-    (*open_now)++;
     app.connections++;
     c->outgoing = outgoing;
     if (outgoing && ++app.opening == INIT_OPENING_MAX)
@@ -589,13 +579,17 @@ static int write_names(const struct init_config *config)
 static int set_network_options(uint16_t port)
 {
     static const char directory[] = "/proc/sys/net/ipv4";
+    static const char tracking[] = "/proc/sys/net/netfilter";
     char reserved[8];
     snprintf(reserved, sizeof(reserved), "%u", (unsigned)port);
     /* An outgoing connection must not take the port before the service does. */
     return write_file(directory, "ip_local_reserved_ports", reserved) == 0 &&
            write_file(directory, "ip_unprivileged_port_start", "0") == 0 &&
-           write_file(directory, "ping_group_range", "0 2147483647") == 0
-               ? 0 : -1;
+           write_file(directory, "ping_group_range", "0 2147483647") == 0 &&
+           /* Ended connections would stay in the tracking table for 120 s and
+            * soon leave no room for new ones; see also vm.c. */
+           write_file(tracking, "nf_conntrack_tcp_timeout_time_wait",
+                      "10") == 0 ? 0 : -1;
 }
 
 /* What needs the configuration but no network address. */
@@ -642,6 +636,7 @@ static void start_service(void)
     const struct service_start start = {
         .root = platform_paths.root,
         .cgroup = app.cgroup,
+        .data = inputs.data,
         .config = config,
     };
     if (set_network_options(config->port) != 0)
@@ -650,8 +645,8 @@ static void start_service(void)
         fail_errno(FAILED_MOUNT, what);
     if ((app.output.to = platform_open_output()) < 0)
         fail_errno(FAILED_MOUNT, "open the service console");
-    if (platform_restrict_kernel() != 0)
-        fail_errno(FAILED_EXEC, "restrict namespaces");
+    if (platform_set_kernel_limits() != 0)
+        fail_errno(FAILED_EXEC, "set the kernel's limits");
     if (service_cgroup_create(platform_paths.cgroup, app.cgroup,
                               sizeof(app.cgroup)) != 0)
         fail_errno(FAILED_EXEC, "create the service cgroup");

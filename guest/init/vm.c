@@ -30,6 +30,7 @@
 #define MODULE_ORDER "/modules/order"
 #define HOST_WAIT_S 10
 #define LAST_MESSAGE_WAIT_S 1
+#define TRACKED_CONNECTIONS_LEAST 8192
 
 const struct platform_paths platform_paths = {
     .cgroup = "/cgroup",
@@ -116,19 +117,54 @@ int platform_load_modules(enum platform_modules group)
     return result;
 }
 
-int platform_restrict_kernel(void)
+/* Reads the kernel's setting PATH, a number, into VALUE. */
+static int read_setting(const char *path, long *value)
 {
+    char text[32];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    text[n] = '\0';
+    *value = strtol(text, NULL, 10);
+    return 0;
+}
+
+static int write_setting(const char *path, long value)
+{
+    char text[32];
+    int length = snprintf(text, sizeof(text), "%ld", value);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = write(fd, text, (size_t)length);
+    close(fd);
+    return n == length ? 0 : -1;
+}
+
+int platform_set_kernel_limits(void)
+{
+    static const char tracked[] = "/proc/sys/net/netfilter/nf_conntrack_max";
+    long most;
+    /*
+     * The kernel gives 256 MiB a table of 2048 tracked connections and clears
+     * ended ones out late: with 150 new ones a second it held more than that,
+     * although each may go after 10 s, and new ones then waited for seconds.
+     * An entry takes memory only while it is there.
+     */
+    if (read_setting(tracked, &most) != 0 ||
+        (most < TRACKED_CONNECTIONS_LEAST &&
+         write_setting(tracked, TRACKED_CONNECTIONS_LEAST) != 0))
+        return -1;
     /*
      * Root in a new user namespace gets every capability over new network
      * namespaces, including raw sockets and packet filters. The service lacks
      * CAP_SYS_ADMIN, so with this limit it can create no namespace at all.
      */
-    int fd = open("/proc/sys/user/max_user_namespaces", O_WRONLY | O_CLOEXEC);
-    if (fd < 0)
-        return -1;
-    ssize_t n = write(fd, "0", 1);
-    close(fd);
-    return n == 1 ? 0 : -1;
+    return write_setting("/proc/sys/user/max_user_namespaces", 0);
 }
 
 static int mount_disk(const char *disk, const char *path)

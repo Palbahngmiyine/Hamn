@@ -404,12 +404,23 @@ int main(int argc, char **argv)
             for (;;)
                 pause();
         serve(listen_on(0, INADDR_ANY, port), echo_after_end);
+    } else if (strcmp(mode, "keep") == 0) {
+        /* keep DIRECTORY: whose it is, and whether a file can be left there. */
+        struct stat info;
+        char path[256];
+        snprintf(path, sizeof(path), "%s/kept", argv[2]);
+        if (stat(argv[2], &info) == 0)
+            printf("%s: uid %d gid %d mode %o\n", argv[2], (int)info.st_uid,
+                   (int)info.st_gid, (unsigned)info.st_mode & 07777);
+        report("keep", open(path, O_WRONLY | O_CREAT | O_EXCL, 0600));
+        return 0;
     } else if (strcmp(mode, "polite") == 0) {
+        /* polite PORT [SIGNAL]: ends in order at SIGNAL, default SIGTERM. */
         /* Blocked first, so that the signal cannot come between two steps. */
         sigset_t end;
         int number;
         sigemptyset(&end);
-        sigaddset(&end, SIGTERM);
+        sigaddset(&end, argc > 3 ? atoi(argv[3]) : SIGTERM);
         sigprocmask(SIG_BLOCK, &end, NULL);
         listen_on(0, INADDR_ANY, port);
         sigwait(&end, &number);

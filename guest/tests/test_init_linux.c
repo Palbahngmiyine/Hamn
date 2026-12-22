@@ -747,6 +747,16 @@ static void test_stop(void)
     CHECK(console_has(&g, "ending\n"));
     guest_end(&g);
 
+    /* Like nginx, which ends at once at SIGTERM and in order at SIGQUIT. */
+    guest_prepare(&g, "a service with its own signal to end");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"polite\",\"8080\",\"3\"]", "", "[]", 3000,
+              ",\"stopSignal\":3");
+    EXPECT(&g, READY);
+    stop(&g, "{\"type\":\"exited\",\"code\":7,\"signal\":0,\"oom\":false}");
+    CHECK(console_has(&g, "ending\n"));
+    guest_end(&g);
+
     guest_run(&g, "the host goes away", "[\"/svc\",\"echo\",\"8080\"]");
     EXPECT(&g, READY);
     guest_end(&g);
@@ -924,6 +934,9 @@ static void test_outgoing(void)
               "", "[]", 1000, "");
     answer_once(listener, "and back");
     EXPECT(&g, READY);
+    CHECK(strcmp(in_guest_network(&g, "cat /proc/sys/net/netfilter/"
+                                      "nf_conntrack_tcp_timeout_time_wait"),
+                 "10\n") == 0);
     CHECK(console_has(&g, "client 10.77.0.1: 8 bytes: and back"));
     stop(&g, ENDED);
     guest_end(&g);
@@ -1028,9 +1041,13 @@ static void test_lease(void)
     configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
     EXPECT(&g, READY);
     int64_t deadline = now_ms() + WAIT_MS;
+    /* The kernel drops what the router sends before its end of the cable has
+     * seen that the guest's is up. A lost first offer is asked for again, so
+     * only what follows the first lease can be counted. */
+    int discovers = g.router->discovers;
     while (g.router->renewals < 2 && now_ms() < deadline)
         poll(NULL, 0, 20);
-    CHECK(g.router->renewals >= 2 && g.router->discovers == 1);
+    CHECK(g.router->renewals >= 2 && g.router->discovers == discovers);
     CHECK(strstr(in_guest_network(&g, "ip -4 addr show dev eth0"),
                  "10.77.0.9/24"));
     g.router->host = 23;
@@ -1051,6 +1068,59 @@ static void test_lease(void)
     CHECK(echo_works(&g)); /* the relay never used that address */
     stop(&g, ENDED);
     guest_end(&g);
+}
+
+static void test_data(void)
+{
+    static const struct {
+        const char *name, *user;
+        const char *entry;       /* on the disk besides lost+found, or NULL */
+        int owner;               /* of the disk before */
+        const char *shown, *kept;
+    } cases[] = {
+        { "a new data disk becomes the user's", "1234:55", NULL, 0,
+          "/store: uid 1234 gid 55 mode 755\n", "keep: ALLOWED\n" },
+        { "a root service leaves a new data disk", "", NULL, 0,
+          "/store: uid 0 gid 0 mode 755\n", "keep: ALLOWED\n" },
+        { "a used data disk stays root's", "1234:55", ".old", 0,
+          "/store: uid 0 gid 0 mode 755\n", "keep: Permission denied\n" },
+        { "an empty data disk stays another user's", "1234:55", NULL, 77,
+          "/store: uid 77 gid 77 mode 755\n", "keep: Permission denied\n" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct guest g;
+        char path[512];
+        struct stat info;
+        guest_prepare(&g, cases[i].name);
+        snprintf(path, sizeof(path), "%s/host/data/lost+found", g.directory);
+        must(mkdir(path, 0700) == 0, path);
+        if (cases[i].entry) {
+            snprintf(path, sizeof(path), "%s/host/data/%s", g.directory,
+                     cases[i].entry);
+            must(write_text(path, "") == 0, path);
+        }
+        snprintf(path, sizeof(path), "%s/host/data", g.directory);
+        must(chown(path, (uid_t)cases[i].owner, (gid_t)cases[i].owner) == 0,
+             path);
+        /* The image's own path to the disk is a link; its target, a directory
+         * of the image that the disk then covers, keeps its owner. */
+        snprintf(path, sizeof(path), "%s/host/image/real", g.directory);
+        must(mkdir(path, 0755) == 0, path);
+        snprintf(path, sizeof(path), "%s/host/image/store", g.directory);
+        must(symlink("/real", path) == 0, path);
+        guest_go(&g);
+        configure(&g, "[\"/svc\",\"keep\",\"/store\"]", cases[i].user, "[]",
+                  1000, ",\"dataMount\":\"/store\"");
+        EXPECT(&g, "{\"type\":\"exited\",\"code\":0,\"signal\":0,"
+                   "\"oom\":false}");
+        CHECK(console_has(&g, cases[i].shown));
+        CHECK(console_has(&g, cases[i].kept));
+        snprintf(path, sizeof(path), "%s/host/image/real", g.directory);
+        CHECK(stat(path, &info) == 0 && info.st_uid == 0);
+        snprintf(path, sizeof(path), "%s/host/data/lost+found", g.directory);
+        CHECK(stat(path, &info) == 0 && info.st_uid == 0);
+        guest_end(&g);
+    }
 }
 
 /* Links in the image must lead nowhere outside it. */
@@ -1179,10 +1249,14 @@ static void test_targets(void)
     guest_end(&g);
 }
 
-/* Lets in whoever asks until READY arrives; returns how many asked. */
-static int admit(struct guest *guest, int *held, int capacity)
+/* Lets in the first MOST that ask until READY arrives, as the host does for one
+ * target, and refuses the others. Returns how many it let in, with how many
+ * asked in *ASKED. */
+static int admit(struct guest *guest, int *held, int most, int *asked)
 {
+    static const char busy[] = "{\"ok\":false,\"reason\":\"busy\"}\n";
     int count = 0;
+    *asked = 0;
     int64_t deadline = now_ms() + WAIT_MS;
     while (now_ms() < deadline) {
         struct pollfd wait[2] = { { guest->connect_listener, POLLIN, 0 },
@@ -1192,13 +1266,19 @@ static int admit(struct guest *guest, int *held, int capacity)
         if (!wait[0].revents)
             break;
         int fd = accept4(guest->connect_listener, NULL, NULL, SOCK_CLOEXEC);
-        if (fd < 0 || count == capacity)
+        if (fd < 0)
             break;
-        held[count++] = fd;
+        ++*asked;
         char byte = 0;
         while (wait_for(fd, POLLIN, deadline) && read(fd, &byte, 1) == 1 &&
                byte != '\n')
             ;
+        if (count == most) {
+            CHECK(write_all(fd, busy, sizeof(busy) - 1));
+            close(fd);
+            continue;
+        }
+        held[count++] = fd;
         CHECK(write_all(fd, "{\"ok\":true}\n\1\0\0\1.", 17));
     }
     return count;
@@ -1218,14 +1298,18 @@ static void test_limits(void)
 {
     static int held[400];
     struct guest g;
-    guest_prepare(&g, "64 connections to one target");
+    int asked;
+    /* The host counts what it refuses, so init must not refuse for it. */
+    guest_prepare(&g, "the host decides how many go to one target");
     guest_go(&g);
-    configure(&g, "[\"/svc\",\"crowd\",\"70\",\"a\",\"1\",\"8080\"]", "",
+    configure(&g, "[\"/svc\",\"crowd\",\"100\",\"a\",\"1\",\"8080\"]", "",
               "[{\"name\":\"a\",\"port\":1}]", 1000, "");
-    int count = admit(&g, held, 400);
-    CHECK(count == 64);
+    int count = admit(&g, held, 64, &asked);
+    if (count != 64 || asked != 100)
+        printf("%d of %d were let in\n", count, asked);
+    CHECK(count == 64 && asked == 100);
     EXPECT(&g, READY);
-    CHECK(console_has(&g, "crowd a: 64 of 70\n"));
+    CHECK(console_has(&g, "crowd a: 64 of 100\n"));
     /* Neither these nor short ones from the host, one after another, take room
      * in the kernel's table of connections, where they would stay for minutes.
      * What is left is the DHCP exchange and the like. */
@@ -1238,13 +1322,26 @@ static void test_limits(void)
     for (int i = 0; i < count; i++)
         close(held[i]);
 
+    guest_prepare(&g, "no more than 200 to one target either");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"crowd\",\"230\",\"a\",\"1\",\"8080\"]", "",
+              "[{\"name\":\"a\",\"port\":1}]", 1000, "");
+    count = admit(&g, held, 400, &asked);
+    CHECK(count == 200 && asked == 200);
+    EXPECT(&g, READY);
+    CHECK(console_has(&g, "crowd a: 200 of 230\n"));
+    stop(&g, ENDED);
+    guest_end(&g);
+    for (int i = 0; i < count; i++)
+        close(held[i]);
+
     guest_prepare(&g, "200 connections in all");
     guest_go(&g);
     configure(&g, "[\"/svc\",\"crowd\",\"60\",\"a\",\"1\",\"b\",\"2\",\"c\","
                   "\"3\",\"8080\"]", "",
               "[{\"name\":\"a\",\"port\":1},{\"name\":\"b\",\"port\":2},"
               "{\"name\":\"c\",\"port\":3}]", 1000, "");
-    count = admit(&g, held, 400);
+    count = admit(&g, held, 400, &asked);
     CHECK(count == 180);
     EXPECT(&g, READY);
     int before = count;
@@ -1586,6 +1683,7 @@ int main(int argc, char **argv)
     test_rights();
     test_orphans();
     test_lease();
+    test_data();
     test_hostile_image();
     test_targets();
     test_limits();

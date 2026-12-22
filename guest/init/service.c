@@ -1,5 +1,6 @@
 #include "init/service.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -129,6 +130,38 @@ static int find_user(const char *spec, struct service_user *user,
     free(passwd);
     free(group);
     return 0;
+}
+
+/* 1 when the directory FD holds nothing but lost+found, 0 when it holds more,
+ * -1 with errno. */
+static int is_unused(int fd)
+{
+    int again = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *directory = again < 0 ? NULL : fdopendir(again);
+    const struct dirent *entry;
+    int unused = 1;
+    if (!directory)
+        return -1;
+    while (errno = 0, unused && (entry = readdir(directory)))
+        unused = strcmp(entry->d_name, ".") == 0 ||
+                 strcmp(entry->d_name, "..") == 0 ||
+                 strcmp(entry->d_name, "lost+found") == 0;
+    int error = errno;
+    closedir(directory);
+    errno = error;
+    return error ? -1 : unused;
+}
+
+/* DATA is the top directory of the data disk itself, or -1 without one. */
+static int give_data(int data, const struct service_user *user)
+{
+    struct stat info;
+    if (data < 0 || user->uid == 0)
+        return 0;
+    if (fstat(data, &info) != 0)
+        return -1;
+    int unused = info.st_uid == 0 ? is_unused(data) : 0;
+    return unused <= 0 ? unused : fchown(data, user->uid, user->gid);
 }
 
 static const char *find_variable(char *const *env, const char *name)
@@ -281,8 +314,14 @@ static void run_child(const struct service_start *start, int output,
     const struct init_config *config = start->config;
     struct service_user user;
     char **env;
+    int data = -1;
     if (write_text(start->cgroup, "cgroup.procs", "0") != 0)
         fail_as(failure, "enter the service cgroup");
+    /* Opened where init mounted it, not through the image's own path. */
+    else if (start->data &&
+             (data = open(start->data, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                           O_CLOEXEC)) < 0)
+        fail_as(failure, "open the data disk");
     else if (setsid() < 0 || unshare(CLONE_NEWNS) != 0 ||
              rootfs_enter(start->root) != 0)
         fail_as(failure, "enter the image");
@@ -290,6 +329,8 @@ static void run_child(const struct service_start *start, int output,
         fail_as(failure, "open the service's standard files");
     else if (find_user(config->user, &user, failure) != 0)
         return;
+    else if (give_data(data, &user) != 0)
+        fail_as(failure, "give the data disk to the service's user");
     /* Images reopen /dev/stdout, which checks the pipe's owner again. */
     else if (fchown(1, user.uid, (gid_t)-1) != 0 || set_limits() != 0 ||
              reset_signals() != 0)
