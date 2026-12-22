@@ -63,9 +63,43 @@ int vm_lock_file_open(const char *file)
     return fd;
 }
 
-static int lifecycle_lock(const char *profile_name,
-                          struct vm_lifecycle_lock *lock, int wait)
+/* How often a bounded wait looks again. */
+#define WAIT_POLL_MS 50
+#define NS_PER_MS 1000000u
+
+/* 0 after sleeping until the next look is due; -1 with errno ETIMEDOUT or
+ * ECANCELED once the wait is over. */
+static int wait_for_next_look(const struct vm_wait *wait, uint64_t deadline_ns)
 {
+    if (wait->cancelled ? wait->cancelled(wait->context) : proc_cancelled()) {
+        errno = ECANCELED;
+        return -1;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= deadline_ns) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    uint64_t left = deadline_ns - now;
+    uint64_t poll = WAIT_POLL_MS * NS_PER_MS;
+    struct timespec pause = { .tv_nsec = (long)(left < poll ? left : poll) };
+    (void)nanosleep(&pause, NULL);
+    return 0;
+}
+
+static uint64_t wait_deadline_ns(const struct vm_wait *wait)
+{
+    assert(wait->timeout_ms >= 0);
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) +
+           (uint64_t)wait->timeout_ms * NS_PER_MS;
+}
+
+/* wait NULL: for as long as it takes. */
+static int lifecycle_lock(const char *profile_name,
+                          struct vm_lifecycle_lock *lock,
+                          const struct vm_wait *wait)
+{
+    uint64_t deadline_ns = wait ? wait_deadline_ns(wait) : 0;
     if (!lock)
         return -1;
     lock->fd = -1;
@@ -83,8 +117,10 @@ static int lifecycle_lock(const char *profile_name,
     int fd = vm_lock_file_open(file);
     if (fd < 0)
         return -1;
-    while (flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) != 0) {
-        if (errno == EINTR)
+    while (flock(fd, LOCK_EX | (wait ? LOCK_NB : 0)) != 0) {
+        if (errno == EINTR ||
+            (wait && errno == EWOULDBLOCK &&
+             wait_for_next_look(wait, deadline_ns) == 0))
             continue;
         int saved = errno;
         close(fd);
@@ -98,13 +134,25 @@ static int lifecycle_lock(const char *profile_name,
 int vm_lifecycle_lock_acquire(const char *profile_name,
                               struct vm_lifecycle_lock *lock)
 {
-    return lifecycle_lock(profile_name, lock, 1);
+    return lifecycle_lock(profile_name, lock, NULL);
 }
 
 int vm_lifecycle_lock_try(const char *profile_name,
                           struct vm_lifecycle_lock *lock)
 {
-    return lifecycle_lock(profile_name, lock, 0);
+    static const struct vm_wait once = { .timeout_ms = 0 };
+    if (lifecycle_lock(profile_name, lock, &once) == 0)
+        return 0;
+    if (errno == ETIMEDOUT || errno == ECANCELED)
+        errno = EWOULDBLOCK;
+    return -1;
+}
+
+int vm_lifecycle_lock_acquire_within(const char *profile_name,
+                                     struct vm_lifecycle_lock *lock,
+                                     const struct vm_wait *wait)
+{
+    return lifecycle_lock(profile_name, lock, wait);
 }
 
 void vm_lifecycle_lock_release(struct vm_lifecycle_lock *lock)
@@ -693,9 +741,55 @@ static int process_identity_same(const struct process_identity *a,
 
 enum identity_policy { RECOVER_IDENTITY, REQUIRE_STORED_IDENTITY };
 
+static int stored_identity_is(const struct profile *p,
+                              const struct process_identity *identity)
+{
+    struct process_identity stored;
+    return stored_identity_read(p, &stored) == 0 &&
+           process_identity_same(&stored, identity);
+}
+
+static int pid_file_is(const struct profile *p, int pid)
+{
+    int stored = -1;
+    return pid_file_read(p, &stored) == 0 && stored == pid;
+}
+
+/*
+ * Writes the identity files that are missing or wrong for a process that has
+ * just answered on the control socket. It can have released its VM since then
+ * and live on (vmrun/owner.h), so it is asked again once they are there: it
+ * closes the socket before it removes them, so an answer means that it will
+ * still remove these. Without one, what was written here goes again. 0, or -1
+ * without the files.
+ */
+static int identity_recover(const struct profile *p,
+                            const struct process_identity *identity,
+                            long long ctl_deadline_ms)
+{
+    int identity_kept = stored_identity_is(p, identity);
+    int pid_kept = pid_file_is(p, identity->pid);
+    if ((identity_kept || stored_identity_write(p, identity) == 0) &&
+        (pid_kept || pid_file_write(p, identity->pid) == 0)) {
+        struct ctl_status status;
+        if (ctl_status_read(p, &status, ctl_deadline_ms) == CTL_STATUS_VALID &&
+            ctl_status_matches(&status, identity))
+            return 0;
+    } else {
+        logerr("cannot persist recovered vmrun process identity");
+    }
+    /* Each on its own: the release can have come between the two writes. */
+    char path[1024];
+    if (!pid_kept && pid_file_is(p, identity->pid))
+        (void)unlink(profile_path(p, "vmrun.pid", path, sizeof(path)));
+    if (!identity_kept && stored_identity_is(p, identity))
+        (void)unlink(profile_path(p, "vmrun.identity", path, sizeof(path)));
+    return -1;
+}
+
 static enum vm_process_state ctl_identity_adopt(
     const struct profile *p, const struct ctl_status *status, int *pid_out,
-    enum identity_policy policy)
+    long long ctl_deadline_ms, enum identity_policy policy)
 {
     struct process_identity identity = { .pid = status->pid };
     if (proc_start_identity(status->pid, &identity.start_sec,
@@ -707,22 +801,12 @@ static enum vm_process_state ctl_identity_adopt(
     if (!ctl_status_matches(status, &identity))
         return VM_PROCESS_UNVERIFIED;
 
-    int stored_pid = -1;
-    struct process_identity stored;
-    int persisted = pid_file_read(p, &stored_pid) == 0 &&
-                    stored_pid == identity.pid &&
-                    stored_identity_read(p, &stored) == 0 &&
-                    process_identity_same(&stored, &identity);
-    if (!persisted) {
-        if (policy == REQUIRE_STORED_IDENTITY ||
-            process_looks_like_hamn(status->pid) != 1)
-            return VM_PROCESS_UNVERIFIED;
-        if (stored_identity_write(p, &identity) != 0 ||
-            pid_file_write(p, identity.pid) != 0) {
-            logerr("cannot persist recovered vmrun process identity");
-            return VM_PROCESS_UNVERIFIED;
-        }
-    }
+    if ((!stored_identity_is(p, &identity) ||
+         !pid_file_is(p, identity.pid)) &&
+        (policy == REQUIRE_STORED_IDENTITY ||
+         process_looks_like_hamn(status->pid) != 1 ||
+         identity_recover(p, &identity, ctl_deadline_ms) != 0))
+        return VM_PROCESS_UNVERIFIED;
     if (!process_identity_alive(&identity))
         return VM_PROCESS_UNVERIFIED;
     if (pid_out)
@@ -750,7 +834,7 @@ static enum vm_process_state process_probe(const struct profile *p,
         ctl_status_read(p, &status, ctl_deadline_ms);
     if (ctl_result == CTL_STATUS_VALID) {
         enum vm_process_state state =
-            ctl_identity_adopt(p, &status, pid_out, policy);
+            ctl_identity_adopt(p, &status, pid_out, ctl_deadline_ms, policy);
         if (state == VM_PROCESS_VERIFIED && observed)
             *observed = status;
         return state;
@@ -802,6 +886,18 @@ enum vm_process_state vm_process_probe(const struct profile *p, int *pid_out)
 {
     return process_probe(p, pid_out, CTL_STATUS_NO_DEADLINE,
                          RECOVER_IDENTITY, NULL);
+}
+
+int vm_process_wait_gone(const struct profile *p, const struct vm_wait *wait)
+{
+    uint64_t deadline_ns = wait_deadline_ns(wait);
+    /* Without recovering an identity: whoever waits for the end of a VM must
+     * not write anything for it. */
+    while (process_probe(p, NULL, CTL_STATUS_NO_DEADLINE,
+                         REQUIRE_STORED_IDENTITY, NULL) != VM_PROCESS_STALE)
+        if (wait_for_next_look(wait, deadline_ns) != 0)
+            return -1;
+    return 0;
 }
 
 const char *vm_live_state_readonly(const struct profile *p, char *buf, size_t cap)
@@ -863,6 +959,15 @@ static int verified_identity_is(const struct profile *p,
     return 0;
 }
 
+static int save_stopped(const struct profile *p, struct vm_state *st)
+{
+    snprintf(st->state, sizeof(st->state), "stopped");
+    if (state_save(p, st) == 0)
+        return 0;
+    logerr("cannot persist stopped state");
+    return -1;
+}
+
 static int cleanup_stopped_state(const struct profile *p)
 {
     struct vm_state st;
@@ -896,12 +1001,8 @@ static int cleanup_stopped_state(const struct profile *p)
         unlink(path);
     }
 
-    snprintf(st.state, sizeof(st.state), "stopped");
-    if (state_save(p, &st) != 0) {
-        logerr("cannot persist stopped state");
-        if (rc == VM_STOP_OK)
-            rc = VM_STOP_FAILED;
-    }
+    if (save_stopped(p, &st) != 0 && rc == VM_STOP_OK)
+        rc = VM_STOP_FAILED;
     return rc;
 }
 
@@ -912,6 +1013,31 @@ int vm_cleanup_stale(const struct profile *p)
         return -1;
     }
     return cleanup_stopped_state(p);
+}
+
+int vm_cleanup_stale_service(const struct profile *p)
+{
+    if (process_probe(p, NULL, CTL_STATUS_NO_DEADLINE,
+                      REQUIRE_STORED_IDENTITY, NULL) != VM_PROCESS_STALE) {
+        logerr("refusing to clean state for a live or unverified vmrun");
+        return -1;
+    }
+    static const char *const files[] = {
+        "vmrun.pid", "vmrun.pid.tmp", "vmrun.identity", "vmrun.identity.tmp",
+        "vmrun.sock", NULL
+    };
+    int rc = 0;
+    for (int i = 0; files[i]; i++) {
+        char path[1024];
+        profile_path(p, files[i], path, sizeof(path));
+        if (unlink(path) != 0 && errno != ENOENT) {
+            logerr("cannot remove %s: %s", path, strerror(errno));
+            rc = -1;
+        }
+    }
+    struct vm_state st;
+    state_load(p, &st);
+    return save_stopped(p, &st) == 0 ? rc : -1;
 }
 
 int vm_stop(const struct profile *p, int *was_running)

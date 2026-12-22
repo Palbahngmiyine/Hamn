@@ -1,5 +1,6 @@
 #include "vmrun/owner.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -16,6 +17,8 @@
 #include "core/log.h"
 #include "util/fs.h"
 #include "util/proc.h"
+#include "vmrun/capped_log.h"
+#include "vmrun/pipe_relay.h"
 
 /* After the panic banner the kernel prints its report (registers, call
  * trace) and ends it with "---[ end Kernel panic"; a CPU wedged by the damage
@@ -86,10 +89,10 @@ int vm_owner_write_identity(struct vm_owner *owner, const char *pidfile,
 }
 
 int vm_owner_serve_control(struct vm_owner *owner, const char *path,
-                           vz_vm *vm, ctl_stop_fn on_stop)
+                           const struct ctlsock_handlers *handlers)
 {
-    if (ctlsock_serve(path, vm, owner->start_sec, owner->start_usec, on_stop,
-                      &owner->control_dev, &owner->control_ino) != 0)
+    if (ctlsock_serve(path, handlers, owner->start_sec, owner->start_usec,
+                      &owner->control) != 0)
         return -1;
     owner->control_socket = path;
     return 0;
@@ -106,9 +109,9 @@ static void handle_panic(void *context)
     if (owner->panic_record &&
         guest_panic_record(owner->panic_record, panic->reason,
                            (long long)time(NULL)) != 0)
-        logerr("vmrun: cannot record the guest kernel panic in %s: %s",
-               owner->panic_record, strerror(errno));
-    owner->on_panic(panic->reason);
+        logerr("%s: cannot record the guest kernel panic in %s: %s",
+               owner->name, owner->panic_record, strerror(errno));
+    owner->on_panic(panic->reason, owner->panic_context);
 }
 
 /* Console relay queue. Each stage has its own copy of the reason, in the
@@ -123,7 +126,7 @@ static void on_console_panic(enum console_panic_stage stage,
     panic->owner = owner;
     snprintf(panic->reason, sizeof(panic->reason), "%s", reason);
     if (stage == CONSOLE_PANIC_STARTED) {
-        logmsg("vmrun: guest kernel panic on the console");
+        logmsg("%s: guest kernel panic on the console", owner->name);
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,
                                        PANIC_REPORT_GRACE_SEC * NSEC_PER_SEC),
                          dispatch_get_main_queue(), panic, handle_panic);
@@ -145,56 +148,156 @@ static int fail(char **err, const char *fmt, ...)
     return -1;
 }
 
+/* The two descriptors of a pipe for one of the VM's consoles, both
+ * close-on-exec and above 2: vz_vm_spec reads descriptor 0 as "no console",
+ * and with the process's standard descriptors open the pipe never gets it. */
+static int console_pipe(int fds[2], char **err)
+{
+    fds[0] = fds[1] = -1;
+    int rc = 0;
+    if (pipe(fds) != 0 || fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0)
+        rc = fail(err, "cannot create the guest console pipe: %s",
+                  strerror(errno));
+    else if (fds[0] <= STDERR_FILENO || fds[1] <= STDERR_FILENO)
+        rc = fail(err, "the guest console pipe got a standard descriptor");
+    if (rc == 0)
+        return 0;
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    return rc;
+}
+
+/* One console more to wait for in vm_owner_when_logs_end. */
+static int log_begins(struct vm_owner *owner, char **err)
+{
+    if (!owner->logs && !(owner->logs = dispatch_group_create()))
+        return fail(err, "out of memory");
+    dispatch_group_enter(owner->logs);
+    return 0;
+}
+
+static void log_ended(void *context)
+{
+    struct vm_owner *owner = context;
+    dispatch_group_leave(owner->logs);
+}
+
 int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
                           const char *panic_record, vm_owner_panic_fn on_panic,
-                          char **err)
+                          void *context, char **err)
 {
+    assert(owner->name);
     int log_fd = open(serial_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
                       0644);
     if (log_fd < 0)
         return fail(err, "cannot open serial log %s: %s", serial_log,
                     strerror(errno));
-    int pipe_fds[2] = { -1, -1 };
-    int rc;
-    if (pipe(pipe_fds) != 0 ||
-        fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
-        fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC) != 0) {
-        rc = fail(err, "cannot create the guest console pipe: %s",
-                  strerror(errno));
-        goto close_all;
+    int pipe_fds[2];
+    if (console_pipe(pipe_fds, err) != 0) {
+        close(log_fd);
+        return -1;
     }
-    /* vz_vm_spec reads descriptor 0 as "no console"; the process's standard
-     * descriptors are open, so the pipe never gets it. */
-    if (pipe_fds[0] <= STDERR_FILENO || pipe_fds[1] <= STDERR_FILENO) {
-        rc = fail(err, "the guest console pipe got a standard descriptor");
-        goto close_all;
+    if (log_begins(owner, err) != 0) {
+        close(log_fd);
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return -1;
     }
     owner->panic_record = panic_record;
+    owner->panic_context = context;
     owner->on_panic = on_panic;
     atomic_store(&owner->panic_armed, 1);
     /* The relay owns its two descriptors from here on, started or not. */
-    if (console_relay_start(pipe_fds[0], log_fd, on_console_panic,
-                            owner) != 0) {
+    if (console_relay_start(pipe_fds[0], log_fd, owner->name, on_console_panic,
+                            log_ended, owner) != 0) {
+        log_ended(owner);
         close(pipe_fds[1]);
         return fail(err, "cannot relay the guest console to %s", serial_log);
     }
     return pipe_fds[1];
+}
 
-close_all:
-    close(log_fd);
-    if (pipe_fds[0] >= 0)
+static void service_output(void *context, const void *bytes, size_t length)
+{
+    struct vm_owner *owner = context;
+    capped_log_write(owner->service_log, bytes, length);
+}
+
+static void service_output_ended(void *context)
+{
+    struct vm_owner *owner = context;
+    capped_log_close(owner->service_log);
+    owner->service_log = NULL;
+    log_ended(owner);
+}
+
+int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
+                              const char *previous, char **err)
+{
+    assert(owner->name && !owner->service_log);
+    owner->service_log = capped_log_open(path, previous,
+                                         VM_OWNER_SERVICE_LOG_CAP,
+                                         owner->name);
+    if (!owner->service_log)
+        return fail(err, "cannot open the service log %s: %s", path,
+                    strerror(errno));
+    int pipe_fds[2];
+    if (console_pipe(pipe_fds, err) != 0)
+        goto close_log;
+    if (log_begins(owner, err) != 0) {
         close(pipe_fds[0]);
-    if (pipe_fds[1] >= 0)
         close(pipe_fds[1]);
-    return rc;
+        goto close_log;
+    }
+    if (pipe_relay_start(pipe_fds[0], owner->name,
+                         &(struct pipe_relay_sink){
+                             .bytes = service_output,
+                             .ended = service_output_ended,
+                             .context = owner }) != 0) {
+        log_ended(owner);
+        close(pipe_fds[1]);
+        fail(err, "cannot relay the service's output to %s", path);
+        goto close_log;
+    }
+    return pipe_fds[1];
+
+close_log:
+    capped_log_close(owner->service_log);
+    owner->service_log = NULL;
+    return -1;
+}
+
+void vm_owner_when_logs_end(struct vm_owner *owner, void (*ended)(void *),
+                            void *context)
+{
+    if (owner->logs)
+        dispatch_group_notify_f(owner->logs, dispatch_get_main_queue(),
+                                context, ended);
+    else
+        dispatch_async_f(dispatch_get_main_queue(), context, ended);
 }
 
 void vm_owner_release(struct vm_owner *owner)
 {
     /* No lock: on_panic itself may end the process, which releases. */
     atomic_store(&owner->panic_armed, 0);
+    /* Before the identity files: a probe that writes them again asks the
+     * socket once more, and an answer tells it that they are still to be
+     * removed here (core/lifecycle.c, identity_recover). */
+    ctlsock_close(&owner->control);
+    if (owner->control_socket)
+        (void)ctlsock_unlink_owned(owner->control_socket, owner->control.dev,
+                                   owner->control.ino);
+    owner->control_socket = NULL;
+    /* A pid file whose identity file is lost would keep every probe from
+     * telling that this process has no VM. */
+    struct stat sb;
     if (owner->identity_file &&
-        regular_file_matches(owner->identity_file, owner->identity_text)) {
+        (regular_file_matches(owner->identity_file, owner->identity_text) ||
+         (lstat(owner->identity_file, &sb) != 0 && errno == ENOENT))) {
         if (owner->pidfile &&
             regular_file_matches(owner->pidfile, owner->pid_text))
             (void)unlink(owner->pidfile);
@@ -202,8 +305,4 @@ void vm_owner_release(struct vm_owner *owner)
     }
     owner->identity_file = NULL;
     owner->pidfile = NULL;
-    if (owner->control_socket)
-        (void)ctlsock_unlink_owned(owner->control_socket, owner->control_dev,
-                                   owner->control_ino);
-    owner->control_socket = NULL;
 }

@@ -48,6 +48,8 @@ VMRUN_IDENTITY_TEST := $(BUILD)/tests/test_vmrun_identity
 CTLSOCK_TEST := $(BUILD)/tests/test_ctlsock
 CONSOLE_TEST := $(BUILD)/tests/test_console
 VM_OWNER_TEST := $(BUILD)/tests/test_vm_owner
+CAPPED_LOG_TEST := $(BUILD)/tests/test_capped_log
+SERVICE_LIFECYCLE_TEST := $(BUILD)/tests/test_service_lifecycle
 SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
 SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
 SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
@@ -150,18 +152,29 @@ $(CTLSOCK_TEST): tests/host/test_ctlsock.c host/vmrun/ctlsock.c \
 		host/vmrun/ctlsock.c -framework Foundation -o $@
 
 $(CONSOLE_TEST): tests/host/test_console.c host/vmrun/console.c \
-                host/vmrun/console.h host/core/log.c host/core/log.h
+                host/vmrun/console.h host/vmrun/pipe_relay.c \
+                host/vmrun/pipe_relay.h host/core/log.c host/core/log.h
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $< host/vmrun/console.c \
-		host/core/log.c vendor/cjson/cJSON.c -o $@
+		host/vmrun/pipe_relay.c host/core/log.c vendor/cjson/cJSON.c -o $@
 
-# ctlsock.c is compiled into this test a second time, asking the test for the
-# state of its VM.
-$(VM_OWNER_TEST): tests/host/test_vm_owner.c host/vmrun/ctlsock.c $(HOST_TEST_OBJS)
+$(VM_OWNER_TEST): tests/host/test_vm_owner.c $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
-	clang $(filter-out -MMD -MP,$(CFLAGS)) -Dvz_vm_state=fake_vz_vm_state \
-		tests/host/test_vm_owner.c host/vmrun/ctlsock.c \
-		$(filter-out $(BUILD)/host/vmrun/ctlsock.o,$(HOST_TEST_OBJS)) $(LDFLAGS) -o $@
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< $(HOST_TEST_OBJS) \
+		$(LDFLAGS) -o $@
+
+$(CAPPED_LOG_TEST): tests/host/test_capped_log.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< $(HOST_TEST_OBJS) \
+		$(LDFLAGS) -o $@
+
+# The test includes lifecycle.c, to stop it between two steps.
+$(SERVICE_LIFECYCLE_TEST): tests/host/test_service_lifecycle.c \
+		host/core/lifecycle.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< \
+		$(filter-out $(BUILD)/host/core/lifecycle.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
 
 $(SERVICE_MACHINE_TEST): tests/host/test_service_machine.c host/service/machine.c \
 		host/service/machine.h
@@ -304,8 +317,9 @@ $(WORKSPACE_TEST): tests/host/test_workspace.c $(HOST_TEST_OBJS)
 # cmd_vmrun.c is compiled for this test a second time, checking its workspace
 # every 50 ms, with the VM, the detached spawn and workspace_presence renamed
 # to functions of the test.
-VMRUN_WORKSPACE_FAKES := vz_vm_create vz_vm_start vz_vm_request_stop \
-	vz_vm_force_stop vz_runloop proc_spawn_daemon workspace_presence
+VMRUN_WORKSPACE_FAKES := vz_vm_create vz_vm_start vz_vm_state \
+	vz_vm_request_stop vz_vm_force_stop vz_runloop proc_spawn_daemon \
+	workspace_presence
 $(VMRUN_WORKSPACE_TEST): tests/host/test_vmrun_workspace.c host/cmd/cmd_vmrun.c $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) -DWORKSPACE_CHECK_MS=50 \
@@ -576,7 +590,9 @@ test-qcow2: host
 	}
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test qcow2 $(HAMN_QCOW2_IMAGE)
 
-test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) $(FS_TEST) \
+test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) \
+		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
+		$(FS_TEST) \
 		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
@@ -591,6 +607,8 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(CTLSOCK_TEST)
 	$(CONSOLE_TEST)
 	$(VM_OWNER_TEST)
+	$(CAPPED_LOG_TEST)
+	$(SERVICE_LIFECYCLE_TEST)
 	$(SERVICE_MACHINE_TEST)
 	$(SERVICE_RELAY_TEST)
 	$(SERVICE_BOOTKIT_TEST)

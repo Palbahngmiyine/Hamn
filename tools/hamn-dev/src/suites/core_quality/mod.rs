@@ -7,7 +7,7 @@
 use crate::runner::{self, case};
 use crate::support::exec::output_within;
 use crate::support::{hamn, tmp::TempDir};
-use search::{assert_absent, contains, git_grep, lines, listed, read};
+use search::{assert_absent, contains, git_grep, lines, listed, read, rg};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode, Output, Stdio};
@@ -228,13 +228,34 @@ fn build_configuration_has_no_removed_source_trees() {
 
 fn networking_is_shared_nat_only() {
     assert_absent(
-        r"(?i)bridged|network_mode|network_interface|network-mode|network-interface|guest_ip_report|ip_reporter|VZVirtioSocketDeviceConfiguration|com\.apple\.vm\.networking",
+        r"(?i)bridged|network_mode|network_interface|network-mode|network-interface|guest_ip_report|ip_reporter|com\.apple\.vm\.networking",
         &["host", "Makefile", "guest/agent", "guest/Makefile"],
         "runtime still exposes a non-shared-NAT network selection path",
     );
     assert!(
         contains("host/vz/vz_config.m", "VZNATNetworkDeviceAttachment"),
         "Virtualization configuration no longer attaches shared NAT"
+    );
+    // Only a VM that boots its own kernel, a service VM, has a vsock device.
+    // The built configurations are checked by tests/host/test_vz_disk_config.m.
+    assert_eq!(
+        rg("VZVirtioSocketDeviceConfiguration", &["host", "Makefile", "guest/agent", "guest/Makefile"]).len(),
+        1,
+        "a vsock device is configured in more than one place, or in none"
+    );
+    let config = read("host/vz/vz_config.m");
+    let service_devices = config
+        .split_once("static BOOL add_service_devices(")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map_or("", |(body, _)| body);
+    assert!(
+        service_devices.contains("VZVirtioSocketDeviceConfiguration"),
+        "the vsock device is configured outside of the service VM's own devices"
+    );
+    assert!(
+        config.matches("add_service_devices(").count() == 2
+            && config.contains("    if (spec->kernel)\n        return add_service_devices("),
+        "the service VM's own devices are added without its kernel"
     );
 }
 

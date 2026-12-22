@@ -94,11 +94,10 @@ unsigned admission_decide(const struct admission_snapshot *snapshot,
     return refused;
 }
 
-/* The variable's value, or NULL when it is unset or empty. */
-static const char *setting(const char *name)
+/* The setting's text, or NULL when it keeps the default. */
+static const char *given(const char *text)
 {
-    const char *value = getenv(name);
-    return value && value[0] ? value : NULL;
+    return text && text[0] ? text : NULL;
 }
 
 static int decimal(const char *text, uint64_t max, uint64_t *value)
@@ -129,7 +128,8 @@ static int positive_fraction(const char *text, double *value)
     return 0;
 }
 
-int admission_limits_read(struct admission_limits *limits)
+int admission_limits_parse(const struct admission_settings *settings,
+                           struct admission_limits *limits)
 {
     *limits = (struct admission_limits){
         .memory_reserve_mib = 0,
@@ -139,7 +139,7 @@ int admission_limits_read(struct admission_limits *limits)
     };
     const char *text;
     uint64_t value;
-    if ((text = setting("HAMN_ADMISSION_MEMORY_RESERVE_MIB"))) {
+    if ((text = given(settings->memory_reserve_mib))) {
         if (decimal(text, UINT32_MAX, &value) != 0) {
             logerr("HAMN_ADMISSION_MEMORY_RESERVE_MIB must be a decimal number "
                    "of MiB from 0 to 4294967295");
@@ -147,7 +147,7 @@ int admission_limits_read(struct admission_limits *limits)
         }
         limits->memory_reserve_mib = value;
     }
-    if ((text = setting("HAMN_ADMISSION_MEMORY_PRESSURE"))) {
+    if ((text = given(settings->memory_pressure))) {
         if (strcmp(text, "warn") == 0) {
             limits->refused_pressure = ADMISSION_PRESSURE_WARN;
         } else if (strcmp(text, "critical") != 0) {
@@ -155,13 +155,13 @@ int admission_limits_read(struct admission_limits *limits)
             return -1;
         }
     }
-    if ((text = setting("HAMN_ADMISSION_MAX_LOAD_PER_CPU")) &&
+    if ((text = given(settings->max_load_per_cpu)) &&
         positive_fraction(text, &limits->max_load_per_cpu) != 0) {
         logerr("HAMN_ADMISSION_MAX_LOAD_PER_CPU must be a positive decimal "
                "number such as 1.5");
         return -1;
     }
-    if ((text = setting("HAMN_ADMISSION_MIN_BATTERY_PERCENT"))) {
+    if ((text = given(settings->min_battery_percent))) {
         if (decimal(text, 100, &value) != 0) {
             logerr("HAMN_ADMISSION_MIN_BATTERY_PERCENT must be a decimal "
                    "number from 0 to 100");
@@ -170,6 +170,18 @@ int admission_limits_read(struct admission_limits *limits)
         limits->min_battery_percent = (unsigned)value;
     }
     return 0;
+}
+
+int admission_limits_read(struct admission_limits *limits)
+{
+    return admission_limits_parse(
+        &(struct admission_settings){
+            .memory_reserve_mib = getenv("HAMN_ADMISSION_MEMORY_RESERVE_MIB"),
+            .memory_pressure = getenv("HAMN_ADMISSION_MEMORY_PRESSURE"),
+            .max_load_per_cpu = getenv("HAMN_ADMISSION_MAX_LOAD_PER_CPU"),
+            .min_battery_percent =
+                getenv("HAMN_ADMISSION_MIN_BATTERY_PERCENT"),
+        }, limits);
 }
 
 static int sysctl_value(const char *name, void *value, size_t size)
@@ -636,13 +648,11 @@ static void refusal_message(struct text *text, const char *profile,
 }
 
 int admission_admit(const char *profile, const struct admission_request *request,
+                    const struct admission_limits *limits,
                     struct admission_lock *lock, char **refusal)
 {
     *refusal = NULL;
     lock->fd = -1;
-    struct admission_limits limits;
-    if (admission_limits_read(&limits) != 0)
-        return -1;
     if (admission_lock_acquire(lock) != 0) {
         if (errno == ECANCELED)
             logerr("cancelled while waiting for the admission check of "
@@ -657,7 +667,7 @@ int admission_admit(const char *profile, const struct admission_request *request
     /* What probing the other profiles recorded is not the reason of a later
      * failure of this start. */
     log_clear_error();
-    unsigned refused = admission_decide(&snapshot, request, &limits);
+    unsigned refused = admission_decide(&snapshot, request, limits);
     if (!refused) {
         struct text message = { .length = 0 };
         append(&message, "admitted: running VMs use %llu MiB and this VM %u "
@@ -666,7 +676,7 @@ int admission_admit(const char *profile, const struct admission_request *request
                (unsigned long long)snapshot.running_memory_mib,
                request->memory_mib,
                (unsigned long long)snapshot.total_memory_mib,
-               (unsigned long long)limits.memory_reserve_mib,
+               (unsigned long long)limits->memory_reserve_mib,
                pressure_name(snapshot.pressure));
         if (!(snapshot.unread & (ADMISSION_ITEM_LOAD | ADMISSION_ITEM_CPUS)))
             append(&message, "; load %.2f on %u CPUs", snapshot.load_1m,
@@ -685,9 +695,9 @@ int admission_admit(const char *profile, const struct admission_request *request
         admission_snapshot_release(&snapshot);
         return 0;
     }
-    *refusal = refusal_json(profile, &snapshot, request, &limits, refused);
+    *refusal = refusal_json(profile, &snapshot, request, limits, refused);
     struct text message = { .length = 0 };
-    refusal_message(&message, profile, &snapshot, request, &limits, refused);
+    refusal_message(&message, profile, &snapshot, request, limits, refused);
     logerr("%s", message.buffer);
     admission_snapshot_release(&snapshot);
     admission_lock_release(lock);

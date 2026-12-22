@@ -119,15 +119,28 @@ unsigned admission_decide(const struct admission_snapshot *snapshot,
                           const struct admission_request *request,
                           const struct admission_limits *limits);
 
-/* The limits from the environment; an unset or empty variable keeps the
- * default, which refuses only at critical memory pressure and when the VMs
- * would exceed the host's memory:
+/* The texts of the four variables below, from this process's environment or
+ * from where vm start stored them for a service, whose process launchd starts
+ * without them. */
+struct admission_settings {
+    const char *memory_reserve_mib;
+    const char *memory_pressure;
+    const char *max_load_per_cpu;
+    const char *min_battery_percent;
+};
+
+/* The limits that settings name; NULL or an empty text keeps the default,
+ * which refuses only at critical memory pressure and when the VMs would exceed
+ * the host's memory:
  *   HAMN_ADMISSION_MEMORY_RESERVE_MIB   decimal MiB, at most 4294967295; 0
  *   HAMN_ADMISSION_MEMORY_PRESSURE      warn or critical; critical
  *   HAMN_ADMISSION_MAX_LOAD_PER_CPU     a positive decimal such as 1.5;
  *                                       no limit
  *   HAMN_ADMISSION_MIN_BATTERY_PERCENT  decimal 0 to 100; 0
  * Returns 0, or -1 after logerr names the variable and the rule. */
+int admission_limits_parse(const struct admission_settings *settings,
+                           struct admission_limits *limits);
+/* The same from this process's environment. */
 int admission_limits_read(struct admission_limits *limits);
 
 /* Reads the snapshot: the sysctls kern.memorystatus_vm_pressure_level,
@@ -161,15 +174,16 @@ void admission_lock_release(struct admission_lock *lock);
 
 #define ADMISSION_REFUSED 1
 
-/* Admission of a VM of profile with request, which vm start calls while it
- * holds the profile's lifecycle and mutation locks.
+/* Admission of a VM of profile with request under limits, which vm start calls
+ * while it holds the profile's lifecycle and mutation locks, and a service's
+ * process while it holds its lifecycle lock.
  *   0  admitted: *lock is held, and the caller releases it once its VM is
  *      visible to vm_process_probe or its start failed;
  *   ADMISSION_REFUSED  *refusal owns the refusal as UTF-8 JSON (release
  *      it with cJSON_free), log_last_error() holds the same as a
  *      sentence, and *lock is not held;
- *   -1 an invalid limit, a lock that cannot be taken, or a cancelled wait,
- *      with the reason in log_last_error(); *lock is not held.
+ *   -1 a lock that cannot be taken, or a cancelled wait, with the reason in
+ *      log_last_error(); *lock is not held.
  * The JSON is {"admission":"refused","profile","request":{"cpus",
  * "memoryMiB"},"reasons","unread","measured":{"memoryPressure",
  * "totalMemoryMiB","runningMemoryMiB","loadAverage1m","logicalCpus",
@@ -183,6 +197,7 @@ void admission_lock_release(struct admission_lock *lock);
  * "battery" or "ups". batteryPercent is null without a battery, a memoryMiB
  * null when unreadable, and maxLoadPerCpu null without a load limit. */
 int admission_admit(const char *profile, const struct admission_request *request,
+                    const struct admission_limits *limits,
                     struct admission_lock *lock, char **refusal);
 
 #endif

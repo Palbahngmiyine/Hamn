@@ -60,7 +60,7 @@
 #endif
 
 static vz_vm *g_vm;
-static struct vm_owner g_owner;
+static struct vm_owner g_owner = { .name = "vmrun" };
 static const char *g_spawn_guard_path;
 static const char *g_spawn_token;
 static int g_spawn_guard_fd = -1;
@@ -247,6 +247,32 @@ static void handle_stop_signal(void)
                    });
 }
 
+/* The control socket's answers: the VM's own state, whatever runs in it. */
+static const char *control_state(void *context)
+{
+    (void)context;
+    switch (vz_vm_state(g_vm)) {
+    case VZ_ST_STOPPED:  return "stopped";
+    case VZ_ST_RUNNING:  return "running";
+    case VZ_ST_PAUSED:   return "paused";
+    case VZ_ST_ERROR:    return "error";
+    case VZ_ST_STARTING: return "starting";
+    case VZ_ST_STOPPING: return "stopping";
+    default:             return "unknown";
+    }
+}
+
+static void control_stop(void *context)
+{
+    (void)context;
+    handle_stop_signal();
+}
+
+static const struct ctlsock_handlers control_handlers = {
+    .state = control_state,
+    .stop = control_stop,
+};
+
 /* Main queue only, like handle_stop_signal: the first check that finds the
  * workspace absent stops the VM, unless a stop was already asked for, which
  * ends vmrun all the same. */
@@ -323,8 +349,9 @@ static void workspace_watch_open(const char *name)
 }
 
 /* Main queue, once: the panic is recorded; stops the VM and ends vmrun. */
-static void stop_after_panic(const char *reason)
+static void stop_after_panic(const char *reason, void *context)
 {
+    (void)context;
     logmsg("vmrun: stopping the VM after a guest kernel panic (%s); the "
            "panic report is in the serial log",
            reason[0] ? reason : "no reason printed");
@@ -552,7 +579,7 @@ int cmd_vmrun(int argc, char **argv)
     if (serial_log) {
         spec.serial_fd = vm_owner_open_console(&g_owner, serial_log,
                                                panic_record, stop_after_panic,
-                                               &err);
+                                               NULL, &err);
         if (spec.serial_fd < 0)
             die("vmrun: %s", err ? err : "cannot open the guest console");
     }
@@ -570,8 +597,8 @@ int cmd_vmrun(int argc, char **argv)
     logmsg("vmrun: vm started (cpus=%u mem=%lluMiB disk=%s)", spec.cpus,
            (unsigned long long)(spec.mem_bytes >> 20), spec.disk_img);
 
-    if (ctl_sock && vm_owner_serve_control(&g_owner, ctl_sock, g_vm,
-                                           handle_stop_signal) != 0)
+    if (ctl_sock && vm_owner_serve_control(&g_owner, ctl_sock,
+                                           &control_handlers) != 0)
         die("vmrun: cannot serve control socket %s", ctl_sock);
 
     watch_signal(SIGINT);

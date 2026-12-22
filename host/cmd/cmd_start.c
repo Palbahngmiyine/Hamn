@@ -428,7 +428,10 @@ static int start_admit(const struct profile *p)
     struct admission_request request = {
         .cpus = p->cpus, .memory_mib = p->mem_mib,
     };
-    int rc = admission_admit(p->name, &request, &start_admission,
+    struct admission_limits limits;
+    if (admission_limits_read(&limits) != 0)
+        return -1;
+    int rc = admission_admit(p->name, &request, &limits, &start_admission,
                              &start_refusal);
     if (rc == 0)
         return start_reactivate(p);

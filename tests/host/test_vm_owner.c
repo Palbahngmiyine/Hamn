@@ -1,12 +1,14 @@
 /* What vmrun/owner.h promises a process that owns a VM: only what the process
  * put there is removed, and once; the control socket reports the start time
- * of the identity files; a console that cannot be opened is an error with
- * nothing left open; and a guest kernel panic is recorded and then handed
+ * of the identity files, and a client of one VM can neither stop nor describe
+ * the next one, whichever thread released the first; a console that cannot be
+ * opened is an error with nothing left open; and a guest kernel panic is
+ * recorded and then handed
  * over once, on the main queue, whether or not its report ends, unless the
- * owner was released first.
+ * owner was released first; and the end of the consoles is reported once their
+ * logs are complete.
  *
- * ctlsock.c is compiled into this test a second time (Makefile) with
- * vz_vm_state renamed to the test's; no VM is involved. The cases run beside
+ * No VM is involved. The cases run beside
  * the main queue and wait for its callbacks, not for time, except to show
  * that a second callback does not happen. */
 #include <assert.h>
@@ -15,6 +17,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,26 +31,28 @@
 #include <unistd.h>
 
 #include "vmrun/owner.h"
-#include "vz/vz_shim.h"
 
 #define FAILURE_DEADLINE_SEC 10
 
 static char root[PATH_MAX];
-static int vm;
 static dispatch_semaphore_t stopped;
 
-/* The Makefile renames this and ctlsock.c's call of it. */
-enum vz_state vz_vm_state(vz_vm *asked)
+static const char *running(void *context)
 {
-    assert(asked == (vz_vm *)&vm);
-    return VZ_ST_RUNNING;
+    (void)context;
+    dispatch_assert_queue(dispatch_get_main_queue());
+    return "running";
 }
 
-static void on_stop(void)
+static void on_stop(void *context)
 {
+    (void)context;
     dispatch_assert_queue(dispatch_get_main_queue());
     dispatch_semaphore_signal(stopped);
 }
+
+static const struct ctlsock_handlers HANDLERS = { .state = running,
+                                                  .stop = on_stop };
 
 /* A path of one case; the owner keeps it, so it is never freed. */
 static char *at(const char *name)
@@ -98,6 +103,33 @@ static void wait_for(dispatch_semaphore_t event)
            0);
 }
 
+static const char STOP[] = "{\"cmd\":\"stop\"}\n";
+
+static int connect_to(const char *path)
+{
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    assert(strlen(path) < sizeof(address.sun_path));
+    strcpy(address.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct timeval deadline = { .tv_sec = FAILURE_DEADLINE_SEC };
+    assert(fd >= 0 && setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline,
+                                 sizeof(deadline)) == 0 &&
+           connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0);
+    return fd;
+}
+
+/* An answer to a later connection shows that every earlier one at path was
+ * accepted and what it had sent by then was read. */
+static void expect_state(const char *path, const char *state)
+{
+    char reply[256], expected[64];
+    snprintf(expected, sizeof(expected), "{\"state\":\"%s\",", state);
+    assert(ctlsock_query_status(path, reply, sizeof(reply),
+                                FAILURE_DEADLINE_SEC * 1000) ==
+           CTLSOCK_QUERY_OK);
+    assert(strncmp(reply, expected, strlen(expected)) == 0);
+}
+
 static void releasing_twice_leaves_a_successors_files(void)
 {
     static struct vm_owner owner;
@@ -105,8 +137,7 @@ static void releasing_twice_leaves_a_successors_files(void)
     char *pidfile = at("twice.pid"), *identity = at("twice.identity"),
          *control = at("twice.sock");
     assert(vm_owner_write_identity(&owner, pidfile, identity) == 0);
-    assert(vm_owner_serve_control(&owner, control, (vz_vm *)&vm,
-                                  on_stop) == 0);
+    assert(vm_owner_serve_control(&owner, control, &HANDLERS) == 0);
     char identity_text[256], pid_text[64];
     read_file(identity, identity_text, sizeof(identity_text));
     read_file(pidfile, pid_text, sizeof(pid_text));
@@ -129,8 +160,7 @@ static void what_another_process_put_there_stays(void)
     char *pidfile = at("replaced.pid"), *identity = at("replaced.identity"),
          *control = at("replaced.sock");
     assert(vm_owner_write_identity(&first, pidfile, identity) == 0);
-    assert(vm_owner_serve_control(&first, control, (vz_vm *)&vm,
-                                  on_stop) == 0);
+    assert(vm_owner_serve_control(&first, control, &HANDLERS) == 0);
     write_file(identity, "1 2 3 another\n");
     /* Kept aside, so that the new socket cannot get its inode number. */
     char *aside = at("aside.sock");
@@ -145,6 +175,30 @@ static void what_another_process_put_there_stays(void)
     vm_owner_release(&second);
     assert(!exists(identity) && exists(pidfile));
     assert(unlink(pidfile) == 0);
+}
+
+/* A process that lives on without its VM has neither file, also when the other
+ * was lost before. */
+static void what_is_left_of_an_identity_goes(void)
+{
+    static struct vm_owner without_identity, without_pidfile;
+    char *pidfile = at("left.pid"), *identity = at("left.identity");
+    assert(vm_owner_write_identity(&without_identity, pidfile, identity) ==
+           0);
+    assert(unlink(identity) == 0);
+    vm_owner_release(&without_identity);
+    assert(!exists(identity) && !exists(pidfile));
+    assert(vm_owner_write_identity(&without_pidfile, pidfile, identity) == 0);
+    assert(unlink(pidfile) == 0);
+    vm_owner_release(&without_pidfile);
+    assert(!exists(identity) && !exists(pidfile));
+    /* Nor does it take the pid file of another process. */
+    static struct vm_owner replaced;
+    assert(vm_owner_write_identity(&replaced, pidfile, identity) == 0);
+    assert(unlink(identity) == 0);
+    write_file(pidfile, "1\n");
+    vm_owner_release(&replaced);
+    assert(exists(pidfile) && unlink(pidfile) == 0);
 }
 
 static void a_half_written_identity_is_released(void)
@@ -216,8 +270,7 @@ static void the_control_socket_reports_the_identitys_start_time(void)
          *bare = at("bare.sock");
     assert(vm_owner_write_identity(&identified, at("control.pid"),
                                    identity) == 0);
-    assert(vm_owner_serve_control(&identified, control, (vz_vm *)&vm,
-                                  on_stop) == 0);
+    assert(vm_owner_serve_control(&identified, control, &HANDLERS) == 0);
     char text[256], expected[256], reply[256];
     int pid;
     uint64_t sec, usec;
@@ -232,27 +285,20 @@ static void the_control_socket_reports_the_identitys_start_time(void)
            CTLSOCK_QUERY_OK);
     assert(strcmp(reply, expected) == 0);
 
-    assert(vm_owner_serve_control(&anonymous, bare, (vz_vm *)&vm,
-                                  on_stop) == 0);
+    assert(vm_owner_serve_control(&anonymous, bare, &HANDLERS) == 0);
     assert(ctlsock_query_status(bare, reply, sizeof(reply),
                                 FAILURE_DEADLINE_SEC * 1000) ==
            CTLSOCK_QUERY_OK);
     assert(strstr(reply, "\"start_sec\":0,\"start_usec\":0}"));
 
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    strcpy(address.sun_path, control);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    static const char stop[] = "{\"cmd\":\"stop\"}\n";
-    assert(fd >= 0 && connect(fd, (struct sockaddr *)&address,
-                              sizeof(address)) == 0 &&
-           write(fd, stop, sizeof(stop) - 1) == sizeof(stop) - 1);
+    int fd = connect_to(control);
+    assert(write(fd, STOP, sizeof(STOP) - 1) == sizeof(STOP) - 1);
     wait_for(stopped);
     close(fd);
 
     /* A socket this call did not make is an error and stays. */
     static struct vm_owner refused;
-    assert(vm_owner_serve_control(&refused, bare, (vz_vm *)&vm,
-                                  on_stop) == -1);
+    assert(vm_owner_serve_control(&refused, bare, &HANDLERS) == -1);
     vm_owner_release(&refused);
     assert(exists(bare));
     vm_owner_release(&identified);
@@ -260,9 +306,162 @@ static void the_control_socket_reports_the_identitys_start_time(void)
     assert(!exists(control) && !exists(bare));
 }
 
-static void never_panics(const char *reason)
+/* One VM of a process that owns several, one after another. */
+struct tenant {
+    struct vm_owner owner;
+    const char *state;
+    atomic_int stops;
+    /* When set, the state callback reports here and waits for the next. */
+    dispatch_semaphore_t asked;
+    dispatch_semaphore_t answer;
+};
+
+static const char *tenant_state(void *context)
+{
+    struct tenant *tenant = context;
+    if (tenant->asked) {
+        dispatch_semaphore_signal(tenant->asked);
+        wait_for(tenant->answer);
+    }
+    return tenant->state;
+}
+
+static void tenant_stop(void *context)
+{
+    struct tenant *tenant = context;
+    atomic_fetch_add(&tenant->stops, 1);
+}
+
+static char *tenant_observation(void *context)
+{
+    struct tenant *tenant = context;
+    char *text = NULL;
+    assert(asprintf(&text, "{\"of\":\"%s\"}", tenant->state) > 0);
+    return text;
+}
+
+static void serve_tenant(struct tenant *tenant, const char *control)
+{
+    assert(vm_owner_serve_control(
+               &tenant->owner, control,
+               &(struct ctlsock_handlers){ .state = tenant_state,
+                                           .stop = tenant_stop,
+                                           .observe = tenant_observation,
+                                           .context = tenant }) == 0);
+}
+
+static void release_on_the_main_queue(void *owner)
+{
+    vm_owner_release(owner);
+}
+
+/* Sends request on a connection that was made to a VM that has ended. */
+static void expect_no_answer(int fd, const char *request)
+{
+    char byte;
+    (void)write(fd, request, strlen(request));
+    assert(read(fd, &byte, 1) <= 0 && errno != EAGAIN);
+    close(fd);
+}
+
+static void a_client_of_an_ended_vm_does_not_reach_the_next(void)
+{
+    static struct tenant first = { .state = "first" },
+                         second = { .state = "second" };
+    char *control = at("next.sock"), reply[256];
+    serve_tenant(&first, control);
+    int silent = connect_to(control), halfway = connect_to(control),
+        asking = connect_to(control);
+    assert(write(halfway, STOP, 8) == 8);
+    expect_state(control, "first");
+    assert(ctlsock_query_service(control, reply, sizeof(reply),
+                                 FAILURE_DEADLINE_SEC * 1000) ==
+               CTLSOCK_QUERY_OK && strcmp(reply, "{\"of\":\"first\"}") == 0);
+
+    dispatch_sync_f(dispatch_get_main_queue(), &first.owner,
+                    release_on_the_main_queue);
+    assert(!exists(control));
+    serve_tenant(&second, control);
+    errno = 0;
+    expect_no_answer(silent, STOP);
+    expect_no_answer(halfway, STOP + 8);
+    expect_no_answer(asking, "{\"cmd\":\"service\"}\n");
+    expect_state(control, "second");
+    assert(atomic_load(&first.stops) == 0 && atomic_load(&second.stops) == 0);
+    vm_owner_release(&second.owner);
+    assert(!exists(control));
+}
+
+/* vmrun ends on its VM's queue: the release must not wait for the main queue,
+ * which may itself be waiting for the VM's queue inside the state callback. */
+static void a_release_does_not_wait_for_the_main_queue(void)
+{
+    static struct tenant busy = { .state = "busy" }, next = { .state = "next" };
+    char *control = at("busy.sock");
+    busy.asked = dispatch_semaphore_create(0);
+    busy.answer = dispatch_semaphore_create(0);
+    serve_tenant(&busy, control);
+    int asking = connect_to(control), stopping = connect_to(control);
+    static const char status[] = "{\"cmd\":\"status\"}\n";
+    assert(write(stopping, STOP, 1) == 1 &&
+           write(asking, status, sizeof(status) - 1) == sizeof(status) - 1);
+    wait_for(busy.asked);
+    /* The main queue is held; what is released now ends what it serves. */
+    assert(write(stopping, STOP + 1, sizeof(STOP) - 2) == sizeof(STOP) - 2);
+    vm_owner_release(&busy.owner);
+    assert(!exists(control));
+    serve_tenant(&next, control);
+    dispatch_semaphore_signal(busy.answer);
+    expect_state(control, "next");
+    expect_no_answer(stopping, "");
+    close(asking);
+    assert(atomic_load(&busy.stops) == 0 && atomic_load(&next.stops) == 0);
+    vm_owner_release(&next.owner);
+}
+
+static int open_descriptors(void);
+
+static void do_nothing(void *unused)
+{
+    (void)unused;
+}
+
+static void served_sockets_do_not_add_up(void)
+{
+    static struct tenant tenants[20];
+    char *control = at("many.sock");
+    int before = 0;
+    for (int i = 0; i < 20; i++) {
+        tenants[i].state = "one";
+        serve_tenant(&tenants[i], control);
+        int waiting = connect_to(control);
+        expect_state(control, "one");
+        vm_owner_release(&tenants[i].owner);
+        expect_no_answer(waiting, "");
+        /* The listener has closed its descriptor once a later block runs. */
+        dispatch_sync_f(dispatch_get_main_queue(), NULL, do_nothing);
+        if (i == 0)
+            before = open_descriptors();
+    }
+    assert(open_descriptors() == before);
+}
+
+static void an_owner_without_observations_says_so(void)
+{
+    static struct vm_owner owner;
+    char *control = at("plain.sock"), reply[256];
+    assert(vm_owner_serve_control(&owner, control, &HANDLERS) == 0);
+    assert(ctlsock_query_service(control, reply, sizeof(reply),
+                                 FAILURE_DEADLINE_SEC * 1000) ==
+               CTLSOCK_QUERY_OK &&
+           strcmp(reply, "{\"error\":\"unknown command\"}") == 0);
+    vm_owner_release(&owner);
+}
+
+static void never_panics(const char *reason, void *context)
 {
     (void)reason;
+    (void)context;
     abort();
 }
 
@@ -278,13 +477,13 @@ static int open_descriptors(void)
  * and moved. */
 static void a_console_that_cannot_be_opened_leaves_nothing_open(void)
 {
-    static struct vm_owner owner;
+    static struct vm_owner owner = { .name = "test" };
     char *log = at("unopened.log"), *missing = at("absent/serial.log"),
          *expected = NULL, *err = NULL;
     int before = open_descriptors();
 
     assert(vm_owner_open_console(&owner, missing, NULL, never_panics,
-                                 &err) == -1);
+                                 NULL, &err) == -1);
     assert(asprintf(&expected, "cannot open serial log %s: %s", missing,
                     strerror(ENOENT)) > 0);
     assert(err && strcmp(err, expected) == 0);
@@ -300,7 +499,8 @@ static void a_console_that_cannot_be_opened_leaves_nothing_open(void)
     tight = limit;
     tight.rlim_cur = (rlim_t)next + 1;
     assert(setrlimit(RLIMIT_NOFILE, &tight) == 0);
-    int console = vm_owner_open_console(&owner, log, NULL, never_panics, &err);
+    int console = vm_owner_open_console(&owner, log, NULL, never_panics,
+                                 NULL, &err);
     assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
     assert(console == -1);
     assert(err && strstr(err, "cannot create the guest console pipe: "));
@@ -312,7 +512,8 @@ static void a_console_that_cannot_be_opened_leaves_nothing_open(void)
     assert(input > 2 && output > 2);
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
-    console = vm_owner_open_console(&owner, log, NULL, never_panics, &err);
+    console = vm_owner_open_console(&owner, log, NULL, never_panics,
+                                 NULL, &err);
     int left = fcntl(STDIN_FILENO, F_GETFD) >= 0 ||
                fcntl(STDOUT_FILENO, F_GETFD) >= 0;
     assert(dup2(input, STDIN_FILENO) == STDIN_FILENO &&
@@ -344,8 +545,9 @@ static struct console_case {
     dispatch_semaphore_t called;
 } ended, cut_off, unrecorded, released;
 
-static void panicked(struct console_case *one, const char *reason)
+static void panicked(const char *reason, void *context)
 {
+    struct console_case *one = context;
     dispatch_assert_queue(dispatch_get_main_queue());
     if (atomic_fetch_add(&one->calls, 1) > 0)
         return;
@@ -355,17 +557,6 @@ static void panicked(struct console_case *one, const char *reason)
     dispatch_semaphore_signal(one->called);
 }
 
-static void ended_panicked(const char *reason) { panicked(&ended, reason); }
-static void cut_off_panicked(const char *reason) { panicked(&cut_off, reason); }
-static void unrecorded_panicked(const char *reason)
-{
-    panicked(&unrecorded, reason);
-}
-static void released_panicked(const char *reason)
-{
-    panicked(&released, reason);
-}
-
 static void print(struct console_case *one, const char *text)
 {
     ssize_t length = (ssize_t)strlen(text);
@@ -373,14 +564,15 @@ static void print(struct console_case *one, const char *text)
 }
 
 static void open_console(struct console_case *one, const char *log,
-                         const char *record, vm_owner_panic_fn on_panic)
+                         const char *record)
 {
     char *err = NULL;
+    one->owner.name = "test";
     one->log = at(log);
     one->record = at(record);
     one->called = dispatch_semaphore_create(0);
     one->console = vm_owner_open_console(&one->owner, one->log, one->record,
-                                         on_panic, &err);
+                                         panicked, one, &err);
     assert(one->console > STDERR_FILENO && !err);
     assert(fcntl(one->console, F_GETFD) & FD_CLOEXEC);
 }
@@ -389,11 +581,6 @@ static double seconds_between(struct timespec from, struct timespec to)
 {
     return (double)(to.tv_sec - from.tv_sec) +
            (double)(to.tv_nsec - from.tv_nsec) / 1e9;
-}
-
-static void release_on_the_main_queue(void *owner)
-{
-    vm_owner_release(owner);
 }
 
 /* Until the relay has copied text, its console's whole output, to the log. */
@@ -414,12 +601,10 @@ static void a_panic_is_recorded_and_handed_over_once(void)
     /* With nothing open yet, a release does not keep the panic from being
      * handed over. */
     vm_owner_release(&ended.owner);
-    open_console(&ended, "ended.log", "ended.json", ended_panicked);
-    open_console(&cut_off, "cut-off.log", "cut-off.json", cut_off_panicked);
-    open_console(&unrecorded, "unrecorded.log", "absent/record.json",
-                 unrecorded_panicked);
-    open_console(&released, "released.log", "released.json",
-                 released_panicked);
+    open_console(&ended, "ended.log", "ended.json");
+    open_console(&cut_off, "cut-off.log", "cut-off.json");
+    open_console(&unrecorded, "unrecorded.log", "absent/record.json");
+    open_console(&released, "released.log", "released.json");
     /* The relay reads on only after it has handled what it copied: once the
      * second line is in the log, the 2 s after the banner have started. */
     print(&released, PANIC);
@@ -470,15 +655,85 @@ static void a_panic_is_recorded_and_handed_over_once(void)
         assert(unlink(all[i]->log) == 0);
 }
 
+static void signal_event(void *event)
+{
+    dispatch_assert_queue(dispatch_get_main_queue());
+    dispatch_semaphore_signal(event);
+}
+
+static size_t file_size(const char *path)
+{
+    struct stat sb;
+    assert(lstat(path, &sb) == 0);
+    return (size_t)sb.st_size;
+}
+
+/* The consoles are read to their end after the release, as the guest prints
+ * its last lines while the VM is torn down, and the end is told only when
+ * both logs are complete. */
+static void the_logs_are_complete_when_their_end_is_told(void)
+{
+    static struct vm_owner owner = { .name = "test" }, none;
+    dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+    vm_owner_when_logs_end(&none, signal_event, ended);
+    wait_for(ended);
+
+    char *serial = at("last.log"), *output = at("service.log"),
+         *previous = at("service.log.1"), *err = NULL;
+    write_file(output, "an earlier wake\n");
+    int console = vm_owner_open_console(&owner, serial, NULL, never_panics,
+                                        NULL, &err);
+    int service = vm_owner_open_service_log(&owner, output, previous, &err);
+    assert(console > STDERR_FILENO && service > STDERR_FILENO && !err);
+    assert(fcntl(service, F_GETFD) & FD_CLOEXEC);
+    vm_owner_when_logs_end(&owner, signal_event, ended);
+    vm_owner_release(&owner);
+
+    static char block[1 << 16];
+    memset(block, 'x', sizeof(block));
+    for (int i = 0; i < 160; i++) {
+        size_t written = 0;
+        while (written < sizeof(block)) {
+            ssize_t n = write(service, block + written,
+                              sizeof(block) - written);
+            assert(n > 0);
+            written += (size_t)n;
+        }
+    }
+    close(service);
+    assert(dispatch_semaphore_wait(
+               ended, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5)) !=
+           0);
+    assert(write(console, "last\n", 5) == 5);
+    close(console);
+    wait_for(ended);
+    char text[64];
+    read_file(serial, text, sizeof(text));
+    assert(strcmp(text, "last\n") == 0);
+    /* 160 blocks are the cap, and the earlier wake pushed 16 bytes over. */
+    assert(file_size(previous) == VM_OWNER_SERVICE_LOG_CAP &&
+           file_size(output) == 16);
+    read_file(previous, text, 17);
+    assert(strcmp(text, "an earlier wake\n") == 0);
+    assert(unlink(serial) == 0 && unlink(output) == 0 &&
+           unlink(previous) == 0);
+}
+
 static void run_beside_the_main_queue(void *unused)
 {
     (void)unused;
     releasing_twice_leaves_a_successors_files();
     what_another_process_put_there_stays();
+    what_is_left_of_an_identity_goes();
     a_half_written_identity_is_released();
     files_in_place_after_a_failed_write_are_released();
     files_that_a_failed_write_did_not_replace_stay();
     the_control_socket_reports_the_identitys_start_time();
+    an_owner_without_observations_says_so();
+    a_client_of_an_ended_vm_does_not_reach_the_next();
+    a_release_does_not_wait_for_the_main_queue();
+    served_sockets_do_not_add_up();
+    the_logs_are_complete_when_their_end_is_told();
     a_panic_is_recorded_and_handed_over_once();
     if (rmdir(root) != 0) {
         fprintf(stderr, "FAIL: %s is not empty\n", root);
@@ -497,6 +752,7 @@ int main(void)
     assert(pid >= 0);
     if (pid == 0) {
         alarm(60);
+        assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
         a_console_that_cannot_be_opened_leaves_nothing_open();
         stopped = dispatch_semaphore_create(0);
         dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
