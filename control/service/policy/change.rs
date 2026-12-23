@@ -200,6 +200,9 @@ mod tests {
             // struct service_field of host/service/definition.h.
             static service_fields: [ServiceField; 28];
         }
+        // The length is not in the binary, and a key added at the end would
+        // not be seen below.
+        assert!(include_str!("../../../host/service/definition.h").contains("\n#define SERVICE_FIELDS 28\n"));
         // Constant data of the C core; every key is a string literal.
         let keys: Vec<_> = unsafe { &service_fields }
             .iter()
