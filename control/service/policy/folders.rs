@@ -12,11 +12,20 @@
 //! context, and asks [`Build::dockerfile`]. "Resolved" means absolute, links
 //! followed, as `std::fs::canonicalize` gives it. That a context is a folder
 //! and a Dockerfile a file is the caller's to check.
+//!
+//! Paths show less than files do. The C function looks for the home by the
+//! identity of the folders (device and inode), so it finds it under a second
+//! name too: a bind mount, or `\\localhost\C$\Users` for `C:\Users`. The caller has to
+//! compare the identity of the context, and of the Dockerfile's folder, with
+//! that of the home and each folder above it as well.
 #![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
 use super::system::System;
 use std::fmt;
 
 pub const DEFAULT_DOCKERFILE: &str = "Dockerfile";
+/// The most bytes of a path in config.yaml (`PROFILE_PATH_CAP` of
+/// host/core/profile.h without the NUL).
+const STORED_MAX: usize = 1023;
 
 /// Where a definition is; both paths resolved.
 #[derive(Clone, Copy, Debug)]
@@ -81,7 +90,7 @@ impl Build<'_> {
         if !self.contains(&context) {
             return Err(Refusal::ContextOutside);
         }
-        Ok(context.to_string())
+        context.stored().ok_or(Refusal::ContextForm)
     }
 
     /// The path of the Dockerfile. Docker offers every file beside it to the
@@ -99,7 +108,7 @@ impl Build<'_> {
         if !self.contains(&file) {
             return Err(Refusal::DockerfileOutside);
         }
-        Ok(file.to_string())
+        file.stored().ok_or(Refusal::DockerfileForm)
     }
 
     /// Whether the home is in `place` or is it. A difference in case alone is
@@ -174,6 +183,10 @@ impl<'a> Place<'a> {
         let letter = path.chars().next().filter(char::is_ascii_alphabetic)?;
         // Not `C:a`, which depends on the current folder of the drive.
         Some((Root::Drive(letter.to_ascii_uppercase()), path[1..].strip_prefix(r":\")?))
+    }
+
+    fn stored(&self) -> Option<String> {
+        Some(self.to_string()).filter(|path| path.len() <= STORED_MAX)
     }
 
     /// Whether `other` is this place or in it.
@@ -312,6 +325,25 @@ mod tests {
             assert_eq!(build.dockerfile(unresolved), Err(DockerfileForm), "{unresolved:?}");
         }
         assert_eq!(build.dockerfile("/"), Err(DockerfileForm));
+    }
+
+    #[test]
+    fn a_path_is_as_long_as_config_yaml_takes_it() {
+        for (system, folder, prefix) in [(System::Linux, "/srv", "/srv/"), (System::Windows, r"\\?\D:\srv", r"D:\srv\")] {
+            let build = Build { system, folder, home: Some(if system == System::Linux { "/home/me" } else { HOME }) };
+            // Two bytes in UTF-8 count twice.
+            for letter in ["a", "\u{e9}"] {
+                let path = |bytes: usize| {
+                    let rest = bytes - prefix.len();
+                    format!("{prefix}{}{}", "b".repeat(rest % letter.len()), letter.repeat(rest / letter.len()))
+                };
+                assert_eq!(path(1023).len(), 1023);
+                assert_eq!(build.context(&path(1023)).unwrap(), path(1023));
+                assert_eq!(build.context(&path(1024)), Err(ContextForm));
+                assert_eq!(build.dockerfile(&path(1023)).unwrap(), path(1023));
+                assert_eq!(build.dockerfile(&path(1024)), Err(DockerfileForm));
+            }
+        }
     }
 
     const HOME: &str = r"\\?\C:\Users\me";
