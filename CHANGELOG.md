@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.3 (2026-12-23)
+
+## What's Changed
+* fix(release): stop reporting a merged, published release branch as stranded by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/132
+* fix(release): let tar write the candidate client so a concurrent fork cannot make it busy by @Palbahngmiyine in https://github.com/Palbahngmiyine/Hamn/pull/133
+
+
+**Full Changelog**: https://github.com/Palbahngmiyine/Hamn/compare/v0.4.2...v0.4.3
+
 ## 0.4.2 (2026-12-12)
 
 ## What's Changed
