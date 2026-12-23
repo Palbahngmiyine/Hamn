@@ -1,6 +1,9 @@
 /// The connection helper of service containers on Linux and Windows.
 /// macOS has service VMs instead, and only runs the tests.
 #[cfg(any(not(target_os = "macos"), test))]
+#[cfg_attr(not(test), allow(dead_code, reason = "running services in an engine comes next and is its caller"))]
+mod helper_image;
+#[cfg(any(not(target_os = "macos"), test))]
 #[cfg_attr(not(test), allow(dead_code, reason = "tools/hamn-dev and build.rs use the rest"))]
 mod helper_kit;
 

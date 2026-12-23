@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 /// `engineError` is a 5xx answer: the daemon was reached and failed, for
 /// example on a storage error. `dockerUnavailable` is everything that is not
 /// a classified Engine answer, in particular a daemon that cannot be reached.
-fn failure(error: bollard::errors::Error) -> Failure {
+pub(crate) fn failure(error: bollard::errors::Error) -> Failure {
     let code = match &error {
         bollard::errors::Error::DockerResponseServerError {
             status_code: 401, ..
@@ -30,7 +30,7 @@ fn failure(error: bollard::errors::Error) -> Failure {
     Failure::new(code, error)
 }
 
-fn mutation_failure(error: bollard::errors::Error) -> Failure {
+pub(crate) fn mutation_failure(error: bollard::errors::Error) -> Failure {
     if matches!(
         &error,
         bollard::errors::Error::DockerResponseServerError {
@@ -92,7 +92,7 @@ async fn confirmed(docker: &Docker, id: &str) -> Result<Value> {
 /// Windows, `tcp://`), or an absolute Unix socket path, which means
 /// `unix://` (`docker_context` passes its private socket that way). Every
 /// request has a 30-second deadline.
-fn connect(endpoint: &str) -> std::result::Result<Docker, bollard::errors::Error> {
+pub(crate) fn connect(endpoint: &str) -> std::result::Result<Docker, bollard::errors::Error> {
     let host = if endpoint.starts_with('/') {
         format!("unix://{endpoint}")
     } else {
