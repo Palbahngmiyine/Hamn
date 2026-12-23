@@ -25,7 +25,10 @@ pub struct Running<'a> {
 }
 
 /// The record that a service was switched on, which its own container's end
-/// removes.
+/// removes. Leave out one from before the computer of the engine started
+/// again; for an engine on Windows, from before Windows started. That cannot
+/// be seen here: on Windows a `boot_id` that is not the kernel's own can be
+/// that of another virtual machine, and then its memory counts.
 #[derive(Clone, Copy, Debug)]
 pub struct Record<'a> {
     /// The kernel it was switched on under.
@@ -35,6 +38,11 @@ pub struct Record<'a> {
 
 /// Another engine that has services of this home. A WSL distribution that is
 /// off runs nothing: leave it out.
+///
+/// Two addresses can lead to one engine: `/run/docker.sock` and
+/// `/var/run/docker.sock`, or both pipes of Docker Desktop. Leave out each
+/// container whose ID was seen already, in `own` or here, since it would count
+/// twice and a service that is replaced would stand in its own way.
 #[derive(Clone, Copy, Debug)]
 pub enum Other<'a> {
     Answers { boot_id: &'a str, running: &'a [Running<'a>] },
@@ -48,7 +56,8 @@ pub enum Other<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Kernel<'a> {
     /// `/proc/sys/kernel/random/boot_id`: engines with the same one share
-    /// this memory.
+    /// this memory. When it cannot be read, give no `own`, which refuses; for
+    /// another engine, give this one.
     pub boot_id: &'a str,
     /// `MemTotal` of the engine's `/info`.
     pub total_bytes: Option<u64>,
@@ -444,6 +453,69 @@ mod tests {
             assert!(starts || !still, "round {round}: {more:?} made room for web");
         }
         assert!(admitted > 1000, "only {admitted} starts were admitted");
+    }
+
+    /// Requirements 13.3 and 15.12 written out as they stand there, in whole
+    /// MiB: a start that they allow is not refused either.
+    #[test]
+    fn a_start_is_admitted_exactly_when_the_requirements_allow_it() {
+        let mut random = Random(20261224);
+        let mut seen = [0, 0];
+        for round in 0..50_000 {
+            let mut services = |names: &[&'static str]| -> Vec<Running<'static>> {
+                (0..random.below(3))
+                    .map(|_| Running {
+                        service: random.pick(names),
+                        limit_bytes: if random.below(40) == 0 { 0 } else { (random.below(1024) + 128) * M },
+                        used_bytes: (random.below(40) != 0).then(|| random.below(1200) * M),
+                    })
+                    .collect()
+            };
+            let (own, same, elsewhere) = (services(&["web", "db", "api"]), services(&["web", "x"]), services(&["web", "y"]));
+            let recorded = [
+                Record { boot_id: "here", memory_mib: random.below(512) as u32 + 128 },
+                Record { boot_id: "there", memory_mib: random.below(512) as u32 + 128 },
+            ];
+            let recorded = &recorded[..random.below(3) as usize];
+            let (total, available, windows) = (random.below(6144) + 1, random.below(6144), random.below(6144));
+            let (total, available) = (total.max(available), total.min(available));
+            let on_windows = random.below(2) == 0;
+            let memory = random.below(1024) as u32 + 128;
+
+            let limit = |running: &Running| (running.limit_bytes != 0).then_some((running.limit_bytes / M) as i64);
+            let used = |running: &Running| running.used_bytes.map(|used| (used / M) as i64);
+            let promised = |running: &Running| Some((limit(running)? - used(running)?).max(0));
+            let allowed = || -> Option<bool> {
+                let (replaced, stay): (Vec<_>, Vec<_>) = own.iter().partition(|running| running.service == "web");
+                let given_back = replaced.into_iter().map(used).sum::<Option<i64>>()?;
+                let here: Vec<_> = stay.into_iter().chain(&same).collect();
+                let record = |kernel| -> i64 {
+                    recorded.iter().filter(|record| record.boot_id == kernel).map(|record| i64::from(record.memory_mib)).sum()
+                };
+                let limits = here.iter().map(|running| limit(running)).sum::<Option<i64>>()? + record("here");
+                let unspent = here.iter().map(|running| promised(running)).sum::<Option<i64>>()? + record("here");
+                let memory = i64::from(memory);
+                let engine = limits + memory <= total as i64 && available as i64 + given_back - unspent >= memory;
+                if !on_windows {
+                    return Some(engine);
+                }
+                let unspent = unspent + elsewhere.iter().map(promised).sum::<Option<i64>>()? + record("there");
+                Some(engine && windows as i64 + given_back - unspent >= memory)
+            };
+
+            let others = [
+                Other::Answers { boot_id: "here", running: &same },
+                Other::Answers { boot_id: "there", running: &elsewhere },
+                Other::Silent { recorded },
+            ];
+            let computer =
+                if on_windows { Computer::Windows { available_bytes: Some(windows * M) } } else { Computer::Linux };
+            let measured = measure("web", memory, &kernel(total, available), Some(&own), &others, computer);
+            let expected = allowed().unwrap_or(false);
+            assert_eq!(admits(&measured, memory), expected, "round {round}: {own:?} {others:?} {total} {available} {computer:?}");
+            seen[usize::from(expected)] += 1;
+        }
+        assert!(seen.iter().all(|seen| *seen > 5_000), "{seen:?}");
     }
 
     #[test]

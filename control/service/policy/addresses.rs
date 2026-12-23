@@ -33,7 +33,8 @@ impl Subnet {
     }
 
     /// Reads `192.168.1.5/24`, as the engine and the kernel's tools write it.
-    /// `None` for anything else, IPv6 included.
+    /// `None` for anything else, IPv6 included. `ip route` leaves the prefix
+    /// of a single address away: add `/32` before.
     pub fn parse(text: &str) -> Option<Self> {
         let (address, prefix) = text.split_once('/')?;
         if prefix.is_empty() || prefix.len() > 2 || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
