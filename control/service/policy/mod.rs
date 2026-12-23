@@ -27,6 +27,19 @@ use std::{
 #[cfg(not(target_os = "macos"))]
 use hamn_policy_sys as _;
 
+// The decisions that only the container backend needs. Each file owns one and
+// takes plain values, so every system tests those of Windows too.
+pub mod accounting;
+pub mod addresses;
+pub mod change;
+pub mod engine;
+pub mod identity;
+pub mod limits;
+pub mod resources;
+pub mod system;
+
+#[cfg(test)]
+mod random;
 #[cfg(test)]
 mod tests;
 

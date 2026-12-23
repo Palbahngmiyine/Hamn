@@ -1,0 +1,387 @@
+//! The names and labels of what Hamn creates in an engine, and which of it is
+//! ours (requirements.md 13.18, design.md 17.2 and 17.8).
+//!
+//! Several users, homes and systems can share one engine. Everything carries
+//! the hash of its home, and Hamn only finds, stops or removes what has its
+//! own. The parts of a name are joined with `.`, which no service name holds:
+//! with `-`, a helper of `web` could be named like a container of `web-inner`.
+#![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fmt};
+
+const LABEL_HOME: &str = "dev.hamn.home";
+const LABEL_SERVICE: &str = "dev.hamn.service";
+const LABEL_ROLE: &str = "dev.hamn.role";
+const LABEL_NUMBER: &str = "dev.hamn.number";
+/// The random value of a data volume, which Hamn's record holds as well.
+pub const LABEL_VOLUME: &str = "dev.hamn.volume";
+
+/// The most bytes of the name of a service, as in the C parser.
+const SERVICE_MAX: usize = 63;
+const NUMBER_MAX: usize = 64;
+
+fn made_of(text: &str, max: usize, also: &str) -> bool {
+    (1..=max).contains(&text.len())
+        && text.chars().all(|character| character.is_ascii_alphanumeric() || also.contains(character))
+}
+
+/// The hash of a user and a home: 16 hex digits. It decides what is removed,
+/// so it is twice as long as the one in the launchd names of macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home(String);
+
+impl Home {
+    /// `user` is the number of the user or, on Windows, the SID. `home` is the
+    /// path of Hamn's home as the system resolves it, links followed: two
+    /// spellings would be two homes. Neither holds a NUL.
+    pub fn new(user: &str, home: &[u8]) -> Self {
+        let digest = Sha256::new().chain_update(user).chain_update([0]).chain_update(home).finalize();
+        Self(digest[..8].iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// The names of one service. `None` for a name that no definition can
+    /// have, since one with a dot could mean another service.
+    pub fn service<'a>(&'a self, name: &'a str) -> Option<Names<'a>> {
+        made_of(name, SERVICE_MAX, "-_").then_some(Names { home: self, service: name })
+    }
+
+    /// What `name` and `labels` say of something in the engine. `None` when it
+    /// is not ours, and then it must not be touched.
+    ///
+    /// Both must agree. `docker commit` copies the labels of a container into
+    /// an image, and whatever the user runs from that image has them too, but
+    /// never the name. More labels than ours are fine: a container also has
+    /// those of its image. The engine writes a `/` before a container's name.
+    pub fn owned(&self, name: &str, labels: &BTreeMap<String, String>) -> Option<(String, Object)> {
+        let parts: Vec<_> = name.strip_prefix('/').unwrap_or(name).split('.').collect();
+        let (service, role, number) = match parts[..] {
+            ["hamn", _, service, role] => (service, role, None),
+            ["hamn", _, service, role, number] => (service, role, Some(number)),
+            _ => return None,
+        };
+        let object = match number {
+            Some(number) => Some(Object::Service(Number::new(number)?)).filter(|object| object.role() == role)?,
+            None => Object::WITHOUT_NUMBER.into_iter().find(|object| object.role() == role)?,
+        };
+        let names = self.service(service)?;
+        // The hash in the name is compared here as well.
+        let ours = names.name(&object) == parts.join(".")
+            && names.labels(&object).iter().all(|(key, value)| labels.get(*key) == Some(value));
+        ours.then(|| (service.to_owned(), object))
+    }
+}
+
+impl fmt::Display for Home {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The number of a service container, chosen before it is created: 1 to 64
+/// letters, digits or `-`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Number(String);
+
+impl Number {
+    pub fn new(text: &str) -> Option<Self> {
+        made_of(text, NUMBER_MAX, "-").then(|| Self(text.to_owned()))
+    }
+
+    /// A new one from random bytes.
+    pub fn random(bytes: [u8; 8]) -> Self {
+        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// The text of `stored.rootDisk`: the form of macOS, where it names a
+    /// file. Here no such file exists.
+    pub fn root_disk(&self) -> String {
+        format!("root-{}.img", self.0)
+    }
+
+    pub fn from_root_disk(text: &str) -> Option<Self> {
+        Self::new(text.strip_prefix("root-")?.strip_suffix(".img")?)
+    }
+}
+
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What Hamn creates for a service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Object {
+    /// The container of the service itself, which holds its root disk. Never
+    /// removed while the definition or a replacement record has its number.
+    Service(Number),
+    InnerHelper,
+    OuterHelper,
+    /// The helper that listens in the network of the service while the
+    /// isolation is checked, and the one that connects to it.
+    ProbeReceiver,
+    ProbeSender,
+    /// A helper that reads something of the engine's computer.
+    ProbeReader,
+    /// A network that exists only during a check.
+    ProbeNetwork,
+    Network,
+    /// The volume of the data disk. It outlives the service.
+    Volume,
+}
+
+impl Object {
+    const WITHOUT_NUMBER: [Object; 8] = [
+        Self::InnerHelper,
+        Self::OuterHelper,
+        Self::ProbeReceiver,
+        Self::ProbeSender,
+        Self::ProbeReader,
+        Self::ProbeNetwork,
+        Self::Network,
+        Self::Volume,
+    ];
+
+    /// The part of the name and the value of the label.
+    pub fn role(&self) -> &'static str {
+        match self {
+            Self::Service(_) => "service",
+            Self::InnerHelper => "inner",
+            Self::OuterHelper => "outer",
+            Self::ProbeReceiver => "probe-receiver",
+            Self::ProbeSender => "probe-sender",
+            Self::ProbeReader => "probe-reader",
+            Self::ProbeNetwork => "probe-network",
+            Self::Network => "network",
+            Self::Volume => "data",
+        }
+    }
+
+    /// Whether it is there only for a check, so that whatever is found before
+    /// the next one was left behind.
+    pub fn is_probe(&self) -> bool {
+        matches!(self, Self::ProbeReceiver | Self::ProbeSender | Self::ProbeReader | Self::ProbeNetwork)
+    }
+}
+
+/// The names of one service, see [`Home::service`].
+#[derive(Clone, Copy, Debug)]
+pub struct Names<'a> {
+    home: &'a Home,
+    service: &'a str,
+}
+
+impl Names<'_> {
+    /// `hamn.<home>.<service>.<role>`, for a service container with
+    /// `.<number>` after it. The same each time, so a name finds what an
+    /// interrupted command left.
+    pub fn name(&self, object: &Object) -> String {
+        let name = format!("hamn.{}.{}.{}", self.home, self.service, object.role());
+        match object {
+            Object::Service(number) => format!("{name}.{number}"),
+            _ => name,
+        }
+    }
+
+    /// The labels to create it with. They hold no setting of the service. A
+    /// volume gets [`LABEL_VOLUME`] besides.
+    pub fn labels(&self, object: &Object) -> BTreeMap<&'static str, String> {
+        let mut labels = BTreeMap::from([
+            (LABEL_HOME, self.home.to_string()),
+            (LABEL_SERVICE, self.service.to_owned()),
+            (LABEL_ROLE, object.role().to_owned()),
+        ]);
+        if let Object::Service(number) = object {
+            labels.insert(LABEL_NUMBER, number.to_string());
+        }
+        labels
+    }
+
+    /// The tag that keeps a registered image: `hamn-service/<home>:<first 12
+    /// digits of the ID>-<service>`. A repository cannot hold capital letters,
+    /// which a service can, so the service is in the tag. `None` when
+    /// `image_id` is not `sha256:` and 64 hex digits.
+    pub fn image_tag(&self, image_id: &str) -> Option<String> {
+        let digits = image_id.strip_prefix("sha256:")?;
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        (digits.len() == 64 && digits.bytes().all(hex))
+            .then(|| format!("hamn-service/{}:{}-{}", self.home, &digits[..12], self.service))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::random::Random, *};
+
+    fn home() -> Home {
+        Home::new("1000", b"/home/me/.hamn")
+    }
+
+    fn all_objects() -> Vec<Object> {
+        let mut objects = Object::WITHOUT_NUMBER.to_vec();
+        objects.push(Object::Service(Number::new("4f1c-2").unwrap()));
+        objects
+    }
+
+    fn owned_labels(names: &Names, object: &Object) -> BTreeMap<String, String> {
+        names.labels(object).into_iter().map(|(key, value)| (key.to_owned(), value)).collect()
+    }
+
+    #[test]
+    fn the_hash_depends_on_the_user_and_the_home() {
+        // printf '1000\0/home/me/.hamn' | shasum -a 256
+        assert_eq!(home().to_string(), "70511332319cd4ca");
+        let others = [
+            Home::new("1001", b"/home/me/.hamn"),
+            Home::new("1000", b"/home/you/.hamn"),
+            Home::new("100", b"0/home/me/.hamn"),
+            Home::new("S-1-5-21-1-2-3-1001", br"\\?\C:\Users\me\.hamn"),
+            Home::new("1000", b"/home/me/\xff"),
+        ];
+        assert!(others.iter().all(|other| *other != home() && other.to_string().len() == 16));
+    }
+
+    #[test]
+    fn names_and_labels_say_what_it_is() {
+        let home = home();
+        let names = home.service("Web-1_a").unwrap();
+        let number = Object::Service(Number::random([0, 1, 2, 3, 4, 5, 0xfe, 0xff]));
+        for (object, name) in [
+            (&number, "service.000102030405feff"),
+            (&Object::InnerHelper, "inner"),
+            (&Object::OuterHelper, "outer"),
+            (&Object::ProbeReceiver, "probe-receiver"),
+            (&Object::ProbeSender, "probe-sender"),
+            (&Object::ProbeReader, "probe-reader"),
+            (&Object::ProbeNetwork, "probe-network"),
+            (&Object::Network, "network"),
+            (&Object::Volume, "data"),
+        ] {
+            assert_eq!(names.name(object), format!("hamn.{home}.Web-1_a.{name}"));
+            assert_eq!(object.is_probe(), name.starts_with("probe-"));
+        }
+        assert_eq!(names.labels(&number), BTreeMap::from([
+            ("dev.hamn.home", home.to_string()),
+            ("dev.hamn.service", "Web-1_a".into()),
+            ("dev.hamn.role", "service".into()),
+            ("dev.hamn.number", "000102030405feff".into()),
+        ]));
+        assert_eq!(names.labels(&Object::Network).len(), 3);
+    }
+
+    /// Docker takes `[a-zA-Z0-9][a-zA-Z0-9_.-]+` for containers and volumes,
+    /// and at most 128 characters in a tag.
+    #[test]
+    fn docker_accepts_the_longest_names() {
+        let (home, service) = (home(), "S".repeat(63));
+        let names = home.service(&service).unwrap();
+        for object in all_objects().into_iter().chain([Object::Service(Number::new(&"n".repeat(64)).unwrap())]) {
+            let name = names.name(&object);
+            assert!(name.starts_with('h') && made_of(&name, 200, "_.-"), "{name}");
+        }
+        let id = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        let tag = names.image_tag(&id).unwrap();
+        assert_eq!(tag, format!("hamn-service/{home}:0123456789ab-{service}"));
+        assert!(tag.split_once(':').unwrap().1.len() <= 128);
+        for bad in ["", "sha256:", &id[..70], &id.to_uppercase(), &id.replace('f', "g"), &id.replace("sha256:", ""), &format!("{id}0")] {
+            assert_eq!(names.image_tag(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_no_definition_has_gets_no_names() {
+        let home = home();
+        for bad in ["", "web.inner", "a/b", "a b", "ä", "web\n", &"a".repeat(64)] {
+            assert!(home.service(bad).is_none(), "{bad:?}");
+        }
+        for good in ["a", "-", "_", "service", "hamn", &"a".repeat(63)] {
+            assert!(home.service(good).is_some(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_have_the_form_of_a_root_disk_and_back() {
+        for text in ["0", "-", "a1b2c3d4", "A-z", &"9".repeat(64)] {
+            let number = Number::new(text).unwrap();
+            assert_eq!(number.root_disk(), format!("root-{text}.img"));
+            assert_eq!(Number::from_root_disk(&number.root_disk()), Some(number));
+        }
+        for bad in ["", "root-.img", "root-a", "a.img", "root-a.b.img", "root-a/b.img", "Root-a.img", "root-a_b.img",
+            "root-a.img\n", "data.img", "root-.img.img", &format!("root-{}.img", "9".repeat(65))] {
+            assert_eq!(Number::from_root_disk(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn finds_what_is_ours_again() {
+        let home = home();
+        // Names that would meet if the parts were joined with "-".
+        for service in ["web", "web-inner", "service", "network", "A_b"] {
+            let names = home.service(service).unwrap();
+            for object in all_objects() {
+                let (name, mut labels) = (names.name(&object), owned_labels(&names, &object));
+                labels.insert("maintainer".into(), "the image".into());
+                labels.insert(LABEL_VOLUME.into(), "a random value".into());
+                let expected = Some((service.to_owned(), object));
+                assert_eq!(home.owned(&name, &labels), expected);
+                assert_eq!(home.owned(&format!("/{name}"), &labels), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_ours_is_never_owned() {
+        let (home, other) = (home(), Home::new("1000", b"/home/you/.hamn"));
+        let names = home.service("web").unwrap();
+        for object in all_objects() {
+            let (name, labels) = (names.name(&object), owned_labels(&names, &object));
+            // Another home, by both and by one alone.
+            assert_eq!(other.owned(&name, &labels), None);
+            let theirs = other.service("web").unwrap();
+            assert_eq!(home.owned(&theirs.name(&object), &labels), None);
+            assert_eq!(home.owned(&name, &owned_labels(&theirs, &object)), None);
+            // A container from a committed image has the labels, not the name.
+            for copy in ["/quirky_name", "", "/", "hamn", &format!("{name}.x.y"), &format!("//{name}"), &format!("{name}.")] {
+                assert_eq!(home.owned(copy, &labels), None, "{copy}");
+            }
+            // Someone's container with our name but without one of the labels.
+            for key in labels.keys() {
+                let mut fewer = labels.clone();
+                fewer.remove(key);
+                assert_eq!(home.owned(&name, &fewer), None, "{key}");
+                fewer.insert(key.clone(), "x".into());
+                assert_eq!(home.owned(&name, &fewer), None, "{key}");
+            }
+        }
+        // The name of one role with the labels of another.
+        let labels = owned_labels(&names, &Object::InnerHelper);
+        assert_eq!(home.owned(&names.name(&Object::OuterHelper), &labels), None);
+    }
+
+    /// Two different objects never share a name, whatever the services are
+    /// called, and a changed name or label is someone else's.
+    #[test]
+    fn mutated_names_are_owned_only_when_they_still_agree() {
+        let mut random = Random(20261223);
+        let home = home();
+        let mut found = 0;
+        for _ in 0..50_000 {
+            let service = *random.pick(&["web", "w", "web-inner"]);
+            let names = home.service(service).unwrap();
+            let object = random.pick(&all_objects()).clone();
+            let name = String::from_utf8_lossy(&random.mutate(names.name(&object).as_bytes())).into_owned();
+            let mut labels = owned_labels(&names, &object);
+            if random.below(2) == 0 {
+                let value = labels.values_mut().next().unwrap();
+                *value = String::from_utf8_lossy(&random.mutate(value.as_bytes())).into_owned();
+            }
+            if let Some((service, object)) = home.owned(&name, &labels) {
+                found += 1;
+                let names = home.service(&service).unwrap();
+                assert_eq!(name.strip_prefix('/').unwrap_or(&name), names.name(&object));
+                assert_eq!(labels, owned_labels(&names, &object));
+            }
+        }
+        assert!(found > 0);
+    }
+}
