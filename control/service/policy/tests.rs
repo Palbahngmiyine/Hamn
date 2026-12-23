@@ -3,6 +3,9 @@
 use super::*;
 use std::mem::{offset_of, size_of};
 
+mod corpus;
+mod reference;
+
 const FULL: &str = r#"apiVersion: hamn/v1
 kind: Service
 metadata: {name: web}
@@ -265,4 +268,71 @@ fn no_rust_reads_the_yaml_of_a_definition() {
     let mut found = Vec::new();
     visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("control"), &mut found);
     assert_eq!(found, ["kubernetes.rs"]);
+}
+
+const REFERENCE: &str = include_str!("reference.txt");
+
+/// The proof that the policy is one and the same on every system. A line that
+/// differs names the case; for `mutations N`, `a_block_of_mutations_in_detail`
+/// prints each input of block N on both systems.
+#[test]
+fn the_reference_output_is_the_same() {
+    if let Some(difference) = reference::first_difference(REFERENCE, &reference::output()) {
+        panic!("{difference}");
+    }
+}
+
+/// The comparison is only worth something if it sees a single change.
+#[test]
+fn a_change_of_the_output_is_found() {
+    let changed = |from: &str, to: &str| {
+        assert!(REFERENCE.contains(from), "{from}");
+        reference::first_difference(REFERENCE, &REFERENCE.replacen(from, to, 1)).unwrap()
+    };
+    assert_eq!(reference::first_difference(REFERENCE, REFERENCE), None);
+    let limit = "image.build.context: 1024 letters => invalid";
+    assert!(changed(limit, "image.build.context: 1024 letters => ok").contains(limit));
+    let block = "mutations 17: ";
+    let difference = changed(block, "mutations 17: 1");
+    assert!(difference.contains(block) && difference.contains("mutations 16"));
+    let short = REFERENCE.trim_end();
+    assert!(reference::first_difference(REFERENCE, short).unwrap().contains("(the end)"));
+    assert!(reference::first_difference(short, REFERENCE).unwrap().contains("(the end)"));
+}
+
+/// Every limit of a text has a case on both sides, so that a limit that another
+/// system defines differently cannot pass.
+#[test]
+fn the_reference_holds_both_sides_of_the_path_limit() {
+    for key in ["image.build.context", "image.build.dockerfile"] {
+        assert!(REFERENCE.contains(&format!("\n{key}: 1023 letters => ok\n")), "{key}");
+        assert!(REFERENCE.contains(&format!("\n{key}: 1024 letters => invalid: ")), "{key}");
+    }
+    assert!(REFERENCE.contains("\ndata.mountPoint behind a slash: 1022 letters => ok\n"));
+    assert!(REFERENCE.contains("\ndata.mountPoint behind a slash: 1023 letters => invalid: "));
+}
+
+#[test]
+fn every_case_has_a_label_of_its_own() {
+    let mut labels = std::collections::HashSet::new();
+    for case in corpus::cases() {
+        assert!(labels.insert(case.label.clone()), "{}", case.label);
+    }
+}
+
+/// `HAMN_POLICY_BLOCK=17 cargo test -- --ignored --nocapture in_detail`.
+#[test]
+#[ignore = "prints one block of the mutations"]
+fn a_block_of_mutations_in_detail() {
+    let block = std::env::var("HAMN_POLICY_BLOCK").expect("HAMN_POLICY_BLOCK").parse().expect("a number");
+    print!("{}", reference::block_in_detail(block));
+}
+
+/// Only for an intended change of the policy, on macOS; the commit says why the
+/// answers change.
+#[test]
+#[ignore = "writes control/service/policy/reference.txt"]
+fn write_the_reference() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("control/service/policy/reference.txt");
+    std::fs::write(path, reference::output()).unwrap();
 }
