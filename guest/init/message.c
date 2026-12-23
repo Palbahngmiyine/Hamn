@@ -414,6 +414,29 @@ int message_exited(char *out, size_t capacity, int code, int signal, int oom)
                       code, signal, oom ? "true" : "false");
 }
 
+int message_refused(char *out, size_t capacity, const struct refusal *refusals,
+                    size_t count)
+{
+    static const char *const reasons[] = {
+        [REFUSAL_BUSY] = "busy",
+        [REFUSAL_FAILED] = "failed",
+    };
+    char list[INIT_GUEST_LINE_MAX] = "";
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        int length = line_print(list + used, sizeof(list) - used,
+                                "%s{\"name\":\"%s\",\"count\":%u,"
+                                "\"reason\":\"%s\"}", i ? "," : "",
+                                refusals[i].name, refusals[i].count,
+                                reasons[refusals[i].reason]);
+        if (length < 0)
+            return -1;
+        used += (size_t)length;
+    }
+    return line_print(out, capacity,
+                      "{\"type\":\"refused\",\"connects\":[%s]}\n", list);
+}
+
 int message_connect(char *out, size_t capacity, const char *name)
 {
     return line_print(out, capacity, "{\"connect\":\"%s\"}\n", name);

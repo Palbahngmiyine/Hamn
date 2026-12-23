@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "init/control.h"
 #include "init/dhcp.h"
 #include "init/frame.h"
 #include "init/lines.h"
@@ -418,6 +419,19 @@ static void test_writers(void)
     memset(name, 'n', sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
     CHECK(message_connect(line, INIT_CONNECT_LINE_MAX, name) > 0);
+
+    struct refusal refusals[INIT_TARGETS_MAX] = {
+        { "db", 12, REFUSAL_BUSY }, { "cache", 1, REFUSAL_FAILED },
+    };
+    message_refused(line, sizeof(line), refusals, 2);
+    CHECK(strcmp(line, "{\"type\":\"refused\",\"connects\":["
+                       "{\"name\":\"db\",\"count\":12,\"reason\":\"busy\"},"
+                       "{\"name\":\"cache\",\"count\":1,"
+                       "\"reason\":\"failed\"}]}\n") == 0);
+    for (size_t i = 0; i < INIT_TARGETS_MAX; i++)
+        refusals[i] = (struct refusal){ name, INIT_REFUSED_MAX, REFUSAL_FAILED };
+    CHECK(message_refused(line, INIT_GUEST_LINE_MAX, refusals,
+                          INIT_TARGETS_MAX) > 0);
 }
 
 /* ---- lines ---- */
@@ -693,6 +707,216 @@ static void nonblocking_pair(int pair[2])
         fcntl(pair[i], F_SETFL, O_NONBLOCK);
         setsockopt(pair[i], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
     }
+}
+
+/* ---- what init says on the control connection ---- */
+
+struct listener {
+    int fd;
+    struct line_reader lines;
+    uint64_t told[INIT_TARGETS_MAX]; /* the sum of the refusals told */
+    char last[INIT_TARGETS_MAX][8];
+    unsigned refused, others;        /* lines */
+};
+
+/* The targets of these tests: long names, so that one line does not fit the
+ * socket. Their number is their first two digits. */
+static void name_targets(struct init_target targets[INIT_TARGETS_MAX])
+{
+    for (size_t i = 0; i < INIT_TARGETS_MAX; i++)
+        snprintf(targets[i].name, INIT_NAME_CAP, "%02zu%061d", i, 0);
+}
+
+/* Reads at most LENGTH bytes and checks each whole line. Lines that are not
+ * "refused" have to be "ports" with the numbers 1, 2, 3... */
+static void hear(struct listener *host, size_t length)
+{
+    static const char before[] = "{\"type\":\"refused\",\"connects\":[";
+    char bytes[9000];
+    const char *line;
+    ssize_t n = read(host->fd, bytes, length < sizeof(bytes) ? length
+                                                             : sizeof(bytes));
+    if (n <= 0)
+        return;
+    CHECK(line_reader_feed(&host->lines, bytes, (size_t)n) == 0);
+    while (line_reader_next(&host->lines, &line, &length) == 1) {
+        char text[INIT_GUEST_LINE_MAX + 1];
+        snprintf(text, sizeof(text), "%.*s", (int)length, line);
+        if (strncmp(text, before, sizeof(before) - 1) != 0) {
+            char want[64];
+            snprintf(want, sizeof(want), "{\"type\":\"ports\",\"listening\":[%u]}",
+                     ++host->others);
+            CHECK(strcmp(text, want) == 0);
+            continue;
+        }
+        host->refused++;
+        const char *at = text + sizeof(before) - 1;
+        int previous = -1, used;
+        do {
+            unsigned target = 0, count = 0;
+            char reason[8] = "";
+            used = 0;
+            sscanf(at, "{\"name\":\"%2u%*61[0]\",\"count\":%u,"
+                       "\"reason\":\"%7[a-z]\"}%n", &target, &count, reason,
+                   &used);
+            CHECK(used > 0 && target < INIT_TARGETS_MAX && count >= 1 &&
+                  count <= INIT_REFUSED_MAX && (int)target > previous &&
+                  (!strcmp(reason, "busy") || !strcmp(reason, "failed")));
+            if (used == 0 || target >= INIT_TARGETS_MAX)
+                return;
+            previous = (int)target;
+            host->told[target] += count;
+            snprintf(host->last[target], sizeof(host->last[target]), "%s",
+                     reason);
+            at += used;
+        } while (*at++ == ',');
+        CHECK(strcmp(at - 1, "]}") == 0);
+    }
+}
+
+static void say_number(struct control_output *output, unsigned number)
+{
+    char line[64];
+    uint16_t port = (uint16_t)number;
+    int length = message_listening(line, sizeof(line), &port, 1);
+    CHECK(control_say(output, line, (size_t)length) == 0);
+}
+
+/* A host that reads slowly gets every line whole, in order, and in the end
+ * every refusal exactly once. */
+static void test_random_control(void)
+{
+    static struct init_target targets[INIT_TARGETS_MAX];
+    unsigned cut = 0, kept = 0;
+    name_targets(targets);
+    for (int round = 0; round < 300; round++) {
+        int pair[2];
+        unsigned numbers = 0;
+        uint64_t added[INIT_TARGETS_MAX] = { 0 };
+        enum refusal_reason last[INIT_TARGETS_MAX] = { 0 };
+        size_t count = 1 + random_below(INIT_TARGETS_MAX);
+        nonblocking_pair(pair);
+        struct control_output output = { .fd = pair[0] };
+        struct refusals refusals = { 0 };
+        struct listener host = { .fd = pair[1],
+                                 .lines.limit = INIT_GUEST_LINE_MAX };
+        for (int step = 0; step < 200; step++) {
+            size_t target = random_below(count);
+            switch (random_below(6)) {
+            case 0:
+            case 1:
+                for (size_t i = random_below(40); i > 0; i--) {
+                    target = random_below(count);
+                    last[target] = random_below(2) ? REFUSAL_BUSY
+                                                   : REFUSAL_FAILED;
+                    refusals_add(&refusals, target, last[target]);
+                    added[target]++;
+                }
+                break;
+            case 2:
+                refusals_say(&refusals, &output, targets, count);
+                cut += output.length > 0;
+                kept += refusals_pending(&refusals);
+                break;
+            case 3:
+                if (output.length < INIT_GUEST_LINE_MAX)
+                    say_number(&output, ++numbers);
+                break;
+            case 4:
+                CHECK(control_flush(&output) == 0);
+                break;
+            default:
+                hear(&host, 1 + random_below(3000));
+            }
+        }
+        for (int i = 0; i < 1000 && (output.length > 0 ||
+                                     refusals_pending(&refusals)); i++) {
+            hear(&host, sizeof(output.rest));
+            CHECK(control_flush(&output) == 0);
+            refusals_say(&refusals, &output, targets, count);
+        }
+        CHECK(output.length == 0 && !refusals_pending(&refusals));
+        for (int i = 0; i < 100; i++)
+            hear(&host, sizeof(output.rest));
+        CHECK(host.others == numbers && line_reader_rest(&host.lines,
+                                                  &(const char *){ 0 }) == 0);
+        for (size_t i = 0; i < count; i++)
+            CHECK(host.told[i] == added[i] &&
+                  (added[i] == 0 || strcmp(host.last[i], last[i] == REFUSAL_BUSY
+                                               ? "busy" : "failed") == 0));
+        line_reader_free(&host.lines);
+        close(pair[0]);
+        close(pair[1]);
+    }
+    /* Both of these must have happened for the test to mean anything. */
+    CHECK(cut > 0 && kept > 0);
+}
+
+/* Until not even one byte more goes in. */
+static void fill(int fd)
+{
+    char bytes[1024] = { 0 };
+    for (size_t size = sizeof(bytes); size > 0; size /= 2)
+        while (write(fd, bytes, size) > 0)
+            ;
+}
+
+static void test_control(void)
+{
+    static struct init_target targets[INIT_TARGETS_MAX];
+    int pair[2];
+    char filler[1024];
+    name_targets(targets);
+    nonblocking_pair(pair);
+    struct control_output output = { .fd = pair[0] };
+    struct refusals refusals = { 0 };
+    struct listener host = { .fd = pair[1], .lines.limit = INIT_GUEST_LINE_MAX };
+
+    /* Nothing to say is no line. */
+    refusals_say(&refusals, &output, targets, 2);
+    CHECK(read(pair[1], filler, 1) == -1 && errno == EAGAIN);
+
+    /* More than one line may name stays for the next. */
+    refusals_add(&refusals, 1, REFUSAL_FAILED);
+    refusals.targets[1].count = 2 * (uint64_t)INIT_REFUSED_MAX + 1;
+    for (int i = 0; i < 3; i++) {
+        CHECK(refusals_pending(&refusals));
+        refusals_say(&refusals, &output, targets, 2);
+        hear(&host, sizeof(output.rest));
+    }
+    CHECK(!refusals_pending(&refusals) && host.refused == 3 &&
+          host.told[1] == 2 * (uint64_t)INIT_REFUSED_MAX + 1);
+
+    /* A full connection: nothing of it is written, and what comes later is
+     * added. */
+    fill(pair[0]);
+    refusals_add(&refusals, 0, REFUSAL_BUSY);
+    refusals_say(&refusals, &output, targets, 2);
+    CHECK(refusals_pending(&refusals) && output.length == 0);
+    refusals_add(&refusals, 0, REFUSAL_FAILED);
+    while (read(pair[1], filler, sizeof(filler)) > 0)
+        ;
+    refusals_say(&refusals, &output, targets, 2);
+    hear(&host, sizeof(output.rest));
+    CHECK(host.refused == 4 && host.told[0] == 2 &&
+          strcmp(host.last[0], "failed") == 0);
+
+    /* Other lines are queued instead, until there are too many. */
+    fill(pair[0]);
+    char line[INIT_GUEST_LINE_MAX];
+    memset(line, 'x', sizeof(line));
+    CHECK(control_say(&output, line, sizeof(line)) == 0 &&
+          control_say(&output, line, sizeof(line)) == 0 &&
+          control_say(&output, line, 1) == -1);
+    output.length = 0;
+    /* A host that is gone is an error for them, but not for the refusals. */
+    close(pair[1]);
+    refusals_add(&refusals, 0, REFUSAL_BUSY);
+    refusals_say(&refusals, &output, targets, 2);
+    CHECK(refusals_pending(&refusals));
+    CHECK(control_say(&output, "x\n", 2) == -1);
+    close(pair[0]);
+    line_reader_free(&host.lines);
 }
 
 /* Side 0 is the local one: a TCP peer, here on a Unix socket. */
@@ -1664,6 +1888,8 @@ int main(int argc, char **argv)
     test_writers();
     test_lines();
     test_random_lines();
+    test_control();
+    test_random_control();
     test_golden_frames();
     test_malformed_frames();
     test_frame_window();

@@ -232,6 +232,11 @@ struct guest {
     int control_listener, connect_listener, control;
     char line[8192];
     size_t used;
+    /* With counting, "refused" lines are added up here; otherwise they are
+     * lines like the others, which no scenario expects. */
+    int counting;
+    int refused_lines, refused_busy, refused_failed;
+    char refused_names[4096];  /* "a b a " */
 };
 
 static int listen_unix(const char *directory, const char *name)
@@ -348,6 +353,37 @@ static void guest_go(struct guest *guest)
                  "{\"type\":\"hello\",\"protocol\":1}") == 0);
 }
 
+/* Adds one "refused" line up. Returns 0 for any other line. */
+static int count_refused(struct guest *guest, const char *line)
+{
+    static const char before[] = "{\"type\":\"refused\",\"connects\":[";
+    if (strncmp(line, before, sizeof(before) - 1) != 0)
+        return 0;
+    const char *at = line + sizeof(before) - 1;
+    guest->refused_lines++;
+    int used;
+    do {
+        char name[64] = "", reason[8] = "";
+        int count = 0;
+        used = 0;
+        sscanf(at, "{\"name\":\"%63[a-z0-9]\",\"count\":%d,"
+                   "\"reason\":\"%7[a-z]\"}%n", name, &count, reason, &used);
+        CHECK(used > 0 && count >= 1);
+        if (strcmp(reason, "busy") == 0)
+            guest->refused_busy += count;
+        else if (strcmp(reason, "failed") == 0)
+            guest->refused_failed += count;
+        else
+            fail_at(__LINE__, reason);
+        size_t length = strlen(guest->refused_names);
+        snprintf(guest->refused_names + length,
+                 sizeof(guest->refused_names) - length, "%s ", name);
+        at += used;
+    } while (used > 0 && *at++ == ',');
+    CHECK(used > 0 && strcmp(at - 1, "]}") == 0);
+    return 1;
+}
+
 /* The next line from init, "<end>" after its last, "<nothing>" in time. */
 static const char *next_line(struct guest *guest, int64_t milliseconds)
 {
@@ -361,6 +397,8 @@ static const char *next_line(struct guest *guest, int64_t milliseconds)
             line[length] = '\0';
             guest->used -= length + 1;
             memmove(guest->line, end + 1, guest->used);
+            if (guest->counting && count_refused(guest, line))
+                continue;
             return line;
         }
         if (guest->control < 0)
@@ -1251,20 +1289,26 @@ static void test_targets(void)
 
 /* Lets in the first MOST that ask until READY arrives, as the host does for one
  * target, and refuses the others. Returns how many it let in, with how many
- * asked in *ASKED. */
-static int admit(struct guest *guest, int *held, int most, int *asked)
+ * asked in *ASKED and the first line that is not about refusals in *LINE. */
+static int admit(struct guest *guest, int *held, int most, int *asked,
+                 const char **line)
 {
     static const char busy[] = "{\"ok\":false,\"reason\":\"busy\"}\n";
     int count = 0;
     *asked = 0;
+    *line = "<nothing>";
     int64_t deadline = now_ms() + WAIT_MS;
     while (now_ms() < deadline) {
         struct pollfd wait[2] = { { guest->connect_listener, POLLIN, 0 },
                                   { guest->control, POLLIN, 0 } };
         if (poll(wait, 2, 1000) <= 0)
             continue;
-        if (!wait[0].revents)
-            break;
+        if (!wait[0].revents) {
+            *line = next_line(guest, 0);
+            if (strcmp(*line, "<nothing>") != 0)
+                break;
+            continue;
+        }
         int fd = accept4(guest->connect_listener, NULL, NULL, SOCK_CLOEXEC);
         if (fd < 0)
             break;
@@ -1294,21 +1338,94 @@ static int tracked(const struct guest *guest)
     return count;
 }
 
+static void make_file(const struct guest *guest, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
+    must(write_text(path, "") == 0, path);
+}
+
+/* The host counts the connections that it learns of; init tells the number of
+ * the others. */
+static void test_refused(void)
+{
+    static const char crowd[] =
+        "[\"/svc\",\"crowd\",\"5\",\"a\",\"1\",\"b\",\"2\",\"8080\"]";
+    static const char targets[] =
+        "[{\"name\":\"a\",\"port\":1},{\"name\":\"b\",\"port\":2}]";
+    char path[512];
+    struct guest g;
+    for (int later = 0; later < 2; later++) {
+        guest_prepare(&g, later ? "a connection to the host fails"
+                                : "nobody listens for connections");
+        if (later) {
+            make_file(&g, "connect-fails");
+        } else {
+            snprintf(path, sizeof(path), "%s/host/connect", g.directory);
+            must(unlink(path) == 0, path);
+        }
+        guest_go(&g);
+        g.counting = 1;
+        configure(&g, crowd, "", targets, 1000, "");
+        EXPECT(&g, READY);
+        CHECK(console_has(&g, "crowd a: 0 of 5\n") &&
+              console_has(&g, "crowd b: 0 of 5\n"));
+        CHECK(echo_works(&g));
+        stop(&g, ENDED);
+        CHECK(g.refused_failed == 10 && g.refused_busy == 0);
+        CHECK(strchr(g.refused_names, 'a') && strchr(g.refused_names, 'b'));
+        guest_end(&g);
+    }
+
+    /* A host that does not read for a while loses nothing, gets no line in
+     * pieces, and keeps its service. */
+    guest_prepare(&g, "refusals while the host does not read");
+    make_file(&g, "connect-fails");
+    make_file(&g, "small-control");
+    guest_go(&g);
+    for (int i = 0; i < 40; i++)
+        say(&g, "{\"type\":\"ports\"}");
+    char argv[4096] = "[\"/svc\",\"crowd\",\"3\"", list[4096] = "[";
+    for (int i = 0; i < 32; i++) {
+        size_t a = strlen(argv), l = strlen(list);
+        snprintf(argv + a, sizeof(argv) - a, ",\"t%062d\",\"%d\"", i, i + 1);
+        snprintf(list + l, sizeof(list) - l,
+                 "%s{\"name\":\"t%062d\",\"port\":%d}", i ? "," : "", i,
+                 i + 1);
+    }
+    strcat(argv, ",\"8080\"]");
+    strcat(list, "]");
+    configure(&g, argv, "", list, 1000, "");
+    char last[96];
+    snprintf(last, sizeof(last), "crowd t%062d: 0 of 3\n", 31);
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (!strstr(guest_file(&g, "host/console"), last) && now_ms() < deadline)
+        poll(NULL, 0, 20);
+    CHECK(console_has(&g, last) && echo_works(&g));
+    g.counting = 1;
+    for (int i = 0; i < 40; i++)
+        CHECK(strncmp(next_line(&g, WAIT_MS), "{\"type\":\"ports\",", 16) == 0);
+    EXPECT(&g, READY);
+    stop(&g, ENDED);
+    CHECK(g.refused_failed == 96 && g.refused_busy == 0);
+    guest_end(&g);
+}
+
 static void test_limits(void)
 {
     static int held[400];
     struct guest g;
     int asked;
+    const char *line;
     /* The host counts what it refuses, so init must not refuse for it. */
     guest_prepare(&g, "the host decides how many go to one target");
     guest_go(&g);
     configure(&g, "[\"/svc\",\"crowd\",\"100\",\"a\",\"1\",\"8080\"]", "",
               "[{\"name\":\"a\",\"port\":1}]", 1000, "");
-    int count = admit(&g, held, 64, &asked);
+    int count = admit(&g, held, 64, &asked, &line);
     if (count != 64 || asked != 100)
         printf("%d of %d were let in\n", count, asked);
-    CHECK(count == 64 && asked == 100);
-    EXPECT(&g, READY);
+    CHECK(count == 64 && asked == 100 && strcmp(line, READY) == 0);
     CHECK(console_has(&g, "crowd a: 64 of 100\n"));
     /* Neither these nor short ones from the host, one after another, take room
      * in the kernel's table of connections, where they would stay for minutes.
@@ -1326,11 +1443,17 @@ static void test_limits(void)
     guest_go(&g);
     configure(&g, "[\"/svc\",\"crowd\",\"230\",\"a\",\"1\",\"8080\"]", "",
               "[{\"name\":\"a\",\"port\":1}]", 1000, "");
-    count = admit(&g, held, 400, &asked);
-    CHECK(count == 200 && asked == 200);
-    EXPECT(&g, READY);
+    g.counting = 1;
+    int64_t began = now_ms();
+    count = admit(&g, held, 400, &asked, &line);
+    CHECK(count == 200 && asked == 200 && strcmp(line, READY) == 0);
     CHECK(console_has(&g, "crowd a: 200 of 230\n"));
+    /* The host never saw the others, and hears of each once. */
     stop(&g, ENDED);
+    CHECK(g.refused_busy == 30 && g.refused_failed == 0);
+    CHECK(strspn(g.refused_names, "a ") == strlen(g.refused_names));
+    /* One each second, and one before the end. */
+    CHECK(g.refused_lines <= 2 + (now_ms() - began) / 1000);
     guest_end(&g);
     for (int i = 0; i < count; i++)
         close(held[i]);
@@ -1341,9 +1464,8 @@ static void test_limits(void)
                   "\"3\",\"8080\"]", "",
               "[{\"name\":\"a\",\"port\":1},{\"name\":\"b\",\"port\":2},"
               "{\"name\":\"c\",\"port\":3}]", 1000, "");
-    count = admit(&g, held, 400, &asked);
-    CHECK(count == 180);
-    EXPECT(&g, READY);
+    count = admit(&g, held, 400, &asked, &line);
+    CHECK(count == 180 && strcmp(line, READY) == 0);
     int before = count;
     while (count < before + 20 && (held[count] = dial(&g)) >= 0)
         count++;
@@ -1687,6 +1809,7 @@ int main(int argc, char **argv)
     test_hostile_image();
     test_targets();
     test_limits();
+    test_refused();
     test_reset();
     test_one_sided();
     test_drain();

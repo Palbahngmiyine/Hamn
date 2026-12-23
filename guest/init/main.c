@@ -19,6 +19,11 @@
  *   killed. A service that a signal ended reports code 0 and the signal.
  * - From then on no new connection is taken. What the service had written
  *   still goes to the host before "exited", for at most INIT_END_MS.
+ * - "refused" tells the number of connections to targets that did not reach the
+ *   host, which counts all others itself: those over INIT_CONNECTIONS_MAX, and
+ *   those for which the host could not be reached. One that waits because
+ *   INIT_OPENING_MAX are opening is not refused, and one that the service gave
+ *   up is nobody's failure.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "init/control.h"
 #include "init/dhcp.h"
 #include "init/filter.h"
 #include "init/lines.h"
@@ -113,9 +119,12 @@ static struct {
     int epoll;
     enum phase phase;
 
-    int control;
+    struct control_output control; /* its fd: -1 once the host is gone */
     int control_lost;
     struct watch control_watch;
+    struct refusals refusals;
+    int64_t refusals_said;     /* when the host was told last, or tried to be */
+    int64_t refusals_due;      /* NEVER while there is nothing to tell */
     struct line_reader host_lines;
 
     struct host_message host;  /* the config; valid once configured */
@@ -200,13 +209,52 @@ static void watch_close(struct watch *watch)
 
 /* ---- control connection ---- */
 
+/* After every write: the rest goes out when the host has read. */
+static void watch_control(void)
+{
+    if (app.control_watch.added &&
+        watch_set(&app.control_watch,
+                  EPOLLIN | (app.control.length ? EPOLLOUT : 0)) != 0)
+        app.control_lost = 1;
+}
+
 static void send_line(const char *line, int length)
 {
-    if (app.control < 0 || length < 0)
+    if (app.control.fd < 0 || length < 0)
         return;
-    /* A few hundred bytes always fit unless the host stopped reading. */
-    if (write(app.control, line, (size_t)length) != length)
+    if (control_say(&app.control, line, (size_t)length) != 0)
         app.control_lost = 1;
+    watch_control();
+}
+
+/* Before power off: waits until END for the host to read what still waits. */
+static void send_rest(int64_t end)
+{
+    while (app.control.fd >= 0 && control_flush(&app.control) == 0 &&
+           app.control.length > 0) {
+        struct pollfd wait = { .fd = app.control.fd, .events = POLLOUT };
+        int64_t left = end - now_ms();
+        if (left <= 0)
+            return;
+        (void)poll(&wait, 1, (int)left);
+    }
+}
+
+static void say_refusals(void)
+{
+    if (app.control.fd < 0)
+        return;
+    refusals_say(&app.refusals, &app.control, app.host.config.targets,
+                 app.host.config.target_count);
+    watch_control();
+}
+
+/* The host cannot know of a connection that did not reach it. */
+static void count_refused(size_t target, enum refusal_reason reason)
+{
+    refusals_add(&app.refusals, target, reason);
+    if (app.refusals_due == NEVER && app.control.fd >= 0)
+        app.refusals_due = app.refusals_said + INIT_REFUSED_PAUSE_MS;
 }
 
 static void fail(enum failure_stage stage, const char *detail)
@@ -217,7 +265,8 @@ static void fail(enum failure_stage stage, const char *detail)
     char line[INIT_GUEST_LINE_MAX + 2];
     fprintf(stderr, "hamn-init: %s\n", detail);
     send_line(line, message_failed(line, sizeof(line), stage, detail));
-    platform_power_off(app.control);
+    send_rest(now_ms() + INIT_LAST_LINE_MS);
+    platform_power_off(app.control.fd);
 }
 
 static void fail_errno(enum failure_stage stage, const char *what)
@@ -233,7 +282,7 @@ static void fail_errno(enum failure_stage stage, const char *what)
 static void begin_stop(void)
 {
     if (app.phase == PHASE_BOOTING)
-        platform_power_off(app.control);
+        platform_power_off(app.control.fd);
     if (app.phase != PHASE_RUNNING)
         return;
     app.phase = PHASE_STOPPING;
@@ -245,9 +294,10 @@ static void begin_stop(void)
 static void lose_control(void)
 {
     watch_remove(&app.control_watch);
-    close(app.control);
-    app.control = app.control_watch.fd = -1;
+    close(app.control.fd);
+    app.control.fd = app.control_watch.fd = -1;
     app.control_lost = 0;
+    app.refusals_due = NEVER;
     begin_stop();
 }
 
@@ -368,6 +418,14 @@ static void connection_relay(struct connection *c)
     }
 }
 
+/* For an outgoing connection whose request the host did not get. */
+static void connection_unasked(struct connection *c)
+{
+    if (c->outgoing && c->step == STEP_OPENING)
+        count_refused(c->target, REFUSAL_FAILED);
+    connection_close(c, 1);
+}
+
 static void connection_ask(struct connection *c)
 {
     char line[INIT_CONNECT_LINE_MAX + 2];
@@ -375,7 +433,7 @@ static void connection_ask(struct connection *c)
                                  app.host.config.targets[c->target].name);
     if (length < 0 || write(c->side[1].fd, line, (size_t)length) != length ||
         watch_set(&c->side[1], EPOLLIN) != 0) {
-        connection_close(c, 1);
+        connection_unasked(c);
         return;
     }
     opening_ended(c);
@@ -424,7 +482,7 @@ static void connection_event(struct watch *watch, uint32_t events)
     } else if (c->step == STEP_OPENING) {
         if (getsockopt(watch->fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 ||
             error != 0) {
-            connection_close(c, 1);
+            connection_unasked(c);
         } else if (c->outgoing) {
             connection_ask(c);
         } else {
@@ -467,12 +525,15 @@ static void accept_connection(struct watch *listener)
         return;
     }
     int other = -1;
+    int room = app.connections < INIT_CONNECTIONS_MAX;
     struct connection *c = NULL;
-    if (app.connections < INIT_CONNECTIONS_MAX &&
-        (c = calloc(1, sizeof(*c))) != NULL)
+    if (room && (c = calloc(1, sizeof(*c))) != NULL)
         other = outgoing ? platform_connect_host(INIT_CONNECT_PORT)
                          : connect_service();
     if (other < 0) {
+        if (outgoing)
+            count_refused(listener->target,
+                          room ? REFUSAL_FAILED : REFUSAL_BUSY);
         close_abruptly(fd);
         close(fd);
         free(c);
@@ -495,7 +556,7 @@ static void accept_connection(struct watch *listener)
         c->next->previous = c;
     app.open = c;
     if (watch_set(&c->side[0], 0) != 0 || watch_set(&c->side[1], EPOLLOUT) != 0)
-        connection_close(c, 1);
+        connection_unasked(c);
 }
 
 /* ---- readiness ---- */
@@ -799,9 +860,15 @@ static void finish(void)
     tcdrain(app.output.to);
     struct init_outcome outcome = outcome_from(
         app.status, service_oom_kills(app.cgroup), app.killed);
+    int64_t end = now_ms() + INIT_LAST_LINE_MS;
+    if (refusals_pending(&app.refusals)) {
+        send_rest(end); /* what waits would keep them from being said */
+        say_refusals();
+    }
     send_line(line, message_exited(line, sizeof(line), outcome.code,
                                    outcome.signal, outcome.oom));
-    platform_power_off(app.control);
+    send_rest(end);
+    platform_power_off(app.control.fd);
 }
 
 /* Nobody is left to take a new connection, or input on an old one, or to be
@@ -891,12 +958,17 @@ static void host_line(const char *line, size_t length)
         host_message_clear(&message);
 }
 
-static void control_event(void)
+static void control_event(uint32_t events)
 {
     const char *line;
     size_t length;
     int found = 0;
-    ssize_t n = read(app.control, app.scratch, sizeof(app.scratch));
+    if (events & EPOLLOUT) {
+        if (control_flush(&app.control) != 0)
+            app.control_lost = 1;
+        watch_control();
+    }
+    ssize_t n = read(app.control.fd, app.scratch, sizeof(app.scratch));
     if (n < 0 && (errno == EAGAIN || errno == EINTR))
         return;
     if (n <= 0) {
@@ -928,7 +1000,7 @@ static void dispatch(struct watch *watch, uint32_t events)
     if (watch->fd < 0 || !watch->added)
         return; /* closed by an earlier event of the same batch */
     switch (watch->kind) {
-    case WATCH_CONTROL: control_event(); break;
+    case WATCH_CONTROL: control_event(events); break;
     case WATCH_DHCP: dhcp_event(); break;
     case WATCH_SIGNAL: signal_event(); break;
     case WATCH_SERVICE_LISTENER:
@@ -944,7 +1016,7 @@ static int64_t next_deadline(void)
 {
     const int64_t deadlines[] = { app.dhcp.deadline, app.network_deadline,
                                   app.stop_deadline, app.end_deadline,
-                                  app.resume_at };
+                                  app.resume_at, app.refusals_due };
     int64_t next = NEVER;
     for (size_t i = 0; i < sizeof(deadlines) / sizeof(deadlines[0]); i++)
         if (deadlines[i] < next)
@@ -975,6 +1047,12 @@ static void run_deadlines(void)
         finish();
     if (now >= app.resume_at)
         resume_listeners();
+    if (now >= app.refusals_due) {
+        say_refusals();
+        app.refusals_said = now;
+        app.refusals_due = refusals_pending(&app.refusals)
+                               ? now + INIT_REFUSED_PAUSE_MS : NEVER;
+    }
 }
 
 static void loop(void) __attribute__((noreturn));
@@ -991,7 +1069,7 @@ static void loop(void)
         int count = epoll_wait(app.epoll, events, 64, (int)wait);
         if (count < 0 && errno != EINTR) {
             log_error("wait for events");
-            platform_power_off(app.control);
+            platform_power_off(app.control.fd);
         }
         for (int i = 0; i < count; i++)
             dispatch(events[i].data.ptr, events[i].events);
@@ -1018,7 +1096,9 @@ static int prepare_loop(void)
 
 static void set_defaults(void)
 {
-    app.control = -1;
+    app.control.fd = -1;
+    app.refusals_said = -INIT_REFUSED_PAUSE_MS;
+    app.refusals_due = NEVER;
     app.host_lines.limit = INIT_HOST_LINE_MAX;
     app.dhcp.deadline = app.network_deadline = NEVER;
     app.stop_deadline = app.end_deadline = app.resume_at = NEVER;
@@ -1045,15 +1125,15 @@ int main(void)
         (what = "load the host device modules",
          platform_load_modules(MODULES_HOST) != 0) ||
         (what = "connect to the host",
-         (app.control = platform_connect_control()) < 0)) {
+         (app.control.fd = platform_connect_control()) < 0)) {
         /* Nobody can hear a message yet; the kernel console has the reason. */
         log_error(what);
         platform_power_off(-1);
     }
-    app.control_watch.fd = app.control;
+    app.control_watch.fd = app.control.fd;
     send_line(line, message_hello(line, sizeof(line)));
     if (watch_set(&app.control_watch, EPOLLIN) != 0)
-        platform_power_off(app.control);
+        platform_power_off(app.control.fd);
     start_network();
     loop();
 }

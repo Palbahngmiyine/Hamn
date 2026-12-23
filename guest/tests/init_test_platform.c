@@ -10,12 +10,17 @@
  *   /host/clock                   every clock setting, one per line
  *   /host/image, /host/data       directories in place of the two disks
  *   /host/no-GROUP                makes loading that module group fail
+ *   /host/connect-fails           connections for port 1026 fail after they
+ *                                 began, as those of vsock do
+ *   /host/small-control           the control connection takes some KiB
  *
  * Left out, because the machine that runs the test shares them: module
  * loading, the clock, the limit on user namespaces and the power switch.
  */
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -104,11 +109,27 @@ static int host_socket(const char *path, int flags, int listening)
 int platform_connect_control(void)
 {
     int fd = host_socket("/host/control", 0, 0);
+    int least = 1;
+    if (access("/host/small-control", F_OK) == 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &least, sizeof(least));
     return fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 ? fd : -1;
+}
+
+/* A socket that is writable at once and has an error: the port is closed. */
+static int failing_socket(void)
+{
+    struct sockaddr_in nobody = { .sin_family = AF_INET, .sin_port = htons(9),
+                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&nobody, sizeof(nobody)) == 0)
+        (void)!write(fd, "", 1);
+    return fd;
 }
 
 int platform_connect_host(uint32_t port)
 {
+    if (access("/host/connect-fails", F_OK) == 0)
+        return failing_socket();
     if (port == INIT_CONNECT_PORT)
         return host_socket("/host/connect", SOCK_NONBLOCK, 0);
     errno = ECONNREFUSED;

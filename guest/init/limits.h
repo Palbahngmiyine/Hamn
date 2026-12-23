@@ -18,6 +18,7 @@
 #define INIT_CONNECT_LINE_MAX 512
 #define INIT_DETAIL_MAX 200
 #define INIT_PORTS_MAX 32
+#define INIT_REFUSED_MAX 1000000 /* "count" in one entry of "refused" */
 
 /* A profile name: 1 to 63 of [A-Za-z0-9_-], as profile_name_valid() on the host. */
 #define INIT_NAME_CAP 64
@@ -28,9 +29,9 @@
 
 /*
  * Concurrent connections, in both directions together. One more is accepted and
- * closed at once, and the host does not learn of it. How many may go to one
- * target is not init's business: the host answers "busy" and counts what it
- * refuses.
+ * closed at once; when it was for a target, init tells the host the number of
+ * those ("refused"). How many may go to one target is not init's business: the
+ * host answers "busy" and counts what it refuses.
  *
  * The limit is there because the macOS process that runs a VM crashes, and the
  * VM with it, near 250 vsock connections (macOS 27.2: 246 one after another).
@@ -48,10 +49,13 @@
  * so init must give up on the network earlier to report why. INIT_END_MS runs
  * from the end of the service's first process: until then its other processes
  * are to be gone and its last answers read. The host turns the VM off by force
- * 15 s after "stop"; the usual grace of 10 s, this and the wait for the last
- * message fit into that.
+ * 15 s after "stop"; the usual grace of 10 s, this and the waits for the last
+ * message, INIT_LAST_LINE_MS and 1 s in vm.c, fit into that.
  */
 #define INIT_NETWORK_DEADLINE_MS 30000
 #define INIT_END_MS 3000
+#define INIT_LAST_LINE_MS 500
+/* Between two "refused" messages; the last one may come earlier. */
+#define INIT_REFUSED_PAUSE_MS 1000
 
 #endif

@@ -47,7 +47,7 @@ GUEST_TEST_FIXTURE := $(TEST_BUILD)/guest-test-fixture
 INIT_FLAGS := $(CFLAGS) -Werror -I.
 INIT_PORTABLE_SRCS := init/message.c init/lines.c init/frame.c init/relay.c \
                       init/dhcp.c init/user.c init/netfiles.c init/policy.c \
-                      init/outcome.c json/strict_json.c
+                      init/outcome.c init/control.c json/strict_json.c
 INIT_LINUX_SRCS := init/main.c init/netlink.c init/filter.c init/link.c \
                    init/mesh.c init/rootfs.c init/service.c init/ready.c
 INIT_HDRS := $(wildcard init/*.h) json/strict_json.h

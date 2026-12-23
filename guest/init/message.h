@@ -86,6 +86,20 @@ int message_failed(char *out, size_t capacity, enum failure_stage stage,
 int message_listening(char *out, size_t capacity, const uint16_t *ports,
                       size_t count);
 int message_exited(char *out, size_t capacity, int code, int signal, int oom);
+
+/* Connections to one target that init refused by itself. */
+enum refusal_reason {
+    REFUSAL_BUSY,   /* INIT_CONNECTIONS_MAX were open */
+    REFUSAL_FAILED, /* the host could not be reached or asked */
+};
+struct refusal {
+    const char *name;           /* a valid target name */
+    unsigned count;             /* 1 to INIT_REFUSED_MAX, for either reason */
+    enum refusal_reason reason; /* of the latest */
+};
+/* COUNT is 1 to INIT_TARGETS_MAX: as many always fit one line. */
+int message_refused(char *out, size_t capacity, const struct refusal *refusals,
+                    size_t count);
 /* NAME must be a valid target name. */
 int message_connect(char *out, size_t capacity, const char *name);
 
