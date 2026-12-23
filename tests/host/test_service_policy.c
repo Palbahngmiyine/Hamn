@@ -512,6 +512,30 @@ static void a_value_that_no_host_has_admits_nothing(void)
     REQUIRE(decide(host, 1) == 1);
 }
 
+/* A caller that adds the limits of its services can arrive at any number, and
+ * one that stops at the largest one must not come out at a small sum. */
+static void no_amount_of_running_memory_admits_by_wrapping(void)
+{
+    static const uint64_t running[] = {
+        15361, UINT64_C(1) << 32, UINT64_C(1) << 63, UINT64_MAX - 512,
+        UINT64_MAX - 511, UINT64_MAX,
+    };
+    struct hamn_policy_snapshot host = calm;
+    for (size_t index = 0; index < sizeof(running) / sizeof(running[0]);
+         index++) {
+        host.running_memory_mib = running[index];
+        REQUIRE(decide(host, 512) == 4);
+        REQUIRE(decide(host, UINT32_MAX) == 4);
+    }
+    /* All of the 16384 - 1024 can be used, and not 1 MiB more. */
+    host.running_memory_mib = 15360;
+    REQUIRE(decide(host, 0) == 0);
+    REQUIRE(decide(host, 1) == 4);
+    host.running_memory_mib = 0;
+    REQUIRE(decide(host, 15360) == 0);
+    REQUIRE(decide(host, 15361) == 4);
+}
+
 static void a_layout_fits_its_buffer(void)
 {
     size_t values[16];
@@ -539,6 +563,7 @@ int main(void)
     a_setting_of_admission_gives_a_limit_or_a_reason();
     a_start_is_refused_for_each_reason();
     a_value_that_no_host_has_admits_nothing();
+    no_amount_of_running_memory_admits_by_wrapping();
     a_layout_fits_its_buffer();
     puts("ok: the policy interface owns, refuses and releases as it says");
     return 0;

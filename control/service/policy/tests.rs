@@ -307,6 +307,11 @@ fn admission_refuses_for_what_was_measured_and_for_what_was_not() {
     ] {
         assert_eq!(refusals(unread), ["measurementFailed"], "{unread:?}");
     }
+    // No sum of memory is so large that it wraps to one that fits.
+    for running in [15361, u64::MAX - 11263, u64::MAX] {
+        let full = Snapshot { running_memory_mib: Some(running), ..calm };
+        assert_eq!(refusals(full), ["memory"], "{running}");
+    }
     // By default only the memory and its pressure count.
     let default = Limits::parse(Settings::default()).unwrap();
     let little = Snapshot { load: None, logical_cpus: None, power: None, battery: None, ..calm };

@@ -61,7 +61,9 @@ unsigned admission_decide(const struct admission_snapshot *snapshot,
         uint64_t available =
             snapshot->total_memory_mib > limits->memory_reserve_mib ?
             snapshot->total_memory_mib - limits->memory_reserve_mib : 0;
-        if (snapshot->running_memory_mib + request->memory_mib > available)
+        /* No sum: it could wrap to one that fits. */
+        if (request->memory_mib > available ||
+            snapshot->running_memory_mib > available - request->memory_mib)
             refused |= ADMISSION_REFUSED_MEMORY;
     }
     if (!(unread & (ADMISSION_ITEM_LOAD | ADMISSION_ITEM_CPUS)) &&
