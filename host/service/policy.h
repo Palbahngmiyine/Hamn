@@ -154,7 +154,7 @@ struct hamn_policy_snapshot {
     uint32_t pressure;
     uint32_t logical_cpus; /* at least 1 */
     uint32_t power;
-    int32_t battery_percent; /* -1: none */
+    int32_t battery_percent; /* 0 to 100; -1: none */
     uint32_t reserved;       /* 0 */
 };
 /* From hamn_policy_admission_limits; struct admission_limits. */
@@ -179,7 +179,8 @@ hamn_policy_status hamn_policy_admission_limits(
 /* Whether a service of memory_mib may start: 0 admits, else every reason that
  * refuses, as bits. The rules are those of admission_decide. A value that no
  * host has (no CPU, a load below 0 or that is no number, a pressure or a power
- * source without a number here) counts as unread. */
+ * source without a number here, a charge outside -1 to 100) counts as
+ * unread. */
 uint32_t hamn_policy_admission_decide(
     const struct hamn_policy_snapshot *snapshot, uint32_t memory_mib,
     const struct hamn_policy_limits *limits);

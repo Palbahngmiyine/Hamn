@@ -510,6 +510,19 @@ static void a_value_that_no_host_has_admits_nothing(void)
     host = calm;
     host.power = 3;
     REQUIRE(decide(host, 1) == 1);
+    /* 255 is what Windows gives for a charge that it does not know. */
+    static const int32_t charges[] = { 101, 255, INT32_MAX, -2, INT32_MIN };
+    host = calm;
+    for (size_t index = 0; index < 5; index++) {
+        host.battery_percent = charges[index];
+        REQUIRE(decide(host, 1) == 1);
+    }
+    host.battery_percent = 100;
+    REQUIRE(decide(host, 1) == 0);
+    /* A power source that does not ask for the charge is not held up by it. */
+    host.battery_percent = 255;
+    host.power = HAMN_POLICY_POWER_AC;
+    REQUIRE(decide(host, 1) == 0);
 }
 
 /* A caller that adds the limits of its services can arrive at any number, and

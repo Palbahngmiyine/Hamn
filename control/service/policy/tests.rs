@@ -312,6 +312,12 @@ fn admission_refuses_for_what_was_measured_and_for_what_was_not() {
         let full = Snapshot { running_memory_mib: Some(running), ..calm };
         assert_eq!(refusals(full), ["memory"], "{running}");
     }
+    // Windows gives 255 for a charge that it does not know.
+    for percent in [101, u8::MAX] {
+        let unknown = Snapshot { battery: Some(Battery::Percent(percent)), ..calm };
+        assert_eq!(refusals(unknown), ["measurementFailed"], "{percent}");
+        assert_eq!(refusals(Snapshot { power: Some(Power::Ac), ..unknown }), [""; 0]);
+    }
     // By default only the memory and its pressure count.
     let default = Limits::parse(Settings::default()).unwrap();
     let little = Snapshot { load: None, logical_cpus: None, power: None, battery: None, ..calm };

@@ -485,7 +485,7 @@ pub struct Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Battery {
     Missing,
-    /// 0 to 100.
+    /// 0 to 100. A larger number counts as one that could not be read.
     Percent(u8),
 }
 

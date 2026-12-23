@@ -618,6 +618,8 @@ static unsigned impossible_items(const struct hamn_policy_snapshot *snapshot)
         items |= ADMISSION_ITEM_LOAD;
     if (snapshot->power > HAMN_POLICY_POWER_UPS)
         items |= ADMISSION_ITEM_POWER;
+    if (snapshot->battery_percent < -1 || snapshot->battery_percent > 100)
+        items |= ADMISSION_ITEM_BATTERY;
     return items;
 }
 
