@@ -64,6 +64,7 @@ static struct ifaddrs interfaces[] = {
 };
 static int without_network;   /* only the interfaces before the last one */
 static uint16_t silent_port;  /* connections there get no answer; 1: to all */
+static int answer_after_ms;   /* 0, or then the kernel gives one up */
 
 static int given_addresses(struct ifaddrs **all)
 {
@@ -88,6 +89,15 @@ static int watched_connect(struct in_addr address, uint16_t port)
     while (write(ends[1], bytes, sizeof(bytes)) > 0 ||
            write(ends[1], bytes, 1) > 0)
         ;
+    if (answer_after_ms && fork() == 0) {
+        for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
+            close(fd);
+        close(ends[1]);
+        poll(NULL, 0, answer_after_ms);
+        _exit(0); /* and with it the only reader: an error at ENDS[1] */
+    }
+    if (answer_after_ms)
+        close(ends[0]);
     return ends[1]; /* never writable */
 }
 
@@ -261,6 +271,22 @@ static void test_no_answer(void)
     silent_port = 0;
 }
 
+/* A next hop or a receiver that nobody finds: the kernel says so after 3 s,
+ * and that is no barrier, however short the wait that the host asks for. */
+static void test_unreachable(void)
+{
+    char errors[256];
+    scenario = "the kernel gives up after 3 s";
+    silent_port = free_port();
+    answer_after_ms = 3000;
+    struct process sender = start(SEND, silent_port, ISOLATION_WAIT_MIN_MS);
+    CHECK(ended(&sender, errors) == 0);
+    CHECK(says_ready_and(&sender, "result failed\n"));
+    CHECK(strncmp(errors, "hamn-helper: connect: ", 22) == 0);
+    silent_port = 0;
+    answer_after_ms = 0;
+}
+
 /* Never "blocked": whoever cannot reach itself says nothing at all. */
 static void test_no_network(void)
 {
@@ -367,6 +393,7 @@ int main(void)
 
     test_receiver_and_sender();
     test_no_answer();
+    test_unreachable();
     test_no_network();
     test_machine();
     if (failures) {

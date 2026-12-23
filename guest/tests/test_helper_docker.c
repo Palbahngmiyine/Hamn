@@ -10,7 +10,7 @@
  * HELPER and this program are static, and all that its image holds. The image
  * is imported, nothing is pulled. Needs the docker command, access to
  * /var/run/docker.sock, and that containers' processes are visible in /proc.
- * Makes an image, a network and containers whose names begin with PREFIX, and
+ * Makes an image, two networks and containers whose names begin with PREFIX, and
  * removes these names before and after.
  */
 #include <arpa/inet.h>
@@ -35,6 +35,7 @@
 #endif
 #define IMAGE PREFIX "image:1"
 #define NETWORK PREFIX "net"
+#define DEAD_NETWORK PREFIX "dead"
 #define CONTAINERS                                                           \
     PREFIX "in " PREFIX "out " PREFIX "app " PREFIX "service " PREFIX         \
            "receive " PREFIX "once"
@@ -137,7 +138,8 @@ static void clean(void)
 {
     static struct command command;
     begin(&command, "timeout 60 docker rm -f " CONTAINERS " >/dev/null 2>&1;"
-                    "timeout 60 docker network rm " NETWORK " >/dev/null 2>&1;"
+                    "timeout 60 docker network rm " NETWORK " " DEAD_NETWORK
+                    " >/dev/null 2>&1;"
                     "timeout 60 docker image rm " IMAGE " >/dev/null 2>&1");
     finish(&command, NULL);
 }
@@ -572,6 +574,18 @@ static void test_isolation(void)
     text = answer("--network " NETWORK, role);
     CHECK(strncmp(text, "ready ", 6) == 0 &&
           strstr(text, "\nresult connected\n"));
+
+    /* The sender has an address there, and says that it is ready. */
+    scenario = "a sender whose next hop answers nobody";
+    run("docker network create -o com.docker.network.bridge.inhibit_ipv4=true "
+        DEAD_NETWORK);
+    char shortest[128];
+    snprintf(shortest, sizeof(shortest), "send %s 2000", address);
+    text = answer("--network " DEAD_NETWORK, shortest);
+    printf("  next hop dead: %s", strchr(text, '\n') ? strchr(text, '\n') + 1
+                                                     : text);
+    CHECK(strncmp(text, "ready ", 6) == 0 && strstr(text, "result failed\n") &&
+          !strstr(text, "result timeout"));
 
     scenario = "without a network";
     run("docker create --name " PREFIX "once --network none " HELPER_OPTIONS

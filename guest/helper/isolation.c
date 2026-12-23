@@ -130,7 +130,9 @@ _Noreturn void isolation_send(struct in_addr address, uint16_t port,
                               int wait_ms)
 {
     close(prove_network(0));
-    int error = connect_within(address, port, wait_ms);
+    int error = connect_within(address, port,
+                               wait_ms > ISOLATION_UNREACHABLE_MS
+                                   ? wait_ms : ISOLATION_UNREACHABLE_MS);
     if (error == 0) {
         say("result connected\n");
     } else if (error == ETIMEDOUT) {
