@@ -37,8 +37,11 @@ SAME(HAMN_POLICY_ITEM_LOAD, ADMISSION_ITEM_LOAD);
 SAME(HAMN_POLICY_ITEM_CPUS, ADMISSION_ITEM_CPUS);
 SAME(HAMN_POLICY_ITEM_POWER, ADMISSION_ITEM_POWER);
 SAME(HAMN_POLICY_ITEM_BATTERY, ADMISSION_ITEM_BATTERY);
+SAME(HAMN_POLICY_POSIX, SERVICE_RULES_POSIX);
+SAME(HAMN_POLICY_WINDOWS, SERVICE_RULES_WINDOWS);
 
 struct hamn_policy_definition {
+    enum service_rules rules;
     struct service_definition value;
 };
 
@@ -80,7 +83,7 @@ static hamn_policy_status no_memory(char *reason)
 
 static int host_known(int32_t host)
 {
-    return host == HAMN_POLICY_POSIX;
+    return host == HAMN_POLICY_POSIX || host == HAMN_POLICY_WINDOWS;
 }
 
 /* length bytes of text with a NUL behind them, or NULL without memory. */
@@ -141,7 +144,9 @@ hamn_policy_status hamn_policy_parse(int32_t host, const char *text,
     struct hamn_policy_definition *parsed = malloc(sizeof(*parsed));
     if (!parsed)
         return no_memory(reason);
-    if (service_definition_parse(text, length, &parsed->value, reason) != 0) {
+    parsed->rules = (enum service_rules)host;
+    if (service_definition_parse_for(parsed->rules, text, length,
+                                     &parsed->value, reason) != 0) {
         hamn_policy_status status = status_of(errno);
         free(parsed);
         return status;
@@ -163,8 +168,10 @@ hamn_policy_status hamn_policy_parse_stored(int32_t host, const char *name,
     struct hamn_policy_definition *parsed = malloc(sizeof(*parsed));
     if (!parsed)
         return no_memory(reason);
-    if (service_definition_parse_stored(service, text, length, &parsed->value,
-                                        reason) != 0) {
+    parsed->rules = (enum service_rules)host;
+    if (service_definition_parse_stored_for(parsed->rules, service, text,
+                                            length, &parsed->value,
+                                            reason) != 0) {
         hamn_policy_status status = status_of(errno);
         free(parsed);
         return status;
@@ -185,7 +192,8 @@ hamn_policy_status hamn_policy_definition_text(
     const struct hamn_policy_definition *definition, char **text,
     size_t *length, char *reason)
 {
-    if (service_definition_text(&definition->value, text, length, reason) != 0)
+    if (service_definition_text_for(definition->rules, &definition->value, text,
+                                    length, reason) != 0)
         return status_of(errno);
     return HAMN_POLICY_OK;
 }
@@ -361,7 +369,8 @@ hamn_policy_status hamn_policy_set_text(
     char *copy = valid ? text_copy(text, length) : NULL;
     if (valid && !copy)
         return no_memory(reason);
-    if (!valid || !service_field_matches((size_t)field, copy)) {
+    if (!valid || !service_field_matches(definition->rules,
+                                         (size_t)field, copy)) {
         free(copy);
         snprintf(reason, HAMN_POLICY_REASON_CAP, "%s is not a valid value",
                  entry->key);
@@ -392,7 +401,8 @@ hamn_policy_status hamn_policy_set_secret(
     }
     char *name_text = text_copy(name, name_length);
     char *value_text = text_copy(value, length);
-    int valid = name_text && service_field_matches(field, name_text);
+    int valid = name_text &&
+        service_field_matches(definition->rules, field, name_text);
     int stored = valid && value_text &&
         service_map_set(&definition->value.secrets, name_text,
                         value_text) == 0;
@@ -568,7 +578,7 @@ hamn_policy_status hamn_policy_schema(int32_t host, char **text)
     *text = NULL;
     if (!host_known(host))
         return HAMN_POLICY_INVALID;
-    return json_text(service_schema(), text);
+    return json_text(service_schema_for((enum service_rules)host), text);
 }
 
 /* ---- Admission ---- */

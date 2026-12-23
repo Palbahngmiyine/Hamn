@@ -23,7 +23,8 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-/// Whose rules: the names of `image.profile` and the form of a stored path.
+/// Whose rules: the names of `image.profile` and the form of a stored path. An
+/// argument and no `cfg`, so that each system tests both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Host {

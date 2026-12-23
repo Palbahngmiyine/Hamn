@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "service/definition.h"
 #include "util/printf_format.h"
 
 /* For the files that make up service/definition.h, for service/policy.c and
@@ -16,9 +17,28 @@ int service_fail(char *reason, int error, const char *format, ...);
 /* The same for ENOMEM, with the text of the C library. */
 int service_no_memory(char *reason);
 
-/* Whether text matches the pattern of service_fields[field]; true for a field
- * without one. The lengths of the field are not looked at. */
-int service_field_matches(size_t field, const char *text);
+/* The pattern of service_fields[field] under rules; NULL: any. */
+const char *service_field_pattern(enum service_rules rules, size_t field);
+/* Whether text matches that pattern; true for a field without one. The lengths
+ * of the field are not looked at. */
+int service_field_matches(enum service_rules rules, size_t field,
+                          const char *text);
+
+/* service_definition_parse, _parse_stored and _text under rules.
+ * What one of them accepts, the other two accept under the same rules. */
+int service_definition_parse_for(enum service_rules rules, const char *text,
+                                 size_t length,
+                                 struct service_definition *definition,
+                                 char reason[SERVICE_REASON_CAP]);
+int service_definition_parse_stored_for(enum service_rules rules,
+                                        const char *name, const char *text,
+                                        size_t length,
+                                        struct service_definition *definition,
+                                        char reason[SERVICE_REASON_CAP]);
+int service_definition_text_for(enum service_rules rules,
+                                const struct service_definition *definition,
+                                char **text, size_t *length,
+                                char reason[SERVICE_REASON_CAP]);
 
 /* The parts of a listen address, as service_address_parse gives them, without
  * the numbers of a socket header. -1 for text of another form. */

@@ -25,6 +25,8 @@
 #define STORED SERVICE_FIELD_STORED
 #define SHOWN SERVICE_FIELD_SHOWN
 #define PROFILE_NAME_PATTERN "^[A-Za-z0-9_-]+$"
+/* image.profile on Windows. */
+#define DISTRIBUTION_PATTERN "^[A-Za-z0-9._-]+$"
 /* A name that a shell can export. */
 #define VARIABLE_PATTERN "^[A-Za-z_][A-Za-z0-9_]*$"
 /* Some images read names such as discovery.type. No '=': it ends the name. */
@@ -165,6 +167,11 @@ static int is_profile_name(const char *text)
     return is_word(text, LETTERS DIGITS "_-", LETTERS DIGITS "_-");
 }
 
+static int is_distribution(const char *text)
+{
+    return is_word(text, LETTERS DIGITS "._-", LETTERS DIGITS "._-");
+}
+
 static int is_variable(const char *text)
 {
     return is_word(text, LETTERS "_", LETTERS DIGITS "_");
@@ -232,8 +239,22 @@ static int (*const matchers[SERVICE_FIELDS])(const char *text) = {
     [FIELD_STORED_SECRETS] = is_variable,
 };
 
-int service_field_matches(size_t field, const char *text)
+static int is_distribution_field(enum service_rules rules, size_t field)
 {
+    return rules == SERVICE_RULES_WINDOWS && field == FIELD_IMAGE_PROFILE;
+}
+
+const char *service_field_pattern(enum service_rules rules, size_t field)
+{
+    return is_distribution_field(rules, field) ? DISTRIBUTION_PATTERN :
+        service_fields[field].pattern;
+}
+
+int service_field_matches(enum service_rules rules, size_t field,
+                          const char *text)
+{
+    if (is_distribution_field(rules, field))
+        return is_distribution(text);
     return !matchers[field] || matchers[field](text);
 }
 
@@ -596,12 +617,36 @@ static int check_repeats(const struct service_list *list, const char *prefix,
     return 0;
 }
 
+/* Whether a text that matches the pattern of image.profile is a name that a
+ * VM or a distribution can have. */
+static int image_profile_valid(enum service_rules rules, const char *name)
+{
+    if (rules == SERVICE_RULES_POSIX)
+        return profile_name_valid(name);
+    return strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
+           strcmp(name, "cache") != 0;
+}
+
+/* Whether path starts at a root: "/", or "C:\" and "\\server\share". */
+static int is_rooted(enum service_rules rules, const char *path)
+{
+    if (rules == SERVICE_RULES_POSIX)
+        return path[0] == '/';
+    if (path[0] && strchr(LETTERS, path[0]) && path[1] == ':')
+        return path[2] == '\\';
+    size_t server = strncmp(path, "\\\\", 2) == 0 ?
+        strcspn(path + 2, "\\/") : 0;
+    const char *share = path + 2 + server;
+    return server > 0 && share[0] == '\\' && strcspn(share + 1, "\\/") > 0;
+}
+
 /* The rules between the settings of one definition; those of single fields
  * hold already. stored says that the `stored` part must be complete. */
-static int definition_violation(const struct service_definition *definition,
+static int definition_violation(enum service_rules rules,
+                                const struct service_definition *definition,
                                 const char *prefix, int stored, char *reason)
 {
-    if (!profile_name_valid(definition->image_profile))
+    if (!image_profile_valid(rules, definition->image_profile))
         return fail(reason, EINVAL, "%simage.profile is not a valid profile "
                     "name", prefix);
     if (!definition->build_context == !definition->image_reference)
@@ -610,11 +655,12 @@ static int definition_violation(const struct service_definition *definition,
     /* An empty first word can never name a program. */
     if (definition->command.count > 0 && !definition->command.items[0][0])
         return fail(reason, EINVAL, "%scommand[0] must not be empty", prefix);
-    char host[16];
+    char address[16];
     uint16_t port;
     int is_ipv6;
     if (definition->listen &&
-        service_address_split(definition->listen, host, &port, &is_ipv6) != 0)
+        service_address_split(definition->listen, address, &port,
+                              &is_ipv6) != 0)
         return fail(reason, EINVAL, "%slisten must be 127.0.0.1:<port> or "
                     "[::1]:<port>, with a port from 1 to 65535", prefix);
     if (definition->listen && definition->protocol == SERVICE_PROTOCOL_NONE)
@@ -645,8 +691,9 @@ static int definition_violation(const struct service_definition *definition,
         return fail(reason, EINVAL, "stored.secrets holds a name that is not "
                     "in secretEnv");
     if (stored && definition->build_context &&
-        (definition->build_context[0] != '/' || !definition->build_dockerfile ||
-         definition->build_dockerfile[0] != '/'))
+        (!is_rooted(rules, definition->build_context) ||
+         !definition->build_dockerfile ||
+         !is_rooted(rules, definition->build_dockerfile)))
         return fail(reason, EINVAL, "image.build must hold two absolute paths");
     return 0;
 }
@@ -654,6 +701,7 @@ static int definition_violation(const struct service_definition *definition,
 /* ---- Reading ---- */
 
 struct reader {
+    enum service_rules rules;
     yaml_document_t *document;
     struct service_definition *definition;
     const char *prefix; /* of a key in a reason: "spec." or "" */
@@ -728,14 +776,14 @@ static int read_word(struct reader *reader, const yaml_node_t *node,
 /* A copy of the node's text when it is a scalar of min to max bytes that
  * matches the pattern of field, otherwise NULL with *invalid set, or without it
  * when there is no memory. */
-static char *read_text(const yaml_node_t *node,
+static char *read_text(enum service_rules rules, const yaml_node_t *node,
                        const struct service_field *field, unsigned min,
                        unsigned max, int *invalid)
 {
     const char *text = scalar_text(node);
     *invalid = !text || node->data.scalar.length < min ||
         node->data.scalar.length > max ||
-        !service_field_matches((size_t)(field - service_fields), text);
+        !service_field_matches(rules, (size_t)(field - service_fields), text);
     return *invalid ? NULL : copy_text(text);
 }
 
@@ -756,7 +804,8 @@ static int read_list(struct reader *reader, const yaml_node_t *node,
         const yaml_node_t *item = yaml_document_get_node(
             reader->document, node->data.sequence.items.start[index]);
         int invalid;
-        char *text = read_text(item, field, 0, field->item_max, &invalid);
+        char *text = read_text(reader->rules, item, field, 0, field->item_max,
+                               &invalid);
         if (invalid)
             return fail(reader->reason, EINVAL, "%s%s[%zu] must be %s of at "
                         "most %u bytes (line %zu)", reader->prefix, field->key,
@@ -789,7 +838,8 @@ static int read_map(struct reader *reader, const yaml_node_t *node,
         const yaml_node_t *value =
             yaml_document_get_node(reader->document, pair->value);
         int invalid;
-        char *name = read_text(key, field, 1, SERVICE_MAP_NAME_MAX, &invalid);
+        char *name = read_text(reader->rules, key, field, 1,
+                               SERVICE_MAP_NAME_MAX, &invalid);
         if (!name)
             return invalid ?
                 fail(reader->reason, EINVAL, "%s%s has an entry whose name is "
@@ -837,7 +887,8 @@ static int read_field(struct reader *reader, const yaml_node_t *node,
         break;
     }
     int invalid;
-    char *text = read_text(node, field, field->min, field->max, &invalid);
+    char *text = read_text(reader->rules, node, field, field->min, field->max,
+                           &invalid);
     *(char **)out = text;
     if (invalid && field->offset == AT(listen))
         return fail(reader->reason, EINVAL, "%slisten must be "
@@ -1005,7 +1056,8 @@ static int read_file_root(struct reader *reader, const yaml_node_t *node)
 
 /* Reads a definition file or config.yaml into *definition, whose name the
  * caller has set for the latter. *definition is emptied on failure. */
-static int definition_read_text(const char *text, size_t length, int stored,
+static int definition_read_text(enum service_rules rules, const char *text,
+                                size_t length, int stored,
                                 struct service_definition *definition,
                                 char *reason)
 {
@@ -1038,6 +1090,7 @@ static int definition_read_text(const char *text, size_t length, int stored,
         goto fail;
     }
     struct reader reader = {
+        .rules = rules,
         .document = &document,
         .definition = definition,
         .prefix = stored ? "" : "spec.",
@@ -1048,7 +1101,8 @@ static int definition_read_text(const char *text, size_t length, int stored,
     rc = stored ? read_object(&reader, node, "") :
         read_file_root(&reader, node);
     if (rc == 0)
-        rc = definition_violation(definition, reader.prefix, stored, reason);
+        rc = definition_violation(rules, definition, reader.prefix, stored,
+                                  reason);
     error = errno;
     yaml_document_delete(&document);
     yaml_parser_delete(&parser);
@@ -1062,22 +1116,32 @@ fail:
     return -1;
 }
 
-int service_definition_parse(const char *text, size_t length,
-                             struct service_definition *definition,
-                             char reason[SERVICE_REASON_CAP])
+int service_definition_parse_for(enum service_rules rules, const char *text,
+                                 size_t length,
+                                 struct service_definition *definition,
+                                 char reason[SERVICE_REASON_CAP])
 {
     memset(definition, 0, sizeof(*definition));
     reason[0] = '\0';
     if (length > PROFILE_DEFINITION_CAP)
         return fail(reason, EINVAL, "a definition holds at most %d bytes",
                     PROFILE_DEFINITION_CAP);
-    return definition_read_text(text, length, 0, definition, reason);
+    return definition_read_text(rules, text, length, 0, definition, reason);
 }
 
-int service_definition_parse_stored(const char *name, const char *text,
-                                    size_t length,
-                                    struct service_definition *definition,
-                                    char reason[SERVICE_REASON_CAP])
+int service_definition_parse(const char *text, size_t length,
+                             struct service_definition *definition,
+                             char reason[SERVICE_REASON_CAP])
+{
+    return service_definition_parse_for(SERVICE_RULES_POSIX, text, length,
+                                        definition, reason);
+}
+
+int service_definition_parse_stored_for(enum service_rules rules,
+                                        const char *name, const char *text,
+                                        size_t length,
+                                        struct service_definition *definition,
+                                        char reason[SERVICE_REASON_CAP])
 {
     memset(definition, 0, sizeof(*definition));
     reason[0] = '\0';
@@ -1087,7 +1151,16 @@ int service_definition_parse_stored(const char *name, const char *text,
         return fail(reason, EINVAL, "config.yaml is larger than %d bytes",
                     PROFILE_DEFINITION_CAP);
     snprintf(definition->name, sizeof(definition->name), "%s", name);
-    return definition_read_text(text, length, 1, definition, reason);
+    return definition_read_text(rules, text, length, 1, definition, reason);
+}
+
+int service_definition_parse_stored(const char *name, const char *text,
+                                    size_t length,
+                                    struct service_definition *definition,
+                                    char reason[SERVICE_REASON_CAP])
+{
+    return service_definition_parse_stored_for(SERVICE_RULES_POSIX, name, text,
+                                               length, definition, reason);
 }
 
 /* ---- Writing ---- */
@@ -1249,9 +1322,10 @@ static int write_field(struct buffer *out,
     return rc;
 }
 
-int service_definition_text(const struct service_definition *definition,
-                            char **text, size_t *length,
-                            char reason[SERVICE_REASON_CAP])
+int service_definition_text_for(enum service_rules rules,
+                                const struct service_definition *definition,
+                                char **text, size_t *length,
+                                char reason[SERVICE_REASON_CAP])
 {
     *text = NULL;
     *length = 0;
@@ -1288,7 +1362,7 @@ int service_definition_text(const struct service_definition *definition,
     struct service_definition stored;
     memset(&stored, 0, sizeof(stored));
     memcpy(stored.name, definition->name, sizeof(stored.name));
-    if (definition_read_text(*text, *length, 1, &stored, reason) != 0)
+    if (definition_read_text(rules, *text, *length, 1, &stored, reason) != 0)
         goto fail;
     uint32_t changes = service_definition_diff(definition, &stored);
     service_definition_free(&stored);
@@ -1304,6 +1378,14 @@ fail:;
     *length = 0;
     errno = error;
     return -1;
+}
+
+int service_definition_text(const struct service_definition *definition,
+                            char **text, size_t *length,
+                            char reason[SERVICE_REASON_CAP])
+{
+    return service_definition_text_for(SERVICE_RULES_POSIX, definition, text,
+                                       length, reason);
 }
 
 /* ---- JSON ---- */

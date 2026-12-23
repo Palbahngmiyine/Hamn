@@ -22,7 +22,8 @@ typedef int32_t hamn_policy_status;
 #define HAMN_POLICY_TEXT_CAP 65536 /* bytes of a definition, both forms */
 
 /* Whose rules: the names of image.profile and the form of a stored path.
- * Every other value of host is INVALID, and so are those of Windows yet. */
+ * Every other value of host is INVALID. A definition keeps the one that it was
+ * read with. */
 #define HAMN_POLICY_POSIX 0
 #define HAMN_POLICY_WINDOWS 1
 

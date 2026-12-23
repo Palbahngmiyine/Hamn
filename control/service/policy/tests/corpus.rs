@@ -428,7 +428,7 @@ fn stored(corpus: &mut Corpus) {
     }
 }
 
-/// STORED or a mutation of it, with the paths of a Windows drive.
+/// STORED with the paths of a Windows drive.
 pub fn windows_paths(stored: &str) -> String {
     stored
         .replace("\"/srv/web/Dockerfile\"", "'C:\\srv\\web\\Dockerfile'")

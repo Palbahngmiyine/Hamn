@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "service/definition.h"
+#include "service/definition_internal.h"
 
 /* Adds value, which it takes, to object; without memory sets *failed. */
 static cJSON *add(cJSON *object, const char *key, cJSON *value, int *failed)
@@ -137,7 +137,7 @@ static cJSON *text_schema(const char *key, unsigned min, unsigned max,
     add_number(schema, "maxLength", max, failed);
     if (pattern)
         add_text(schema, "pattern", pattern, failed);
-    if (strcmp(key, "image.profile") == 0 || strcmp(key, "metadata.name") == 0)
+    if (strcmp(key, "metadata.name") == 0)
         forbid(schema, "const", "cache", failed);
     else if (strcmp(key, "connects") == 0)
         forbid(schema, "pattern", NOT_A_TARGET, failed);
@@ -183,14 +183,32 @@ static cJSON *map_schema(const struct service_field *field, int *failed)
     return schema;
 }
 
-static cJSON *object_schema(const char *path, int *failed);
+/* image.profile: the names that image_profile_valid of definition_parse.c
+ * refuses although they match the pattern. */
+static void forbid_profiles(cJSON *schema, enum service_rules rules,
+                            int *failed)
+{
+    if (rules == SERVICE_RULES_POSIX) {
+        forbid(schema, "const", "cache", failed);
+        return;
+    }
+    cJSON *names = add(add(schema, "not", cJSON_CreateObject(), failed),
+                       "enum", cJSON_CreateArray(), failed);
+    push_text(names, "cache", failed);
+    push_text(names, ".", failed);
+    push_text(names, "..", failed);
+}
 
-static cJSON *field_schema(const struct service_field *field, int *failed)
+static cJSON *object_schema(enum service_rules rules, const char *path,
+                            int *failed);
+
+static cJSON *field_schema(enum service_rules rules,
+                           const struct service_field *field, int *failed)
 {
     cJSON *schema = NULL;
     switch (field->type) {
     case SERVICE_FIELD_OBJECT:
-        schema = object_schema(field->key, failed);
+        schema = object_schema(rules, field->key, failed);
         break;
     case SERVICE_FIELD_NUMBER:
         schema = cJSON_CreateObject();
@@ -211,7 +229,11 @@ static cJSON *field_schema(const struct service_field *field, int *failed)
     }
     case SERVICE_FIELD_TEXT:
         schema = text_schema(field->key, field->min, field->max,
-                             field->pattern, failed);
+                             service_field_pattern(rules, (size_t)(field -
+                                                          service_fields)),
+                             failed);
+        if (strcmp(field->key, "image.profile") == 0)
+            forbid_profiles(schema, rules, failed);
         break;
     case SERVICE_FIELD_LIST:
         schema = list_schema(field, failed);
@@ -238,7 +260,8 @@ static cJSON *closed_object(cJSON **properties, cJSON **required, int *failed)
 }
 
 /* The mapping whose key is path, or with "" the one of all settings. */
-static cJSON *object_schema(const char *path, int *failed)
+static cJSON *object_schema(enum service_rules rules, const char *path,
+                            int *failed)
 {
     cJSON *properties, *required;
     cJSON *schema = closed_object(&properties, &required, failed);
@@ -251,7 +274,7 @@ static cJSON *object_schema(const char *path, int *failed)
             field->flags & SERVICE_FIELD_STORED)
             continue;
         const char *name = dot ? dot + 1 : field->key;
-        add(properties, name, field_schema(field, failed), failed);
+        add(properties, name, field_schema(rules, field, failed), failed);
         if (field->flags & SERVICE_FIELD_REQUIRED)
             push_text(required, name, failed);
     }
@@ -283,7 +306,7 @@ static cJSON *constant(const char *text, int *failed)
     return schema;
 }
 
-static cJSON *file_schema(int *failed)
+static cJSON *file_schema(enum service_rules rules, int *failed)
 {
     cJSON *properties, *required, *names;
     cJSON *schema = closed_object(&properties, &required, failed);
@@ -303,7 +326,7 @@ static cJSON *file_schema(int *failed)
     add(names, "name", name, failed);
     push_text(required, "name", failed);
     add(properties, "metadata", metadata, failed);
-    add(properties, "spec", object_schema("", failed), failed);
+    add(properties, "spec", object_schema(rules, "", failed), failed);
     required = cJSON_GetObjectItemCaseSensitive(schema, "required");
     push_text(required, "apiVersion", failed);
     push_text(required, "kind", failed);
@@ -348,11 +371,11 @@ static const char example_dockerfile[] =
     "RUN mkdir /www && echo \"$GREETING\" > /www/index.html\n"
     "CMD [\"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/www\"]\n";
 
-cJSON *service_schema(void)
+cJSON *service_schema_for(enum service_rules rules)
 {
     int failed = 0;
     cJSON *value = cJSON_CreateObject();
-    add(value, "schema", file_schema(&failed), &failed);
+    add(value, "schema", file_schema(rules, &failed), &failed);
     cJSON *example = add(value, "example", cJSON_CreateObject(), &failed);
     add_text(example, "name", "web", &failed);
     add_text(example, "definition", example_definition, &failed);
@@ -362,4 +385,9 @@ cJSON *service_schema(void)
     cJSON_Delete(value);
     errno = ENOMEM;
     return NULL;
+}
+
+cJSON *service_schema(void)
+{
+    return service_schema_for(SERVICE_RULES_POSIX);
 }

@@ -3,7 +3,8 @@
 //! it was split into files that Linux and Windows compile too.
 //!
 //! It has a line for each case of the corpus, digests of many random inputs,
-//! and the schema. Out of memory is left out, since its reason is the text of
+//! and the schema, all under the rules of POSIX, and at the end what differs
+//! under those of Windows. Out of memory is left out, since its reason is the text of
 //! the C library, and so is all that depends on files, an engine or names that
 //! exist: the engine and its architecture, systemd, WSL distributions, whether a
 //! context exists, HOME, and the length of socket paths.
@@ -15,6 +16,7 @@ use std::fmt::Write;
 /// Inputs in one block. A digest of a block that differs says where to look.
 const BLOCK: usize = 1000;
 const BLOCKS: u32 = 200;
+const WINDOWS_BLOCKS: u32 = 20;
 /// A text up to this long is written out, a longer one as its digest.
 const SHOWN: usize = 160;
 
@@ -55,7 +57,7 @@ fn verdict<T>(result: &Result<T, Error>) -> String {
     }
 }
 
-fn read(host: Host, form: Form, text: &[u8]) -> Result<Definition, Error> {
+pub fn read(host: Host, form: Form, text: &[u8]) -> Result<Definition, Error> {
     match form {
         Form::File => Definition::parse(host, text),
         Form::Stored => Definition::parse_stored(host, "web", text),
@@ -171,12 +173,13 @@ fn mutate(text: &mut Vec<u8>, random: &mut Random) {
 
 /// The inputs of one block, from a seed of its own: a block can be repeated
 /// alone.
-fn mutations(block: u32) -> impl Iterator<Item = (Form, Vec<u8>)> {
-    let documents = [
-        (Form::File, corpus::full()),
-        (Form::File, corpus::SMALL.to_owned()),
-        (Form::Stored, corpus::STORED.to_owned()),
-    ];
+pub fn mutations(host: Host, block: u32) -> impl Iterator<Item = (Form, Vec<u8>)> {
+    let stored = match host {
+        Host::Posix => corpus::STORED.to_owned(),
+        Host::Windows => corpus::windows_paths(corpus::STORED),
+    };
+    let documents =
+        [(Form::File, corpus::full()), (Form::File, corpus::SMALL.to_owned()), (Form::Stored, stored)];
     let mut random = Random::new(block + 1);
     // Neighbouring seeds start alike.
     for _ in 0..16 {
@@ -203,10 +206,10 @@ fn add(digest: &mut Sha256, answer: &Answer) {
     }
 }
 
-fn mutation_line(block: u32) -> String {
+fn mutation_line(host: Host, block: u32) -> String {
     let (mut sum, mut accepted) = (Sha256::new(), 0);
-    for (form, text) in mutations(block) {
-        let answer = answer(Host::Posix, form, &text);
+    for (form, text) in mutations(host, block) {
+        let answer = answer(host, form, &text);
         accepted += usize::from(answer.accepted.is_some());
         add(&mut sum, &answer);
     }
@@ -215,12 +218,12 @@ fn mutation_line(block: u32) -> String {
 
 /// For a block whose digest differs: a line for each input, to compare between
 /// two systems.
-pub fn block_in_detail(block: u32) -> String {
-    mutations(block)
+pub fn block_in_detail(host: Host, block: u32) -> String {
+    mutations(host, block)
         .enumerate()
         .map(|(index, (form, text))| {
             let case = Case { label: format!("{block}/{index}"), form, text };
-            line(&case, &answer(Host::Posix, form, &case.text), true)
+            line(&case, &answer(host, form, &case.text), true)
         })
         .collect()
 }
@@ -330,7 +333,7 @@ pub fn output() -> String {
     }
     text += "\n[mutations]\n";
     for block in 0..BLOCKS {
-        text += &mutation_line(block);
+        text += &mutation_line(Host::Posix, block);
     }
     text += "\n[sets]\n";
     let mut random = Random::new(20_261_223);
@@ -339,6 +342,25 @@ pub fn output() -> String {
     text += &sampled("machines", 0, 20, 50, || machine_lines(&mut random));
     text += "\n[schema]\n";
     text += &printable(schema(Host::Posix).unwrap().as_bytes());
+    text += "\n";
+    text + &windows_output()
+}
+
+/// The cases with another verdict on Windows, the first one in full, and
+/// mutations of definitions as Windows stores them.
+fn windows_output() -> String {
+    let mut text = String::from("\n[windows]\n");
+    for (index, case) in corpus::cases().iter().enumerate() {
+        let answer = answer(Host::Windows, case.form, &case.text);
+        if index == 0 || answer.verdict != verdict(&read(Host::Posix, case.form, &case.text)) {
+            text += &line(case, &answer, index == 0);
+        }
+    }
+    for block in 0..WINDOWS_BLOCKS {
+        text += "windows ";
+        text += &mutation_line(Host::Windows, block);
+    }
+    text += &printable(schema(Host::Windows).unwrap().as_bytes());
     text += "\n";
     text
 }

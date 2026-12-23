@@ -342,9 +342,46 @@ static void a_set_owns_what_it_takes(void)
     hamn_policy_set_free(set);
 }
 
+/* The host of a definition is that of its parser: what it accepted can be
+ * stored and read again under the same rules, and not under the others. */
+static void a_definition_keeps_its_host(void)
+{
+    static const char ubuntu[] =
+        "apiVersion: hamn/v1\nkind: Service\nmetadata: {name: web}\nspec:\n"
+        "  image: {profile: Ubuntu-24.04, build: {context: .}}\n" SIZES;
+    struct hamn_policy_definition *web, *again;
+    char *text;
+    size_t length;
+    REQUIRE(hamn_policy_parse(HAMN_POLICY_POSIX, ubuntu, strlen(ubuntu), &web,
+                              reason) == HAMN_POLICY_INVALID);
+    REQUIRE(hamn_policy_parse(HAMN_POLICY_WINDOWS, ubuntu, strlen(ubuntu), &web,
+                              reason) == HAMN_POLICY_OK);
+    REQUIRE(set(web, "stored.imageId", ID_A) == HAMN_POLICY_OK);
+    REQUIRE(set(web, "stored.rootDisk", "root-1.img") == HAMN_POLICY_OK);
+    REQUIRE(set(web, "image.build.context", "/srv") == HAMN_POLICY_OK);
+    REQUIRE(set(web, "image.build.dockerfile", "C:\\srv\\Dockerfile") ==
+            HAMN_POLICY_OK);
+    REQUIRE(hamn_policy_definition_text(web, &text, &length, reason) ==
+            HAMN_POLICY_INVALID && strstr(reason, "two absolute paths"));
+    REQUIRE(set(web, "image.build.context", "C:\\srv") == HAMN_POLICY_OK);
+    REQUIRE(hamn_policy_definition_text(web, &text, &length, reason) ==
+            HAMN_POLICY_OK);
+    REQUIRE(hamn_policy_parse_stored(HAMN_POLICY_WINDOWS, "web", 3, text,
+                                     length, &again, reason) ==
+            HAMN_POLICY_OK && hamn_policy_diff(web, again) == 0);
+    hamn_policy_definition_free(again);
+    REQUIRE(hamn_policy_parse_stored(HAMN_POLICY_POSIX, "web", 3, text, length,
+                                     &again, reason) == HAMN_POLICY_INVALID);
+    hamn_policy_text_free(text);
+    hamn_policy_definition_free(web);
+}
+
 static void the_schema_is_a_text(void)
 {
     char *text;
+    REQUIRE(hamn_policy_schema(HAMN_POLICY_WINDOWS, &text) == HAMN_POLICY_OK);
+    REQUIRE(strstr(text, "^[A-Za-z0-9._-]+$"));
+    hamn_policy_text_free(text);
     REQUIRE(hamn_policy_schema(HAMN_POLICY_POSIX, &text) == HAMN_POLICY_OK);
     REQUIRE(strncmp(text, "{\"schema\":{", 11) == 0);
     hamn_policy_text_free(text);
@@ -496,6 +533,7 @@ int main(void)
     only_valid_values_are_set();
     a_definition_is_stored_and_compared();
     a_set_owns_what_it_takes();
+    a_definition_keeps_its_host();
     the_schema_is_a_text();
     the_machine_takes_only_events();
     a_setting_of_admission_gives_a_limit_or_a_reason();

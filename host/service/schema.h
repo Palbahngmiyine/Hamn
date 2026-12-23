@@ -2,6 +2,7 @@
 #define HAMN_SERVICE_SCHEMA_H
 
 #include "cjson/cJSON.h"
+#include "service/definition.h"
 
 /*
  * What a program needs to write the definition file of a service without
@@ -24,5 +25,7 @@
  * or a boolean where a text belongs is taken as its text.
  */
 cJSON *service_schema(void);
+/* The same under rules; service_schema means SERVICE_RULES_POSIX. */
+cJSON *service_schema_for(enum service_rules rules);
 
 #endif

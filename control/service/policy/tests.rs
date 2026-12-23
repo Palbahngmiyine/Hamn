@@ -29,13 +29,17 @@ spec:
 "#;
 
 /// The smallest definition, with more settings behind it.
-fn small(name: &str, more: &str) -> Definition {
-    let text = format!(
+fn small_text(name: &str, more: &str) -> Vec<u8> {
+    format!(
         "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: {name}}}\nspec:\n  \
          image: {{profile: default, reference: nginx}}\n  port: 80\n  cpus: 1\n  \
          memoryMiB: 128\n  rootGiB: 1\n{more}"
-    );
-    Definition::parse(Host::Posix, text.as_bytes()).unwrap()
+    )
+    .into_bytes()
+}
+
+fn small(name: &str, more: &str) -> Definition {
+    Definition::parse(Host::Posix, &small_text(name, more)).unwrap()
 }
 
 fn field(key: &str) -> Field {
@@ -359,6 +363,121 @@ fn no_rust_reads_the_yaml_of_a_definition() {
     assert_eq!(found, ["kubernetes.rs"]);
 }
 
+#[test]
+fn windows_has_its_own_names_and_paths() {
+    let named = |host, name: &str| {
+        let text = String::from_utf8(small_text("a", "")).unwrap().replace("default", name);
+        Definition::parse(host, text.as_bytes()).is_ok()
+    };
+    for (name, posix, windows) in [
+        ("default", true, true),
+        ("Ubuntu-24.04", false, true),
+        ("...", false, true),
+        (".", false, false),
+        ("..", false, false),
+        ("cache", false, false),
+        ("a b", false, false),
+    ] {
+        assert_eq!((named(Host::Posix, name), named(Host::Windows, name)), (posix, windows), "{name}");
+    }
+    // The dot is for image.profile alone.
+    assert!(Definition::parse(Host::Windows, &small_text("a.b", "")).is_err());
+    assert!(Definition::parse(Host::Windows, &small_text("a", "  connects: [b.c]\n")).is_err());
+
+    let stores = |host, context: &str, dockerfile: &str| {
+        let mut web = Definition::parse(host, FULL.as_bytes()).unwrap();
+        for (key, text) in [
+            ("image.build.context", context),
+            ("image.build.dockerfile", dockerfile),
+            ("stored.imageId", &format!("sha256:{}", "00".repeat(32))),
+            ("stored.rootDisk", "root-1.img"),
+        ] {
+            web.set(field(key), text).unwrap();
+        }
+        web.set_secret("KEY", "v").unwrap();
+        web.text().is_ok()
+    };
+    for (path, posix, windows) in [
+        ("/srv/web", true, false),
+        ("srv", false, false),
+        ("C:\\web", false, true),
+        ("z:\\", false, true),
+        ("C:web", false, false),
+        ("C:/web", false, false),
+        ("1:\\web", false, false),
+        ("\\web", false, false),
+        ("\\\\server\\share", false, true),
+        ("\\\\server\\share\\web", false, true),
+        ("\\\\server", false, false),
+        ("\\\\server\\", false, false),
+        ("\\\\\\share", false, false),
+        ("\\\\?\\C:\\web", false, true),
+    ] {
+        for (host, accepted, good) in [(Host::Posix, posix, "/ok"), (Host::Windows, windows, "C:\\ok")] {
+            assert_eq!(stores(host, path, good), accepted, "context {path} on {host:?}");
+            assert_eq!(stores(host, good, path), accepted, "dockerfile {path} on {host:?}");
+        }
+    }
+}
+
+/// Everything but the name in image.profile and the form of the stored paths
+/// gets one answer on every system.
+#[test]
+fn the_rules_of_two_hosts_differ_for_names_and_paths_alone() {
+    const PATHS: &str = "image.build must hold two absolute paths";
+    let is_profile = |result: &Result<Definition, Error>| {
+        matches!(result, Err(Error::Invalid(reason)) if reason.contains("image.profile is not a valid"))
+    };
+    let is_path =
+        |result: &Result<Definition, Error>| matches!(result, Err(Error::Invalid(reason)) if reason == PATHS);
+    let (mut profiles, mut paths) = (0, 0);
+    let mut compare = |form, text: &[u8]| {
+        let (posix, windows) = (reference::read(Host::Posix, form, text), reference::read(Host::Windows, form, text));
+        let shown = || String::from_utf8_lossy(text).into_owned();
+        match (&posix, &windows) {
+            (Ok(left), Ok(right)) => {
+                assert_eq!(left.diff(right), 0, "{}", shown());
+                assert_eq!(left.json().unwrap().as_bytes(), right.json().unwrap().as_bytes(), "{}", shown());
+            }
+            (Err(left), Err(right)) if left == right => {}
+            _ if is_profile(&posix) => {
+                profiles += 1;
+                if let Ok(windows) = &windows {
+                    assert!(windows.string(field("image.profile")).unwrap().contains('.'), "{}", shown());
+                }
+            }
+            _ => {
+                paths += 1;
+                assert!(is_path(&posix) != is_path(&windows) && form == corpus::Form::Stored, "{}", shown());
+            }
+        }
+    };
+    for case in corpus::cases() {
+        compare(case.form, &case.text);
+    }
+    for block in 0..10 {
+        for host in [Host::Posix, Host::Windows] {
+            for (form, text) in reference::mutations(host, block) {
+                compare(form, &text);
+            }
+        }
+    }
+    assert!(profiles > 0 && paths > 0);
+}
+
+/// vm schema of Windows and the flag --profile there name the same things.
+#[test]
+fn the_schema_of_windows_differs_for_image_profile_alone() {
+    let value = |host| -> serde_json::Value { serde_json::from_slice(schema(host).unwrap().as_bytes()).unwrap() };
+    let (posix, mut windows) = (value(Host::Posix), value(Host::Windows));
+    let profile = &mut windows["schema"]["properties"]["spec"]["properties"]["image"]["properties"]["profile"];
+    assert_eq!(profile["pattern"], "^[A-Za-z0-9._-]+$");
+    assert_eq!(profile["not"], serde_json::json!({"enum": ["cache", ".", ".."]}));
+    profile["pattern"] = "^[A-Za-z0-9_-]+$".into();
+    profile["not"] = serde_json::json!({"const": "cache"});
+    assert_eq!(posix, windows);
+}
+
 const REFERENCE: &str = include_str!("reference.txt");
 
 /// The proof that the policy is one and the same on every system. A line that
@@ -409,12 +528,17 @@ fn every_case_has_a_label_of_its_own() {
     }
 }
 
-/// `HAMN_POLICY_BLOCK=17 cargo test -- --ignored --nocapture in_detail`.
+/// `HAMN_POLICY_BLOCK=17 cargo test -- --ignored --nocapture in_detail`, with
+/// `HAMN_POLICY_HOST=windows` for a line `windows mutations 17`.
 #[test]
 #[ignore = "prints one block of the mutations"]
 fn a_block_of_mutations_in_detail() {
     let block = std::env::var("HAMN_POLICY_BLOCK").expect("HAMN_POLICY_BLOCK").parse().expect("a number");
-    print!("{}", reference::block_in_detail(block));
+    let host = match std::env::var("HAMN_POLICY_HOST").as_deref() {
+        Ok("windows") => Host::Windows,
+        _ => Host::Posix,
+    };
+    print!("{}", reference::block_in_detail(host, block));
 }
 
 /// Only for an intended change of the policy, on macOS; the commit says why the

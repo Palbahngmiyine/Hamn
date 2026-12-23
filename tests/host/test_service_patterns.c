@@ -1,7 +1,8 @@
 /* service_field_matches against the pattern that a schema prints for the same
  * field, as regcomp reads it. Every short string fails a rule such as "71
  * bytes with a prefix" on both sides, which shows nothing, so the strings also
- * start from valid values, and every field must accept some of them. */
+ * start from valid values, and every field must accept some of them. Under the
+ * rules of Windows as well, which differ for image.profile alone. */
 #include <assert.h>
 #include <regex.h>
 #include <stdio.h>
@@ -12,27 +13,43 @@
 
 #define TEXT_CAP 192
 
-static regex_t patterns[SERVICE_FIELDS];
-static size_t accepted[SERVICE_FIELDS], refused[SERVICE_FIELDS];
+static const enum service_rules hosts[] = { SERVICE_RULES_POSIX,
+                                            SERVICE_RULES_WINDOWS };
+static regex_t patterns[2][SERVICE_FIELDS];
+static size_t accepted[2][SERVICE_FIELDS], refused[2][SERVICE_FIELDS];
+
+/* The fields to compare for a host: the other ones have the same pattern and
+ * the same function. */
+static int is_compared(size_t host, size_t field)
+{
+    const char *pattern = service_field_pattern(hosts[host], field);
+    return pattern && (host == 0 || pattern != service_fields[field].pattern);
+}
+
+static void compare_for(size_t host, size_t field, const char *text)
+{
+    int matches = service_field_matches(hosts[host], field, text);
+    int expected = regexec(&patterns[host][field], text, 0, NULL, 0) == 0;
+    if (!matches != !expected) {
+        fprintf(stderr, "%s, host %zu: pattern %d, matcher %d for",
+                service_fields[field].key, host, expected, matches);
+        for (const char *byte = text; *byte; byte++)
+            fprintf(stderr, " %02x", (unsigned char)*byte);
+        fputc('\n', stderr);
+        assert(0);
+    }
+    (expected ? accepted : refused)[host][field]++;
+}
 
 static void compare(const char *text)
 {
     for (size_t field = 0; field < SERVICE_FIELDS; field++) {
-        int matches = service_field_matches(field, text);
-        if (!service_fields[field].pattern) {
-            assert(matches);
-            continue;
+        for (size_t host = 0; host < 2; host++) {
+            if (is_compared(host, field))
+                compare_for(host, field, text);
         }
-        int expected = regexec(&patterns[field], text, 0, NULL, 0) == 0;
-        if (!matches != !expected) {
-            fprintf(stderr, "%s: pattern %d, matcher %d for",
-                    service_fields[field].key, expected, matches);
-            for (const char *byte = text; *byte; byte++)
-                fprintf(stderr, " %02x", (unsigned char)*byte);
-            fputc('\n', stderr);
-            assert(0);
-        }
-        (expected ? accepted : refused)[field]++;
+        if (!service_fields[field].pattern)
+            assert(service_field_matches(SERVICE_RULES_POSIX, field, text));
     }
 }
 
@@ -106,7 +123,7 @@ int main(void)
         ("sha256:0123456789abcdef0123456789abcdef"
          "0123456789abcdef0123456789abcdef"),
         "ghcr.io/a/b:1@sha256", "discovery.type", "_NAME_9", "my-profile_1",
-        "/data",
+        "/data", "Ubuntu-24.04",
     };
     /* The first and last byte of each range, those beside them, and what
      * stands in a set by itself. */
@@ -116,9 +133,13 @@ int main(void)
     for (int byte = 1; byte < 256; byte++)
         bytes[byte - 1] = (char)byte;
     for (size_t field = 0; field < SERVICE_FIELDS; field++) {
-        const char *pattern = service_fields[field].pattern;
-        assert(!pattern || regcomp(&patterns[field], pattern,
-                                   REG_EXTENDED | REG_NOSUB) == 0);
+        for (size_t host = 0; host < 2; host++)
+            assert(!is_compared(host, field) ||
+                   regcomp(&patterns[host][field],
+                           service_field_pattern(hosts[host], field),
+                           REG_EXTENDED | REG_NOSUB) == 0);
+        assert(is_compared(1, field) ==
+               (strcmp(service_fields[field].key, "image.profile") == 0));
     }
 
     compare_all("", bytes, sizeof(bytes), 2, "");
@@ -134,10 +155,12 @@ int main(void)
     compare_lengths("127.0.0.1:", '9', 8, "");
 
     for (size_t field = 0; field < SERVICE_FIELDS; field++) {
-        if (!service_fields[field].pattern)
-            continue;
-        assert(accepted[field] > 0 && refused[field] > 0);
-        regfree(&patterns[field]);
+        for (size_t host = 0; host < 2; host++) {
+            if (!is_compared(host, field))
+                continue;
+            assert(accepted[host][field] > 0 && refused[host][field] > 0);
+            regfree(&patterns[host][field]);
+        }
     }
     puts("service patterns: ok");
     return 0;

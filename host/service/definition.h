@@ -128,6 +128,16 @@ enum service_field_flag {
     SERVICE_FIELD_SHOWN = 1u << 2,
 };
 
+/* Whose rules. image.profile names a Docker VM of Hamn on POSIX and a WSL
+ * distribution on Windows, whose name can hold a dot, and the paths that
+ * config.yaml holds are those of the system that wrote it. All else is the
+ * same. The functions of this file mean POSIX; definition_internal.h has those
+ * that take rules. */
+enum service_rules {
+    SERVICE_RULES_POSIX,
+    SERVICE_RULES_WINDOWS,
+};
+
 /* One key. The limits and names that a schema needs are here and nowhere
  * else; the rules that relate keys to each other are in definition_parse.c
  * (definition_violation). A scalar of TEXT, LIST and MAP is taken as its text,
@@ -139,7 +149,8 @@ struct service_field {
     unsigned min, max;  /* NUMBER: value; TEXT: bytes; LIST, MAP: entries */
     unsigned item_max;  /* LIST, MAP: bytes of an entry or a value */
     /* What TEXT, each entry of a LIST or each name of a MAP matches: a POSIX
-     * extended expression that means the same in a JSON Schema. NULL: any. */
+     * extended expression that means the same in a JSON Schema. NULL: any.
+     * That of image.profile is for SERVICE_RULES_POSIX. */
     const char *pattern;
     const char *const *words; /* WORD: NULL-terminated; the first one is 1 */
     size_t offset;      /* in struct service_definition; not for OBJECT */
