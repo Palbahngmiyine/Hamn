@@ -112,7 +112,7 @@ static void forbid(cJSON *schema, const char *keyword, const char *text,
              failed);
 }
 
-/* The names that definition.c refuses in connects, without case. */
+/* The names that definition_parse.c refuses in connects, without case. */
 #define ANY_CASE_LOOPBACK \
     "[Ii][Pp]6-([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|" \
     "[Ll][Oo][Oo][Pp][Bb][Aa][Cc][Kk])"

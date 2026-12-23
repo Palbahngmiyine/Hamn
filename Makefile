@@ -236,7 +236,8 @@ $(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
 
 # The sources that parse are compiled into these tests a second time, for the
 # sanitizers.
-SERVICE_SETTINGS_SRCS := host/service/definition.c host/service/record.c \
+SERVICE_SETTINGS_SRCS := host/service/definition.c \
+	host/service/definition_parse.c host/service/record.c \
 	host/core/profile.c host/core/yaml_scan.c
 $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
 		$(SERVICE_PATTERNS_TEST): $(BUILD)/tests/%: \
@@ -260,7 +261,7 @@ $(SERVICE_POLICY_TEST): tests/host/test_service_policy.c host/service/policy.h \
 
 # Whatever allocates in the policy code is compiled into this test again, with
 # the allocator renamed to functions of the test that fail on request.
-SERVICE_FAULTS_SRCS := host/service/policy.c host/service/definition.c \
+SERVICE_FAULTS_SRCS := host/service/policy.c host/service/definition_parse.c \
 	vendor/libyaml/src/api.c
 $(SERVICE_DEFINITION_FAULTS_TEST): tests/host/test_service_definition_faults.c \
 		host/service/policy.h $(SERVICE_FAULTS_SRCS) $(HOST_TEST_OBJS)

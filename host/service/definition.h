@@ -129,7 +129,7 @@ enum service_field_flag {
 };
 
 /* One key. The limits and names that a schema needs are here and nowhere
- * else; the rules that relate keys to each other are in definition.c
+ * else; the rules that relate keys to each other are in definition_parse.c
  * (definition_violation). A scalar of TEXT, LIST and MAP is taken as its text,
  * whether or not it is quoted, so `PORT: 80` is the text "80". */
 struct service_field {
