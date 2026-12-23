@@ -33,6 +33,9 @@ int resolv_render(char *out, size_t capacity, const uint8_t (*servers)[4],
 
 /* Ports with a listening TCP socket: ascending, distinct, the lowest ones. */
 struct port_set {
+    /* Listeners on this local address, as TABLE writes it, are left out; NULL:
+     * none are. */
+    const char *hidden;
     uint16_t ports[INIT_PORTS_MAX];
     size_t count;
 };

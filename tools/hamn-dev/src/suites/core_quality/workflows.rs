@@ -639,6 +639,22 @@ pub fn ci_tests_the_service_init_on_arm64_linux() {
     assert!(arm64.iter().any(|entry| entry["runner"] == "ubuntu-24.04-arm" && entry["arch"] == "ARM64"));
 }
 
+/// The connection helper is in the kit for both architectures, and no gate on
+/// a Mac can build or run the static program of either.
+pub fn ci_tests_the_connection_helper_on_both_linux_architectures() {
+    let workflow: Value = serde_yaml::from_str(&read(CI)).unwrap_or_else(|error| panic!("{CI}: {error}"));
+    let linux = &workflow["jobs"]["linux"];
+    let steps = linux["steps"].as_sequence().expect("linux steps");
+    let step = steps.iter().find(|step| step["name"] == "Test the connection helper on Linux").expect("the helper step");
+    assert!(step["if"].is_null(), "the step must run on every runner of the job");
+    let run = step["run"].as_str().expect("the helper step runs a script");
+    assert!(lines(run).contains(&"make -s --no-print-directory -C guest helper test-helper"), "{run}");
+    let matrix = linux["strategy"]["matrix"]["include"].as_sequence().expect("linux matrix");
+    for arch in ["X64", "ARM64"] {
+        assert!(matrix.iter().any(|entry| entry["arch"] == arch), "no {arch} runner");
+    }
+}
+
 /// Publication runs on GitHub-hosted Linux, where the darwin-arm64
 /// candidate client cannot run. The candidate job therefore records the
 /// client's acceptance of the exact manifest publication generates, with

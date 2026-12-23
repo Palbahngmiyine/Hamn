@@ -69,13 +69,14 @@ static void port_set_add(struct port_set *set, uint16_t port)
 
 void port_set_scan(struct port_set *set, FILE *table)
 {
-    char line[512];
+    char line[512], address[33];
     unsigned port, state;
     while (fgets(line, sizeof(line), table)) {
         /* "  0: 0100007F:1F90 00000000:0000 0A ..."; the heading has no ':'. */
-        if (sscanf(line, " %*u: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x", &port,
-                   &state) == 2 &&
-            state == TCP_STATE_LISTEN && port > 0 && port <= 65535)
+        if (sscanf(line, " %*u: %32[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x",
+                   address, &port, &state) == 3 &&
+            state == TCP_STATE_LISTEN && port > 0 && port <= 65535 &&
+            !(set->hidden && strcmp(address, set->hidden) == 0))
             port_set_add(set, (uint16_t)port);
     }
 }

@@ -74,6 +74,10 @@ pub fn main(filters: &[String]) -> ExitCode {
             ),
             case("ci_tests_the_service_init_on_arm64_linux", workflows::ci_tests_the_service_init_on_arm64_linux),
             case(
+                "ci_tests_the_connection_helper_on_both_linux_architectures",
+                workflows::ci_tests_the_connection_helper_on_both_linux_architectures,
+            ),
+            case(
                 "publish_job_promotes_a_keyless_immutable_release",
                 workflows::publish_job_promotes_a_keyless_immutable_release,
             ),

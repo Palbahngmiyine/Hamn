@@ -123,6 +123,15 @@ jobs:
             build-essential iproute2 nftables
           make -s --no-print-directory -C guest test-init
           sudo make -s --no-print-directory -C guest test-init-linux
+      # The connection helper runs in containers on Linux of both
+      # architectures. Built here as its image needs it, one static program,
+      # and tested in this architecture; its tests also run on macOS.
+      - name: Test the connection helper on Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -s --no-print-directory -C guest helper test-helper
+          file guest/build/hamn-helper | grep -F "statically linked"
 
   # Windows has no Nix, so the runner's preinstalled rustup installs the
   # toolchain rust-toolchain.toml pins (rustup checks its digests). build.rs

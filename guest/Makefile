@@ -62,6 +62,18 @@ INIT_FIXTURE := $(TEST_BUILD)/init-service-fixture
 INIT_UNDER_TEST := $(TEST_BUILD)/hamn-init-in-namespaces
 INIT_LINUX_TEST := $(TEST_BUILD)/test_init_linux
 
+# The connection helper: one static program in a container of its own on Linux
+# and Windows hosts (design 17.3). All of it also builds and is tested on macOS.
+HELPER_SRCS := helper/main.c helper/mux.c helper/local.c helper/probe.c \
+               init/netfiles.c
+HELPER_HDRS := $(wildcard helper/*.h) init/frame.h init/limits.h init/netfiles.h
+HELPER_BIN := build/hamn-helper
+HELPER_TEST := $(TEST_BUILD)/test_helper
+HELPER_LOOP_TEST := $(TEST_BUILD)/test_helper_loop
+HELPER_UNDER_TEST := $(TEST_BUILD)/hamn-helper-under-test
+HELPER_PROGRAM_TEST := $(TEST_BUILD)/test_helper_program
+HELPER_DOCKER_TEST := $(TEST_BUILD)/test_helper_docker
+
 all: $(AGENT_BIN) $(GUEST_JSON_BIN)
 
 $(AGENT_BIN): $(AGENT_SRCS) Makefile
@@ -225,8 +237,57 @@ $(INIT_LINUX_TEST): tests/test_init_linux.c Makefile
 test-init-linux: $(INIT_LINUX_TEST) $(INIT_UNDER_TEST) $(INIT_FIXTURE)
 	$(INIT_LINUX_TEST) $(INIT_UNDER_TEST) $(INIT_FIXTURE)
 
+helper: $(HELPER_BIN)
+
+# Static, because its image has nothing else.
+$(HELPER_BIN): $(HELPER_SRCS) $(HELPER_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(INIT_FLAGS) -static -s $(HELPER_SRCS) -o $@
+
+# local.c is part of test_helper.c, which watches its calls.
+$(HELPER_TEST): tests/test_helper.c tests/helper_frame_golden.h \
+		$(HELPER_SRCS) $(HELPER_HDRS) Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_helper.c helper/mux.c \
+		helper/probe.c init/netfiles.c -o $@
+
+# So is main.c of test_helper_loop.c, which plays the host for its output.
+$(HELPER_LOOP_TEST): tests/test_helper_loop.c $(HELPER_SRCS) $(HELPER_HDRS) \
+		Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_helper_loop.c helper/mux.c \
+		helper/local.c helper/probe.c init/netfiles.c -o $@
+
+$(HELPER_UNDER_TEST): $(HELPER_SRCS) $(HELPER_HDRS) Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) $(HELPER_SRCS) -o $@
+
+$(HELPER_PROGRAM_TEST): tests/test_helper_program.c tests/helper_peer.c \
+		tests/helper_peer.h Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_helper_program.c \
+		tests/helper_peer.c -pthread -o $@
+
+# HELPER_TEST_SEED repeats the random parts of an earlier run.
+test-helper: $(HELPER_TEST) $(HELPER_LOOP_TEST) $(HELPER_PROGRAM_TEST) \
+		$(HELPER_UNDER_TEST)
+	$(HELPER_TEST) $(HELPER_TEST_SEED)
+	$(HELPER_LOOP_TEST)
+	$(HELPER_PROGRAM_TEST) $(HELPER_UNDER_TEST) $(HELPER_TEST_SEED)
+
+# Static, because it is also the service and the app in containers.
+$(HELPER_DOCKER_TEST): tests/test_helper_docker.c tests/helper_peer.c \
+		tests/helper_peer.h Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) -static tests/test_helper_docker.c \
+		tests/helper_peer.c -pthread -o $@
+
+# Linux with a Docker Engine; tests/test_helper_docker.c says what it touches.
+test-helper-docker: $(HELPER_DOCKER_TEST) $(HELPER_BIN)
+	$(HELPER_DOCKER_TEST) $(HELPER_BIN)
+
 .PHONY: all install install-common clean init boot-kit test-init \
-	test-init-linux \
+	test-init-linux helper test-helper test-helper-docker \
 	image-tool test-agent test-cri-status \
 	test-mount-inotify test-deployment-transaction test-strict-json \
 	test-image-tools
