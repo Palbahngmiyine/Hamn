@@ -563,7 +563,7 @@ static void test_isolation(void)
     CHECK(ip[0] && strncmp(address, ip, strlen(ip)) == 0 &&
           strcmp(address + strlen(ip), ":7000") == 0);
     check_privileges(PREFIX "receive");
-    snprintf(role, sizeof(role), "send %s 2500", address);
+    snprintf(role, sizeof(role), "send %s 4000", address);
     int64_t begun = now_ms();
     const char *text = answer("--network bridge", role);
     printf("  %s (%lld ms)\n", strchr(text, '\n') ? strchr(text, '\n') + 1 : text,
@@ -579,9 +579,7 @@ static void test_isolation(void)
     scenario = "a sender whose next hop answers nobody";
     run("docker network create -o com.docker.network.bridge.inhibit_ipv4=true "
         DEAD_NETWORK);
-    char shortest[128];
-    snprintf(shortest, sizeof(shortest), "send %s 2000", address);
-    text = answer("--network " DEAD_NETWORK, shortest);
+    text = answer("--network " DEAD_NETWORK, role);
     printf("  next hop dead: %s", strchr(text, '\n') ? strchr(text, '\n') + 1
                                                      : text);
     CHECK(strncmp(text, "ready ", 6) == 0 && strstr(text, "result failed\n") &&

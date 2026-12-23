@@ -251,9 +251,9 @@ static void test_no_answer(void)
     scenario = "no answer";
     silent_port = port;
     int64_t begun = now_ms();
-    struct process sender = start(SEND, port, 300);
+    struct process sender = start(SEND, port, ISOLATION_WAIT_MIN_MS);
     CHECK(ended(&sender, errors) == 0);
-    CHECK(now_ms() - begun >= 300);
+    CHECK(now_ms() - begun >= ISOLATION_WAIT_MIN_MS);
     CHECK(says_ready_and(&sender, "result timeout\n") && errors[0] == '\0');
 
     scenario = "the host leaves while the sender waits";
@@ -272,7 +272,8 @@ static void test_no_answer(void)
 }
 
 /* A next hop or a receiver that nobody finds: the kernel says so after 3 s,
- * and that is no barrier, however short the wait that the host asks for. */
+ * and that is no barrier. The shortest wait that the host can ask for is
+ * longer. */
 static void test_unreachable(void)
 {
     char errors[256];
@@ -294,14 +295,14 @@ static void test_no_network(void)
     for (enum role role = RECEIVE; role <= SEND; role++) {
         scenario = "no address of its own";
         without_network = 1;
-        struct process p = start(role, free_port(), 300);
+        struct process p = start(role, free_port(), ISOLATION_WAIT_MIN_MS);
         CHECK(ended(&p, errors) == 1);
         CHECK(p.length == 0 && strstr(errors, "no network has an IPv4 address"));
         without_network = 0;
 
         scenario = "an own address that does not answer";
         silent_port = 1;
-        p = start(role, free_port(), 300);
+        p = start(role, free_port(), ISOLATION_WAIT_MIN_MS);
         CHECK(ended(&p, errors) == 1);
         CHECK(p.length == 0 && strstr(errors, "connect to the own address"));
         silent_port = 0;
