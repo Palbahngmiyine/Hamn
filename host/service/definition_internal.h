@@ -24,8 +24,9 @@ const char *service_field_pattern(enum service_rules rules, size_t field);
 int service_field_matches(enum service_rules rules, size_t field,
                           const char *text);
 
-/* service_definition_parse, _parse_stored and _text under rules.
- * What one of them accepts, the other two accept under the same rules. */
+/* service_definition_parse, _parse_stored and _text under rules. A name in
+ * image.profile that the first one accepts is one for the other two under the
+ * same rules. What _text writes, _parse_stored reads under the same rules. */
 int service_definition_parse_for(enum service_rules rules, const char *text,
                                  size_t length,
                                  struct service_definition *definition,

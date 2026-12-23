@@ -10,7 +10,9 @@
 //!
 //! Nothing here reads a file, a clock or the environment, and nothing panics
 //! for an input: a refused one is an [`Error`] with the reason of C, which is
-//! printable ASCII and holds no value of the definition.
+//! printable ASCII. It can quote names (of a service, a setting, a variable or a
+//! secret) and an address, but no value of `env`, `image.build.args`, `command`,
+//! `args` or a secret.
 #![cfg_attr(not(test), allow(dead_code, reason = "the container backend (tasks 15 and 16) uses it"))]
 
 use std::{

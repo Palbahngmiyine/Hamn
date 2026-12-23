@@ -223,7 +223,8 @@ hamn_policy_status hamn_policy_machine_step(
     struct hamn_policy_machine *machine, const struct hamn_policy_event *event,
     uint64_t elapsed_ms, uint64_t awake_ms, struct hamn_policy_output *output);
 /* The name of value index of a kind ("event", "action", "listen", "result",
- * "reason", "state"), such as "GUEST_READY"; NULL past the last one. Rust's
+ * "reason", "state"; with a NUL at the end), such as "GUEST_READY"; NULL past
+ * the last one and for another kind. Rust's
  * test compares its enums with these, so no order can drift. Static. */
 const char *hamn_policy_machine_name(const char *kind, uint32_t index);
 

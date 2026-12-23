@@ -231,6 +231,51 @@ fn a_refusal_names_the_rule_and_a_failure_its_kind() {
     assert_eq!(web.secret("KEY").unwrap().expose(), "secret-value");
 }
 
+/// A reason goes to a terminal, a log and a result. It may quote a name, but
+/// not what stands for a value, wherever the text around it is broken.
+#[test]
+fn a_reason_quotes_names_and_no_value() {
+    const VALUE: &str = "hidden-value";
+    let reason = |result: Result<Definition, Error>| match result {
+        Ok(_) | Err(Error::NoMemory) => String::new(),
+        Err(Error::Invalid(reason) | Error::NotStorable(reason)) => reason,
+    };
+    let twice = small_text("web", "  connects: [db, db]\n");
+    assert_eq!(reason(Definition::parse(Host::Posix, &twice)), "spec.connects: db is there twice");
+
+    let file = FULL
+        .replace("build-value", VALUE)
+        .replace("argument-value", VALUE)
+        .replace("[run]", &format!("[run, {VALUE}]"))
+        .replace("environment-value", VALUE);
+    let config = String::from_utf8(stored().text().unwrap().as_bytes().to_vec())
+        .unwrap()
+        .replace("build-value", VALUE)
+        .replace("argument-value", VALUE)
+        .replace("environment-value", VALUE)
+        .replace("secret-value", VALUE);
+    assert_eq!((file.matches(VALUE).count(), config.matches(VALUE).count()), (4, 4));
+    let mut refused = 0;
+    for (form, text) in [(corpus::Form::File, file), (corpus::Form::Stored, config)] {
+        for at in 0..=text.len() {
+            if !text.is_char_boundary(at) {
+                continue;
+            }
+            let (before, after) = text.split_at(at);
+            for piece in ["", "\n", "\n  ", ": ", "- ", "\"", "'", "[", "]", "{", "}", "#", "&", "*", "!", "\0"] {
+                for cut in [0, 1, 8] {
+                    let Some(rest) = after.get(cut..) else { continue };
+                    let text = [before, piece, rest].concat();
+                    let reason = reason(reference::read(Host::Posix, form, text.as_bytes()));
+                    refused += usize::from(!reason.is_empty());
+                    assert!(!reason.contains(VALUE), "{reason}\n{text}");
+                }
+            }
+        }
+    }
+    assert!(refused > 10_000, "{refused}");
+}
+
 #[test]
 fn settings_that_fit_one_by_one_can_be_too_much_together() {
     let variables: String = (0..4).map(|index| format!("    V{index}: \"{}\"\n", "a".repeat(16300))).collect();
