@@ -572,7 +572,7 @@ static int without_result(struct wake *wake, struct service_outcome *failed)
     char reason[SERVICE_REASON_CAP];
     struct stat status;
     struct vm_lifecycle_lock lock;
-    char path[PROFILE_PATH_CAP + 32];
+    char path[PROFILE_PATH_CAP + 32], program[PATH_MAX];
     snprintf(path, sizeof(path), "%s/service-start.json", wake->handle.dir);
     for (;;) {
         /* Whoever wakes the service now holds the lock until it has a result. */
@@ -603,6 +603,10 @@ static int without_result(struct wake *wake, struct service_outcome *failed)
             else if (is_stopped(wake))
                 logerr("service %s was stopped while it started",
                        wake->job.name);
+            else if (service_job_program_gone(&wake->job, program))
+                logerr("service %s is registered with %s, which is not there; "
+                       "put it back, or use vm stop and vm start to register "
+                       "the service with this hamn", wake->job.name, program);
             else
                 logerr("the process of service %s ended without a result; see "
                        "%s", wake->job.name, wake->job.log);

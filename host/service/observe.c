@@ -153,7 +153,7 @@ static int read_limits(const char *dir, struct admission_limits *limits,
     return -1;
 }
 
-static cJSON *wake_json(const struct service_definition *definition,
+static cJSON *wake_json(const struct service_definition *definition, int asleep,
                         struct service_host *host, int *failed)
 {
     static const struct {
@@ -179,9 +179,16 @@ static cJSON *wake_json(const struct service_definition *definition,
     struct admission_request request = { definition->cpus,
                                          definition->mem_mib };
     unsigned refused = admission_decide(&host->snapshot, &request, &limits);
+    /* vm start registers a stopped service anew, with the program it is. */
+    struct service_job job;
+    char program[PATH_MAX];
+    int gone = asleep && service_job_init(&job, definition->name) == 0 &&
+        service_job_program_gone(&job, program);
     cJSON *wake = cJSON_CreateObject();
-    add(wake, "admitted", cJSON_CreateBool(refused == 0), failed);
+    add(wake, "admitted", cJSON_CreateBool(refused == 0 && !gone), failed);
     cJSON *codes = add(wake, "reasons", cJSON_CreateArray(), failed);
+    if (gone)
+        push(codes, cJSON_CreateString("programMissing"), failed);
     for (size_t index = 0; index < COUNT(reasons); index++) {
         if (refused & reasons[index].bit)
             push(codes, cJSON_CreateString(reasons[index].code), failed);
@@ -436,9 +443,10 @@ static cJSON *row_of(const struct service_definition *definition,
     add(row, "openConnections", told_number(told, "openConnections"), failed);
     add(row, "lastActivityMs", told_number(told, "lastActivityMs"), failed);
     add(row, "readySinceMs", told_number(told, "readySinceMs"), failed);
-    int idle = strcmp(state, "stopped") == 0 || strcmp(state, "asleep") == 0;
-    add(row, "wake", idle ? wake_json(definition, host, failed) :
-                            cJSON_CreateNull(), failed);
+    int asleep = strcmp(state, "asleep") == 0;
+    add(row, "wake", asleep || strcmp(state, "stopped") == 0 ?
+        wake_json(definition, asleep, host, failed) : cJSON_CreateNull(),
+        failed);
     add(row, "lastResult", result_json(definition->dir, definition->port,
                                        detailed, failed), failed);
     return row;

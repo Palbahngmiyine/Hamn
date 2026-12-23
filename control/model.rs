@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 #[serde(default, deny_unknown_fields)]
 #[command(name = "hamn", version = crate::platform::version(), about = "VM, Docker and Kubernetes console",
     long_about = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on macOS: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it.\nvm stop keeps the disks and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.",
-    after_help = "Operations and their arguments: hamn --headless capabilities")]
+    after_help = "Operations and their arguments: hamn --headless capabilities (about 65 KB of JSON on one line; data.operations has an entry for each). For a service, vm schema and this help are enough.")]
 pub struct Request {
     #[arg(long)]
     pub uid: Option<String>,
@@ -290,8 +290,9 @@ impl Request {
     pub fn service_impact(&self) -> Option<&'static str> {
         Some(match self.operation().as_str() {
             "vm apply" if self.start => "Build or find the image, then replace the service with this version and start it. The running version answers until then; at the replacement its open connections end. If the new version does not answer, the previous settings and root disk come back, and what the new one wrote to the data disk stays. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost.",
-            "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker VM of image.profile builds and converts the image and must run. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost. Without --start the service is not started.",
+            "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker VM of image.profile builds and converts the image and must run. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost. Without --start the service is not started, and a running one is refused; with --start a running one is replaced.",
             "vm start" => "Start the service, wait until it answers, and open its address. The services it connects to are opened first. With idleSeconds it sleeps when unused, and a connection wakes it.",
+            "vm status" => "Read the state without changing it or waking the service: running, asleep (the next connection wakes it), stopped (connections are refused until vm start), starting, stopping or unknown.",
             "vm stop" => "Stop the service: its open connections end, and until the next vm start new ones are refused and do not wake it. Its data disk and settings are kept.",
             "vm delete" if self.purge => "Stop the service and permanently delete it: its settings, stored secrets, logs, root disk and data disk with everything on it. Its open connections end.",
             "vm delete" => "Stop the service and remove it from active listings, with its root disk. Its open connections end. Its data disk and settings are kept, and vm apply brings it back.",
@@ -1006,7 +1007,7 @@ mod tests {
             assert!(started.impact().contains(part), "{part}: {}", started.impact());
         }
         let status = Request { words: vec!["vm".into(), "status".into()], service: true, ..Default::default() };
-        assert_eq!(status.impact(), "Read the selected resource without changing it.");
+        assert!(status.impact().contains("asleep (the next connection wakes it)"), "{}", status.impact());
     }
     #[test]
     fn only_vm_apply_adds_its_arguments_to_the_worker_request() {

@@ -91,6 +91,12 @@ char *service_job_plist(const struct service_job *job,
  * service that sleeps is registered. */
 int service_job_registered(const struct service_job *job);
 
+/* 1 with the path when the program that the property list of a registered
+ * service names is not there: launchd keeps the socket then, but can start no
+ * process for it. 0 when it is there, or when no list can be read. */
+int service_job_program_gone(const struct service_job *job,
+                             char program[PATH_MAX]);
+
 /* How long launchd lets the process run on after SIGTERM before it kills it. A
  * process stops its guest within that time (service/machine.h). */
 #define SERVICE_JOB_EXIT_SEC 30

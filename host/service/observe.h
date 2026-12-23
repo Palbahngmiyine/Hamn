@@ -60,8 +60,10 @@ void service_host_release(struct service_host *host);
  *                 why it is awake, or null when its process did not tell
  *   "wake"        whether a wake would be admitted now with the limits of the
  *                 last vm start: {"admitted", "reasons", "runningMemoryMiB",
- *                 "totalMemoryMiB"} with the codes of admission_admit, and
- *                 null for what cannot be measured; {"error"} when the limits cannot be read;
+ *                 "totalMemoryMiB"} with the codes of admission_admit, or
+ *                 programMissing when the hamn that launchd would start is not
+ *                 there (service_job_program_gone), and null for what cannot
+ *                 be measured; {"error"} when the limits cannot be read;
  *                 null for a service that has a VM or may have one
  *   "lastResult"  how the last wake ended, or null: {"result", "reason",
  *                 "timeMs", "message", "exitCode", "signal", "outOfMemory",

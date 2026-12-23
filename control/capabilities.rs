@@ -153,7 +153,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         );
         add(
             "dry-run",
-            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for"}),
+            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for. For a service, version is the stored definition, the same value as definitionVersion of vm status; definitionVersion here is the hash of the file, and differs from it also when nothing changed"}),
             false,
         );
         add(
@@ -193,7 +193,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; a profile that does not exist is reported as alreadyAbsent"}),
+            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent"}),
             false,
         );
     }
@@ -355,7 +355,8 @@ mod tests {
         assert!(stop["impact"].as_str().unwrap().contains("containers"));
         assert!(stop["serviceImpact"].as_str().unwrap().contains("connections end"));
         for (name, kept) in [("vm stop", "until the next vm start new ones are refused"), ("vm delete", "data disk and settings are kept"),
-            ("vm reset", "data disk and settings are kept"), ("vm start", "a connection wakes it")] {
+            ("vm reset", "data disk and settings are kept"), ("vm start", "a connection wakes it"),
+            ("vm status", "asleep (the next connection wakes it)")] {
             let operation = operation_for(name, true, Platform::MacVm);
             assert!(operation["serviceImpact"].as_str().unwrap().contains(kept), "{operation}");
             let impact = operation["impact"].as_str().unwrap();

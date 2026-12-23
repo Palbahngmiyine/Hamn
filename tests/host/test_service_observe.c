@@ -25,6 +25,7 @@
 #include "cjson/cJSON.h"
 #include "core/control.h"
 #include "core/log.h"
+#include "service/launchd.h"
 #include "service/record.h"
 #include "vmrun/ctlsock.h"
 #include "vmrun/owner.h"
@@ -563,6 +564,36 @@ static void a_wake_is_judged_with_the_limits_of_the_last_start(void)
     REQUIRE(unlink(at(".hamn/web/service-admission.json")) == 0);
 }
 
+static void no_wake_is_promised_without_the_program(void)
+{
+    struct service_job job;
+    char text[1024];
+    make_service("web", "");
+    REQUIRE(service_job_init(&job, "web") == 0);
+    write_file("registered/web", "", 0600);
+    snprintf(text, sizeof(text), "<plist version=\"1.0\"><dict>"
+             "<key>ProgramArguments</key><array><string>%s</string></array>"
+             "</dict></plist>", at("hamn"));
+    REQUIRE(strncmp(job.plist, home, strlen(home)) == 0);
+    write_file(job.plist + strlen(home) + 1, text, 0600);
+    cJSON *value = query("web");
+    SHOWS(value, "state", "\"asleep\"");
+    SHOWS(value, "wake.admitted", "false");
+    REQUIRE(strstr(shown(value, "wake.reasons"), "\"programMissing\""));
+    cJSON_Delete(value);
+    write_file("hamn", "", 0700);
+    value = query("web");
+    REQUIRE(!strstr(shown(value, "wake.reasons"), "programMissing"));
+    cJSON_Delete(value);
+    REQUIRE(unlink(at("hamn")) == 0 && unlink(at("registered/web")) == 0);
+    /* vm start registers a stopped one with the program that runs then. */
+    value = query("web");
+    SHOWS(value, "state", "\"stopped\"");
+    REQUIRE(!strstr(shown(value, "wake.reasons"), "programMissing"));
+    cJSON_Delete(value);
+    REQUIRE(unlink(job.plist) == 0);
+}
+
 static void a_result_is_told_in_a_sentence(void)
 {
     static const struct {
@@ -756,6 +787,7 @@ int main(void)
         a_service_that_cannot_be_read_keeps_its_kind_and_state();
         a_service_that_lost_its_kind_is_still_one();
         a_wake_is_judged_with_the_limits_of_the_last_start();
+        no_wake_is_promised_without_the_program();
         a_result_is_told_in_a_sentence();
         an_unfinished_replacement_is_told();
         reading_wakes_nothing_and_changes_nothing();

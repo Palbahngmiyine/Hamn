@@ -282,6 +282,49 @@ char *service_job_plist(const struct service_job *job,
     return text;
 }
 
+/* The first of ProgramArguments in the property list at path, or -1. */
+static int listed_program(const char *path, char program[PATH_MAX])
+{
+    /* A list of Hamn has some 2 KiB. */
+    UInt8 data[16384];
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    ssize_t length = read(fd, data, sizeof(data));
+    close(fd);
+    if (length <= 0)
+        return -1;
+    CFDataRef text = CFDataCreate(NULL, data, length);
+    CFPropertyListRef list = text ? CFPropertyListCreateWithData(NULL, text,
+        kCFPropertyListImmutable, NULL, NULL) : NULL;
+    int rc = -1;
+    if (list && CFGetTypeID(list) == CFDictionaryGetTypeID()) {
+        CFTypeRef arguments =
+            CFDictionaryGetValue(list, CFSTR("ProgramArguments"));
+        CFTypeRef first = arguments &&
+            CFGetTypeID(arguments) == CFArrayGetTypeID() &&
+            CFArrayGetCount(arguments) > 0 ?
+            CFArrayGetValueAtIndex(arguments, 0) : NULL;
+        if (first && CFGetTypeID(first) == CFStringGetTypeID() &&
+            CFStringGetFileSystemRepresentation(first, program, PATH_MAX))
+            rc = 0;
+    }
+    if (list)
+        CFRelease(list);
+    if (text)
+        CFRelease(text);
+    return rc;
+}
+
+int service_job_program_gone(const struct service_job *job,
+                             char program[PATH_MAX])
+{
+    struct stat status;
+    return (listed_program(job->plist, program) == 0 ||
+            listed_program(job->login_plist, program) == 0) &&
+        stat(program, &status) != 0 && (errno == ENOENT || errno == ENOTDIR);
+}
+
 int service_job_login_names(struct service_list *names)
 {
     char hash[SERVICE_HOME_HASH_CAP], prefix[64], path[PROFILE_PATH_CAP];

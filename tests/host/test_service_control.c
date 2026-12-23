@@ -178,6 +178,18 @@ static void a_failure_ends_only_the_own_registration(void)
                 !there(HAMN("web/service-start.json")));
     }
     REQUIRE(calls("bootout") == 0 && calls("bootstrap") == 0);
+    /* launchd cannot start a program that is gone, and logs nothing. */
+    char list[8192], *program;
+    snprintf(list, sizeof(list), "%s", text_of(job("web").plist));
+    REQUIRE((program = strstr(list, "<array>")) &&
+            (program = strstr(program, "<string>/")));
+    program[strlen("<string>/")] = '!'; /* a folder that is not there */
+    put(job("web").plist, list);
+    EXPECT(run_start, "web", FAILED, "which is not there; put it back");
+    REQUIRE(registered("web"));
+    put(at("plan-web"), "ready");
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    EXPECT(run_start, "web", OK, NULL);
 }
 
 /* What reads the start of the process must not take it for one that has ended:

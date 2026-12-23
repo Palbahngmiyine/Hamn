@@ -181,7 +181,9 @@ What to know:
   the names of environment variables in `build.secrets` and read them with
   `RUN --mount=type=secret`.
 - The values of `build.secrets` and `secretEnv` come from the environment of
-  `vm apply`. No result shows them, not even in `output`; of a value with
+  `vm apply`. Those of `secretEnv` are stored: `vm start` does not need them
+  again, and a later `vm apply` keeps the stored value of a name that is not
+  set. No result shows them, not even in `output`; of a value with
   several lines, only a line of nothing but brackets and commas can stay
   visible. `vm logs` shows what the service itself printed as it is;
   `vm diagnostics` leaves that out.

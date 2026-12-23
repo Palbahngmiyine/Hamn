@@ -582,6 +582,42 @@ static void a_missing_login_session_has_no_registration(void)
     assert(!strstr(log_last_error(), "may still be registered"));
 }
 
+static void a_program_that_is_gone_is_named(void)
+{
+    begin("home");
+    char program[PATH_MAX], hamn[PATH_MAX], *text;
+    snprintf(hamn, sizeof(hamn), "%s", fake("hamn a&b"));
+    struct service_job_settings settings = ASLEEP;
+    settings.program = hamn;
+    assert(service_job_program_gone(&job, program) == 0);
+    for (int at_login = 0; at_login < 2; at_login++) {
+        const char *list = at_login ? job.login_plist : job.plist;
+        settings.at_login = at_login;
+        assert(service_job_register(&job, &settings) == 0);
+        assert(service_job_program_gone(&job, program) == 1 &&
+               strcmp(program, hamn) == 0);
+        write_text(hamn, "");
+        assert(service_job_program_gone(&job, program) == 0);
+        assert(unlink(hamn) == 0);
+        /* A list that cannot be read is no reason to blame the program. */
+        assert((text = service_job_plist(&job, &settings)));
+        text[strlen(text) / 2] = '\0';
+        const char *const damaged[] = { "", "not a list", text,
+            "<plist version=\"1.0\"><array/></plist>",
+            "<plist version=\"1.0\"><dict/></plist>",
+            "<plist version=\"1.0\"><dict><key>ProgramArguments</key>"
+            "<array/></dict></plist>",
+            "<plist version=\"1.0\"><dict><key>ProgramArguments</key>"
+            "<array><integer>1</integer></array></dict></plist>" };
+        for (size_t i = 0; i < sizeof(damaged) / sizeof(damaged[0]); i++) {
+            write_text(list, damaged[i]);
+            assert(service_job_program_gone(&job, program) == 0);
+        }
+        free(text);
+        assert(service_job_unregister(&job) == 0);
+    }
+}
+
 /* Only these answers of launchctl say whether a service is registered. */
 static void an_unknown_answer_is_not_taken_for_unregistered(void)
 {
@@ -768,6 +804,7 @@ static const struct {
     CASE(an_unregistration_waits_for_the_process),
     CASE(a_missing_login_session_has_no_registration),
     CASE(an_unknown_answer_is_not_taken_for_unregistered),
+    CASE(a_program_that_is_gone_is_named),
     CASE(a_start_names_its_process),
     CASE(both_sockets_are_taken),
     CASE(a_wrong_socket_is_refused_and_nothing_stays_open),

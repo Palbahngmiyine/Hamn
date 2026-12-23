@@ -93,7 +93,8 @@ static const char *description(const char *key)
         { "env", "Environment variables. Kept in a private file; for a secret "
           "use secretEnv." },
         { "secretEnv", "Names of variables whose values vm apply takes from "
-          "its own environment. None may be in env too." },
+          "its own environment and stores for every later start. A name that is "
+          "not set there keeps its stored value. None may be in env too." },
         { "atLogin", "Also open the address after every login of this user." },
     };
     for (size_t index = 0; index < sizeof(texts) / sizeof(texts[0]); index++) {
