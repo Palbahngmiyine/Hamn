@@ -237,7 +237,7 @@ $(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
 # The sources that parse are compiled into these tests a second time, for the
 # sanitizers.
 SERVICE_SETTINGS_SRCS := host/service/definition.c host/service/record.c \
-	host/core/profile.c
+	host/core/profile.c host/core/yaml_scan.c
 $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
 		$(SERVICE_PATTERNS_TEST): $(BUILD)/tests/%: \
 		tests/host/%.c $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
