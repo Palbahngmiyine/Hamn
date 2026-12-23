@@ -568,8 +568,10 @@ struct RawSettings {
     min_battery_percent: *const c_char,
 }
 
-/// `struct hamn_policy_limits`: what the settings of a user mean.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// `struct hamn_policy_limits`: what the settings of a user mean. Only
+/// [`Limits::parse`] makes one, since C has the defaults; there is no `Default`
+/// here, whose zeros would refuse every start.
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Limits {
     memory_reserve_mib: u64,
@@ -588,7 +590,9 @@ impl Limits {
             max_load_per_cpu: raw(settings.max_load_per_cpu),
             min_battery_percent: raw(settings.min_battery_percent),
         };
-        let mut limits = Self::default();
+        // C writes over all of it.
+        let mut limits =
+            Self { memory_reserve_mib: 0, max_load_per_cpu: 0.0, refused_pressure: 0, min_battery_percent: 0 };
         let mut reason = Reason::new();
         // SAFETY: each text is NULL or outlives the call, and both outputs are
         // valid for writes.
