@@ -123,7 +123,11 @@ int profile_path_within(const char *base, const char *path)
         (base[length - 1] == '/' || path[length] == '\0' || path[length] == '/');
 }
 
-static int canonical_owned_directory(const char *path, char output[PATH_MAX],
+_Static_assert(PROFILE_PATH_CAP >= PATH_MAX,
+               "realpath writes up to PATH_MAX bytes");
+
+static int canonical_owned_directory(const char *path,
+                                     char output[PROFILE_PATH_CAP],
                                      int reject_symlinks)
 {
     struct stat status;
@@ -138,13 +142,14 @@ static int canonical_owned_directory(const char *path, char output[PATH_MAX],
     return 0;
 }
 
-int profile_home_source(const char *home, char source[PATH_MAX])
+int profile_home_source(const char *home, char source[PROFILE_PATH_CAP])
 {
     return canonical_owned_directory(home, source, 0);
 }
 
 int profile_mount_source(const struct profile_mount *mount,
-                         const char *home_real, char source[PATH_MAX])
+                         const char *home_real,
+                         char source[PROFILE_PATH_CAP])
 {
     if (canonical_owned_directory(mount->location, source, 1) != 0 ||
         (mount->writable && !profile_path_within(home_real, source)))

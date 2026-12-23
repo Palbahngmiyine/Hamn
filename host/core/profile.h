@@ -6,14 +6,16 @@
 #include <stdio.h>
 
 #define PROFILE_NAME_CAP 64
+/* Capacity of a path that Hamn stores, with the terminating NUL. The same on
+ * every system, unlike PATH_MAX: it decides which definition is valid. */
 #define PROFILE_PATH_CAP 1024
 #define PROFILE_MAX_MOUNTS 16
 #define PROFILE_MAX_HOOKS 16
 #define PROFILE_HOOK_COMMAND_CAP 1024
 
 struct profile_mount {
-    char location[PATH_MAX];
-    char mount_point[PATH_MAX];
+    char location[PROFILE_PATH_CAP];
+    char mount_point[PROFILE_PATH_CAP];
     int writable;
 };
 
@@ -105,9 +107,10 @@ int profile_path_normalized(const char *path, int allow_root);
  * resolved source, -1 for an inaccessible directory or one this user does
  * not own. Custom mounts must already be canonical, and writable ones
  * must lie within home_real, the canonical absolute HOME. */
-int profile_home_source(const char *home, char source[PATH_MAX]);
+int profile_home_source(const char *home, char source[PROFILE_PATH_CAP]);
 int profile_mount_source(const struct profile_mount *mount,
-                         const char *home_real, char source[PATH_MAX]);
+                         const char *home_real,
+                         char source[PROFILE_PATH_CAP]);
 
 /* ~/.hamn path. Successful calls return buf. */
 const char *hamn_home(char *buf, size_t cap);
