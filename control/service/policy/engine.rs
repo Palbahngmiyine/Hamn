@@ -8,15 +8,30 @@ use super::{resources::Abilities, system::System};
 use serde_json::Value;
 use std::fmt;
 
-/// The address of an engine on this computer, as it is recorded. Two addresses
-/// that differ count as two engines.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The address of an engine on this computer, as it is recorded. An engine
+/// that is chosen again must have an equal one; the case of a pipe name means
+/// nothing to Windows. Addresses that differ can still lead to one engine:
+/// through a link, or by the two pipes of Docker Desktop. See
+/// `accounting::Other`.
+#[derive(Clone, Debug)]
 pub enum Address {
     /// The absolute path of a Unix socket.
     Unix(String),
     /// The name of a named pipe of this computer.
     Pipe(String),
 }
+
+impl PartialEq for Address {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unix(path), Self::Unix(other)) => path == other,
+            (Self::Pipe(name), Self::Pipe(other)) => name.eq_ignore_ascii_case(other),
+            (Self::Unix(_), Self::Pipe(_)) | (Self::Pipe(_), Self::Unix(_)) => false,
+        }
+    }
+}
+
+impl Eq for Address {}
 
 impl fmt::Display for Address {
     /// As `DOCKER_HOST` has it.
@@ -396,6 +411,19 @@ mod tests {
             let expected = Ok(Address::Pipe(name.into()));
             assert_eq!(local_address(System::Windows, &format!("npipe:////./pipe/{name}")), expected);
         }
+    }
+
+    /// Requirement 13.17 compares the recorded engine with the one that is
+    /// chosen now.
+    #[test]
+    fn the_case_of_a_pipe_name_makes_no_other_engine_but_that_of_a_path_does() {
+        let address = |system, endpoint: &str| local_address(system, endpoint).unwrap();
+        let pipe = |name: &str| address(System::Windows, &format!("npipe:////./pipe/{name}"));
+        assert_eq!(pipe("docker_engine"), pipe("Docker_Engine"));
+        assert_ne!(pipe("docker_engine"), pipe("dockerDesktopLinuxEngine"));
+        let unix = |path: &str| address(System::Linux, &format!("unix://{path}"));
+        assert_ne!(unix("/run/docker.sock"), unix("/run/Docker.sock"));
+        assert_ne!(unix("/docker_engine"), pipe("docker_engine"));
     }
 
     /// Requirement 15.2.
