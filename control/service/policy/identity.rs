@@ -3,7 +3,11 @@
 //!
 //! Several users, homes and systems can share one engine. Everything carries
 //! the hash of its home, and Hamn only finds, stops or removes what has its
-//! own. The parts of a name are joined with `.`, which no service name holds:
+//! own: [`Home::owned`] asks the name and the labels. Only the sum of memory
+//! goes by the labels alone, see [`Home::counted`], since a container that the
+//! user renamed still has its memory.
+//!
+//! The parts of a name are joined with `.`, which no service name holds:
 //! with `-`, a helper of `web` could be named like a container of `web-inner`.
 #![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
 use sha2::{Digest, Sha256};
@@ -53,21 +57,35 @@ impl Home {
     /// never the name. More labels than ours are fine: a container also has
     /// those of its image. The engine writes a `/` before a container's name.
     pub fn owned(&self, name: &str, labels: &BTreeMap<String, String>) -> Option<(String, Object)> {
-        let parts: Vec<_> = name.strip_prefix('/').unwrap_or(name).split('.').collect();
-        let (service, role, number) = match parts[..] {
-            ["hamn", _, service, role] => (service, role, None),
-            ["hamn", _, service, role, number] => (service, role, Some(number)),
-            _ => return None,
-        };
-        let object = match number {
-            Some(number) => Some(Object::Service(Number::new(number)?)).filter(|object| object.role() == role)?,
-            None => Object::WITHOUT_NUMBER.into_iter().find(|object| object.role() == role)?,
-        };
-        let names = self.service(service)?;
+        let (service, object) = self.labelled(labels)?;
         // The hash in the name is compared here as well.
-        let ours = names.name(&object) == parts.join(".")
-            && names.labels(&object).iter().all(|(key, value)| labels.get(*key) == Some(value));
-        ours.then(|| (service.to_owned(), object))
+        let ours = self.service(&service)?.name(&object) == name.strip_prefix('/').unwrap_or(name);
+        ours.then_some((service, object))
+    }
+
+    /// The service container that a running container is for the sum of memory
+    /// (`accounting.rs`), which goes by the labels alone: they cannot change
+    /// after it was created, while `docker rename` changes the name. `None` for
+    /// a helper and for whatever lacks the labels of this home.
+    ///
+    /// Whatever the user runs from an image that `docker commit` made of a
+    /// service has its labels too and counts as well. That can refuse a start
+    /// and never lets one through.
+    pub fn counted(&self, name: &str, labels: &BTreeMap<String, String>) -> Option<Counted> {
+        let (service, object) = self.labelled(labels)?;
+        matches!(object, Object::Service(_)).then(|| Counted { owned: self.owned(name, labels).is_some(), service })
+    }
+
+    /// What the labels say, which is not enough to touch it.
+    fn labelled(&self, labels: &BTreeMap<String, String>) -> Option<(String, Object)> {
+        let label = |key| labels.get(key).map(String::as_str);
+        let (service, role) = (label(LABEL_SERVICE)?, label(LABEL_ROLE)?);
+        let object = match Object::WITHOUT_NUMBER.into_iter().find(|object| object.role() == role) {
+            Some(object) => object,
+            None => Some(Object::Service(Number::new(label(LABEL_NUMBER)?)?)).filter(|object| object.role() == role)?,
+        };
+        self.service(service)?;
+        (label(LABEL_HOME)? == self.0).then(|| (service.to_owned(), object))
     }
 }
 
@@ -75,6 +93,15 @@ impl fmt::Display for Home {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// A running service container in the sum of memory, see [`Home::counted`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub service: String,
+    /// [`Home::owned`] knows it too. Without that it counts and is neither
+    /// stopped nor removed, not even by a start of its service.
+    pub owned: bool,
 }
 
 /// The number of a service container, chosen before it is created: 1 to 64
@@ -356,6 +383,34 @@ mod tests {
         // The name of one role with the labels of another.
         let labels = owned_labels(&names, &Object::InnerHelper);
         assert_eq!(home.owned(&names.name(&Object::OuterHelper), &labels), None);
+    }
+
+    #[test]
+    fn a_renamed_service_container_counts_and_is_not_ours_to_touch() {
+        let (home, other) = (home(), Home::new("1000", b"/home/you/.hamn"));
+        let names = home.service("web").unwrap();
+        for object in all_objects() {
+            let (name, mut labels) = (names.name(&object), owned_labels(&names, &object));
+            labels.insert("maintainer".into(), "the image".into());
+            let is_service = matches!(object, Object::Service(_));
+            let counted = |owned| is_service.then(|| Counted { service: "web".into(), owned });
+            assert_eq!(home.counted(&format!("/{name}"), &labels), counted(true));
+            // `docker rename`, or a container from a committed image.
+            for renamed in ["/my-web", "/quirky_name", "", &format!("/{name}.old"), &other.service("web").unwrap().name(&object)] {
+                assert_eq!(home.counted(renamed, &labels), counted(false), "{renamed}");
+                assert_eq!(home.owned(renamed, &labels), None, "{renamed}");
+            }
+            // Our name gives nobody a place in the sum.
+            assert_eq!(home.counted(&name, &BTreeMap::new()), None);
+            assert_eq!(other.counted(&name, &labels), None);
+            for key in names.labels(&object).into_keys() {
+                let mut fewer = labels.clone();
+                fewer.remove(key);
+                assert_eq!(home.counted(&name, &fewer), None, "{key}");
+                fewer.insert(key.into(), "x.x".into());
+                assert_eq!(home.counted(&name, &fewer), None, "{key}");
+            }
+        }
     }
 
     /// Two different objects never share a name, whatever the services are

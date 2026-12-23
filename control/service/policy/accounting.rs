@@ -6,17 +6,25 @@
 //! and the kernel, MiB go to `admission_decide`. A number that could not be
 //! read stays `None`, and `admission_decide` refuses for it.
 #![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
+use std::collections::HashSet;
 
 const MIB: u128 = 1 << 20;
 /// More than any computer has, and far enough from the end of 64 bits that
 /// `admission_decide` cannot overflow when it adds a service.
 const MOST_MIB: u64 = 1 << 44;
 
-/// A running service container of this home. Those that a killed Hamn left
-/// behind count as well.
+/// A running service container of this home: each that `Home::counted` of
+/// `identity.rs` knows by its labels. Those that a killed Hamn left behind and
+/// those that the user renamed count as well.
 #[derive(Clone, Copy, Debug)]
 pub struct Running<'a> {
+    /// Its ID, in full. [`measure`] counts one ID once.
+    pub id: &'a str,
+    /// `Counted::service`.
     pub service: &'a str,
+    /// `Counted::owned`. Without it no start stops the container, so it is no
+    /// one's predecessor and keeps its memory.
+    pub owned: bool,
     /// `HostConfig.Memory` of the container, not a label or a definition: they
     /// can be older than the last change. 0: it has no limit.
     pub limit_bytes: u64,
@@ -43,9 +51,10 @@ pub struct Record<'a> {
 /// off runs nothing: leave it out.
 ///
 /// Two addresses can lead to one engine: `/run/docker.sock` and
-/// `/var/run/docker.sock`, or both pipes of Docker Desktop. Leave out each
-/// container whose ID was seen already, in `own` or here, since it would count
-/// twice and a service that is replaced would stand in its own way.
+/// `/var/run/docker.sock`, or both pipes of Docker Desktop. Give what each of
+/// them answers; [`measure`] sees by the IDs that the containers are the same.
+/// A record has no ID: one of a container that another address shows counts
+/// besides it, which can only refuse.
 #[derive(Clone, Copy, Debug)]
 pub enum Other<'a> {
     Answers { boot_id: &'a str, running: &'a [Running<'a>] },
@@ -105,9 +114,14 @@ pub struct Measured {
 /// Measures for a start of `service` with `memory_mib`.
 ///
 /// `own` is what the engine of the service runs, or `None` when it does not
-/// answer, which leaves everything unread. When the service itself is in it,
-/// the start is a replacement: its limit does not count, and what it uses will
-/// be free. Before any other start its old container is stopped first.
+/// answer, which leaves everything unread. When an owned container of the
+/// service itself is in it, the start is a replacement: its limit does not
+/// count, and what it uses will be free. Before any other start its old
+/// container is stopped first.
+///
+/// A container that is in several answers, which its ID tells, counts once: as
+/// the first one says, and `own` comes before `others`. So a container that is
+/// replaced does not come back through another address of its engine.
 pub fn measure(
     service: &str,
     memory_mib: u32,
@@ -119,9 +133,13 @@ pub fn measure(
     let mut here = Promised::default();
     let mut elsewhere = Promised::default();
     let mut replaced = Some(0u128);
+    let mut seen = HashSet::new();
     let answers = own.is_some();
     for running in own.unwrap_or_default() {
-        if running.service == service {
+        if !seen.insert(running.id) {
+            continue;
+        }
+        if running.owned && running.service == service {
             replaced = replaced.zip(running.used_bytes).map(|(sum, used)| sum + u128::from(used));
         } else {
             here.add(running);
@@ -131,7 +149,7 @@ pub fn measure(
         match *other {
             Other::Answers { boot_id, running } => {
                 let promised = if boot_id == kernel.boot_id { &mut here } else { &mut elsewhere };
-                running.iter().for_each(|running| promised.add(running));
+                running.iter().filter(|running| seen.insert(running.id)).for_each(|running| promised.add(running));
             }
             Other::Silent { recorded } => {
                 for record in recorded {
@@ -178,9 +196,9 @@ pub fn measure(
 
 /// The first look at Windows, before a distribution or a container is started
 /// for this service: `None`, which refuses, when a number could not be read.
-/// `replaced_used_bytes` is what the running service uses that this start
-/// replaces, else `Some(0)`. It only refuses early; two services that wake at
-/// once can both pass it, and [`measure`] then sees both.
+/// `replaced_used_bytes` is what the running and owned container uses that this
+/// start replaces, else `Some(0)`. It only refuses early; two services that wake
+/// at once can both pass it, and [`measure`] then sees both.
 pub fn windows_first_look(
     available_bytes: Option<u64>,
     replaced_used_bytes: Option<u64>,
@@ -244,9 +262,12 @@ mod tests {
     use Pressure::*;
 
     const M: u64 = 1 << 20;
+    /// For the containers of one random round.
+    const IDS: [&str; 7] = ["0", "1", "2", "3", "4", "5", "6"];
 
+    /// The only container of `service`, whose name is its ID here.
     fn runs(service: &str, limit: u64, used: u64) -> Running<'_> {
-        Running { service, limit_bytes: limit * M, used_bytes: Some(used * M) }
+        Running { id: service, service, owned: true, limit_bytes: limit * M, used_bytes: Some(used * M) }
     }
 
     fn kernel(total: u64, available: u64) -> Kernel<'static> {
@@ -312,7 +333,7 @@ mod tests {
         // A container without a limit may take everything, so no sum is true.
         let unlimited = start(&good, Some(&[runs("db", 0, 10)]), &[]);
         assert_eq!((unlimited.running_mib, unlimited.pressure), (None, None));
-        let unknown = Running { service: "db", limit_bytes: 256 * M, used_bytes: None };
+        let unknown = Running { used_bytes: None, ..runs("db", 256, 0) };
         let measured = start(&good, Some(&[unknown]), &[]);
         assert_eq!((measured.running_mib, measured.pressure), (Some(256), None));
         let replaced = start(&good, Some(&[Running { service: "web", ..unknown }]), &[]);
@@ -337,6 +358,54 @@ mod tests {
         let web = [runs("web", 1024, 24)];
         let namesake = start(&[Other::Answers { boot_id: "here", running: &web }]);
         assert_eq!(namesake.running_mib, Some(1024));
+    }
+
+    /// `docker rename` takes nothing out of the sum. And the start of web does
+    /// not stop a container that has another name, so it gets no memory of it.
+    #[test]
+    fn a_renamed_container_counts_and_gives_nothing_back() {
+        let start = |own: &[Running], computer| measure("web", 1024, &kernel(4096, 1100), Some(own), &[], computer);
+        for (service, limit, used) in [("db", 3072, 3000), ("web", 3072, 3000)] {
+            let renamed = Running { owned: false, ..runs(service, limit, used) };
+            let measured = start(&[renamed], Computer::Linux);
+            assert_eq!((measured.running_mib, measured.left_mib), (Some(3072), Some(1028)), "{service}");
+            assert!(admits(&measured, 1024) && !admits(&start(&[renamed], Computer::Linux), 1025), "{service}");
+        }
+        // The container of web, and an old one that the user renamed.
+        let old = Running { id: "old", owned: false, ..runs("web", 512, 500) };
+        let both = start(&[old, runs("web", 2048, 900)], Computer::Windows { available_bytes: Some(200 * M) });
+        assert_eq!((both.running_mib, both.left_mib, both.windows_left_mib), (Some(512), Some(1988), Some(1088)));
+        // One without a limit, such as a copy that the user runs, may take all.
+        let copy = Running { limit_bytes: 0, ..old };
+        assert_eq!(start(&[copy], Computer::Linux).running_mib, None);
+    }
+
+    /// `/run/docker.sock` and `/var/run/docker.sock`, for example.
+    #[test]
+    fn a_container_that_two_addresses_show_counts_once() {
+        let (web, db) = (runs("web", 2048, 1000), runs("db", 1024, 24));
+        let start = |own: &[Running], others: &[Other]| {
+            let computer = Computer::Windows { available_bytes: Some(2500 * M) };
+            measure("web", 2048, &kernel(4096, 2100), Some(own), others, computer)
+        };
+        let once = start(&[web, db], &[]);
+        assert_eq!((once.running_mib, once.left_mib, once.windows_left_mib), (Some(1024), Some(2100), Some(2500)));
+        assert!(admits(&once, 2048));
+        // The same engine again, and a third time, with web that is replaced.
+        let again = Other::Answers { boot_id: "here", running: &[db, web] };
+        assert_eq!(start(&[web, db], &[again]), once);
+        assert_eq!(start(&[web, db], &[again, again]), once);
+        // The later answer has other numbers: the first one is taken.
+        let later = [Running { used_bytes: None, ..db }, Running { limit_bytes: 0, ..web }];
+        assert_eq!(start(&[web, db], &[Other::Answers { boot_id: "here", running: &later }]), once);
+        // Two addresses of an engine that is not the one of web, on each kernel.
+        for boot_id in ["here", "there"] {
+            let other = Other::Answers { boot_id, running: &[db] };
+            assert_eq!(start(&[web], &[other, other]), start(&[web], &[other]));
+        }
+        // Another container with the same labels is another one.
+        let second = Running { id: "second", ..db };
+        assert_eq!(start(&[web, db], &[Other::Answers { boot_id: "here", running: &[second] }]).running_mib, Some(2048));
     }
 
     #[test]
@@ -396,7 +465,7 @@ mod tests {
 
     #[test]
     fn a_part_of_a_mib_never_helps() {
-        let odd = Running { service: "db", limit_bytes: 100 * M + 1, used_bytes: Some(0) };
+        let odd = Running { limit_bytes: 100 * M + 1, ..runs("db", 0, 0) };
         let kernel = Kernel { boot_id: "here", total_bytes: Some(1024 * M - 1), available_bytes: Some(612 * M) };
         let measured = measure("web", 512, &kernel, Some(&[odd]), &[], Computer::Linux);
         assert_eq!(measured.running_mib, Some(101));
@@ -414,11 +483,14 @@ mod tests {
         let sizes = [0, 1, M - 1, M, 128 * M, 512 * M, 1024 * M, 4096 * M, u64::MAX / 2, u64::MAX];
         let mut admitted = 0;
         for round in 0..20_000 {
+            let mut ids = IDS.iter();
             let size = |random: &mut Random| {
                 if random.below(3) == 0 { *random.pick(&sizes) } else { random.below(4096) * M + random.below(3) }
             };
-            let service = |random: &mut Random| Running {
+            let mut service = |random: &mut Random| Running {
+                id: ids.next().unwrap(),
                 service: *random.pick(&["web", "db", "api"]),
+                owned: random.below(4) != 0,
                 limit_bytes: size(random),
                 used_bytes: (random.below(20) != 0).then(|| size(random)),
             };
@@ -444,7 +516,7 @@ mod tests {
             if starts {
                 admitted += 1;
                 let wanted = u128::from(memory) * MIB;
-                let used: u128 = own.iter().filter(|running| running.service == "web")
+                let used: u128 = own.iter().filter(|running| running.owned && running.service == "web")
                     .map(|running| u128::from(running.used_bytes.unwrap())).sum();
                 assert!(wanted <= u128::from(kernel.total_bytes.unwrap()), "round {round}");
                 assert!(wanted <= u128::from(kernel.available_bytes.unwrap()) + used, "round {round}");
@@ -465,10 +537,13 @@ mod tests {
         let mut random = Random(20261224);
         let mut seen = [0, 0];
         for round in 0..50_000 {
+            let mut ids = IDS.iter();
             let mut services = |names: &[&'static str]| -> Vec<Running<'static>> {
                 (0..random.below(3))
                     .map(|_| Running {
+                        id: ids.next().unwrap(),
                         service: random.pick(names),
+                        owned: random.below(4) != 0,
                         limit_bytes: if random.below(40) == 0 { 0 } else { (random.below(1024) + 128) * M },
                         used_bytes: (random.below(40) != 0).then(|| random.below(1200) * M),
                     })
@@ -489,7 +564,7 @@ mod tests {
             let used = |running: &Running| running.used_bytes.map(|used| (used / M) as i64);
             let promised = |running: &Running| Some((limit(running)? - used(running)?).max(0));
             let allowed = || -> Option<bool> {
-                let (replaced, stay): (Vec<_>, Vec<_>) = own.iter().partition(|running| running.service == "web");
+                let (replaced, stay): (Vec<_>, Vec<_>) = own.iter().partition(|running| running.owned && running.service == "web");
                 let given_back = replaced.into_iter().map(used).sum::<Option<i64>>()?;
                 let here: Vec<_> = stay.into_iter().chain(&same).collect();
                 let record = |kernel| -> i64 {
@@ -506,9 +581,12 @@ mod tests {
                 Some(engine && windows as i64 + given_back - unspent >= memory)
             };
 
+            // Whoever answers at a second address too makes no difference.
             let others = [
                 Other::Answers { boot_id: "here", running: &same },
+                Other::Answers { boot_id: "here", running: if random.below(2) == 0 { &own } else { &same } },
                 Other::Answers { boot_id: "there", running: &elsewhere },
+                Other::Answers { boot_id: "there", running: if random.below(2) == 0 { &elsewhere } else { &[] } },
                 Other::Silent { recorded },
             ];
             let computer =
