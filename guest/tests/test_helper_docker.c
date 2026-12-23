@@ -35,7 +35,9 @@
 #endif
 #define IMAGE PREFIX "image:1"
 #define NETWORK PREFIX "net"
-#define CONTAINERS PREFIX "in " PREFIX "out " PREFIX "app " PREFIX "service"
+#define CONTAINERS                                                           \
+    PREFIX "in " PREFIX "out " PREFIX "app " PREFIX "service " PREFIX         \
+           "receive " PREFIX "once"
 #define PORT 8080
 #define WAIT_MS 45000 /* a bound, never an expected duration */
 #define SOON_MS 5000  /* half of what Docker waits before it kills */
@@ -142,8 +144,9 @@ static void clean(void)
 
 /* ---- containers ---- */
 
-/* Attaches before the start, waits for 101, and only then starts it. */
-static void attach_and_start(struct peer *peer, int outer, const char *name)
+/* Attaches before the start, waits for 101, and only then starts it. Returns
+ * the stream. */
+static int attached_start(const char *name)
 {
     struct sockaddr_un address = { .sun_family = AF_UNIX,
                                    .sun_path = "/var/run/docker.sock" };
@@ -171,9 +174,15 @@ static void attach_and_start(struct peer *peer, int outer, const char *name)
         fprintf(stderr, "FAIL: attach: %.60s\n", head);
         exit(1);
     }
+    run("docker start %s", name);
+    return fd;
+}
+
+static void attach_and_start(struct peer *peer, int outer, const char *name)
+{
+    int fd = attached_start(name);
     peer_init(peer, outer, fd, fd, -1);
     peer->wrapped = 1;
-    run("docker start %s", name);
 }
 
 static void start_inner(struct peer *peer, int port)
@@ -482,6 +491,113 @@ static void test_outer(void)
     end_input(&peer, PREFIX "out");
 }
 
+/* ---- the roles that answer in lines ---- */
+
+/* Adds what comes over a Docker stream to TEXT, standard error as well, until
+ * it has LINES lines, or the stream ends, or WAIT_MS go by. */
+static void hear(int fd, char *text, size_t capacity, int lines)
+{
+    unsigned char wrapper[8];
+    struct timeval limit = { .tv_sec = WAIT_MS / 1000 };
+    size_t length = strlen(text);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+    for (int seen = 0; seen < lines; seen++) {
+        /* A line is one write of the helper and so one piece of the stream. */
+        if (recv(fd, wrapper, sizeof(wrapper), MSG_WAITALL) != sizeof(wrapper))
+            return;
+        size_t piece = (size_t)wrapper[6] << 8 | wrapper[7];
+        if (piece >= capacity - length ||
+            recv(fd, text + length, piece, MSG_WAITALL) != (ssize_t)piece)
+            return;
+        length += piece;
+        text[length] = '\0';
+    }
+}
+
+/* Runs a role to its end, in a container with OPTIONS. Returns all it said. */
+static const char *answer(const char *options, const char *role)
+{
+    static char text[1024];
+    text[0] = '\0';
+    run("docker create --name " PREFIX "once %s " HELPER_OPTIONS IMAGE " %s",
+        options, role);
+    int fd = attached_start(PREFIX "once");
+    hear(fd, text, sizeof(text), 100);
+    CHECK(strcmp(run("docker wait " PREFIX "once"), "0") == 0);
+    close(fd);
+    run("docker rm -f " PREFIX "once");
+    return text;
+}
+
+static void test_machine(void)
+{
+    char id[64], expected[64];
+    unsigned long long told = 0;
+    scenario = "what the machine has, from a container with 16 MB";
+    snprintf(id, sizeof(id), "%s", run("cat /proc/sys/kernel/random/boot_id"));
+    const char *text = answer("--network none --memory 16m", "machine");
+    snprintf(expected, sizeof(expected), "boot_id %s\nmem_available_kib ", id);
+    CHECK(strncmp(text, expected, strlen(expected)) == 0);
+    CHECK(sscanf(text + strlen(expected), "%llu", &told) == 1);
+    unsigned long long here = strtoull(
+        run("sed -n 's/^MemAvailable: *//p' /proc/meminfo"), NULL, 10);
+    printf("  MemAvailable: told %llu kB, here %llu kB\n", told, here);
+    CHECK(told > here / 2 && told < here * 2 && told > 16 * 1024);
+}
+
+/* The check of design 17.4 with this engine, which has its rules in place, and
+ * the same sender where nothing is between it and the receiver. */
+static void test_isolation(void)
+{
+    char heard[256] = "", address[64] = "", role[128];
+    scenario = "from the default bridge to the bridge of a service";
+    run("docker create --name " PREFIX "receive --network " NETWORK " "
+        HELPER_OPTIONS IMAGE " receive 7000");
+    int receiver = attached_start(PREFIX "receive");
+    hear(receiver, heard, sizeof(heard), 1);
+    CHECK(sscanf(heard, "ready %60s", address) == 1);
+    const char *ip = run("docker inspect -f '{{range .NetworkSettings.Networks}}"
+                         "{{.IPAddress}}{{end}}' " PREFIX "receive");
+    CHECK(ip[0] && strncmp(address, ip, strlen(ip)) == 0 &&
+          strcmp(address + strlen(ip), ":7000") == 0);
+    check_privileges(PREFIX "receive");
+    snprintf(role, sizeof(role), "send %s 2500", address);
+    int64_t begun = now_ms();
+    const char *text = answer("--network bridge", role);
+    printf("  %s (%lld ms)\n", strchr(text, '\n') ? strchr(text, '\n') + 1 : text,
+           (long long)(now_ms() - begun));
+    CHECK(strncmp(text, "ready ", 6) == 0 && strstr(text, "\nresult timeout\n"));
+
+    scenario = "the control: on the same bridge";
+    text = answer("--network " NETWORK, role);
+    CHECK(strncmp(text, "ready ", 6) == 0 &&
+          strstr(text, "\nresult connected\n"));
+
+    scenario = "without a network";
+    run("docker create --name " PREFIX "once --network none " HELPER_OPTIONS
+        IMAGE " %s", role);
+    int fd = attached_start(PREFIX "once");
+    char nothing[256] = "";
+    hear(fd, nothing, sizeof(nothing), 100);
+    CHECK(strstr(nothing, "no network has an IPv4 address") &&
+          !strstr(nothing, "ready") && !strstr(nothing, "result"));
+    CHECK(strcmp(run("docker wait " PREFIX "once"), "1") == 0);
+    close(fd);
+    run("docker rm -f " PREFIX "once");
+
+    /* What the host must not take for a barrier: nobody was there. */
+    scenario = "a receiver that is gone";
+    run("docker stop -t 30 " PREFIX "receive");
+    CHECK(strcmp(run("docker inspect -f '{{.State.ExitCode}}' " PREFIX
+                     "receive"), "0") == 0);
+    close(receiver);
+    run("docker rm -f " PREFIX "receive");
+    text = answer("--network " NETWORK, role);
+    printf("  nobody there, same bridge: %s\n",
+           strchr(text, '\n') ? strchr(text, '\n') + 1 : text);
+    CHECK(!strstr(text, "result connected"));
+}
+
 static int in_container(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "service") == 0) {
@@ -536,6 +652,8 @@ int main(int argc, char **argv)
     test_stop();
     test_ports();
     test_outer();
+    test_machine();
+    test_isolation();
 
     if (failures) {
         fprintf(stderr, "FAIL: %d checks with Docker failed\n", failures);

@@ -28,11 +28,12 @@
  */
 #define LOCAL_BUFFER (64 * 1024)
 
-/* Begins to connect to 127.0.0.1:PORT. Returns the descriptor, which becomes
- * writable when it is decided, or -1 with errno. */
+/* Begins to connect, the first one to 127.0.0.1. Returns the descriptor, which
+ * becomes writable when it is decided, or -1 with errno. */
 int local_connect(uint16_t port);
+int local_connect_to(struct in_addr address, uint16_t port);
 /*
- * Whether a socket of local_connect() is connected, once it is writable.
+ * Whether a socket of these is connected, once it is writable.
  * Returns 0, or an error number. While nobody listens on a port of the range
  * the kernel takes source ports from, a socket may get that very port and be
  * connected to itself; that is ECONNREFUSED.

@@ -58,10 +58,15 @@ static int prepare_connection(int fd)
 
 int local_connect(uint16_t port)
 {
+    return local_connect_to((struct in_addr){ htonl(INADDR_LOOPBACK) }, port);
+}
+
+int local_connect_to(struct in_addr to, uint16_t port)
+{
     struct sockaddr_in address = {
         .sin_family = AF_INET,
         .sin_port = htons(port),
-        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_addr = to,
     };
     int fd = open_socket();
     if (fd < 0)

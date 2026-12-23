@@ -242,6 +242,14 @@ static void test_arguments(void)
         { "outer", "127.0.0.1:80=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
                    "nnnnnnnnnnnnnnnnnnn", NULL },
         { "outer", "127.0.0.1:80=db", "x", NULL },
+        { "machine", "x", NULL }, { "receive", NULL },
+        { "receive", "0", NULL }, { "receive", "80", "81", NULL },
+        { "send", "127.0.0.1:80", NULL }, { "send", "80", "2000", NULL },
+        { "send", "0.0.0.0:80", "2000", NULL },
+        { "send", "127.0.0.1:80=db", "2000", NULL },
+        { "send", "127.0.0.1:80", "1999", NULL },
+        { "send", "127.0.0.1:80", "60001", NULL },
+        { "send", "127.0.0.1:80", "02000", NULL },
     };
     scenario = "wrong arguments";
     for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {

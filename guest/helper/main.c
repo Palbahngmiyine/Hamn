@@ -10,7 +10,16 @@
  *       Listens on each address, says READY when all are open, and asks the
  *       host with OPEN for every connection that comes. 1 to INIT_TARGETS_MAX.
  *
- * Needs no capability, no files but /proc/net/tcp and tcp6, and no root.
+ * Three more roles answer one question of the host in lines of text and have
+ * no connections to carry; they are in files of their own.
+ *
+ *   hamn-helper machine
+ *       What kernel this is, and how much memory it has left (machine.h).
+ *   hamn-helper receive PORT
+ *   hamn-helper send ADDRESS:PORT MILLISECONDS
+ *       Whether one network reaches another (isolation.h).
+ *
+ * Needs no capability, no files but some of /proc, and no root.
  * Standard error gets at most one line, about why it ends; it never holds bytes
  * that came from the host or a connection.
  *
@@ -36,17 +45,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "helper/end.h"
+#include "helper/isolation.h"
 #include "helper/local.h"
+#include "helper/machine.h"
 #include "helper/mux.h"
 #include "helper/probe.h"
-
-/* Exit statuses, a contract with the host. */
-enum {
-    STATUS_ENDED = 0,     /* the end of standard input, or SIGTERM */
-    STATUS_FAILED = 1,    /* the system refused something, as an address */
-    STATUS_USAGE = 2,
-    STATUS_PROTOCOL = 3,  /* the host sent no frames, or broke the rules */
-};
 
 /* Docker's name server listens here inside a container, always and on a port of
  * its choice (design 17.3, E4). As /proc/net/tcp writes the address. */
@@ -88,18 +92,6 @@ static struct {
     size_t output_start;
     size_t output_length;
 } app;
-
-static _Noreturn void end(int status, const char *what, int error)
-{
-    char line[200];
-    int n = error ? snprintf(line, sizeof(line), "hamn-helper: %s: %s\n", what,
-                             strerror(error))
-                  : snprintf(line, sizeof(line), "hamn-helper: %s\n", what);
-    /* Nonblocking: a host that does not read must not keep the helper. */
-    if (n > 0 && write(STDERR_FILENO, line, (size_t)n) < 0)
-        _exit(status);
-    _exit(status);
-}
 
 static void terminated(int signal)
 {
@@ -492,6 +484,23 @@ static int valid_name(const char *name)
                         "0123456789_-") == length;
 }
 
+/* "169.254.77.2:5432", but not 0.0.0.0. */
+static int parse_address(const char *text, struct in_addr *address,
+                         uint16_t *port)
+{
+    char copy[32];
+    if (strlen(text) >= sizeof(copy))
+        return -1;
+    strcpy(copy, text);
+    char *colon = strchr(copy, ':');
+    if (!colon)
+        return -1;
+    *colon = '\0';
+    *port = parse_port(colon + 1);
+    return *port != 0 && inet_pton(AF_INET, copy, address) == 1 &&
+                   address->s_addr != htonl(INADDR_ANY) ? 0 : -1;
+}
+
 /* "169.254.77.2:5432=db". Every address of the container is refused: each
  * target has one of its own. */
 static int parse_target(const char *text, struct target *target)
@@ -500,19 +509,40 @@ static int parse_target(const char *text, struct target *target)
     if (strlen(text) >= sizeof(copy))
         return -1;
     strcpy(copy, text);
-    char *port = strchr(copy, ':');
-    char *name = port ? strchr(port, '=') : NULL;
+    char *name = strchr(copy, '=');
     if (!name)
         return -1;
-    *port++ = '\0';
     *name++ = '\0';
-    target->port = parse_port(port);
-    if (inet_pton(AF_INET, copy, &target->address) != 1 ||
-        target->address.s_addr == htonl(INADDR_ANY) || target->port == 0 ||
+    if (parse_address(copy, &target->address, &target->port) != 0 ||
         !valid_name(name))
         return -1;
     strcpy(target->name, name);
     return 0;
+}
+
+/* ISOLATION_WAIT_MIN_MS to _MAX_MS, or 0. */
+static int parse_wait(const char *text)
+{
+    int value = parse_port(text); /* the same form, and a wider range */
+    return value >= ISOLATION_WAIT_MIN_MS && value <= ISOLATION_WAIT_MAX_MS
+               ? value : 0;
+}
+
+/* The roles that only answer; returns for any other. */
+static void answer_once(int argc, char **argv)
+{
+    struct in_addr address;
+    uint16_t port;
+    int wait_ms;
+    if (argc == 2 && strcmp(argv[1], "machine") == 0)
+        machine_run();
+    if (argc == 3 && strcmp(argv[1], "receive") == 0 &&
+        (port = parse_port(argv[2])) != 0)
+        isolation_receive(port);
+    if (argc == 4 && strcmp(argv[1], "send") == 0 &&
+        parse_address(argv[2], &address, &port) == 0 &&
+        (wait_ms = parse_wait(argv[3])) != 0)
+        isolation_send(address, port, wait_ms);
 }
 
 static int parse_arguments(int argc, char **argv)
@@ -548,9 +578,11 @@ int main(int argc, char **argv)
 {
     signal(SIGTERM, terminated);
     signal(SIGPIPE, SIG_IGN);
+    answer_once(argc, argv);
     if (parse_arguments(argc, argv) != 0)
         end(STATUS_USAGE, "usage: hamn-helper inner PORT | "
-                          "hamn-helper outer ADDRESS:PORT=NAME ...", 0);
+                          "outer ADDRESS:PORT=NAME ... | machine | "
+                          "receive PORT | send ADDRESS:PORT MILLISECONDS", 0);
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
         if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) != 0)
             end(STATUS_FAILED, "prepare the standard streams", errno);

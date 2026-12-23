@@ -65,11 +65,13 @@ INIT_LINUX_TEST := $(TEST_BUILD)/test_init_linux
 # The connection helper: one static program in a container of its own on Linux
 # and Windows hosts (design 17.3). All of it also builds and is tested on macOS.
 HELPER_SRCS := helper/main.c helper/mux.c helper/local.c helper/probe.c \
+               helper/end.c helper/isolation.c helper/machine.c \
                init/netfiles.c
 HELPER_HDRS := $(wildcard helper/*.h) init/frame.h init/limits.h init/netfiles.h
 HELPER_BIN := build/hamn-helper
 HELPER_TEST := $(TEST_BUILD)/test_helper
 HELPER_LOOP_TEST := $(TEST_BUILD)/test_helper_loop
+HELPER_ROLES_TEST := $(TEST_BUILD)/test_helper_roles
 HELPER_UNDER_TEST := $(TEST_BUILD)/hamn-helper-under-test
 HELPER_PROGRAM_TEST := $(TEST_BUILD)/test_helper_program
 HELPER_DOCKER_TEST := $(TEST_BUILD)/test_helper_docker
@@ -256,7 +258,14 @@ $(HELPER_LOOP_TEST): tests/test_helper_loop.c $(HELPER_SRCS) $(HELPER_HDRS) \
 		Makefile
 	@mkdir -p $(TEST_BUILD)
 	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_helper_loop.c helper/mux.c \
-		helper/local.c helper/probe.c init/netfiles.c -o $@
+		$(filter-out helper/main.c helper/mux.c,$(HELPER_SRCS)) -o $@
+
+# And isolation.c of test_helper_roles.c, which gives it its addresses.
+$(HELPER_ROLES_TEST): tests/test_helper_roles.c $(HELPER_SRCS) $(HELPER_HDRS) \
+		Makefile
+	@mkdir -p $(TEST_BUILD)
+	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_helper_roles.c \
+		helper/end.c helper/local.c helper/machine.c -o $@
 
 $(HELPER_UNDER_TEST): $(HELPER_SRCS) $(HELPER_HDRS) Makefile
 	@mkdir -p $(TEST_BUILD)
@@ -269,10 +278,11 @@ $(HELPER_PROGRAM_TEST): tests/test_helper_program.c tests/helper_peer.c \
 		tests/helper_peer.c -pthread -o $@
 
 # HELPER_TEST_SEED repeats the random parts of an earlier run.
-test-helper: $(HELPER_TEST) $(HELPER_LOOP_TEST) $(HELPER_PROGRAM_TEST) \
-		$(HELPER_UNDER_TEST)
+test-helper: $(HELPER_TEST) $(HELPER_LOOP_TEST) $(HELPER_ROLES_TEST) \
+		$(HELPER_PROGRAM_TEST) $(HELPER_UNDER_TEST)
 	$(HELPER_TEST) $(HELPER_TEST_SEED)
 	$(HELPER_LOOP_TEST)
+	$(HELPER_ROLES_TEST)
 	$(HELPER_PROGRAM_TEST) $(HELPER_UNDER_TEST) $(HELPER_TEST_SEED)
 
 # Static, because it is also the service and the app in containers.
