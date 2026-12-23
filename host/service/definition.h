@@ -166,7 +166,8 @@ int service_definition_parse(const char *text, size_t length,
  * holds the file, and the Dockerfile, "Dockerfile" by default, to the context.
  * With symbolic links followed, both must exist inside that folder, and the
  * context must not be HOME, a folder above it or "/", so that a slip does not
- * send the home folder to a build. */
+ * send the home folder to a build. The same holds for the folder that the
+ * Dockerfile is in: docker offers that whole folder to the build too. */
 int service_definition_resolve(struct service_definition *definition,
                                const char *path,
                                char reason[SERVICE_REASON_CAP]);

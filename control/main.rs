@@ -1,5 +1,5 @@
 use clap::Parser;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 mod capabilities;
 mod cluster_kinds;
 mod command_input;
@@ -27,9 +27,13 @@ mod process_job;
 mod query_process;
 mod resource_table;
 mod service;
+// Around the C core's vm apply, so on macOS alone like it.
+#[cfg(target_os = "macos")]
+mod service_image;
 mod stream;
 mod terminal_io;
 mod terminal_session;
+mod termination;
 #[cfg(test)]
 mod test_fixture;
 mod tui;
@@ -103,7 +107,8 @@ fn main() {
                 .build()
                 .expect("async runtime");
             if let Err(error) = runtime.block_on(tui::run(request)) {
-                eprintln!("hamn: {error}");
+                // The terminal, and stderr with it, can be what failed.
+                let _ = writeln!(std::io::stderr(), "hamn: {error}");
                 std::process::exit(1);
             }
             upgrade::after_tui();

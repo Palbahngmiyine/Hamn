@@ -62,6 +62,7 @@ SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
 SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
 SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
 SERVICE_CONTROL_TEST := $(BUILD)/tests/test_service_control
+SERVICE_REPLACE_TEST := $(BUILD)/tests/test_service_replace
 # What vm list, vm status, vm logs and vm schema tell about services.
 SERVICE_VIEW_TESTS := $(BUILD)/tests/test_service_observe \
 	$(BUILD)/tests/test_service_log_tail $(BUILD)/tests/test_service_schema
@@ -284,18 +285,26 @@ $(SERVICE_VIEW_TESTS): $(BUILD)/tests/%: tests/host/%.c \
 		$(filter-out $(SERVICE_VIEW_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
-# The test is image.c, bootkit.c and launchctl itself, and the sources that ask
-# for a VM get its answer. Their deadlines are shorter.
+# The tests are image.c, bootkit.c and launchctl themselves, and the sources
+# that ask for a VM get their answer. Their deadlines are shorter. In the test
+# of replacements every step that can fail goes through the test as well.
 SERVICE_CONTROL_SRCS := host/service/start.c host/service/control.c \
-	host/service/prepare.c host/core/apply.c
-$(SERVICE_CONTROL_TEST): tests/host/test_service_control.c \
+	host/service/prepare.c host/service/replace.c host/service/record.c \
+	host/service/failure.c host/core/apply.c
+$(SERVICE_REPLACE_TEST): SERVICE_STEPS := $(foreach step,fs_write_file_atomic \
+	operation_begin service_definition_save \
+	service_registration_lock_acquire vm_lifecycle_lock_acquire_within \
+	profile_mutation_lock service_job_register service_job_unregister \
+	service_job_registered service_job_start,-D$(step)=step_$(step))
+$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST): $(BUILD)/tests/%: \
+		tests/host/%.c tests/host/helpers/service_world.h \
 		$(SERVICE_CONTROL_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
 		-Dvm_process_probe=fake_vm_process_probe \
 		-Dvm_live_state=fake_vm_live_state \
 		-Dvm_process_wait_gone=fake_vm_process_wait_gone \
-		-Dproc_start_identity=fake_proc_start_identity \
+		-Dproc_start_identity=fake_proc_start_identity $(SERVICE_STEPS) \
 		-DSTART_SERVICE_MS=20000 -DSTART_MARGIN_MS=20000 \
 		-DSTOPPING_MS=3000 -DCONNECT_MS=1000 -DUNDO_LOCK_MS=10000 \
 		-DIDENTIFY_MS=500 \
@@ -539,6 +548,7 @@ test-control-native: host $(PROFILE_READ_TEST) $(SERVICE_VIEW_TESTS) $(BUILD)/te
 	$(HAMN_DEV) test docker-readiness
 	$(PROFILE_READ_TEST)
 	set -e; for test in $(SERVICE_VIEW_TESTS); do $$test; done
+	HAMN=$(HOST_BIN) $(HAMN_DEV) test service-build
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test service-views
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test core-worker
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test docker-api
@@ -722,7 +732,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
-		$(SERVICE_CONTROL_TEST) \
+		$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
@@ -750,6 +760,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_RECORD_TEST)
 	$(SERVICE_APPLY_TEST)
 	$(SERVICE_CONTROL_TEST)
+	$(SERVICE_REPLACE_TEST)
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)

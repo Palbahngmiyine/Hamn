@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 
 #define PROTOCOL 1
 #define LINUX_SIGNAL_MAX 64
+#define READS_PER_TURN 16
 
 /* ---- The guest's lines ---- */
 
@@ -125,6 +127,59 @@ static int take_exited(const cJSON *object, struct service_guest_message *out)
                         LINUX_SIGNAL_MAX, &out->signal);
 }
 
+static int take_refusal(const cJSON *entry, const struct service_list *connects,
+                        struct service_guest_message *out)
+{
+    static const char *const keys[] = { "name", "count", "reason" };
+    struct service_guest_refusal *refusal = &out->refused[out->refused_count];
+    int count;
+    if (!cJSON_IsObject(entry) || !has_members(entry, keys, 3) ||
+        !whole_number(cJSON_GetObjectItemCaseSensitive(entry, "count"), 1,
+                      SERVICE_GUEST_REFUSED_MAX, &count))
+        return 0;
+    const char *name = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(entry, "name"));
+    const char *reason = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(entry, "reason"));
+    if (!name || !reason)
+        return 0;
+    size_t target = 0;
+    while (target < connects->count && strcmp(connects->items[target], name))
+        target++;
+    if (target == connects->count)
+        return 0;
+    for (size_t i = 0; i < out->refused_count; i++)
+        if (out->refused[i].target == target)
+            return 0;
+    if (strcmp(reason, "busy") == 0)
+        refusal->reason = SERVICE_RELAY_BUSY;
+    else if (strcmp(reason, "failed") == 0)
+        refusal->reason = SERVICE_RELAY_FAILED;
+    else
+        return 0;
+    refusal->target = target;
+    refusal->count = (unsigned)count;
+    out->refused_count++;
+    return 1;
+}
+
+static int take_refused(const cJSON *object, const struct service_list *connects,
+                        struct service_guest_message *out)
+{
+    static const char *const keys[] = { "type", "connects" };
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(object, "connects");
+    out->type = SERVICE_GUEST_REFUSED;
+    int size = cJSON_IsArray(list) ? cJSON_GetArraySize(list) : 0;
+    if (!has_members(object, keys, 2) || size < 1 ||
+        size > SERVICE_GUEST_TARGETS_MAX)
+        return 0;
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, list)
+        if (!take_refusal(entry, connects, out))
+            return 0;
+    return 1;
+}
+
 static int refuse_line(const char **reason, const char *why)
 {
     *reason = why;
@@ -132,6 +187,7 @@ static int refuse_line(const char **reason, const char *why)
 }
 
 int service_guest_parse(const char *line, size_t length,
+                        const struct service_list *connects,
                         struct service_guest_message *message,
                         const char **reason)
 {
@@ -163,6 +219,10 @@ int service_guest_parse(const char *line, size_t length,
                 known = 1;
                 valid = types[i].take(object, message);
             }
+        if (type && strcmp(type, "refused") == 0) {
+            known = 1;
+            valid = take_refused(object, connects, message);
+        }
     }
     cJSON_Delete(object);
     if (valid)
@@ -386,6 +446,7 @@ int service_guest_config(const struct service_definition *definition,
 
 struct service_guest {
     int fd;
+    const struct service_list *connects; /* the caller's */
     struct service_guest_events events;
     dispatch_source_t reader;
     dispatch_source_t writer; /* while output waits */
@@ -473,6 +534,9 @@ static const char *out_of_turn(const struct service_guest *guest,
         return guest->configured ? NULL : "a service ended that never began";
     case SERVICE_GUEST_PORTS:
         return guest->asked ? NULL : "the guest names ports without a question";
+    case SERVICE_GUEST_REFUSED:
+        return guest->configured
+                   ? NULL : "the guest refuses connections before it has targets";
     case SERVICE_GUEST_FAILED:
         return NULL;
     }
@@ -483,7 +547,8 @@ static void take_line(struct service_guest *guest, size_t length)
 {
     struct service_guest_message message;
     const char *wrong = NULL;
-    if (service_guest_parse(guest->line, length, &message, &wrong) == 0)
+    if (service_guest_parse(guest->line, length, guest->connects, &message,
+                            &wrong) == 0)
         wrong = out_of_turn(guest, &message);
     if (wrong) {
         char reason[160];
@@ -504,9 +569,9 @@ static void take_line(struct service_guest *guest, size_t length)
 
 /* The bytes of the guest are always read, whatever they are worth: some KiB
  * that lie unread stop every connection of its VM. */
-void service_guest_drain(struct service_guest *guest)
+static void read_lines(struct service_guest *guest, unsigned reads)
 {
-    while (guest && !guest->closed) {
+    while (!guest->closed && reads-- > 0) {
         ssize_t count = read(guest->fd, guest->line + guest->used,
                              sizeof(guest->line) - guest->used);
         if (count < 0 && errno == EINTR)
@@ -534,9 +599,17 @@ void service_guest_drain(struct service_guest *guest)
     }
 }
 
+void service_guest_drain(struct service_guest *guest)
+{
+    if (guest)
+        read_lines(guest, UINT_MAX);
+}
+
+/* The source fires again for what is left: a guest that never stops speaking
+ * must not keep the main queue to itself. */
 static void read_event(void *context)
 {
-    service_guest_drain(context);
+    read_lines(context, READS_PER_TURN);
 }
 
 /* Sends what waits as far as the guest takes it. */
@@ -614,12 +687,14 @@ static long long now_ms(void)
 }
 
 struct service_guest *service_guest_open(
-    int fd, const struct service_guest_events *events)
+    int fd, const struct service_list *connects,
+    const struct service_guest_events *events)
 {
     struct service_guest *guest = calloc(1, sizeof(*guest));
     int flags = fcntl(fd, F_GETFL);
     if (guest && flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
         guest->fd = fd;
+        guest->connects = connects;
         guest->events = *events;
         guest->reader = open_source(guest, DISPATCH_SOURCE_TYPE_READ,
                                     read_event);

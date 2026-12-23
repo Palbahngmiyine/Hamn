@@ -145,11 +145,11 @@ enum service_action {
     SERVICE_ACTION_STOP_GUEST,
     /* First cancel what is forwarded (service_relay_cancel_all) and close
      * every other connection of the VM: while bytes of the guest lie unread in
-     * one, the VM may not end. Then turn it off without the guest, even while
-     * it is still starting. Also
-     * give up every wait of an outgoing connection for its target, report
-     * TARGET_WAIT_END for each, and open no connection for this VM any more:
-     * one that the relay gets later would not be cancelled. */
+     * one, the VM may not end. Give up every wait of an outgoing connection
+     * for its target, report TARGET_WAIT_END for each, and open no connection
+     * for this VM any more: one that the relay gets later would not be
+     * cancelled. Then turn the VM off without the guest, even while it is still
+     * starting. */
     SERVICE_ACTION_FORCE_STOP,
     /* The VM is off: let what is still forwarded finish
      * (service_relay_finish_all), since a client may still have to read an

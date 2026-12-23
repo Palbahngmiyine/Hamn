@@ -6,6 +6,7 @@
 #include "cjson/cJSON.h"
 #include "service/launchd.h"
 #include "service/machine.h"
+#include "service/relay.h"
 #include "vz/vz_shim.h"
 
 /*
@@ -72,6 +73,12 @@ void service_forward_fail_waiting(struct service_forward *forward,
 void service_forward_begin(struct service_forward *forward, vz_vm *vm);
 /* Takes over fd, a connection of that VM to SERVICE_PORT_OUTGOING. */
 void service_forward_from_guest(struct service_forward *forward, int fd);
+/* The services that the guest may connect to, as long as forward itself. */
+const struct service_list *service_forward_connects(
+    const struct service_forward *forward);
+/* service_mesh_refused. */
+void service_forward_refused(struct service_forward *forward, size_t target,
+                             unsigned count, enum service_relay_reason reason);
 /* No connection is opened to or from that VM any more, and those that are on
  * their way are answered. With abort what is forwarded is cut, for a VM that
  * is about to be turned off by force; otherwise it finishes, for one that is

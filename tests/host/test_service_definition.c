@@ -1164,6 +1164,22 @@ static void a_build_stays_in_the_folder_of_the_definition(void)
     REQUIRE(resolve(" {profile: default, build: {context: outside}}",
                     at_home("web.yaml"), &definition) == 0);
     service_definition_free(&definition);
+    /* Docker offers the folder of the Dockerfile to the build as well, so that
+     * one may not be HOME either, also through a link. */
+    write_file(at_home("Dockerfile"), "FROM scratch\n");
+    REQUIRE(symlink("../Dockerfile", at_home("outside/up")) == 0);
+    static const char *const above[] = { "../Dockerfile", "up" };
+    for (size_t index = 0; index < 2; index++) {
+        char image[128];
+        snprintf(image, sizeof(image), " {profile: default, build: {context: "
+                 "outside, dockerfile: %s}}", above[index]);
+        REQUIRE(resolve(image, at_home("web.yaml"), &definition) == -1 &&
+                errno == EINVAL &&
+                strstr(reason, "build.dockerfile must not be directly in the "
+                               "home folder"));
+        service_definition_free(&definition);
+    }
+    REQUIRE(unlink(at_home("Dockerfile")) == 0);
     /* Nothing to look at without a build. */
     REQUIRE(resolve(" {profile: default, reference: x}", "/missing/x.yaml",
                     &definition) == 0 && !definition.build_dockerfile);

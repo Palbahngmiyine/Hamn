@@ -13,6 +13,7 @@
  * starts, stops or signals a VM, talks to launchd or reads an image.
  */
 
+#include "service/failure.h"
 #include "service/image.h"
 
 /* All functions run on the calling thread, one at a time. */
@@ -23,7 +24,8 @@ struct service_apply_ops {
      * stores its "sha256:<64 hex digits>" in image_id. Changes nothing, and is
      * called once, without a lock, after desired was accepted in every other
      * respect. Returns 0, or with logerr what service_apply is to return: 1,
-     * 2 or 130. */
+     * 2 or 130. For a dry run only when describe is there, and then "" with 0
+     * says that the image cannot be told. */
     int (*resolve)(void *context, const struct service_definition *desired,
                    char image_id[SERVICE_IMAGE_ID_CAP]);
 
@@ -31,6 +33,13 @@ struct service_apply_ops {
      * (with logerr). A registered service is not stopped even when no VM
      * runs, since any connection wakes it. */
     int (*registered)(void *context, const char *name);
+
+    /* For a request with stop, right before that is called: makes the converted
+     * image and the data disk, so that prepare finds them, while the service
+     * still runs. The arguments are those of prepare. Returns 0, or with logerr
+     * what service_apply is to return. NULL without such requests. */
+    int (*convert)(void *context, const struct service_definition *desired,
+                   const struct service_definition *current);
 
     /* Makes everything that config.yaml will point to: the converted image
      * desired->image_id, a root disk in the directory desired->dir, which
@@ -54,6 +63,13 @@ struct service_apply_ops {
      * so give the work a deadline); but not after 5, since a power failure could
      * then bring back the old definition, which needs its disk. */
     void (*sweep)(void *context);
+
+    /* For a dry run: adds to result what would become of the image and the
+     * root disk. desired->image_id is NULL when the image is not known, and
+     * current as for prepare. Returns 0, or -1 without memory. NULL: result
+     * says nothing about them. */
+    int (*describe)(void *context, const struct service_definition *desired,
+                    const struct service_definition *current, cJSON *result);
 };
 
 struct service_apply_request {
@@ -76,9 +92,23 @@ struct service_apply_request {
      * replacement (vm apply --start) converts the image before it stops the
      * service, and the lock covers both. NULL: taken here. */
     const struct service_registration_lock *registration;
+    /* For a replacement: NULL refuses a service that is not stopped. Otherwise
+     * called once, for a change only, under the registration lock, when nothing
+     * is left but the root disk and the write: it stops the service. current
+     * as for prepare. Returns 0, or with logerr what service_apply is to
+     * return; nothing was changed then. Should something open the service again
+     * before the write, the call ends with 4. */
+    int (*stop)(void *context, const struct service_definition *desired,
+                const struct service_definition *current);
+    void *stop_context;
+    /* Unless NULL, holds after a failure where it was. */
+    enum service_stage *stage;
 };
 
 /*
+ * ops may be NULL for a dry run, which then is a look for this process only: it
+ * does not ask for the image, and logs nothing but the reason of a refusal.
+ *
  * Returns 0 with *result owning a UTF-8 JSON object (release it with
  * hamn_control_free):
  *   {"profile", "kind": "Service", "action", "changes", "dryRun", "version"}
@@ -87,7 +117,8 @@ struct service_apply_request {
  * service_definition_changes, [] for a new service; version is that of the
  * stored definition after the call, null when there is none. A dry run adds
  * "definition", service_definition_json: it is how the Rust side reads a
- * definition file; and "definitionVersion", the hex SHA-256 of that file.
+ * definition file; "definitionVersion", the hex SHA-256 of that file; and what
+ * describe adds.
  *
  * Otherwise *result is NULL, log_last_error() says why, and no secret or env
  * value is in it:

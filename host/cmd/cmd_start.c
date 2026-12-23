@@ -1023,7 +1023,7 @@ static char *service_start_text(const char *name, int rc,
 static int start_service(const char *name, char **output)
 {
     struct service_start_report report = { 0 };
-    int rc = service_control_start(name, &report);
+    int rc = service_control_start(name, NULL, &report);
     *output = service_start_text(name, rc, &report);
     service_start_report_release(&report);
     return rc;

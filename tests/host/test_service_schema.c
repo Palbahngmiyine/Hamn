@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "service/definition.h"
+#include "service/machine.h"
 #include "service/schema.h"
 
 #define REQUIRE(condition)                                                    \
@@ -500,6 +501,15 @@ static void the_other_rules_agree(void)
         { "spec.connects", "[\"db\",\"DB\"]", SCHEMA_ONLY },
         { "spec.connects", "[\"web\"]", SCHEMA_ONLY },
         { "spec.secretEnv", "[\"A\"]", SCHEMA_ONLY },
+        /* None of them reaches the environment of the docker command. */
+        { "spec.image.build.args", "{\"DOCKER_HOST\":\"x\",\"HOME\":\"\"}",
+          BOTH },
+        { "spec.image.build.secrets", "[\"A\",\"DOCKER_BUILDKIT\"]", BOTH },
+        { "spec.image.build", "{\"context\":\".\",\"args\":{\"A\":\"\"},"
+          "\"secrets\":[\"A\"]}", BOTH },
+        /* They are names like others in the VM. */
+        { "spec.env", "{\"PATH\":\"/bin\",\"DOCKER_HOST\":\"x\"}", BOTH },
+        { "spec.secretEnv", "[\"DOCKER_HOST\"]", BOTH },
         /* And where vm apply takes the text of what is no text. */
         { "spec.args", "[80,true]", PARSER_ONLY },
         { "spec.env", "{\"PORT\":80}", PARSER_ONLY },
@@ -583,10 +593,15 @@ static void the_example_is_a_definition(const cJSON *example)
     }
     REQUIRE(strcmp(parsed.name,
                    cJSON_GetObjectItem(example, "name")->valuestring) == 0);
-    /* Nothing that this version refuses or that has to be made first. */
-    REQUIRE(parsed.image_reference && !parsed.build_context &&
+    /* Nothing that has to be made first but the Dockerfile beside it, which
+     * is part of the example. */
+    REQUIRE(parsed.build_context && strcmp(parsed.build_context, ".") == 0 &&
+            !parsed.image_reference && parsed.build_secrets.count == 0 &&
             parsed.listen && parsed.secret_env.count == 0 &&
-            parsed.connects.count == 0);
+            parsed.connects.count == 0 && parsed.data_mount_point);
+    const char *dockerfile =
+        cJSON_GetObjectItem(example, "dockerfile")->valuestring;
+    REQUIRE(strncmp(dockerfile, "FROM ", 5) == 0);
     /* In the JSON form of the reader the same settings hold for the schema. */
     cJSON *spec = service_definition_json(&parsed);
     cJSON_DeleteItemFromObject(spec, "name");
@@ -595,7 +610,28 @@ static void the_example_is_a_definition(const cJSON *example)
     cJSON_ReplaceItemInObject(definition, "spec", spec);
     judge(definition, BOTH, "the example");
     service_definition_free(&parsed);
-    REQUIRE(cJSON_GetArraySize(example) == 2);
+    REQUIRE(cJSON_GetArraySize(example) == 3);
+}
+
+static const char *description_of(const char *name)
+{
+    const cJSON *spec = cJSON_GetObjectItem(
+        cJSON_GetObjectItem(schema, "properties"), "spec");
+    return cJSON_GetStringValue(cJSON_GetObjectItem(
+        cJSON_GetObjectItem(cJSON_GetObjectItem(spec, "properties"), name),
+        "description"));
+}
+
+/* What no error would tell before a start failed. */
+static void the_texts_say_what_a_service_has_to_do(void)
+{
+    static const struct service_limits limits = SERVICE_LIMITS_DEFAULT;
+    char time[64];
+    snprintf(time, sizeof(time), "within %llu seconds",
+             (unsigned long long)limits.ready_ms / 1000);
+    REQUIRE(strstr(description_of("port"), time) &&
+            strstr(description_of("port"), "127.0.0.1 in the VM") &&
+            strstr(description_of("data"), "belongs to the USER"));
 }
 
 int main(void)
@@ -608,6 +644,7 @@ int main(void)
     the_other_rules_agree();
     addresses_agree();
     every_setting_is_described(schema, "");
+    the_texts_say_what_a_service_has_to_do();
     the_example_is_a_definition(cJSON_GetObjectItem(value, "example"));
     cJSON_Delete(value);
     printf("PASS: the schema and vm apply agree on %d definitions\n", judged);

@@ -428,6 +428,12 @@ static void guest_said(void *context,
         memcpy(run.finding.ports, message->ports, sizeof(message->ports));
         run.finding.port_count = message->port_count;
         break;
+    case SERVICE_GUEST_REFUSED:
+        for (size_t i = 0; i < message->refused_count; i++)
+            service_forward_refused(run.forward, message->refused[i].target,
+                                    message->refused[i].count,
+                                    message->refused[i].reason);
+        break;
     case SERVICE_GUEST_FAILED:
         explain("the guest failed (%s): %s", message->stage, message->detail);
         report(SERVICE_EVENT_GUEST_FAILED);
@@ -464,7 +470,8 @@ static void guest_connected(void *context, int fd)
         return;
     }
     vm->guest = service_guest_open(
-        fd, &(struct service_guest_events){ guest_said, guest_ended, vm });
+        fd, service_forward_connects(run.forward),
+        &(struct service_guest_events){ guest_said, guest_ended, vm });
     if (!vm->guest) {
         explain("cannot talk to the guest: out of memory");
         report(SERVICE_EVENT_GUEST_FAILED);

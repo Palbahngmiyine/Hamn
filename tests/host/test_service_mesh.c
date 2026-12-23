@@ -1244,6 +1244,39 @@ static void test_observations(void)
     tear_down();
 }
 
+/* What init refused by itself counts like what the mesh refuses, and may not
+ * fill the log however often it is told. */
+static void test_refused_in_the_guest(void)
+{
+    set_up("refused in the guest");
+    CHECK(service_mesh_connects(owner.mesh)->count == 2 &&
+          strcmp(service_mesh_connects(owner.mesh)->items[1], "store") == 0);
+    ON_QUEUE(service_mesh_refused(owner.mesh, 0, 12, SERVICE_RELAY_BUSY));
+    expect_counts(0, 0, 12, 12, "busy");
+    expect_counts(1, 0, 0, 0, NULL);
+    ON_QUEUE(service_mesh_refused(owner.mesh, 1, 1, SERVICE_RELAY_FAILED));
+    CHECK(strcmp(logged,
+                 "web: 12 connections to db were refused in the VM: busy\n"
+                 "web: 1 connection to store was refused in the VM: "
+                 "failed\n") == 0);
+    int guest = ask("{\"connect\":\"db\"}\n"); /* nobody listens */
+    CHECK(reads(guest, "{\"ok\":false,\"reason\":\"stopped\"}\n", 1));
+    close(guest);
+    expect_counts(0, 0, 13, 13, "stopped");
+    for (int i = 0; i < 1000; i++)
+        ON_QUEUE(service_mesh_refused(owner.mesh, 0, 1000000,
+                                      SERVICE_RELAY_FAILED));
+    expect_counts(0, 0, 1000000013, 1000000013, "failed");
+    CHECK(log_lines == 2);
+    /* The next line in the log tells how many were left out. */
+    owner.mesh->targets[0].log.open_at = 0;
+    ON_QUEUE(service_mesh_refused(owner.mesh, 0, 2, SERVICE_RELAY_BUSY));
+    CHECK(log_lines == 3 &&
+          strstr(logged, "web: 2 connections to db were refused in the VM: "
+                         "busy (and 1000000001 more not logged)\n"));
+    tear_down();
+}
+
 /* ---- Failing calls ---- */
 
 static void test_faults(void)
@@ -1499,6 +1532,7 @@ int main(int argc, char **argv)
     test_incoming();
     test_cancelling();
     test_observations();
+    test_refused_in_the_guest();
     test_faults();
     test_random(200);
     remove_tree(root);

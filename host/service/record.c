@@ -1,5 +1,6 @@
 #include "service/record.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -14,6 +15,7 @@
 
 #include "cjson/cJSON.h"
 #include "core/lifecycle.h"
+#include "core/log.h"
 #include "util/fs.h"
 #include "util/proc.h"
 
@@ -21,12 +23,14 @@
 #define ADMISSION_FILE "service-admission.json"
 #define START_FILE "service-start.json"
 #define REPLACEMENT_FILE "service-replacement.json"
+#define ANSWERED_FILE "service-answered.json"
 #define LIST_FILE ".services.json"
 #define LIST_LOCK ".service-list.lock"
 
 #define RECORD_CAP (64 * 1024)
 #define REFUSAL_CAP (32 * 1024)
 #define START_CAP 256
+#define ANSWERED_CAP 256
 /* A config.yaml of the largest size, in which every byte may need a '\'. */
 #define REPLACEMENT_CAP (2 * PROFILE_DEFINITION_CAP + 1024)
 #define SAFE_INTEGER 9007199254740991.0 /* exact in a JSON number */
@@ -451,6 +455,42 @@ fail:
     return NULL;
 }
 
+/* The text of config.yaml in dir, owned, and its version; NULL with errno. */
+static char *present_config(const char *dir, char version[SERVICE_VERSION_CAP])
+{
+    struct profile located;
+    char *text, reason[PROFILE_REASON_CAP];
+    size_t length;
+    memset(&located, 0, sizeof(located));
+    snprintf(located.dir, sizeof(located.dir), "%s", dir);
+    if (profile_config_read(&located, &text, &length, reason) != 0)
+        return NULL;
+    service_text_version(text, length, version);
+    return text;
+}
+
+/* Notes that config.yaml has answered, if a replacement may have to know. A
+ * version names one registration, since each has a root disk of its own, so an
+ * old note never speaks of another one. */
+static void note_answer(const char *dir)
+{
+    char path[PROFILE_PATH_CAP], version[SERVICE_VERSION_CAP];
+    struct stat status;
+    if (path_in(dir, REPLACEMENT_FILE, path) != 0 || lstat(path, &status) != 0)
+        return;
+    char *config = present_config(dir, version);
+    cJSON *value = config ? cJSON_CreateObject() : NULL;
+    if (value && !cJSON_AddStringToObject(value, "version", version)) {
+        cJSON_Delete(value);
+        value = NULL;
+    }
+    if (!config || path_in(dir, ANSWERED_FILE, path) != 0 ||
+        record_write(path, ANSWERED_CAP, value) != 0)
+        logmsg("cannot note that this version of the service has answered: %s",
+               strerror(errno));
+    free(config);
+}
+
 int service_outcome_write(const char *dir,
                           const struct service_outcome *outcome,
                           int failures_changed)
@@ -487,6 +527,8 @@ int service_outcome_write(const char *dir,
         errno = EINVAL;
         return -1;
     }
+    if (complete.result == SERVICE_RESULT_READY)
+        note_answer(dir);
     return record_write(path, RECORD_CAP, value);
 }
 
@@ -768,6 +810,49 @@ static int registered_edit(struct service_list *names, const char *name,
     return 0;
 }
 
+/* Whether file is a name that fs_write_file_atomic gives its temporary file for
+ * the list: LIST_FILE.tmp.<pid>.<8 hex digits>. */
+static int is_list_leftover(const char *file)
+{
+    static const char prefix[] = LIST_FILE ".tmp.";
+    if (strncmp(file, prefix, sizeof(prefix) - 1) != 0)
+        return 0;
+    const char *pid = file + sizeof(prefix) - 1;
+    size_t digits = strspn(pid, "0123456789");
+    const char *nonce = pid + digits + 1;
+    return digits > 0 && pid[digits] == '.' && strlen(nonce) == 8 &&
+        strspn(nonce, "0123456789abcdef") == 8;
+}
+
+/* What a process that was killed while it wrote the list has left, and
+ * whether there was any. remove: takes it away, with the lock of the list held,
+ * which every writer has until its temporary file is gone. Only a regular file
+ * of this user counts. */
+static int list_leftovers(int remove)
+{
+    char root[PROFILE_PATH_CAP];
+    DIR *directory = hamn_home(root, sizeof(root)) ? opendir(root) : NULL;
+    int found = 0;
+    if (!directory)
+        return 0;
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        struct stat status;
+        if (!is_list_leftover(entry->d_name) ||
+            fstatat(dirfd(directory), entry->d_name, &status,
+                    AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(status.st_mode) || status.st_uid != geteuid() ||
+            status.st_nlink != 1)
+            continue;
+        found = 1;
+        /* One that stays does no harm, and the next change tries again. */
+        if (remove && unlinkat(dirfd(directory), entry->d_name, 0) != 0)
+            logmsg("cannot remove ~/.hamn/%s: %s", entry->d_name,
+                   strerror(errno));
+    }
+    closedir(directory);
+    return found;
+}
+
 static int registered_change(const char *name, int add, char *reason)
 {
     char path[PROFILE_PATH_CAP];
@@ -777,7 +862,8 @@ static int registered_change(const char *name, int add, char *reason)
     if (home_path(LIST_FILE, path) != 0)
         return refuse(reason, errno, "%s", strerror(errno));
     /* Without a list there is nothing to remove, and no lock to create. */
-    if (!add && access(path, F_OK) != 0 && errno == ENOENT)
+    if (!add && access(path, F_OK) != 0 && errno == ENOENT &&
+        !list_leftovers(0))
         return 0;
     int lock = vm_lock_file_open(LIST_LOCK);
     if (lock < 0)
@@ -787,6 +873,8 @@ static int registered_change(const char *name, int add, char *reason)
         rc = flock(lock, LOCK_EX);
     } while (rc != 0 && errno == EINTR);
     struct service_list names = { NULL, 0 };
+    if (rc == 0)
+        (void)list_leftovers(1);
     if (rc != 0)
         rc = refuse(reason, errno, "%s", strerror(errno));
     else if (service_registered_read(&names, reason) < 0)
@@ -912,8 +1000,8 @@ int service_replacement_begin(const char *name, int was_stopped,
         int rc = service_process_alive(&earlier.process) ?
             refuse(reason, EBUSY, "another vm apply (PID %d) is replacing "
                    "service %s", (int)earlier.process.pid, name) :
-            replacement_write(located.dir, earlier.config, earlier.was_stopped,
-                              reason);
+            replacement_write(located.dir, earlier.config,
+                              earlier.was_stopped || was_stopped, reason);
         int error = errno;
         service_replacement_free(&earlier);
         errno = error;
@@ -937,5 +1025,95 @@ int service_replacement_begin(const char *name, int was_stopped,
 
 int service_replacement_finish(const char *dir)
 {
-    return remove_file(dir, REPLACEMENT_FILE);
+    if (remove_file(dir, REPLACEMENT_FILE) != 0)
+        return -1;
+    (void)remove_file(dir, ANSWERED_FILE); /* means nothing without it */
+    return 0;
+}
+
+/* Whether the version that is stored now, which is not the recorded one, has
+ * answered. */
+static int has_answered(const struct service_replacement *replacement)
+{
+    static const char *const keys[] = { "version", NULL };
+    const char *dir = replacement->previous.dir;
+    char path[PROFILE_PATH_CAP], version[SERVICE_VERSION_CAP],
+        reason[SERVICE_REASON_CAP];
+    cJSON *note;
+    if (path_in(dir, ANSWERED_FILE, path) != 0 ||
+        record_read(path, ANSWERED_CAP, keys, &note, reason) != 1)
+        return 0;
+    const char *noted = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(note, "version"));
+    char *config = noted ? present_config(dir, version) : NULL;
+    int answered = config && strcmp(noted, version) == 0 &&
+        strcmp(config, replacement->config) != 0;
+    free(config);
+    cJSON_Delete(note);
+    return answered;
+}
+
+int service_replacement_update(const char *name, int was_stopped, int *advanced,
+                               char reason[SERVICE_REASON_CAP])
+{
+    struct service_replacement record;
+    struct service_process self;
+    if (advanced)
+        *advanced = 0;
+    int found = service_replacement_read(name, &record, reason);
+    if (found < 0)
+        return -1;
+    if (found == 0 || service_process_self(&self) != 0 ||
+        record.process.pid != self.pid ||
+        record.process.start_sec != self.start_sec ||
+        record.process.start_usec != self.start_usec) {
+        service_replacement_free(&record);
+        return refuse(reason, EPERM, "it is not that of this process");
+    }
+    char version[SERVICE_VERSION_CAP];
+    const char *dir = record.previous.dir;
+    char *config = advanced && has_answered(&record) ?
+        present_config(dir, version) : NULL;
+    int rc = config || record.was_stopped != was_stopped ?
+        replacement_write(dir, config ? config : record.config, was_stopped,
+                          reason) : 0;
+    int error = errno;
+    if (advanced)
+        *advanced = rc == 0 && config;
+    free(config);
+    service_replacement_free(&record);
+    errno = error;
+    return rc;
+}
+
+/* Whether the process of a replacement has ended and its version answered. */
+static int is_settled(const struct service_replacement *replacement)
+{
+    return !service_process_alive(&replacement->process) &&
+        has_answered(replacement);
+}
+
+int service_replacement_settle(const char *name, int registration_held)
+{
+    int finished = 0;
+    struct service_replacement record;
+    struct service_registration_lock lock = { .fd = -1 };
+    char reason[SERVICE_REASON_CAP];
+    int answered = service_replacement_read(name, &record, reason) == 1 &&
+        is_settled(&record);
+    service_replacement_free(&record);
+    if (!answered ||
+        (!registration_held && service_registration_lock_acquire(&lock) != 0))
+        return 0;
+    if (service_replacement_read(name, &record, reason) == 1 &&
+        is_settled(&record)) {
+        logmsg("service %s: the version of an interrupted vm apply --start has "
+               "answered", name);
+        finished = service_replacement_finish(record.previous.dir) == 0;
+        if (!finished)
+            logmsg("cannot remove its replacement record: %s", strerror(errno));
+    }
+    service_replacement_free(&record);
+    service_registration_lock_release(&lock);
+    return finished;
 }

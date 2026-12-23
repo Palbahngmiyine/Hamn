@@ -785,16 +785,14 @@ static int default_output_path(char *path, size_t capacity)
 }
 
 /* Whether name is a service that has a directory, which *profile then names;
- * its other settings stay 0. */
+ * its other settings stay 0. One that lost its kind counts: its config.yaml
+ * still holds values, which the reader of Docker profiles would quote. */
 static int locate_service(const char *name, struct profile *profile)
 {
-    enum profile_kind kind;
-    char reason[PROFILE_REASON_CAP];
-    if (profile_kind_read(name, &kind, reason) != 0 ||
-        kind != PROFILE_KIND_SERVICE)
+    if (!hamn_control_is_service(name))
         return 0;
     memset(profile, 0, sizeof(*profile));
-    profile->kind = kind;
+    profile->kind = PROFILE_KIND_SERVICE;
     snprintf(profile->name, sizeof(profile->name), "%s", name);
     return profile_locate(profile) == 0;
 }

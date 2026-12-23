@@ -18,6 +18,8 @@
  *   <dir>/service-start.json        a vm start asks for a wake
  *   <dir>/service-replacement.json  the version that a vm apply --start may
  *                                   have to go back to
+ *   <dir>/service-answered.json     while that is there: the last config.yaml
+ *                                   that answered
  *   ~/.hamn/.services.json          the names that launchd may know
  *
  * dir is a service's directory and exists. Each file is one JSON object with
@@ -83,7 +85,12 @@ void service_outcome_free(struct service_outcome *outcome);
  * outcome->failures is new (last_failure_ms becomes time_ms); when clear, the
  * two values come from the file, and from a damaged one they are lost. A
  * refusal that is too large or no JSON object is left out rather than losing
- * the result. */
+ * the result.
+ * READY says that the config.yaml of dir has answered: the caller holds the
+ * lifecycle lock since before it read that file. While a replacement is not
+ * finished this is noted for service_replacement_settle, where no later result
+ * and no service_outcome_reset takes it back; a note that cannot be written is
+ * only logged. */
 int service_outcome_write(const char *dir,
                           const struct service_outcome *outcome,
                           int failures_changed);
@@ -144,7 +151,8 @@ int service_admission_load(const char *dir, struct service_admission *stored,
  * services there is neither, and removing the last name removes the file. The
  * lock (~/.hamn/.locks/.service-list.lock) is held only for the change and
  * inside of any other lock. Neither function changes a damaged file: -1 with
- * EINVAL and a reason. */
+ * EINVAL and a reason. Both remove what a process that was killed while it
+ * wrote the file has left beside it. */
 int service_registered_add(const char *name, char reason[SERVICE_REASON_CAP]);
 int service_registered_remove(const char *name,
                               char reason[SERVICE_REASON_CAP]);
@@ -170,16 +178,33 @@ void service_replacement_free(struct service_replacement *replacement);
 /* Records the present config.yaml of service name as the version to go back to
  * and this process as the one that replaces it, before anything is stopped.
  * When a record is left from a process that ended, its version stays, since
- * the present one never answered; only the process changes. EBUSY when that
- * process is still there; EINVAL when the record is damaged, which must not be
- * overwritten because it may be the only copy. The caller holds the
- * registration lock. */
+ * the present one never answered; only the process changes, and was_stopped
+ * when it is set now. EBUSY when that process is still there; EINVAL when the
+ * record is damaged, which must not be overwritten because it may be the only
+ * copy. The caller holds the registration lock. */
 int service_replacement_begin(const char *name, int was_stopped,
                               char reason[SERVICE_REASON_CAP]);
+/* For the process that began it: was_stopped becomes what is given, also 0.
+ * Unless advanced is NULL, and when the present config.yaml has answered since
+ * the version was recorded, that becomes the recorded one, and *advanced is 1,
+ * else 0: so that no answer is missed, with the lifecycle lock held and the
+ * service stopped. After -1 the record is as it was; EPERM when it is not that
+ * of this process. */
+int service_replacement_update(const char *name, int was_stopped, int *advanced,
+                               char reason[SERVICE_REASON_CAP]);
 int service_replacement_read(const char *name,
                              struct service_replacement *replacement,
                              char reason[SERVICE_REASON_CAP]);
-/* The new version answered, or the previous one is back. */
+/* The new version answered, or the previous one is back. Also removes what
+ * service_outcome_write noted. */
 int service_replacement_finish(const char *dir);
+/* Finishes a replacement whose process has ended when the present config.yaml
+ * has answered since, in whatever way it was woken and whatever became of it
+ * later: that one is the last that answered now. Does nothing otherwise. To be
+ * called before config.yaml is replaced; registration_held says whether the
+ * caller holds the registration lock, which is taken here if there is something
+ * to finish. 1 when the record was removed, else 0: service_settle
+ * (service/prepare.h) then removes what it named. */
+int service_replacement_settle(const char *name, int registration_held);
 
 #endif

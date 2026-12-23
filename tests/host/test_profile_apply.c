@@ -25,6 +25,14 @@
 #include "util/fs.h"
 #include "util/proc.h"
 
+/* vm apply without --start. */
+static int apply_file(const char *profile, const char *path, int dry_run,
+                      char **result)
+{
+    return hamn_control_apply(&(struct hamn_control_apply_request){
+        .profile = profile, .path = path, .dry_run = dry_run }, result);
+}
+
 #define DEFINITION(name, spec) \
     "apiVersion: hamn/v1\nkind: Profile\nmetadata:\n  name: " name "\nspec:" spec
 
@@ -63,14 +71,17 @@ static int exists(const char *path)
     return lstat(path, &status) == 0;
 }
 
-/* One apply of `text` for `profile`. A result is returned exactly on 0. */
+/* One apply of `text` for `profile`. A result is returned exactly on 0, but for
+ * a service, whose failures have details. */
 static int apply(const char *profile, const char *text, int dry_run,
                  cJSON **result)
 {
     write_file(definition, text, strlen(text));
     char *json = NULL;
-    int rc = hamn_control_apply(profile, definition, dry_run, &json);
-    assert((rc == 0) == (json != NULL));
+    int rc = apply_file(profile, definition, dry_run, &json);
+    int details = rc != 0 && strstr(text, "kind: Service") != NULL;
+    assert((rc == 0 || details) == (json != NULL));
+    assert(!details || strstr(json, "\"stage\":\"definition\""));
     cJSON *value = json ? cJSON_Parse(json) : NULL;
     assert(!json || value);
     hamn_control_free(json);
@@ -204,22 +215,22 @@ static void refused_definitions_create_nothing(void)
     }
     /* The request itself. */
     char *json = (char *)definition;
-    assert(hamn_control_apply("../work", definition, 0, &json) == 2 && !json);
-    assert(hamn_control_apply(NULL, definition, 0, &json) == 2);
-    assert(hamn_control_apply("work", NULL, 0, &json) == 2);
-    assert(hamn_control_apply("work", "", 0, &json) == 2);
-    assert(hamn_control_apply("work", definition, 0, NULL) == 2);
+    assert(apply_file("../work", definition, 0, &json) == 2 && !json);
+    assert(apply_file(NULL, definition, 0, &json) == 2);
+    assert(apply_file("work", NULL, 0, &json) == 2);
+    assert(apply_file("work", "", 0, &json) == 2);
+    assert(apply_file("work", definition, 0, NULL) == 2);
     /* The file: missing, a directory, a FIFO (which must not block), and
      * one byte over the limit. */
     char path[128];
     snprintf(path, sizeof(path), "%s/missing.yaml", home);
-    assert(hamn_control_apply("work", path, 0, &json) == 2);
+    assert(apply_file("work", path, 0, &json) == 2);
     assert(strstr(log_last_error(), "cannot read the profile definition"));
-    assert(hamn_control_apply("work", home, 0, &json) == 2);
+    assert(apply_file("work", home, 0, &json) == 2);
     assert(strstr(log_last_error(), "is not a regular file"));
     snprintf(path, sizeof(path), "%s/fifo.yaml", home);
     assert(mkfifo(path, 0600) == 0);
-    assert(hamn_control_apply("work", path, 0, &json) == 2);
+    assert(apply_file("work", path, 0, &json) == 2);
     assert(strstr(log_last_error(), "is not a regular file"));
     assert(unlink(path) == 0);
     /* Settings that fit the definition file and not config.yaml, which
@@ -482,7 +493,7 @@ static pid_t apply_in_child(const char *profile, const char *path, int cancel,
     if (ready_fd >= 0 && write(ready_fd, "r", 1) != 1)
         _exit(98);
     char *json = NULL;
-    _exit(hamn_control_apply(profile, path, 0, &json));
+    _exit(apply_file(profile, path, 0, &json));
 }
 
 /* Holds the lifecycle lock of `profile` until release_lock() is called with
@@ -663,7 +674,7 @@ static void concurrent_applies_leave_one_definition(void)
             if (read(gate[0], &byte, 1) != 0)
                 _exit(96);
             char *json = NULL;
-            _exit(hamn_control_apply("raced", paths[index], 0, &json));
+            _exit(apply_file("raced", paths[index], 0, &json));
         }
     }
     close(gate[0]);

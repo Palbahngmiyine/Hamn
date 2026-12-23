@@ -49,6 +49,7 @@ static int hold_capture(pid_t owner, int release_fd)
 static void cancelled_capture_does_not_wait_for_descendants(const char *self)
 {
     int release[2], alive[2];
+    assert(proc_cancel_install() == 0);
     assert(pipe(release) == 0 && pipe(alive) == 0);
     /* Only the holder may keep alive[1]; only this process keeps release[1]. */
     assert(fcntl(release[1], F_SETFD, FD_CLOEXEC) == 0);
@@ -76,21 +77,75 @@ static void cancelled_capture_does_not_wait_for_descendants(const char *self)
     close(alive[0]);
 }
 
+/* Command mode: whether it was started with SIGHUP ignored. */
+static int hangup_is_ignored(void)
+{
+    struct sigaction present;
+    return sigaction(SIGHUP, NULL, &present) == 0 &&
+           present.sa_handler == SIG_IGN;
+}
+
+/* Command mode: the terminal of its owner goes away while it runs. */
+static int hang_up(pid_t owner)
+{
+    return kill(owner, SIGHUP) != 0 ? 2 : hangup_is_ignored() ? 0 : 3;
+}
+
+/* Regression: under nohup a closed terminal still cancelled the work. */
+static void an_ignored_hangup_stays_ignored(const char *self)
+{
+    char owner[32];
+    snprintf(owner, sizeof(owner), "%d", (int)getpid());
+    const char *command[] = { self, "hang-up", owner, NULL };
+    assert(signal(SIGHUP, SIG_IGN) != SIG_ERR);
+    assert(proc_cancel_install() == 0);
+    assert(raise(SIGHUP) == 0);
+    assert(!proc_cancelled());
+    /* Nor while a command runs, which inherits it, nor after that. */
+    assert(proc_run(command) == 0);
+    assert(!proc_cancelled() && hangup_is_ignored());
+    assert(raise(SIGHUP) == 0);
+    assert(!proc_cancelled());
+    /* The other signals still cancel. */
+    assert(raise(SIGTERM) == 0);
+    assert(proc_cancelled());
+}
+
+/* Without nohup a closed terminal cancels, and a command has the default. */
+static void a_hangup_cancels(const char *self)
+{
+    const char *command[] = { self, "default-hang-up", NULL };
+    assert(signal(SIGHUP, SIG_DFL) != SIG_ERR);
+    assert(proc_cancel_install() == 0);
+    assert(proc_run(command) == 0);
+    assert(!proc_cancelled());
+    assert(raise(SIGHUP) == 0);
+    assert(proc_cancelled());
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "hold-capture") == 0)
         return hold_capture((pid_t)atoi(argv[2]), atoi(argv[3]));
-    /* Cancellation cannot be reset, so the capture case owns a child process. */
-    pid_t capture_case = fork();
-    assert(capture_case >= 0);
-    if (capture_case == 0) {
-        assert(proc_cancel_install() == 0);
-        cancelled_capture_does_not_wait_for_descendants(argv[0]);
-        _exit(0);
+    if (argc == 3 && strcmp(argv[1], "hang-up") == 0)
+        return hang_up((pid_t)atoi(argv[2]));
+    if (argc == 2 && strcmp(argv[1], "default-hang-up") == 0)
+        return hangup_is_ignored();
+    /* Cancellation cannot be reset, so each of these cases owns a child. */
+    static void (*const cases[])(const char *self) = {
+        cancelled_capture_does_not_wait_for_descendants,
+        an_ignored_hangup_stays_ignored, a_hangup_cancels };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int status;
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            cases[i](argv[0]);
+            _exit(0);
+        }
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    int status;
-    assert(waitpid(capture_case, &status, 0) == capture_case);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
     const char *command[] = {"/usr/bin/true", NULL};
     assert(proc_cancel_install() == 0);

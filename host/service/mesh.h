@@ -149,6 +149,17 @@ int service_mesh_create(const char *name, const struct service_list *connects,
  */
 void service_mesh_outgoing(struct service_mesh *mesh, int fd, unsigned others);
 
+/* The connects of service_mesh_create, as long as mesh itself. */
+const struct service_list *service_mesh_connects(
+    const struct service_mesh *mesh);
+
+/* The guest's init tells that it refused count connections to connects[target]
+ * by itself, the latest of them for reason, BUSY or FAILED: they count as if
+ * the mesh had refused them, and are logged at the same pace. The guest can
+ * make the numbers up, but only its own. */
+void service_mesh_refused(struct service_mesh *mesh, size_t target,
+                          unsigned count, enum service_relay_reason reason);
+
 /* The connections to port 1026 that the mesh holds now: they count when the
  * owner decides whether there is room for one more to port 1025. */
 unsigned service_mesh_held(struct service_mesh *mesh);
@@ -193,10 +204,12 @@ struct service_mesh_cancelled service_mesh_cancel_all(
  *   "connects":[{"name":"db","open":1,"total":5,"failed":1,
  *                "lastActivityMs":1797900000000,"lastFailure":"refused"}]
  * One entry for each of connects, in that order. open counts those that wait
- * too. total counts the requests since the process started, and failed those of
- * them that did not reach the target for a reason given above; one that the
- * guest itself gave up is in total only. lastFailure stays after a later
- * success. lastActivityMs, since 1970, and lastFailure are null for never.
+ * too. total counts the requests since the process started, those of
+ * service_mesh_refused included, and failed those of them that did not reach
+ * the target for a reason given above; one that the guest itself gave up is in
+ * total only. Not counted for any target is what was refused before its request
+ * was read, for SERVICE_VM_CONNECTIONS or line_ms. lastFailure stays after a
+ * later success. lastActivityMs, since 1970, and lastFailure are null for never.
  */
 int service_mesh_observe(struct service_mesh *mesh, cJSON *reply);
 

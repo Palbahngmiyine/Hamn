@@ -483,6 +483,52 @@ static void a_service_that_cannot_be_read_keeps_its_kind_and_state(void)
             unlink(at(".hamn/broken/config.yaml")) == 0);
 }
 
+/* Its config.yaml says no kind any more, the files beside it do. Every view
+ * takes it for a service, and none quotes a value of the file. */
+static void a_service_that_lost_its_kind_is_still_one(void)
+{
+    char *before = NULL, *after = NULL, *text = NULL;
+    REQUIRE(hamn_control_access(NULL, NULL, &before) == 0);
+    write_file(".hamn/broken/config.yaml", "image:\n  profile: default\n"
+               "  reference: nginx\nport: 80\nenv:\n  TOKEN: " SECRET_VALUE
+               "\n", 0600);
+    /* Without them it is a Docker profile that cannot be read. */
+    REQUIRE(!hamn_control_is_service("broken"));
+    cJSON *list = query(NULL);
+    REQUIRE(!cJSON_GetObjectItem(row(list, "broken"), "kind"));
+    cJSON_Delete(list);
+
+    write_file(".hamn/broken/root-a.img", "", 0600);
+    REQUIRE(hamn_control_is_service("broken") == 1);
+    list = query(NULL);
+    const cJSON *broken = row(list, "broken");
+    SHOWS(broken, "kind", "\"Service\"");
+    SHOWS(broken, "state", "\"stopped\"");
+    const char *reason = cJSON_GetStringValue(
+        cJSON_GetObjectItem(broken, "configurationError"));
+    REQUIRE(reason && strstr(reason, "kind") && !strstr(reason, SECRET_VALUE));
+    cJSON_Delete(list);
+    REQUIRE(hamn_control_query("broken", &text) == -1 && !text &&
+            strstr(log_last_error(), "cannot read the configuration of "
+                   "profile broken: ") &&
+            strstr(log_last_error(), "kind") &&
+            !strstr(log_last_error(), SECRET_VALUE));
+    REQUIRE(hamn_control_access("broken", NULL, &text) == 2 && !text &&
+            hamn_control_access(NULL, NULL, &after) == 0 &&
+            strcmp(before, after) == 0);
+    REQUIRE(mkdir(at(".hamn/broken/logs"), 0700) == 0);
+    write_file(".hamn/broken/logs/service.log", "last words\n", 0600);
+    REQUIRE(hamn_control_logs("broken", 1, &text) == 0 &&
+            strstr(text, "last words"));
+    hamn_control_free(text);
+    hamn_control_free(before);
+    hamn_control_free(after);
+    REQUIRE(unlink(at(".hamn/broken/logs/service.log")) == 0 &&
+            rmdir(at(".hamn/broken/logs")) == 0 &&
+            unlink(at(".hamn/broken/root-a.img")) == 0 &&
+            unlink(at(".hamn/broken/config.yaml")) == 0);
+}
+
 static void a_wake_is_judged_with_the_limits_of_the_last_start(void)
 {
     char reason[SERVICE_REASON_CAP];
@@ -708,6 +754,7 @@ int main(void)
         every_state_is_told();
         a_running_service_tells_why_it_is_awake();
         a_service_that_cannot_be_read_keeps_its_kind_and_state();
+        a_service_that_lost_its_kind_is_still_one();
         a_wake_is_judged_with_the_limits_of_the_last_start();
         a_result_is_told_in_a_sentence();
         an_unfinished_replacement_is_told();

@@ -1577,6 +1577,9 @@ fn confirmation(request: &Request, width: u16) -> Vec<String> {
             text.push_str(&format!("{key}: {value:?}\n"));
         }
     }
+    if request.start {
+        text.push_str("Starts the service: yes\n");
+    }
     for (key, value) in [
         ("CPU", request.cpu),
         ("Memory GiB", request.memory),
@@ -4144,6 +4147,13 @@ mod tests {
             &service,
             ratatui::layout::Rect::new(0, 0, 80, 24)
         ));
+        // --start says what is lost and what comes back, also for a name that
+        // no list has shown yet.
+        let start = state.view("vm apply --file work.yaml --start").unwrap();
+        assert!(start.start && !start.service && !state.request.start);
+        let text = confirmation(&start, 400).join("\n");
+        assert!(text.contains("open connections end") && text.contains("Starts the service: yes"), "{text}");
+        assert!(confirmation_visible(&start, ratatui::layout::Rect::new(0, 0, 80, 24)));
 
         // A dry run is a read. The list that Esc and the refresh return to
         // must not carry its arguments, which no list accepts.

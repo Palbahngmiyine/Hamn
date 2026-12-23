@@ -42,6 +42,45 @@ int service_control_applies(const char *name);
 /* Ends the registration and the VM. Fine for a service that is stopped. */
 int service_control_stop(const char *name);
 
+/* What the last command on a service, by its operation record, was for the
+ * user: */
+enum service_wish {
+    SERVICE_WISH_NONE = 0, /* no command, another one, or one that failed */
+    SERVICE_WISH_STOPPED,  /* vm stop or vm reset: the service is to be stopped */
+    SERVICE_WISH_OPEN,     /* vm start of a service that connects to it, which
+                            * let it sleep until a connection comes */
+    SERVICE_WISH_AWAKE,    /* vm start: it is to run */
+};
+enum service_wish service_control_wish(const struct profile *handle);
+/* The last phase of the operation of a start that only let it sleep. */
+#define SERVICE_PHASE_REGISTERED "registered"
+
+/* What the user has asked for since a process that replaces the service began
+ * to look at it (service/replace.h). */
+struct service_wishes {
+    char seen[33]; /* operationId of the last operation that was looked at, ""
+                    * for a vm start that had not ended at the beginning */
+    enum service_wish last; /* the last one since the beginning */
+};
+/* What was asked for until now does not count, but a vm start that is under way
+ * does once it succeeds. Before the state of the service is read, so that
+ * nothing falls in between. */
+void service_wishes_begin(const struct profile *handle,
+                          struct service_wishes *wishes);
+/* Looks again: under the lifecycle lock, and before each operation_begin of
+ * this process, whose record hides the one before. */
+void service_wishes_read(const struct profile *handle,
+                         struct service_wishes *wishes);
+
+/* The first part of vm stop, for a caller that changes the service next: on 0
+ * launchd does not know it, no process has a VM of it or its disks open, and
+ * the caller holds the lifecycle lock and *mutation, which it releases with
+ * profile_mutation_unlock and vm_lifecycle_lock_release, in that order. After
+ * another value it holds none, and the service may be half way down. May be
+ * called with the registration lock. */
+int service_control_end(const char *name, struct vm_lifecycle_lock *lifecycle,
+                        int *mutation);
+
 /* Marks the service deleted, removes its root disk, which vm apply can make
  * again, and keeps config.yaml, logs and the data disk, whose path it says.
  * Also removes the converted image when nothing else uses it. */

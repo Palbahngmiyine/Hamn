@@ -30,6 +30,14 @@
 #include "service/definition.h"
 #include "util/proc.h"
 
+/* vm apply without --start. */
+static int apply_file(const char *profile, const char *path, int dry_run,
+                      char **result)
+{
+    return hamn_control_apply(&(struct hamn_control_apply_request){
+        .profile = profile, .path = path, .dry_run = dry_run }, result);
+}
+
 static char home[64];
 static char definition_path[96];
 
@@ -439,10 +447,10 @@ static void refusals_and_dry_runs_create_nothing(void)
     define("web", "");
     /* The command that everyone uses reads the same files. */
     char *text;
-    REQUIRE(hamn_control_apply("web", definition_path, 1, &text) == 0 &&
+    REQUIRE(apply_file("web", definition_path, 1, &text) == 0 &&
             strstr(text, "\"kind\":\"Service\""));
     hamn_control_free(text);
-    REQUIRE(hamn_control_apply("web", definition_path, 0, &text) == FAILED);
+    REQUIRE(apply_file("web", definition_path, 0, &text) == FAILED);
     REQUIRE(!exists(in_hamn("")) && world.prepares == 0);
     REQUIRE(mkdir(in_hamn(""), 0700) == 0);
     REQUIRE(apply_as("web", NULL, 1, NULL) == OK &&
@@ -556,8 +564,7 @@ static void a_profile_keeps_its_kind(void)
     snprintf(before, sizeof(before), "%s", contents(in_hamn("web/config.yaml")));
     for (int deleted = 0; deleted < 2; deleted++) {
         for (int dry_run = 0; dry_run < 2; dry_run++) {
-            REQUIRE(hamn_control_apply("web", definition_path, dry_run,
-                                       &text) == CONFLICT && !text &&
+            REQUIRE(apply_file("web", definition_path, dry_run, &text) == CONFLICT && !text &&
                     strstr(log_last_error(), "is a service"));
         }
         write_path(in_hamn("web/deleted"), "x");

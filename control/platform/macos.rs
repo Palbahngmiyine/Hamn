@@ -4,6 +4,7 @@
 use crate::{
     core,
     model::{Failure, Request, Result, is_service, no_docker},
+    service_image,
 };
 use serde_json::{Value, json};
 use std::ffi::CString;
@@ -15,6 +16,10 @@ unsafe extern "C" {
 }
 
 pub(super) async fn call(request: &Request) -> Result<Value> {
+    // Only a dry run comes here; the change is a managed operation.
+    if request.operation() == "vm apply" {
+        return service_image::plan(request).await;
+    }
     let mut result = core::call(request).await?;
     if request.operation() == "vm access" {
         let rows = result.as_array_mut()
@@ -56,6 +61,9 @@ pub(super) async fn call_control(
     cancel: &CancellationToken,
     events: Option<&crate::stream::Events>,
 ) -> Result<Value> {
+    if request.operation() == "vm apply" {
+        return service_image::apply(request, cancel, events).await;
+    }
     core::call_control(request, cancel, events).await
 }
 

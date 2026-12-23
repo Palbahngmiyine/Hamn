@@ -19,6 +19,7 @@
 #include "core/profile.h"
 #include "service/definition.h"
 #include "service/prepare.h"
+#include "service/replace.h"
 #include "util/proc.h"
 
 /* Declarative profile configuration: `vm apply` makes config.yaml equal to a
@@ -800,9 +801,24 @@ static int service_evaluate(const struct service_apply_request *request,
     return APPLY_OK;
 }
 
+/* What core/apply.h calls current. */
+static const struct service_definition *service_current(
+    const struct service_plan *plan)
+{
+    return plan->stored ? &plan->current : NULL;
+}
+
+static void service_at(const struct service_apply_request *request,
+                       enum service_stage stage)
+{
+    if (request->stage)
+        *request->stage = stage;
+}
+
 /* Stores the result and logs one line. Takes plan->changes. file_version, that
  * of the definition file, is only for a dry run. */
 static int service_report(const struct service_apply_request *request,
+                          const struct service_apply_ops *ops,
                           const struct service_definition *desired,
                           const char *file_version,
                           struct service_plan *plan, char **result)
@@ -838,6 +854,9 @@ static int service_report(const struct service_apply_request *request,
             cJSON_Delete(definition);
             built = 0;
         }
+        if (built && ops && ops->describe)
+            built = ops->describe(ops->context, desired, service_current(plan),
+                                  value) == 0;
     }
     *result = built ? cJSON_PrintUnformatted(value) : NULL;
     cJSON_Delete(value);
@@ -845,6 +864,10 @@ static int service_report(const struct service_apply_request *request,
         logerr("cannot build the result of vm apply");
         return APPLY_FAILED;
     }
+    /* Without functions it is the look of vm apply --start at the definition
+     * (service/replace.c), and the change that follows says the same. */
+    if (!ops)
+        return APPLY_OK;
     logmsg("service %s: %s%s", desired->name,
            request->dry_run && plan->action != ACTION_NONE ? "would be " : "",
            done[plan->action]);
@@ -899,7 +922,8 @@ static int service_stopped(const struct service_apply_ops *ops,
         /* Not a state that stopping resolves: never report it as one. */
         logerr("cannot tell whether service %s is stopped; nothing was "
                "changed", desired->name);
-        return APPLY_FAILED;
+        return registered < 0 && proc_cancelled() ? APPLY_CANCELLED :
+            APPLY_FAILED;
     }
     return APPLY_OK;
 }
@@ -965,15 +989,12 @@ static int service_write(const struct service_definition *desired,
     return APPLY_OK;
 }
 
-/* The part of a change under the lifecycle lock. desired is complete. */
-static int service_replace(const struct service_apply_request *request,
-                           const struct service_apply_ops *ops,
-                           const struct service_run_traces *before,
-                           struct service_definition *desired,
-                           struct service_plan *plan)
+/* Definitions change only under the registration lock, but what was made is
+ * for the one read before: writing over another would lose it. */
+static int service_same(const struct service_apply_request *request,
+                        struct service_definition *desired,
+                        struct service_plan *plan)
 {
-    /* Definitions change only under the registration lock, but prepare ran
-     * for the one read before: writing over another would lose it. */
     char prepared[SERVICE_VERSION_CAP];
     memcpy(prepared, plan->version, sizeof(prepared));
     int rc = service_evaluate(request, desired, plan);
@@ -982,6 +1003,55 @@ static int service_replace(const struct service_apply_request *request,
                desired->name);
         rc = APPLY_FAILED;
     }
+    return rc;
+}
+
+/* Refuses a definition file that holds other bytes than the caller saw. */
+static int service_file_same(const struct service_apply_request *request,
+                             const char *version)
+{
+    if (!request->definition_version ||
+        strcmp(request->definition_version, version) == 0)
+        return APPLY_OK;
+    logerr("the definition file was changed in the meantime, and the image "
+           "was made from the earlier one; run vm apply again");
+    return APPLY_CONFLICT;
+}
+
+/* The part of a replacement before the service is stopped. The conversion can
+ * have taken minutes, so what it was made from is compared once more. */
+static int service_make_way(const struct service_apply_request *request,
+                            const struct service_apply_ops *ops,
+                            struct service_definition *desired,
+                            struct service_plan *plan)
+{
+    char text[PROFILE_DEFINITION_CAP + 1], version[SERVICE_VERSION_CAP];
+    size_t length = 0;
+    service_at(request, SERVICE_STAGE_CONVERT);
+    int rc = ops->convert(ops->context, desired, service_current(plan));
+    if (rc != APPLY_OK)
+        return rc;
+    service_at(request, SERVICE_STAGE_DEFINITION);
+    if (definition_read(request->path, text, sizeof(text), &length) != 0)
+        return APPLY_FAILED;
+    service_text_version(text, length, version);
+    rc = service_file_same(request, version);
+    if (rc == APPLY_OK)
+        rc = service_same(request, desired, plan);
+    if (rc != APPLY_OK)
+        return rc;
+    service_at(request, SERVICE_STAGE_STOP);
+    return request->stop(request->stop_context, desired, service_current(plan));
+}
+
+/* The part of a change under the lifecycle lock. desired is complete. */
+static int service_store(const struct service_apply_request *request,
+                         const struct service_apply_ops *ops,
+                         const struct service_run_traces *before,
+                         struct service_definition *desired,
+                         struct service_plan *plan)
+{
+    int rc = service_same(request, desired, plan);
     if (rc == APPLY_OK)
         rc = service_stopped(ops, desired);
     struct service_run_traces after;
@@ -1024,19 +1094,26 @@ static int service_change(const struct service_apply_request *request,
     if (rc != APPLY_OK)
         return rc;
     if (plan->action == ACTION_NONE)
-        return service_report(request, desired, NULL, plan, result);
+        return service_report(request, ops, desired, NULL, plan, result);
     int made_directory = mkdir(desired->dir, 0700) == 0;
     if (!made_directory && errno != EEXIST) {
         logerr("cannot create profile %s: %s", desired->name, strerror(errno));
         return APPLY_FAILED;
     }
     int new_data_disk = service_data_disk_is_new(desired, plan);
+    if (request->stop)
+        rc = service_make_way(request, ops, desired, plan);
     struct service_run_traces before;
     service_run_traces(plan, &before);
     char disk[128] = "";
-    rc = ops->prepare(ops->context, desired,
-                      plan->stored ? &plan->current : NULL, disk) == 0 ?
-        APPLY_OK : proc_cancelled() ? APPLY_CANCELLED : APPLY_FAILED;
+    if (rc == APPLY_OK) {
+        service_at(request, SERVICE_STAGE_CONVERT);
+        rc = ops->prepare(ops->context, desired, service_current(plan),
+                          disk) == 0 ?
+            APPLY_OK : proc_cancelled() ? APPLY_CANCELLED : APPLY_FAILED;
+    }
+    if (rc == APPLY_OK)
+        service_at(request, SERVICE_STAGE_DEFINITION);
     if (rc == APPLY_OK && !(desired->root_disk = strdup(disk))) {
         logerr("%s", strerror(ENOMEM));
         rc = APPLY_FAILED;
@@ -1045,7 +1122,7 @@ static int service_change(const struct service_apply_request *request,
     if (rc == APPLY_OK)
         rc = service_lifecycle_lock(desired->name, &lifecycle);
     if (rc == APPLY_OK)
-        rc = service_replace(request, ops, &before, desired, plan);
+        rc = service_store(request, ops, &before, desired, plan);
     vm_lifecycle_lock_release(&lifecycle);
     /* After an unconfirmed write a power failure can bring the old definition
      * back, which needs its disk. The next sweep decides. */
@@ -1066,8 +1143,8 @@ static int service_change(const struct service_apply_request *request,
         return rc;
     }
     /* Past the write, a missing result must not read as "unchanged". */
-    return service_report(request, desired, NULL, plan, result) == APPLY_OK ?
-        APPLY_OK : APPLY_UNCONFIRMED;
+    return service_report(request, ops, desired, NULL, plan, result) ==
+        APPLY_OK ? APPLY_OK : APPLY_UNCONFIRMED;
 }
 
 /* desired from the text of the definition file, with everything that needs no
@@ -1113,40 +1190,44 @@ static int service_apply_text(const struct service_apply_request *request,
                               const char *text, size_t length, char **result)
 {
     char file_version[SERVICE_VERSION_CAP];
+    service_at(request, SERVICE_STAGE_DEFINITION);
     service_text_version(text, length, file_version);
     /* First, as a file that is being edited may not even be valid. */
-    if (request->definition_version &&
-        strcmp(request->definition_version, file_version) != 0) {
-        logerr("the definition file was changed in the meantime, and the image "
-               "was made from the earlier one; run vm apply again");
-        return APPLY_CONFLICT;
-    }
+    int rc = service_file_same(request, file_version);
+    if (rc != APPLY_OK)
+        return rc;
     struct service_definition desired;
     struct service_plan plan;
     memset(&plan, 0, sizeof(plan));
-    int rc = service_desired(request, text, length, &desired);
+    rc = service_desired(request, text, length, &desired);
     if (rc == APPLY_OK)
         rc = service_evaluate(request, &desired, &plan);
-    if (rc == APPLY_OK && !request->dry_run && !desired.image_id) {
-        char image_id[SERVICE_IMAGE_ID_CAP];
+    if (rc == APPLY_OK && !desired.image_id &&
+        (!request->dry_run || (ops && ops->describe))) {
+        char image_id[SERVICE_IMAGE_ID_CAP] = "";
+        service_at(request, SERVICE_STAGE_CONVERT);
         rc = ops->resolve(ops->context, &desired, image_id);
-        if (rc == APPLY_OK && !(desired.image_id = strdup(image_id))) {
+        if (rc == APPLY_OK && image_id[0] &&
+            !(desired.image_id = strdup(image_id))) {
             logerr("%s", strerror(ENOMEM));
             rc = APPLY_FAILED;
         }
         /* Whether the image is another one shows only now. */
-        if (rc == APPLY_OK)
+        if (rc == APPLY_OK) {
+            service_at(request, SERVICE_STAGE_DEFINITION);
             rc = service_evaluate(request, &desired, &plan);
+        }
     }
     if (rc != APPLY_OK)
         goto out;
     /* As for a Docker VM, equal settings need no lock and no stop. */
     if (request->dry_run || plan.action == ACTION_NONE) {
-        rc = service_report(request, &desired, file_version, &plan, result);
+        rc = service_report(request, ops, &desired, file_version, &plan,
+                            result);
         goto out;
     }
     /* Before a conversion that may take minutes; again before the write. */
-    rc = service_stopped(ops, &desired);
+    rc = request->stop ? APPLY_OK : service_stopped(ops, &desired);
     if (rc != APPLY_OK)
         goto out;
     struct service_registration_lock registration = { .fd = -1 };
@@ -1174,6 +1255,7 @@ int service_apply(const struct service_apply_request *request,
 {
     if (result)
         *result = NULL;
+    service_at(request, SERVICE_STAGE_DEFINITION);
     if (!result || !request->path || !request->path[0] ||
         !profile_name_valid(request->profile)) {
         logerr("vm apply requires a valid profile name and a definition file");
@@ -1186,11 +1268,15 @@ int service_apply(const struct service_apply_request *request,
     return service_apply_text(request, ops, text, length, result);
 }
 
-int hamn_control_apply(const char *profile_name, const char *path, int dry_run,
+int hamn_control_apply(const struct hamn_control_apply_request *request,
                        char **result)
 {
     if (result)
         *result = NULL;
+    if (!request)
+        return APPLY_INVALID;
+    const char *profile_name = request->profile, *path = request->path;
+    int dry_run = request->dry_run;
     if (!result || !path || !path[0] || !profile_name_valid(profile_name)) {
         logerr("vm apply requires a valid profile name and a definition file");
         return APPLY_INVALID;
@@ -1211,13 +1297,27 @@ int hamn_control_apply(const char *profile_name, const char *path, int dry_run,
     if (root.kind == PROFILE_KIND_SERVICE) {
         char version[SERVICE_VERSION_CAP];
         service_text_version(text, length, version);
-        const struct service_apply_request request = {
+        struct service_failure failure = { 0 };
+        const struct service_apply_request service = {
             .profile = profile_name, .path = path, .dry_run = dry_run,
+            .image_id = request->image_id,
+            .expected_version = request->expected_version,
             /* The file is read again. */
-            .definition_version = version };
-        return dry_run ? service_apply_text(&request, NULL, text, length,
-                                            result) :
-            service_register(&request, result);
+            .definition_version = request->definition_version ?
+                request->definition_version : version,
+            .stage = &failure.stage };
+        if (request->start && !dry_run)
+            return service_replace(&service, request->remaining_seconds,
+                                   result);
+        int rc = service_register(&service, result);
+        if (rc != APPLY_OK)
+            *result = service_failure_text(&failure);
+        return rc;
+    }
+    if (request->start) {
+        logerr("--start is for a definition of kind Service; use vm start "
+               "after vm apply");
+        return APPLY_INVALID;
     }
     if (profile_definition_parse(text, length, &desired, reason) != 0) {
         logerr("invalid profile definition: %s", reason);

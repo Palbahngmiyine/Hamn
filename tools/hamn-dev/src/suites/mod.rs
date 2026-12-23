@@ -46,6 +46,8 @@ mod remote_cancel_boundaries;
 mod repository;
 mod rust_sdk;
 #[cfg(target_os = "macos")]
+mod service_build;
+#[cfg(target_os = "macos")]
 mod service_views;
 mod single_binary;
 mod ssh_deadline;
@@ -109,6 +111,8 @@ const SUITES: &[Suite] = &[
     ("release-physical", release_physical::main),
     ("release-publisher-consumer", release_consumer::main),
     ("release-publish", release_publish::main),
+    #[cfg(target_os = "macos")]
+    ("service-build", service_build::main),
     #[cfg(target_os = "macos")]
     ("service-views", service_views::main),
     ("single-binary", single_binary::main),

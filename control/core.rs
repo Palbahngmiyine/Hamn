@@ -7,6 +7,19 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+/// `struct hamn_control_apply_request` of core/control.h.
+#[repr(C)]
+struct ApplyRequest {
+    profile: *const libc::c_char,
+    path: *const libc::c_char,
+    dry_run: i32,
+    start: i32,
+    image_id: *const libc::c_char,
+    expected_version: *const libc::c_char,
+    definition_version: *const libc::c_char,
+    remaining_seconds: libc::c_uint,
+}
+
 unsafe extern "C" {
     fn proc_cancel_install() -> i32;
     fn hamn_control_query(profile: *const libc::c_char, result: *mut *mut libc::c_char) -> i32;
@@ -35,15 +48,10 @@ unsafe extern "C" {
         create: i32,
         rosetta: i32,
     ) -> i32;
-    // C borrows profile and path for this call. On 0 it returns owned UTF-8
-    // JSON through result; release only with hamn_control_free. The value
-    // alone classifies a failure; a result beside one holds its details.
-    fn hamn_control_apply(
-        profile: *const libc::c_char,
-        path: *const libc::c_char,
-        dry_run: i32,
-        result: *mut *mut libc::c_char,
-    ) -> i32;
+    // C borrows the request and its strings for this call and can write result
+    // on every return: owned UTF-8 JSON (release only with hamn_control_free),
+    // which beside a failure holds its details.
+    fn hamn_control_apply(request: *const ApplyRequest, result: *mut *mut libc::c_char) -> i32;
     fn hamn_control_stop(profile: *const libc::c_char) -> i32;
     fn hamn_control_delete(profile: *const libc::c_char) -> i32;
     // C borrows profile for this call and writes absent on every return: 1 when
@@ -111,8 +119,9 @@ pub fn version() -> &'static str {
     version
 }
 
-/// Whether the configuration of `profile` says that it is a service. Reads
-/// that one file; the TUI asks before it says what a change does.
+/// Whether `profile` is a service, by its configuration, or by its files when
+/// that lost its kind. Only reads; the TUI asks before it says what a change
+/// does.
 pub fn is_service_profile(profile: &str) -> bool {
     // SAFETY: the name is NUL-terminated and outlives the call, which keeps
     // no state and may run in any thread (core/control.h).
@@ -168,24 +177,36 @@ fn query_result(rc: i32, output: *mut libc::c_char) -> Result<Value> {
 }
 
 /// `vm apply`: the C core reads the definition file, compares it with the
-/// stored configuration and writes. Its return value alone classifies a
-/// failure. The profile's last operation record is not consulted: it belongs
-/// to starts and stops and says nothing about a configuration write.
+/// stored configuration and writes, and with `start` replaces the service. Its
+/// return value alone classifies a failure. The profile's last operation
+/// record is not consulted: it belongs to other starts and stops. The plan of
+/// a dry run still has the values of build arguments, which the frontend
+/// needs for the build and takes out (service_image.rs).
 fn apply(request: &Request, profile: *const libc::c_char) -> Result<Value> {
-    let file = CString::new(request.file.as_deref().unwrap_or_default())
-        .map_err(|e| Failure::new("invalidRequest", e))?;
+    let text = |value: &str| CString::new(value).map_err(|e| Failure::new("invalidRequest", e));
+    let file = text(request.file.as_deref().unwrap_or_default())?;
+    let built = request.built.as_ref()
+        .map(|built| Ok([text(&built.image_id)?, text(&built.expected_version)?, text(&built.definition_version)?]))
+        .transpose()?;
+    let [image_id, expected_version, definition_version] = built.as_ref()
+        .map_or([std::ptr::null(); 3], |built| built.each_ref().map(|value| value.as_ptr()));
+    let arguments = ApplyRequest {
+        profile,
+        path: file.as_ptr(),
+        dry_run: i32::from(request.dry_run),
+        start: i32::from(request.start),
+        image_id,
+        expected_version,
+        definition_version,
+        // The frontend sends SIGTERM this long after it started this worker,
+        // which has only just begun.
+        remaining_seconds: u32::try_from(request.timeout).unwrap_or(u32::MAX),
+    };
     let mut output = std::ptr::null_mut();
     // SAFETY: profile is null or a NUL-terminated string that outlives the
-    // call, file is NUL-terminated, and output is a valid place for the
-    // result pointer.
-    let rc = unsafe {
-        hamn_control_apply(
-            profile,
-            file.as_ptr(),
-            i32::from(request.dry_run),
-            &mut output,
-        )
-    };
+    // call, as do file and built, which the other pointers borrow, and output
+    // is a valid place for the result pointer.
+    let rc = unsafe { hamn_control_apply(&arguments, &mut output) };
     let result = if output.is_null() {
         None
     } else {
@@ -198,7 +219,6 @@ fn apply(request: &Request, profile: *const libc::c_char) -> Result<Value> {
     if rc == 0 {
         return result
             .ok_or_else(|| Failure::new("coreProtocol", "missing C result"))?
-            .map(|value| if request.dry_run { service_plan(value) } else { value })
             .map_err(|e| Failure::new("coreProtocol", e));
     }
     let message = recorded_error();
@@ -212,36 +232,6 @@ fn apply(request: &Request, profile: *const libc::c_char) -> Result<Value> {
     );
     failure.details = result.and_then(std::result::Result::ok);
     Err(failure)
-}
-
-/// What a dry run of `vm apply` shows of a service: the values of
-/// `image.build.args`, which can hold a credential, become their names, and
-/// `warnings` says what applying the definition would lose or be refused for.
-/// Any other plan stays as it is.
-fn service_plan(mut plan: Value) -> Value {
-    if !is_service(&plan) {
-        return plan;
-    }
-    let mut warnings = Vec::new();
-    if let Some(build) = plan.pointer_mut("/definition/image/build") {
-        warnings.push("vm apply refuses image.build: this version of Hamn cannot build an image yet; build it in the Docker VM and give its name in image.reference");
-        if let Some(args) = build["args"].as_object() {
-            build["args"] = args.keys().cloned().collect();
-        }
-    }
-    if plan["action"] == "configure" {
-        let changes = |setting: &str| plan["changes"].as_array().into_iter().flatten()
-            .any(|change| change["key"].as_str().is_some_and(|key| key.starts_with(setting)));
-        if changes("rootGiB") {
-            warnings.push("the root disk is replaced, since rootGiB changes: every file written outside the data disk is lost");
-        } else if changes("image.") {
-            warnings.push("the root disk is replaced if this is another image, which a dry run does not look at: every file written outside the data disk is lost then");
-        }
-    }
-    if !warnings.is_empty() {
-        plan["warnings"] = warnings.into();
-    }
-    plan
 }
 
 /// `vm up` and `vm down`: the C core finds the workspace's profile and
@@ -329,8 +319,10 @@ fn apply_failure_code(rc: i32) -> &'static str {
     match rc {
         2 => "invalidRequest",
         4 => "conflict",
-        // The call cannot say what config.yaml holds; the caller must look.
+        // The call cannot say what config.yaml holds, or whether the previous
+        // version is back; the caller must look.
         5 => "outcomeUnknown",
+        7 => "admissionRefused",
         130 => "cancelled",
         _ => "operationFailed",
     }
@@ -620,6 +612,14 @@ pub async fn call(request: &Request) -> Result<Value> {
     result
 }
 
+/// As [`call`], but what the worker says comes as `log` events and not on
+/// stderr. The receiver has to be read until it ends.
+pub async fn call_with_events(request: &Request, events: &crate::stream::Events) -> Result<Value> {
+    let executable = std::env::current_exe().map_err(|e| Failure::new("coreUnavailable", e))?;
+    let quiet = Request { headless: false, ..request.clone() };
+    call_executable(&quiet, executable.as_os_str(), None, Some(events)).await
+}
+
 pub async fn call_control(
     request: &Request,
     cancel: &tokio_util::sync::CancellationToken,
@@ -828,6 +828,7 @@ mod tests {
             (2, "invalidRequest"),
             (4, "conflict"),
             (5, "outcomeUnknown"),
+            (7, "admissionRefused"),
             (130, "cancelled"),
             (1, "operationFailed"),
             (3, "operationFailed"),
@@ -836,48 +837,6 @@ mod tests {
         ] {
             assert_eq!(apply_failure_code(rc), code, "{rc}");
         }
-    }
-
-    #[test]
-    fn a_plan_names_build_arguments_and_says_what_is_lost() {
-        let plan = |action: &str, keys: &[&str], image: Value| {
-            let changes: Vec<_> = keys.iter().map(|key| json!({"key":key})).collect();
-            service_plan(json!({"kind":"Service", "action":action, "changes":changes,
-                "definition":{"image":image, "env":["MODE"]}}))
-        };
-        let reference = json!({"profile":"default", "reference":"nginx"});
-        let built = plan("create", &[], json!({"profile":"default",
-            "build":{"context":"/app", "args":{"NPM_TOKEN":"canary", "MODE":"canary"}}}));
-        assert!(!built.to_string().contains("canary"), "{built}");
-        let mut names: Vec<_> = built["definition"]["image"]["build"]["args"].as_array().unwrap().iter()
-            .map(|name| name.as_str().unwrap()).collect();
-        names.sort();
-        assert_eq!(names, ["MODE", "NPM_TOKEN"]);
-        assert!(built["definition"]["image"]["build"]["context"] == "/app" && built["definition"]["env"] == json!(["MODE"]));
-        assert!(built["warnings"][0].as_str().unwrap().contains("cannot build an image"), "{built}");
-        // Without arguments none appear.
-        let bare = plan("create", &[], json!({"build":{"context":"/app"}}));
-        assert_eq!(bare["definition"]["image"]["build"], json!({"context":"/app"}));
-        for (action, keys, lost) in [
-            ("configure", &["cpus", "rootGiB"][..], Some("is replaced, since")),
-            ("configure", &["image.reference", "rootGiB"], Some("is replaced, since")),
-            ("configure", &["image.reference"], Some("is replaced if")),
-            ("configure", &["image.profile"], Some("is replaced if")),
-            ("configure", &["cpus", "env", "data.sizeGiB"], None),
-            ("create", &[], None),
-            ("none", &[], None),
-        ] {
-            let plan = plan(action, keys, reference.clone());
-            match lost {
-                Some(text) => assert!(plan["warnings"].as_array().is_some_and(|all| all.len() == 1)
-                    && plan["warnings"][0].as_str().unwrap().contains(text), "{keys:?}: {plan}"),
-                None => assert!(plan.get("warnings").is_none(), "{keys:?}: {plan}"),
-            }
-            assert_eq!(plan["definition"]["image"], reference);
-        }
-        // The plan of a Docker VM has neither member.
-        let docker = json!({"profile":"work", "action":"configure", "changes":[{"key":"cpus"}], "dryRun":true});
-        assert_eq!(service_plan(docker.clone()), docker);
     }
 
     #[test]

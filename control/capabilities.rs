@@ -15,9 +15,10 @@ pub fn describe() -> Value {
     json!({"operations": OPERATIONS.iter().map(|(name, mutation)| operation(name, *mutation)).collect::<Vec<_>>(),
         "platform": CURRENT.name(), "supportedOperations": supported,
         "formats": ["json", "ndjson"], "schemaVersion": 1,
-        "invocation": "hamn --headless <operation> [name] [arguments]",
+        "invocation": "hamn --headless <operation> [--<argument> <value>]; vm operations name their VM with --profile <name>, vm up and vm down their directory with --workspace <path>",
+        "runAsService": "To run an image, or an app with a Dockerfile, as a service on macOS: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. It sleeps when unused if idleSeconds is set, and vm status tells how it is.",
         "confirmation": "Mutations require explicit targets and --yes. TUI always confirms the target and impact.",
-        "cancellation": "Timeout and cancellation do not undo accepted mutations; uncertain mutation results use outcomeUnknown."})
+        "cancellation": "Timeout and cancellation do not undo accepted mutations, except that vm apply --start goes back to the previous version; uncertain mutation results use outcomeUnknown."})
 }
 
 fn operation(name: &str, mutation: bool) -> Value {
@@ -51,7 +52,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if mutation {
         add(
             "yes",
-            json!({"type":"boolean", "const":true}),
+            json!({"type":"boolean", "const":true, "description":"Confirms the operation, which its impact describes"}),
             !upgrade && !apply,
         );
     }
@@ -66,9 +67,9 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         add(
             "profile",
             if platform == Platform::Wsl {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}})
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}, "description":"Name of the WSL distribution, as vm list shows it"})
             } else {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}})
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}, "description":"Name of the VM, a Docker VM or a service, as vm list shows it"})
             },
             domain == "vm" && !access,
         );
@@ -152,7 +153,12 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         );
         add(
             "dry-run",
-            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing; no --yes required; the VM and the image of a service are not looked at. warnings says when a service would lose its root disk or be refused"}),
+            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for"}),
+            false,
+        );
+        add(
+            "start",
+            json!({"type":"boolean", "default":false, "description":"For kind Service: start it with this definition and wait until it answers. A running version is stopped only once the new image is converted and the data disk is ready, and comes back if the new root disk cannot be made or the new version does not answer; the data disk is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer"}),
             false,
         );
     }
@@ -221,7 +227,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if action == "logs" {
         add(
             "tail",
-            json!({"type":"integer", "minimum": i32::from(vm_logs), "maximum":10000, "default":200}),
+            json!({"type":"integer", "minimum": i32::from(vm_logs), "maximum":10000, "default":200, "description":"How many of the last lines to show"}),
             false,
         );
         if !vm_logs {
@@ -273,6 +279,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     }
     if apply {
         arguments["if"] = json!({"required":["dry-run"],"properties":{"dry-run":{"const":true}}});
+        arguments["then"] = json!({"properties":{"start":{"const":false}}});
         arguments["else"] = json!({"required":["yes"]});
     }
     let mut operation = json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
@@ -280,6 +287,8 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         "output": if request.streams_logs() {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}});
     if platform == Platform::MacVm && let Some(impact) = request.service_impact() {
         operation["serviceImpact"] = impact.into();
+        // A caller that reads only the first one would take it for a service.
+        operation["impact"] = format!("For a Docker VM: {} For a service see serviceImpact.", request.impact_for(platform)).into();
     }
     operation
 }
@@ -345,6 +354,20 @@ mod tests {
         let stop = operation_for("vm stop", true, Platform::MacVm);
         assert!(stop["impact"].as_str().unwrap().contains("containers"));
         assert!(stop["serviceImpact"].as_str().unwrap().contains("connections end"));
+        for (name, kept) in [("vm stop", "until the next vm start new ones are refused"), ("vm delete", "data disk and settings are kept"),
+            ("vm reset", "data disk and settings are kept"), ("vm start", "a connection wakes it")] {
+            let operation = operation_for(name, true, Platform::MacVm);
+            assert!(operation["serviceImpact"].as_str().unwrap().contains(kept), "{operation}");
+            let impact = operation["impact"].as_str().unwrap();
+            assert!(impact.starts_with("For a Docker VM: ") && impact.ends_with("For a service see serviceImpact."), "{impact}");
+            assert!(!operation_for(name, true, Platform::Wsl)["impact"].as_str().unwrap().contains("service"));
+        }
+        for (name, mutation) in OPERATIONS.iter().filter(|(name, _)| name.starts_with("vm ")) {
+            let operation = operation_for(name, *mutation, Platform::MacVm);
+            for (option, schema) in operation["arguments"]["properties"].as_object().unwrap() {
+                assert!(schema["description"].is_string(), "{name}: {option} has no description");
+            }
+        }
         assert!(operation_for("vm stop", true, Platform::Wsl)["serviceImpact"].is_null());
     }
     #[test]
@@ -371,10 +394,11 @@ mod tests {
             if apply {
                 assert_eq!(op["arguments"]["else"]["required"], json!(["yes"]));
                 assert_eq!(op["arguments"]["if"]["properties"]["dry-run"]["const"], true);
+                assert_eq!(op["arguments"]["then"]["properties"]["start"]["const"], false);
                 assert_eq!(required, &[json!("profile"), json!("file")]);
             }
-            // The definition file and the dry run belong to vm apply alone.
-            for flag in ["file", "dry-run"] {
+            // These belong to vm apply alone.
+            for flag in ["file", "dry-run", "start"] {
                 assert_eq!(
                     !op["arguments"]["properties"][flag].is_null(),
                     apply,

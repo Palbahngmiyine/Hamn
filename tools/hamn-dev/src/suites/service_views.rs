@@ -315,15 +315,16 @@ fn the_schema_needs_no_profile_and_its_example_is_accepted() {
     private_directory(&folder);
     let definition = folder.join("service.yaml");
     fs::write(&definition, answer["example"]["definition"].as_str().unwrap()).unwrap();
+    fs::write(folder.join("Dockerfile"), answer["example"]["dockerfile"].as_str().unwrap()).unwrap();
     let name = answer["example"]["name"].as_str().unwrap();
     let plan = home.succeeds(&["vm", "apply", "--profile", name, "--file", definition.to_str().unwrap(), "--dry-run"]);
     assert!(plan["action"] == "create" && plan["dryRun"] == true && plan.get("warnings").is_none(), "{plan}");
     // vm apply itself gets as far as the Docker VM, which this HOME has not.
     home.refused(&["vm", "apply", "--profile", name, "--file", definition.to_str().unwrap(), "--yes"],
-        "operationFailed", "profile default does not exist");
-    // What this version refuses is said in both places.
+        "dockerUnavailable", "profile default does not exist");
+    assert_eq!(plan["buildCheck"]["checked"], false, "{plan}");
     let build = &answer["schema"]["properties"]["spec"]["properties"]["image"]["properties"]["build"];
-    assert!(build["description"].as_str().unwrap().contains("vm apply refuses it"), "{build}");
+    assert!(build["description"].as_str().unwrap().contains("buildx"), "{build}");
 }
 
 /// Writes a definition with this image into a folder of its own, since a build
@@ -343,16 +344,14 @@ fn a_dry_run_shows_only_the_names_of_build_arguments() {
     let home = Home::new();
     make_service(home.path(), "web", "");
     let build = format!("build: {{context: ., args: {{NPM_TOKEN: {}}}}}", CANARIES[3]);
-    for (name, action, warnings) in [("fresh", "create", 1), ("web", "configure", 2)] {
+    for (name, action, warnings) in [("fresh", "create", 0), ("web", "configure", 1)] {
         let file = definition_file(&home, name, &build, 4);
         let plan = home.succeeds(&["vm", "apply", "--profile", name, "--file", &file, "--dry-run"]);
         assert_eq!(plan["action"], action, "{plan}");
         assert_eq!(plan["definition"]["image"]["build"]["args"], json!(["NPM_TOKEN"]), "{plan}");
-        // And that vm apply would refuse it.
-        assert!(plan["warnings"][0].as_str().unwrap().contains("vm apply refuses image.build"), "{plan}");
-        assert_eq!(plan["warnings"].as_array().unwrap().len(), warnings, "{plan}");
-        home.refused(&["vm", "apply", "--profile", name, "--file", &file, "--yes"],
-            "invalidRequest", "image.build: this version of Hamn cannot build an image yet");
+        assert_eq!(plan["warnings"].as_array().map_or(0, Vec::len), warnings, "{plan}");
+        assert!(plan["buildCheck"]["reason"].as_str().unwrap().contains("profile default does not exist"), "{plan}");
+        home.refused(&["vm", "apply", "--profile", name, "--file", &file, "--yes"], "dockerUnavailable", "profile default does not exist");
     }
 }
 
@@ -364,13 +363,15 @@ fn a_dry_run_says_what_a_change_would_lose() {
         home.succeeds(&["vm", "apply", "--profile", "web", "--file", &file, "--dry-run"])
     };
     let (same, other) = ("reference: \"nginx:1.27\"", "reference: \"nginx:1.28\"");
-    for (image, root, warning) in [(same, 8, "since rootGiB changes"), (other, 8, "since rootGiB changes"), (other, 4, "if this is another image")] {
+    for (image, root, warning) in [(same, 8, "since rootGiB changes"), (other, 8, "since rootGiB changes"), (other, 4, "if this is another image, which is not known")] {
         let plan = plan(image, root);
         assert!(plan["action"] == "configure" && plan["warnings"].as_array().unwrap().len() == 1, "{plan}");
         let text = plan["warnings"][0].as_str().unwrap();
         assert!(text.contains(warning) && text.contains("every file written outside the data disk is lost"), "{plan}");
     }
-    // env and args of the stored service go, and the root disk stays.
-    let kept = plan(same, 4);
-    assert!(kept["action"] == "configure" && kept.get("warnings").is_none(), "{kept}");
+    // The same tag can name a newer image, which only the Docker VM knows. That
+    // the root disk stays for the same one is in the suite service-build.
+    let unknown = plan(same, 4);
+    assert!(unknown["rootDisk"] == "unknown" && unknown["image"]["checked"] == false, "{unknown}");
+    assert!(unknown["warnings"][0].as_str().unwrap().contains("which is not known"), "{unknown}");
 }

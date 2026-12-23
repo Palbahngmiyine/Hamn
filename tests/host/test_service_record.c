@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -36,6 +37,7 @@ static char dir[96]; /* of service web */
 #define ADMISSION "web/service-admission.json"
 #define START "web/service-start.json"
 #define REPLACEMENT "web/service-replacement.json"
+#define ANSWERED "web/service-answered.json"
 #define LIST ".services.json"
 #define CONFIG "web/config.yaml"
 
@@ -680,6 +682,65 @@ static void the_list_holds_each_name_once(void)
     REQUIRE(unlink(in_hamn(LIST)) == 0);
 }
 
+/* The temporary file of a process that was killed while it wrote the list, in
+ * the form of fs_write_file_atomic, goes with the next change; nothing else
+ * does, whatever its name is like. */
+static void what_a_killed_writer_left_beside_the_list_is_removed(void)
+{
+    static const char leftover[] = LIST ".tmp.4711.0123abcd";
+    static const char *const others[] = {
+        LIST ".tmp.4711.0123abc", LIST ".tmp.4711.0123abcde",
+        LIST ".tmp.4711.0123ABCE", LIST ".tmp..0123abcd",
+        LIST ".tmp.47x1.0123abcd", LIST ".tmp.47110123abcd",
+        LIST ".tmp.4711.0123abcd.x", LIST ".tmp.", ".services.jso",
+        ".other.json.tmp.4711.0123abcd", LIST ".tmp.1.00000001",
+        LIST ".tmp.1.00000002", LIST ".tmp.1.00000003",
+    };
+    enum { COUNT = sizeof(others) / sizeof(others[0]), DIRECTORY = COUNT - 3,
+           LINK, HARD_LINK };
+    for (size_t i = 0; i < DIRECTORY; i++)
+        write_text(others[i], "x");
+    write_text("target", "x");
+    REQUIRE(mkdir(in_hamn(others[DIRECTORY]), 0700) == 0 &&
+            symlink("target", in_hamn(others[LINK])) == 0 &&
+            link(in_hamn("target"), in_hamn(others[HARD_LINK])) == 0);
+    write_text(leftover, "{\"schemaVer");
+    REQUIRE(service_registered_add("web", reason) == 0 && !exists(leftover));
+    write_text(leftover, "");
+    REQUIRE(service_registered_remove("none", reason) == 0 &&
+            !exists(leftover));
+    list_is("web");
+    /* The list is not there yet, or not any more. */
+    REQUIRE(service_registered_remove("web", reason) == 0 && !exists(LIST));
+    write_text(leftover, "{");
+    REQUIRE(service_registered_remove("web", reason) == 0 &&
+            !exists(leftover) && !exists(LIST));
+    for (size_t i = 0; i < COUNT; i++)
+        REQUIRE(exists(others[i]) && remove(in_hamn(others[i])) == 0);
+    REQUIRE(unlink(in_hamn("target")) == 0);
+    /* A user without services gets no lock. */
+    REQUIRE(unlink(in_hamn(".locks/.service-list.lock")) == 0 &&
+            service_registered_remove("web", reason) == 0 &&
+            !exists(".locks/.service-list.lock"));
+    /* Its writer lives: it holds the lock, and the file stays for it. */
+    int lock = open(in_hamn(".locks/.service-list.lock"),
+                    O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    REQUIRE(lock >= 0 && flock(lock, LOCK_EX) == 0);
+    write_text(leftover, "{");
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        close(lock); /* or it would hold the lock that it waits for */
+        _exit(service_registered_remove("web", reason) != 0);
+    }
+    usleep(200 * 1000); /* without the lock it would be done by then */
+    int status;
+    REQUIRE(waitpid(child, &status, WNOHANG) == 0 && exists(leftover));
+    close(lock);
+    REQUIRE(waitpid(child, &status, 0) == child && status == 0 &&
+            !exists(leftover));
+}
+
 /* ---- Replacements ---- */
 
 /* The stored definition with another root disk. */
@@ -791,6 +852,88 @@ static void a_replacement_remembers_the_last_version_that_answered(void)
     REQUIRE(service_replacement_finish(dir) == 0);
 }
 
+/* What service-run records at the end of a start. */
+static void it_ended(enum service_result result)
+{
+    struct service_outcome outcome = {
+        .result = result, .reason = result == SERVICE_RESULT_READY ?
+            SERVICE_REASON_NONE : SERVICE_REASON_NOT_READY,
+        .time_ms = 1797900000000, .process = { 4242, 1797900000, 0 } };
+    REQUIRE(service_outcome_write(dir, &outcome, 0) == 0);
+}
+
+/* A replacement of root-old.img by disk whose process was killed. */
+static void a_replacement_is_left(const char *disk)
+{
+    int release, status;
+    (void)unlink(in_hamn(REPLACEMENT));
+    write_text(CONFIG, stored_config);
+    pid_t child = replace_in_child(0, &release);
+    REQUIRE(waitpid(child, &status, 0) == child && status == 0);
+    close(release);
+    write_text(CONFIG, config_with(disk));
+}
+
+static void a_version_that_answered_ends_the_replacement(void)
+{
+    /* Whatever the results after its answer are, and also without any. */
+    a_replacement_is_left("root-second.img");
+    it_ended(SERVICE_RESULT_READY);
+    is_private(ANSWERED);
+    it_ended(SERVICE_RESULT_FAILED);
+    REQUIRE(service_outcome_reset(dir) == 0);
+    REQUIRE(service_replacement_settle("web", 0) == 1 &&
+            !exists(REPLACEMENT) && !exists(ANSWERED));
+    REQUIRE(service_replacement_settle("web", 0) == 0);
+
+    /* Without a replacement there is nothing to note. */
+    it_ended(SERVICE_RESULT_READY);
+    REQUIRE(!exists(ANSWERED));
+
+    /* A failure is no answer. */
+    a_replacement_is_left("root-second.img");
+    it_ended(SERVICE_RESULT_FAILED);
+    REQUIRE(!exists(ANSWERED) && service_replacement_settle("web", 0) == 0);
+    /* The answer of another version than the stored one does not count, */
+    it_ended(SERVICE_RESULT_READY);
+    write_text(CONFIG, config_with("root-third.img"));
+    REQUIRE(service_replacement_settle("web", 0) == 0);
+    /* nor that of the recorded one, which may come back that way. */
+    write_text(CONFIG, stored_config);
+    it_ended(SERVICE_RESULT_READY);
+    REQUIRE(service_replacement_settle("web", 0) == 0);
+    previous_is("root-old.img", 1);
+
+    /* The process that replaces decides while it lives. */
+    int release, status;
+    (void)unlink(in_hamn(REPLACEMENT));
+    pid_t child = replace_in_child(1, &release);
+    write_text(CONFIG, config_with("root-second.img"));
+    it_ended(SERVICE_RESULT_READY);
+    REQUIRE(service_replacement_settle("web", 0) == 0);
+    REQUIRE(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child);
+    close(release);
+
+    /* A damaged note says nothing, and the next answer replaces it. */
+    static const char *const damaged[] = {
+        "", "{}", "{\"schemaVersion\":1}", "{\"schemaVersion\":1,\"version\":7}",
+        "{\"schemaVersion\":2,\"version\":\"a\"}",
+    };
+    for (size_t i = 0; i < sizeof(damaged) / sizeof(damaged[0]); i++) {
+        write_text(ANSWERED, damaged[i]);
+        REQUIRE(service_replacement_settle("web", 0) == 0);
+    }
+    /* A note that cannot be written loses only itself, not the result. */
+    REQUIRE(unlink(in_hamn(ANSWERED)) == 0 &&
+            mkdir(in_hamn(ANSWERED), 0700) == 0);
+    it_ended(SERVICE_RESULT_READY);
+    REQUIRE(read_result() == 1 && service_replacement_settle("web", 0) == 0);
+    REQUIRE(rmdir(in_hamn(ANSWERED)) == 0);
+    it_ended(SERVICE_RESULT_READY);
+    REQUIRE(service_replacement_settle("web", 0) == 1);
+    REQUIRE(unlink(in_hamn(RESULT)) == 0 && unlink(in_hamn(CONFIG)) == 0);
+}
+
 int main(int argc, char **argv)
 {
     uint32_t seed = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10) :
@@ -813,7 +956,9 @@ int main(int argc, char **argv)
         a_process_is_not_taken_for_another();
         admission_limits_travel_to_the_wake();
         the_list_holds_each_name_once();
+        what_a_killed_writer_left_beside_the_list_is_removed();
         a_replacement_remembers_the_last_version_that_answered();
+        a_version_that_answered_ends_the_replacement();
         files_that_no_writer_made_are_refused();
         mutated_files_never_break_a_reader(seed);
         exit(0);

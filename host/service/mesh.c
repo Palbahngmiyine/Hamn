@@ -36,7 +36,7 @@ static const char *const REASONS[] = {
 /* Keeps a peer that asks again and again from filling the log. */
 struct log_gate {
     uint64_t open_at;
-    unsigned left_out;
+    uint64_t left_out;
 };
 
 struct target {
@@ -595,20 +595,28 @@ static void *mesh_main(void *argument)
 
 /* ---- The owner's queue ---- */
 
-static void log_problem(struct service_mesh *mesh, const struct connection *c)
+/* Whether count problems may be logged now, with what to add in more. */
+static int pass_gate(struct log_gate *gate, unsigned count, char more[64])
 {
-    struct log_gate *gate = c->target ? &c->target->log : &mesh->refused_log;
-    char more[64] = "";
     uint64_t now = awake_ms();
+    more[0] = '\0';
     if (now < gate->open_at) {
-        gate->left_out++;
-        return;
+        gate->left_out += count;
+        return 0;
     }
     if (gate->left_out)
-        snprintf(more, sizeof(more), " (and %u more not logged)",
-                 gate->left_out);
+        snprintf(more, 64, " (and %llu more not logged)",
+                 (unsigned long long)gate->left_out);
     gate->left_out = 0;
     gate->open_at = now + LOG_PAUSE_MS;
+    return 1;
+}
+
+static void log_problem(struct service_mesh *mesh, const struct connection *c)
+{
+    char more[64];
+    if (!pass_gate(c->target ? &c->target->log : &mesh->refused_log, 1, more))
+        return;
     logmsg("%s: a connection %s %s was refused: %s: %s%s", mesh->name,
            c->outgoing ? "to" : "from",
            c->name[0] ? c->name : "an unnamed service", REASONS[c->reason],
@@ -728,6 +736,28 @@ void service_mesh_outgoing(struct service_mesh *mesh, int fd, unsigned others)
     if (prepare_socket(fd) == 0)
         refuse(fd, SERVICE_RELAY_BUSY);
     close(fd);
+}
+
+const struct service_list *service_mesh_connects(
+    const struct service_mesh *mesh)
+{
+    return &mesh->connects;
+}
+
+void service_mesh_refused(struct service_mesh *mesh, size_t target,
+                          unsigned count, enum service_relay_reason reason)
+{
+    struct target *to = &mesh->targets[target];
+    char more[64];
+    pthread_mutex_lock(&mesh->lock);
+    to->total += count;
+    to->failed += count;
+    to->last_failure = REASONS[reason];
+    pthread_mutex_unlock(&mesh->lock);
+    if (pass_gate(&to->log, count, more))
+        logmsg("%s: %u connection%s to %s %s refused in the VM: %s%s",
+               mesh->name, count, count == 1 ? "" : "s", to->name,
+               count == 1 ? "was" : "were", REASONS[reason], more);
 }
 
 unsigned service_mesh_held(struct service_mesh *mesh)

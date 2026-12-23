@@ -47,17 +47,19 @@ static const char *description(const char *key)
         { "image", "The container image that becomes the root disk: exactly "
           "one of build and reference." },
         { "image.profile", "The Docker VM of Hamn that builds or has the "
-          "image, such as default. It must run during vm apply, not later." },
-        { "image.build", "Build the image from a Dockerfile. This version of "
-          "Hamn cannot do it, and vm apply refuses it: build the image in the "
-          "Docker VM for linux/arm64 and give its name in reference." },
+          "image: a name that vm list shows, such as default. It must run "
+          "during vm apply, not later." },
+        { "image.build", "Build the image from a Dockerfile, for "
+          "linux/arm64, in that Docker VM. vm apply does it with the docker "
+          "command of this Mac, which needs buildx." },
         { "image.build.context", "The folder that is sent to the build, "
           "relative to the folder of this file and inside it; it cannot be "
           "the home folder." },
         { "image.build.dockerfile", "Relative to context; Dockerfile when "
           "left out." },
         { "image.build.args", "Values of ARG in the Dockerfile. They stay in "
-          "the image, so no secret belongs here." },
+          "the image, and other users of this Mac can see them during the "
+          "build, so no secret belongs here." },
         { "image.build.secrets", "Names of environment variables of vm apply "
           "that RUN --mount=type=secret,id=NAME can read." },
         { "image.reference", "An image that the Docker VM has already, such "
@@ -65,7 +67,8 @@ static const char *description(const char *key)
         { "command", "Replaces the image's ENTRYPOINT and CMD." },
         { "args", "Replaces the image's CMD." },
         { "port", "The TCP port in the VM on which the service answers once "
-          "it is ready." },
+          "it is ready, within 60 seconds of a start. Hamn connects to it at "
+          "127.0.0.1 in the VM: listen there or on 0.0.0.0." },
         { "listen", "The address on this Mac, 127.0.0.1:<port> or "
           "[::1]:<port> with a port up to 65535. Left out, only services that "
           "name this one in connects can reach it." },
@@ -79,7 +82,8 @@ static const char *description(const char *key)
         { "rootGiB", "Size of the root disk, which vm reset and a new image "
           "start afresh." },
         { "data", "A second disk that a new image, vm reset and vm delete "
-          "keep." },
+          "keep. Its folder starts empty and, as long as it is, belongs to "
+          "the USER of the image." },
         { "data.mountPoint", "Absolute and normalized path in the VM; not /, "
           "nor in /dev, /proc or /sys." },
         { "data.sizeGiB", "Fixed once the disk exists." },
@@ -120,7 +124,8 @@ static void forbid(cJSON *schema, const char *keyword, const char *text,
 #define NOT_A_MOUNT_POINT \
     "/[.]{0,2}(/|$)|[\n\r]|^/(dev|proc|sys)(/|$)"
 
-/* A text of min to max bytes. key says which rules are added. */
+/* A text of min to max bytes. key says which rules are added; that of a map
+ * is for its names. */
 static cJSON *text_schema(const char *key, unsigned min, unsigned max,
                           const char *pattern, int *failed)
 {
@@ -170,8 +175,8 @@ static cJSON *map_schema(const struct service_field *field, int *failed)
     add_text(schema, "type", "object", failed);
     add_number(schema, "maxProperties", field->max, failed);
     add(schema, "propertyNames",
-        text_schema("", 1, SERVICE_MAP_NAME_MAX, field->pattern, failed),
-        failed);
+        text_schema(field->key, 1, SERVICE_MAP_NAME_MAX, field->pattern,
+                    failed), failed);
     add(schema, "additionalProperties",
         text_schema("", 0, field->item_max, NULL, failed), failed);
     return schema;
@@ -306,8 +311,9 @@ static cJSON *file_schema(int *failed)
     return schema;
 }
 
-/* Works as it is, once the Docker VM has the image: the start page of nginx
- * on http://127.0.0.1:20080. */
+/* Works as it is, with a Docker VM that is called default and runs:
+ * http://127.0.0.1:20080 says hello. The base is small, public and has a web
+ * server. */
 static const char example_definition[] =
     "apiVersion: hamn/v1\n"
     "kind: Service\n"
@@ -315,18 +321,31 @@ static const char example_definition[] =
     "  name: web\n"
     "spec:\n"
     "  image:\n"
-    "    # The Docker VM has to have the image: docker pull nginx:1.27\n"
+    "    # The Docker VM that builds the image. It has to run.\n"
     "    profile: default\n"
-    "    reference: nginx:1.27\n"
-    "  port: 80\n"
+    "    build:\n"
+    "      # The folder of this file, with the Dockerfile\n"
+    "      context: .\n"
+    "      args:\n"
+    "        GREETING: hello\n"
+    "  port: 8080\n"
     "  listen: 127.0.0.1:20080\n"
     "  protocol: http\n"
     "  idleSeconds: 300\n"
     "  cpus: 1\n"
     "  memoryMiB: 256\n"
     "  rootGiB: 1\n"
+    "  # Only files under this folder outlive a new image.\n"
+    "  data:\n"
+    "    mountPoint: /data\n"
+    "    sizeGiB: 1\n"
     "  env:\n"
     "    LANG: C.UTF-8\n";
+static const char example_dockerfile[] =
+    "FROM busybox:1.37\n"
+    "ARG GREETING\n"
+    "RUN mkdir /www && echo \"$GREETING\" > /www/index.html\n"
+    "CMD [\"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/www\"]\n";
 
 cJSON *service_schema(void)
 {
@@ -336,6 +355,7 @@ cJSON *service_schema(void)
     cJSON *example = add(value, "example", cJSON_CreateObject(), &failed);
     add_text(example, "name", "web", &failed);
     add_text(example, "definition", example_definition, &failed);
+    add_text(example, "dockerfile", example_dockerfile, &failed);
     if (!failed)
         return value;
     cJSON_Delete(value);

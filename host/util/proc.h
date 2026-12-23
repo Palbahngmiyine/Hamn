@@ -12,7 +12,8 @@ typedef int (*proc_completion_fn)(int rc, void *context);
  * a supervised run that has not started its command returns 130 (ECANCELED)
  * without starting it. A signal received while a run is in progress is
  * forwarded to its command, including when the command starts after the
- * signal arrived. */
+ * signal arrived. A SIGHUP that is ignored, as under nohup, stays ignored, here
+ * and in every supervised command: such work outlives its terminal. */
 int proc_cancel_install(void);
 int proc_cancelled(void);
 void proc_request_cancel(void);

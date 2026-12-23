@@ -384,11 +384,13 @@ fn a_service_that_cannot_be_read_still_has_an_archive() {
     let directory = TempDir::new("hamn-diagnostics-");
     let home = directory.path();
     services::install_launchctl(home);
-    // Without cpus, and no YAML any more.
-    for (name, cpus) in [("bad", ""), ("torn", "cpus: [\n")] {
+    // Without cpus, no YAML any more, and without its kind.
+    for (name, lost, left) in [("bad", "cpus: 2\n", ""), ("torn", "cpus: 2\n", "cpus: [\n"), ("kindless", "kind: Service\n", "")] {
         let service = services::make_service(home, name, "");
         let config = fs::read_to_string(service.join("config.yaml")).unwrap();
-        private_file(&service.join("config.yaml"), &config.replace("cpus: 2\n", cpus));
+        assert!(config.contains(lost));
+        private_file(&service.join("config.yaml"), &config.replace(lost, left));
+        private_file(&service.join("root-a.img"), "");
         private_file(&service.join("logs/service-run.log"), "service process started safely\n");
         let archive = home.join(format!("{name}.tar"));
         let result = Command::new(hamn()).env("HOME", home).env("PATH", format!("{}/bin:/usr/bin:/bin", home.display()))

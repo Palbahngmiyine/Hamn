@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, Default, Parser, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[command(name = "hamn", version = crate::platform::version(), about = "VM, Docker and Kubernetes console",
-    long_about = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.",
+    long_about = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on macOS: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it.\nvm stop keeps the disks and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.",
     after_help = "Operations and their arguments: hamn --headless capabilities")]
 pub struct Request {
     #[arg(long)]
@@ -14,11 +14,11 @@ pub struct Request {
     pub container: Option<String>,
     #[arg(long)]
     pub previous: bool,
-    #[arg(long)]
+    #[arg(long, help = "Run one operation and print its result as JSON")]
     pub headless: bool,
-    #[arg(num_args = 1..=4)]
+    #[arg(num_args = 1..=4, help = "The operation, such as vm status; docker and k8s operations take the name of the resource after it")]
     pub words: Vec<String>,
-    #[arg(long)]
+    #[arg(long, help = "Name of the VM, a Docker VM or a service: the name in vm list")]
     pub profile: Option<String>,
     #[cfg_attr(target_os = "macos", arg(skip))]
     #[cfg_attr(not(target_os = "macos"), arg(long, help = "Target the Docker Engine at DOCKER_HOST or the OS default endpoint"))]
@@ -37,11 +37,11 @@ pub struct Request {
     pub kubeconfig: Option<String>,
     #[arg(long, help = "Confirm mutations, including system upgrade")]
     pub yes: bool,
-    #[arg(long)]
+    #[arg(long, help = "Virtual CPUs of a Docker VM")]
     pub cpu: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Memory of a Docker VM in GiB")]
     pub memory: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Disk capacity of a Docker VM in GiB")]
     pub disk: Option<u32>,
     #[arg(
         long,
@@ -52,11 +52,11 @@ pub struct Request {
     pub rosetta: Option<bool>,
     #[arg(long)]
     pub replicas: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "New archive file for vm diagnostics")]
     pub path: Option<String>,
-    // The two vm apply arguments are left out of the worker request unless
+    // The vm apply arguments are left out of the worker request unless
     // they are set, so that every other request keeps its form.
-    #[arg(long, help = "Profile definition file for vm apply")]
+    #[arg(long, help = "Definition file for vm apply, of a service (see vm schema) or a Docker VM")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[arg(
@@ -65,6 +65,17 @@ pub struct Request {
     )]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    #[arg(
+        long,
+        help = "With vm apply: start the service, replacing the running version, and go back to that one if the new one does not answer"
+    )]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
+    /// The image that was built for a vm apply. Only the frontend sets it, for
+    /// its worker.
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built: Option<BuiltImage>,
     // Left out of the worker request unless set, as the vm apply arguments.
     #[arg(
         long,
@@ -99,13 +110,13 @@ pub struct Request {
     pub force: bool,
     #[arg(long)]
     pub follow: bool,
-    #[arg(long)]
+    #[arg(long, help = "Repeat a read every 2 seconds")]
     pub watch: bool,
     #[arg(long)]
     pub all_namespaces: bool,
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 200, help = "How many of the last log lines to show")]
     pub tail: u32,
-    #[arg(long, default_value_t = 600)]
+    #[arg(long, default_value_t = 600, help = "Time limit of the operation in seconds")]
     pub timeout: u64,
     #[arg(long)]
     pub name: Option<String>,
@@ -116,13 +127,27 @@ pub struct Request {
     pub service: bool,
 }
 
+/// An image built from a definition, with the versions of the definition file
+/// and of the stored service that the build worked from: vm apply refuses when
+/// one of them is another by now (core/control.h).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuiltImage {
+    /// "sha256:" and 64 hexadecimal digits.
+    pub image_id: String,
+    /// Empty when there was no service.
+    pub expected_version: String,
+    pub definition_version: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Failure {
     pub code: String,
     pub message: String,
     /// What a caller needs to act on the failure, beyond the message:
-    /// the refusal object of core/admission.h with `admissionRefused`, and
-    /// what the C core returned beside a failed `vm apply` or service start.
+    /// the refusal object of core/admission.h with `admissionRefused`, what
+    /// the C core returned beside a failed `vm apply` or service start, and
+    /// the same members for a failed image build (core/control.h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }
@@ -254,7 +279,8 @@ impl Request {
             .any(|(op, mutation)| *op == self.operation() && *mutation)
     }
     pub fn impact(&self) -> String {
-        match self.service_impact().filter(|_| self.service) {
+        // Only a service can be started with vm apply.
+        match self.service_impact().filter(|_| self.service || self.start) {
             Some(impact) => impact.into(),
             None => self.impact_for(crate::platform::CURRENT),
         }
@@ -263,9 +289,10 @@ impl Request {
     /// that on a Docker VM.
     pub fn service_impact(&self) -> Option<&'static str> {
         Some(match self.operation().as_str() {
-            "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker VM of image.profile converts the image and must run. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost. The service is not started.",
+            "vm apply" if self.start => "Build or find the image, then replace the service with this version and start it. The running version answers until then; at the replacement its open connections end. If the new version does not answer, the previous settings and root disk come back, and what the new one wrote to the data disk stays. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost.",
+            "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker VM of image.profile builds and converts the image and must run. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost. Without --start the service is not started.",
             "vm start" => "Start the service, wait until it answers, and open its address. The services it connects to are opened first. With idleSeconds it sleeps when unused, and a connection wakes it.",
-            "vm stop" => "Stop the service: its open connections end, and no connection wakes it until the next vm start. Its data disk and settings are kept.",
+            "vm stop" => "Stop the service: its open connections end, and until the next vm start new ones are refused and do not wake it. Its data disk and settings are kept.",
             "vm delete" if self.purge => "Stop the service and permanently delete it: its settings, stored secrets, logs, root disk and data disk with everything on it. Its open connections end.",
             "vm delete" => "Stop the service and remove it from active listings, with its root disk. Its open connections end. Its data disk and settings are kept, and vm apply brings it back.",
             "vm reset" => "Stop the service and replace its root disk with a new copy of its image: every file written outside the data disk is lost. Its open connections end. Its data disk and settings are kept.",
@@ -459,9 +486,14 @@ impl Request {
             return Err(invalid("--purge is only supported for vm delete and vm down"));
         }
         let apply = self.operation() == "vm apply";
-        if !apply && (self.file.is_some() || self.dry_run) {
+        if !apply && (self.file.is_some() || self.dry_run || self.start) {
             return Err(invalid(
-                "--file and --dry-run are only supported for vm apply",
+                "--file, --dry-run and --start are only supported for vm apply",
+            ));
+        }
+        if self.start && self.dry_run {
+            return Err(invalid(
+                "--start cannot be combined with --dry-run, which starts nothing and says the same without it",
             ));
         }
         if apply {
@@ -785,6 +817,12 @@ mod tests {
             let help = help.to_string();
             assert!(help.contains("hamn --headless capabilities"), "{help}");
         }
+        // Someone with an image and this text alone finds the way to a service
+        // before what is deleted when.
+        let help = command.render_long_help().to_string();
+        let place = |text: &str| help.find(text).unwrap_or_else(|| panic!("no {text}: {help}"));
+        assert!(place("vm schema") < place("vm apply --profile <name> --file <file> --start") && place("--start --yes") < place("vm delete"), "{help}");
+        assert!(help.contains("a stopped service refuses connections until the next vm start"), "{help}");
     }
     #[test]
     fn rosetta_takes_only_false_and_only_configures_a_profile() {
@@ -883,6 +921,11 @@ mod tests {
                 &["--file", "work.yaml", "--dry-run", "--follow"],
                 "vm apply cannot be repeated or streamed",
             ),
+            (&["--file", "work.yaml", "--start"], "mutation requires --yes"),
+            (
+                &["--file", "work.yaml", "--start", "--dry-run"],
+                "--start cannot be combined with --dry-run, which starts nothing and says the same without it",
+            ),
         ] {
             assert_eq!(
                 parse(arguments).validate().unwrap_err().message,
@@ -905,15 +948,18 @@ mod tests {
                 && positional.contains("--profile <name>"),
             "{positional}"
         );
-        // Both arguments belong to vm apply alone.
+        let started = parse(&["--file", "work.yaml", "--start", "--yes"]);
+        assert!(started.start && started.mutates() && started.validate().is_ok());
+        // These arguments belong to vm apply alone.
         for arguments in [
             &["hamn", "--headless", "vm", "status", "--profile", "work", "--file", "work.yaml"][..],
             &["hamn", "--headless", "vm", "start", "--profile", "work", "--yes", "--dry-run"],
             &["hamn", "--headless", "vm", "list", "--dry-run"],
+            &["hamn", "--headless", "vm", "start", "--profile", "work", "--yes", "--start"],
         ] {
             assert_eq!(
                 rejection(arguments),
-                "--file and --dry-run are only supported for vm apply"
+                "--file, --dry-run and --start are only supported for vm apply"
             );
         }
     }
@@ -953,6 +999,12 @@ mod tests {
         }
         let apply = Request { words: vec!["vm".into(), "apply".into()], service: true, ..Default::default() };
         assert!(apply.impact().contains("every file written outside the data disk is lost"), "{}", apply.impact());
+        // --start is for services alone, so its text needs no known service.
+        let started = Request { start: true, service: false, ..apply };
+        for part in ["open connections end", "previous settings and root disk come back", "data disk stays",
+            "every file written outside the data disk is lost"] {
+            assert!(started.impact().contains(part), "{part}: {}", started.impact());
+        }
         let status = Request { words: vec!["vm".into(), "status".into()], service: true, ..Default::default() };
         assert_eq!(status.impact(), "Read the selected resource without changing it.");
     }
@@ -962,7 +1014,9 @@ mod tests {
             serde_json::to_value(Request::try_parse_from(arguments).unwrap()).unwrap()
         };
         let start = serialized(&["hamn", "--headless", "vm", "start", "--profile", "work", "--yes"]);
-        assert!(start.get("file").is_none() && start.get("dry_run").is_none(), "{start}");
+        for member in ["file", "dry_run", "start", "built"] {
+            assert!(start.get(member).is_none(), "{start}");
+        }
         let apply = serialized(&[
             "hamn", "--headless", "vm", "apply", "--profile", "work", "--file", "work.yaml",
             "--dry-run",
@@ -972,6 +1026,12 @@ mod tests {
         let read: Request = serde_json::from_value(apply).unwrap();
         assert!(read.dry_run && read.file.as_deref() == Some("work.yaml"));
         assert!(read.validate().is_ok());
+        let built = BuiltImage { image_id: "sha256:0".into(), expected_version: String::new(), definition_version: "1".into() };
+        let change = Request { start: true, built: Some(built), ..Default::default() };
+        let read: Request = serde_json::from_str(&serde_json::to_string(&change).unwrap()).unwrap();
+        assert!(read.start && read.built.is_some_and(|built| built.image_id == "sha256:0" && built.definition_version == "1"));
+        // The image is not a person's to name.
+        assert!(Request::try_parse_from(["hamn", "vm", "apply", "--built", "sha256:0"]).is_err());
     }
     #[test]
     fn purge_belongs_to_vm_delete_and_names_the_permanent_loss() {

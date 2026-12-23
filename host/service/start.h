@@ -2,6 +2,8 @@
 #define HAMN_SERVICE_START_H
 
 #include "cjson/cJSON.h"
+#include "service/control.h"
+#include "service/record.h"
 
 /*
  * vm start of a service (design 6.1): opens the services it connects to, then
@@ -27,6 +29,14 @@ struct service_start_report {
     cJSON *targets;
     /* Sentences, or NULL for none. */
     cJSON *warnings;
+    /* How the wake of this call ended when it did not answer; result is NONE
+     * when there is no such result. Its refusal is the one above. */
+    struct service_outcome outcome;
+    /* After 0: this call woke it, rather than finding it awake. */
+    int launched;
+    /* After a failure: another command, vm stop, ended the start, or with
+     * wishes had stopped the service before it. */
+    int stopped;
 };
 void service_start_report_release(struct service_start_report *report);
 
@@ -41,9 +51,17 @@ void service_start_report_release(struct service_start_report *report);
  * After a failure a service that this call registered is not registered any
  * more, unless another vm start took it over meanwhile: one that restarted it,
  * whose result then is this call's too, or, after a vm stop, one that has
- * registered it anew, also only as a service that it connects to. One that was registered before stays asleep. Services it
- * connects to stay as they are either way, and their failures do not stop this
- * start.
+ * registered it anew, also only as a service that it connects to. One that was
+ * registered before stays asleep. Services it connects to stay as they are
+ * either way, and their failures do not stop this start.
+ *
+ * A replacement of the service that was interrupted ends when the version that
+ * it put in place, and that this call opened, has answered.
+ *
+ * wishes is NULL for vm start. Otherwise this process replaces the service
+ * (service/replace.h), and the operation has the name vm apply. The wishes are
+ * read once more, and when the last one is that the service is to be stopped,
+ * nothing is started: 1 with report->stopped.
  *
  * name is a valid profile name of a service. Call in a fresh, single-threaded
  * worker without any lock. The wait has no short deadline of its own, since the
@@ -51,6 +69,16 @@ void service_start_report_release(struct service_start_report *report);
  * minutes for each service it may have to wake and one more, in time that the
  * Mac is awake.
  */
-int service_control_start(const char *name, struct service_start_report *report);
+int service_control_start(const char *name, struct service_wishes *wishes,
+                          struct service_start_report *report);
+
+/* For a service that this process replaces: registers it, so that a connection
+ * wakes it, or launchd one that never sleeps, and does not wait for an answer.
+ * What it connects to is not opened. The return values are those above;
+ * *stopped is report->stopped with wishes. The caller may hold the
+ * registration lock, as for service_control_start when this process has begun
+ * a replacement of the service or none is recorded. */
+int service_control_open(const char *name, struct service_wishes *wishes,
+                         int *stopped);
 
 #endif

@@ -1149,6 +1149,17 @@ int service_definition_resolve(struct service_definition *definition,
     if (!S_ISREG(status.st_mode))
         return fail(reason, EINVAL, "spec.image.build.dockerfile is not a "
                     "file");
+    /* A build can ask for every file beside the Dockerfile as well. */
+    snprintf(parent, sizeof(parent), "%s", definition->build_dockerfile);
+    char *name = strrchr(parent, '/');
+    name[name == parent] = '\0';
+    if (stat(parent, &status) != 0)
+        return fail(reason, errno, "spec.image.build.dockerfile: %s",
+                    strerror(errno));
+    if (holds_home(&status))
+        return fail(reason, EINVAL, "spec.image.build.dockerfile must not be "
+                    "directly in the home folder or a folder above it: a "
+                    "build could get all files beside it");
     if (!profile_path_within(folder, definition->build_dockerfile))
         return fail(reason, EINVAL, "spec.image.build.dockerfile must be in "
                     "the folder of the definition file");

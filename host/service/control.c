@@ -216,6 +216,14 @@ static int end_and_lock(const struct profile *handle,
     return rc == OK ? lock_mutation(handle, lifecycle, mutation) : rc;
 }
 
+int service_control_end(const char *name, struct vm_lifecycle_lock *lifecycle,
+                        int *mutation)
+{
+    struct profile handle;
+    return service_handle(name, &handle) != 0 ? FAILED :
+        end_and_lock(&handle, lifecycle, mutation);
+}
+
 static int register_lock(struct service_registration_lock *lock)
 {
     if (service_registration_lock_acquire(lock) == 0)
@@ -259,8 +267,9 @@ int service_control_stop(const char *name)
     if (rc != OK)
         return rc;
     /* The record settles an earlier start that was cut off. */
-    rc = operation_begin(&handle, "vm stop") == 0 ? operation_finish(OK, 1) :
-        FAILED;
+    rc = operation_begin(&handle, "vm stop") == 0 ? OK : FAILED;
+    operation_reached("stopped");
+    rc = operation_finish(rc, 1);
     if (rc != OK)
         logerr("service %s is stopped, but its operation record was not "
                "written", name);
@@ -273,6 +282,85 @@ int service_control_stop(const char *name)
     if (users_text(name, users, sizeof(users)) > 0)
         logmsg("these services connect to it: %s", users);
     return OK;
+}
+
+/* An operation of this process is no wish of the user. */
+static int is_own(const cJSON *operation)
+{
+    static const char *const members[] = { "pid", "startSec", "startUsec" };
+    struct service_process self;
+    if (service_process_self(&self) != 0)
+        return 0;
+    const double values[] = { (double)self.pid, (double)self.start_sec,
+                              (double)self.start_usec };
+    for (size_t i = 0; i < 3; i++) {
+        const cJSON *member =
+            cJSON_GetObjectItemCaseSensitive(operation, members[i]);
+        if (!cJSON_IsNumber(member) || member->valuedouble != values[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* The wish, and the operationId, "" without a record that can be read.
+ * *starting: a vm start of the user is under way, which is no wish yet. */
+static enum service_wish wish_of(const struct profile *handle, char id[33],
+                                 int *starting)
+{
+    cJSON *operation = operation_snapshot(handle);
+    const char *members[4] = { "operationId", "operation", "status", "phase" };
+    const char *texts[4];
+    for (size_t i = 0; i < 4; i++) {
+        texts[i] = cJSON_GetStringValue(
+            cJSON_GetObjectItemCaseSensitive(operation, members[i]));
+        if (!texts[i])
+            texts[i] = "";
+    }
+    int own = is_own(operation);
+    enum service_wish wish = SERVICE_WISH_NONE;
+    *starting = !own && strcmp(texts[1], "vm start") == 0 &&
+        strcmp(texts[2], "running") == 0;
+    if (!own && (strcmp(texts[1], "vm stop") == 0 ||
+                 strcmp(texts[1], "vm reset") == 0))
+        wish = SERVICE_WISH_STOPPED;
+    else if (!own && strcmp(texts[1], "vm start") == 0 &&
+             strcmp(texts[2], "completed") == 0)
+        wish = strcmp(texts[3], SERVICE_PHASE_REGISTERED) == 0 ?
+            SERVICE_WISH_OPEN : SERVICE_WISH_AWAKE;
+    snprintf(id, 33, "%s", texts[0]);
+    cJSON_Delete(operation);
+    return wish;
+}
+
+enum service_wish service_control_wish(const struct profile *handle)
+{
+    char id[33];
+    int starting;
+    return wish_of(handle, id, &starting);
+}
+
+void service_wishes_begin(const struct profile *handle,
+                          struct service_wishes *wishes)
+{
+    int starting;
+    (void)wish_of(handle, wishes->seen, &starting);
+    /* Its end comes with the same operationId, and the state that is read next
+     * need not show it. A stop or a reset is recorded once the service is
+     * down, which that state shows. */
+    if (starting)
+        wishes->seen[0] = '\0';
+    wishes->last = SERVICE_WISH_NONE;
+}
+
+void service_wishes_read(const struct profile *handle,
+                         struct service_wishes *wishes)
+{
+    char id[33];
+    int starting;
+    enum service_wish wish = wish_of(handle, id, &starting);
+    if (wish != SERVICE_WISH_NONE && strcmp(id, wishes->seen) != 0)
+        wishes->last = wish;
+    memcpy(wishes->seen, id, sizeof(id));
 }
 
 /* ---- vm delete ---- */
@@ -463,6 +551,8 @@ static int replace_root_disk(const struct profile *handle,
             logerr("cannot save the definition of service %s: %s", handle->name,
                    reason);
             rc = FAILED;
+        } else {
+            operation_reached("root-disk-replaced");
         }
         if (operation_finish(rc, 1) != OK)
             rc = rc == OK ? FAILED : rc;
@@ -484,6 +574,7 @@ int service_control_reset(const char *name)
     int rc = register_lock(&registration);
     if (rc != OK)
         return rc;
+    service_settle(name, 1);
     snprintf(path, sizeof(path), "%s/deleted", handle.dir);
     struct stat status;
     if (service_definition_read(name, &definition, NULL, reason) != 0) {

@@ -23,9 +23,11 @@
 #include "core/state.h"
 #include "core/workspace.h"
 #include "fwd/ports.h"
+#include "service/definition.h"
 #include "service/log_tail.h"
 #include "service/observe.h"
 #include "service/schema.h"
+#include "util/proc.h"
 #include "util/fs.h"
 
 static int append_shared_directory(cJSON *shares, const char *host_path,
@@ -186,19 +188,27 @@ static cJSON *profile_status(const struct profile *profile)
     return value;
 }
 
-/* The members that both kinds have, after those of service/observe.h. */
-static cJSON *service_snapshot(const struct profile *profile)
+/* The members that both kinds have, after those of service/observe.h.
+ * startedVm is left out: a command only asks launchd, and the process of the
+ * service, which starts the VM later, has no part in the record. */
+static cJSON *service_snapshot(const char *name)
 {
+    struct profile profile;
     char reason[SERVICE_REASON_CAP];
-    cJSON *value = service_status(profile->name, reason);
+    memset(&profile, 0, sizeof(profile));
+    snprintf(profile.name, sizeof(profile.name), "%s", name);
+    if (profile_locate(&profile) != 0)
+        return NULL;
+    cJSON *value = service_status(name, reason);
     if (!value) {
         int saved = errno;
-        log_set_error(PROFILE_UNREADABLE_FORMAT, profile->name, reason);
+        log_set_error(PROFILE_UNREADABLE_FORMAT, name, reason);
         errno = saved;
         return NULL;
     }
-    cJSON *operation = last_operation(profile);
-    if (add_host_free(value, profile) != 0 ||
+    cJSON *operation = last_operation(&profile);
+    cJSON_DeleteItemFromObjectCaseSensitive(operation, "startedVm");
+    if (add_host_free(value, &profile) != 0 ||
         !cJSON_AddItemToObject(value, "lastOperation", operation)) {
         cJSON_Delete(operation);
         cJSON_Delete(value);
@@ -209,7 +219,7 @@ static cJSON *service_snapshot(const struct profile *profile)
 
 /* Whether name is a profile that says it is a service. A profile that cannot
  * be read is left to the reader of Docker profiles, which says why. */
-static int is_service(const char *name)
+static int says_service(const char *name)
 {
     enum profile_kind kind;
     char reason[PROFILE_REASON_CAP];
@@ -217,17 +227,33 @@ static int is_service(const char *name)
            kind == PROFILE_KIND_SERVICE;
 }
 
+/* Whether the file that the reader of Docker profiles just refused, with
+ * errno, is that of a service whose kind was lost. Keeps errno. A reader that
+ * ran out of memory learned nothing about the file. */
+static int lost_kind(const char *name)
+{
+    int error = errno;
+    char reason[SERVICE_REASON_CAP];
+    int lost = error != ENOMEM && service_kind_lost(name, reason);
+    errno = error;
+    return lost;
+}
+
+static int is_service(const char *name)
+{
+    char reason[SERVICE_REASON_CAP];
+    return says_service(name) || service_kind_lost(name, reason);
+}
+
 static cJSON *profile_snapshot(const char *name)
 {
     struct profile profile;
-    if (is_service(name)) {
-        memset(&profile, 0, sizeof(profile));
-        snprintf(profile.name, sizeof(profile.name), "%s", name);
-        return profile_locate(&profile) == 0 ? service_snapshot(&profile) :
-                                               NULL;
-    }
+    if (says_service(name))
+        return service_snapshot(name);
     char failure[PROFILE_FAILURE_CAP];
     if (profile_read_existing_explained(&profile, name, failure) != 0) {
+        if (lost_kind(name))
+            return service_snapshot(name);
         /* Recorded, not printed: this query also follows a failed operation
          * that has already printed the same sentence. */
         int saved = errno;
@@ -353,7 +379,16 @@ static int profile_list_row(const char *name, const struct access_filter *filter
     *row = NULL;
     /* Asked first: the reader of Docker profiles has other reasons why the
      * configuration of a service cannot be read. */
-    int service = is_service(name);
+    int service = says_service(name);
+    if (!service) {
+        if (profile_read_existing_reason(&profile, name, reason) == 0) {
+            if (filter)
+                return access_row(&profile, 1, filter->directory, row);
+            *row = profile_status(&profile);
+            return *row ? 1 : -1;
+        }
+        service = lost_kind(name);
+    }
     if (service) {
         /* vm access is about Docker, which a service does not have. */
         if (filter)
@@ -361,11 +396,6 @@ static int profile_list_row(const char *name, const struct access_filter *filter
         *row = service_row(name, host, reason);
         if (*row)
             return 1;
-    } else if (profile_read_existing_reason(&profile, name, reason) == 0) {
-        if (filter)
-            return access_row(&profile, 1, filter->directory, row);
-        *row = profile_status(&profile);
-        return *row ? 1 : -1;
     }
     int error = errno;
     if (error == ENOENT)
@@ -472,7 +502,14 @@ int hamn_control_query(const char *profile, char **result)
         purge_sweep();
     }
     log_clear_error();
+    /* A cancelled command still tells its status: what it was cancelled for is
+     * over, and no program of this query would run. */
+    int cancelled = proc_cancelled();
+    if (cancelled)
+        proc_cleanup_begin();
     cJSON *value = profile ? profile_snapshot(profile) : profiles_snapshot(NULL);
+    if (cancelled)
+        proc_cleanup_end();
     if (!value)
         return -1;
     *result = cJSON_PrintUnformatted(value);
@@ -523,7 +560,8 @@ int hamn_control_logs(const char *profile, unsigned lines, char **result)
     struct profile located;
     enum profile_kind kind;
     char reason[PROFILE_REASON_CAP];
-    if (profile_kind_read(profile, &kind, reason) != 0) {
+    int service = is_service(profile);
+    if (!service && profile_kind_read(profile, &kind, reason) != 0) {
         /* The sentence that every other command has for it. */
         char failure[PROFILE_FAILURE_CAP];
         if (profile_read_existing_explained(&located, profile, failure) == 0)
@@ -532,7 +570,7 @@ int hamn_control_logs(const char *profile, unsigned lines, char **result)
         log_set_error("%s", failure);
         return 1;
     }
-    if (kind != PROFILE_KIND_SERVICE) {
+    if (!service) {
         log_set_error("profile %s is a Docker VM; vm logs shows what a service "
                       "printed, and vm diagnostics collects the logs of a "
                       "Docker VM", profile);

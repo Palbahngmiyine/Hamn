@@ -24,7 +24,12 @@ enum { OK = 0, FAILED = 1, INVALID = 2, CANCELLED = 130 };
 
 struct preparation {
     struct service_image image; /* id "" until it is known */
+    int converted;              /* that image, at the wanted size, and the data disk */
     cJSON *warnings;            /* NULL for none */
+    /* For a dry run, which tells what resolve found. */
+    int dry_run;
+    int checked;                /* the Docker VM knew the answer */
+    char unknown[1024];         /* why there is no ID, "" for an ID */
 };
 
 static int image_failed(enum service_image_status status, const char *error)
@@ -46,21 +51,33 @@ static int resolve(void *context, const struct service_definition *desired,
                    char image_id[SERVICE_IMAGE_ID_CAP])
 {
     struct preparation *preparation = context;
-    char error[1024];
+    char *error = preparation->unknown;
+    size_t cap = sizeof(preparation->unknown);
+    image_id[0] = '\0';
+    if (!desired->image_reference && preparation->dry_run) {
+        snprintf(error, cap, "the image has to be built first");
+        return OK;
+    }
     if (!desired->image_reference) {
-        logerr("image.build: this version of Hamn cannot build an image yet; "
-               "build it in the Docker VM %s, for linux/arm64, and give its "
-               "name in image.reference", desired->image_profile);
+        logerr("image.build: no image was built for this call; vm apply builds "
+               "it in the Docker VM %s", desired->image_profile);
         return INVALID;
     }
     enum service_image_status status = service_image_resolve(
         desired->image_profile, desired->image_reference, &desired->command,
         &desired->args, service_image_deadline(RESOLVE_SEC),
-        &preparation->image, error, sizeof(error));
-    if (status != SERVICE_IMAGE_OK)
-        return image_failed(status, error);
-    snprintf(image_id, SERVICE_IMAGE_ID_CAP, "%s", preparation->image.id);
-    return OK;
+        &preparation->image, error, cap);
+    preparation->checked = status == SERVICE_IMAGE_OK ||
+        status == SERVICE_IMAGE_MISSING || status == SERVICE_IMAGE_PLATFORM ||
+        status == SERVICE_IMAGE_NO_COMMAND;
+    if (status == SERVICE_IMAGE_OK) {
+        snprintf(image_id, SERVICE_IMAGE_ID_CAP, "%s", preparation->image.id);
+        error[0] = '\0';
+        return OK;
+    }
+    /* What a dry run can tell does not depend on the Docker VM. */
+    return preparation->dry_run && status != SERVICE_IMAGE_CANCELLED ? OK :
+        image_failed(status, error);
 }
 
 /* preparation->image for an ID that the caller gave. A converted one needs no
@@ -88,31 +105,61 @@ static enum service_image_status image_known(
                                  &preparation->image, error, cap);
 }
 
-/* Whether the root disk of current is there to be copied. A deleted service
- * begins with a new one even when its old disk was not removed yet. */
-static int root_disk_kept(const struct service_definition *desired,
-                          const struct service_definition *current)
+static int is_deleted(const struct service_definition *definition)
 {
-    char path[PROFILE_PATH_CAP + 256];
+    char path[PROFILE_PATH_CAP + 16];
     struct stat status;
-    if (!current || !current->root_disk || !current->image_id ||
-        strcmp(current->image_id, desired->image_id) != 0 ||
-        current->root_gib != desired->root_gib)
-        return 0;
-    snprintf(path, sizeof(path), "%s/deleted", desired->dir);
-    if (lstat(path, &status) == 0)
-        return 0;
-    snprintf(path, sizeof(path), "%s/%s", desired->dir, current->root_disk);
+    snprintf(path, sizeof(path), "%s/deleted", definition->dir);
     return lstat(path, &status) == 0;
 }
 
-static int prepare(void *context, const struct service_definition *desired,
-                   const struct service_definition *current,
-                   char root_disk[128])
+/* Whether the root disk of version is there and is one for desired. */
+static int root_disk_fits(const struct service_definition *desired,
+                          const struct service_definition *version)
+{
+    char path[PROFILE_PATH_CAP + 256];
+    struct stat status;
+    if (!version->root_disk || !version->image_id ||
+        strcmp(version->image_id, desired->image_id) != 0 ||
+        version->root_gib != desired->root_gib)
+        return 0;
+    snprintf(path, sizeof(path), "%s/%s", desired->dir, version->root_disk);
+    return lstat(path, &status) == 0;
+}
+
+/* The root disk that desired goes on with: that of the present version, or
+ * else, while a replacement is not finished, that of the last version that
+ * answered. A deleted service begins with a new one even when its old disk was
+ * not removed yet. 1 with its name, or 0. */
+static int root_disk_kept(const struct service_definition *desired,
+                          const struct service_definition *current,
+                          char name[128])
+{
+    struct service_replacement record;
+    char reason[SERVICE_REASON_CAP];
+    const struct service_definition *kept = NULL;
+    if (!current || is_deleted(desired))
+        return 0;
+    int recorded = service_replacement_read(desired->name, &record, reason) == 1;
+    if (root_disk_fits(desired, current))
+        kept = current;
+    else if (recorded && root_disk_fits(desired, &record.previous))
+        kept = &record.previous;
+    if (kept)
+        snprintf(name, 128, "%s", kept->root_disk);
+    service_replacement_free(&record);
+    return kept != NULL;
+}
+
+/* The converted image and the data disk, once for each call. */
+static int convert(void *context, const struct service_definition *desired,
+                   const struct service_definition *current)
 {
     struct preparation *preparation = context;
-    char error[1024], name[SERVICE_IMAGE_ROOT_NAME_CAP];
+    char error[1024];
     uint64_t deadline = service_image_deadline(CONVERT_SEC);
+    if (preparation->converted)
+        return OK;
     enum service_image_status status =
         image_known(preparation, desired, error, sizeof(error));
     if (status == SERVICE_IMAGE_OK) {
@@ -121,17 +168,38 @@ static int prepare(void *context, const struct service_definition *desired,
                                        &preparation->image, desired->root_gib,
                                        deadline, error, sizeof(error));
     }
-    if (status == SERVICE_IMAGE_OK)
-        status = root_disk_kept(desired, current) ?
-            service_image_root_copy(desired->dir, current->root_disk, deadline,
-                                    name, error, sizeof(error)) :
-            service_image_root_disk(desired->image_id, desired->root_gib,
-                                    desired->dir, deadline, name, error,
-                                    sizeof(error));
     if (status == SERVICE_IMAGE_OK && desired->data_mount_point)
         status = service_image_data_disk(desired->image_profile, desired->dir,
                                          desired->data_gib, deadline, error,
                                          sizeof(error));
+    if (status != SERVICE_IMAGE_OK)
+        return image_failed(status, error);
+    /* A deleted service has no version to go back to. */
+    if (current && is_deleted(desired) &&
+        service_replacement_finish(desired->dir) != 0) {
+        logerr("cannot remove the replacement record of service %s: %s",
+               desired->name, strerror(errno));
+        return FAILED;
+    }
+    preparation->converted = 1;
+    return OK;
+}
+
+static int prepare(void *context, const struct service_definition *desired,
+                   const struct service_definition *current,
+                   char root_disk[128])
+{
+    char error[1024], name[SERVICE_IMAGE_ROOT_NAME_CAP], kept[128];
+    if (convert(context, desired, current) != OK)
+        return -1;
+    uint64_t deadline = service_image_deadline(CONVERT_SEC);
+    enum service_image_status status =
+        root_disk_kept(desired, current, kept) ?
+        service_image_root_copy(desired->dir, kept, deadline, name, error,
+                                sizeof(error)) :
+        service_image_root_disk(desired->image_id, desired->root_gib,
+                                desired->dir, deadline, name, error,
+                                sizeof(error));
     if (status != SERVICE_IMAGE_OK) {
         (void)image_failed(status, error);
         return -1;
@@ -147,6 +215,19 @@ static void sweep(void *context)
 }
 
 /* ---- Warnings ---- */
+
+/* Without memory the line on the terminal has to do. */
+static void warn(struct preparation *preparation, const char *name,
+                 const char *text)
+{
+    logmsg("warning: service %s: %s", name, text);
+    cJSON *item = cJSON_CreateString(text);
+    if (!preparation->warnings)
+        preparation->warnings = cJSON_CreateArray();
+    if (!item || !preparation->warnings ||
+        !cJSON_AddItemToArray(preparation->warnings, item))
+        cJSON_Delete(item);
+}
 
 /* Whether path is folder or inside of it. Both are absolute. */
 static int is_within(const char *folder, const char *path)
@@ -177,13 +258,7 @@ static void warn_of_volumes(struct preparation *preparation,
                  "which is on the root disk and is lost with it when the image "
                  "changes, and at vm reset and vm delete; set data.mountPoint "
                  "to keep it", shown ? volume : "a folder");
-        logmsg("warning: service %s: %s", definition->name, text);
-        cJSON *item = cJSON_CreateString(text);
-        if (!preparation->warnings)
-            preparation->warnings = cJSON_CreateArray();
-        if (!item || !preparation->warnings ||
-            !cJSON_AddItemToArray(preparation->warnings, item))
-            cJSON_Delete(item);
+        warn(preparation, definition->name, text);
     }
 }
 
@@ -202,6 +277,29 @@ static void add_warnings(struct preparation *preparation, char **result)
         }
     }
     cJSON_Delete(value);
+}
+
+/* ---- What a dry run tells ---- */
+
+static int describe(void *context, const struct service_definition *desired,
+                    const struct service_definition *current, cJSON *result)
+{
+    struct preparation *preparation = context;
+    char kept[128];
+    const char *disk = !current || is_deleted(desired) ? "created" :
+        desired->image_id ?
+            root_disk_kept(desired, current, kept) ? "kept" : "replaced" :
+        current->root_gib != desired->root_gib ? "replaced" : "unknown";
+    cJSON *image = cJSON_AddObjectToObject(result, "image");
+    return image &&
+        (desired->image_id ?
+         cJSON_AddStringToObject(image, "id", desired->image_id) :
+         cJSON_AddNullToObject(image, "id")) &&
+        cJSON_AddBoolToObject(image, "checked", preparation->checked) &&
+        (preparation->unknown[0] ?
+         cJSON_AddStringToObject(image, "reason", preparation->unknown) :
+         cJSON_AddNullToObject(image, "reason")) &&
+        cJSON_AddStringToObject(result, "rootDisk", disk) ? 0 : -1;
 }
 
 /* ---- vm apply ---- */
@@ -243,18 +341,22 @@ static int converted_image_restored(const struct service_apply_request *request,
 
 int service_register(const struct service_apply_request *request, char **result)
 {
-    struct preparation preparation = { 0 };
+    struct preparation preparation = { .dry_run = request->dry_run };
     const struct service_apply_ops ops = {
         .context = &preparation,
         .registered = is_registered,
         .resolve = resolve,
+        .convert = convert,
         .prepare = prepare,
         .sweep = sweep,
+        .describe = describe,
     };
     struct service_definition stored;
     char reason[SERVICE_REASON_CAP];
+    if (!request->dry_run && profile_name_valid(request->profile))
+        service_settle(request->profile, request->registration != NULL);
     int rc = service_apply(request, &ops, result);
-    if (rc != OK)
+    if (rc != OK || request->dry_run)
         goto out;
     cJSON *value = cJSON_Parse(*result);
     const char *action = cJSON_GetStringValue(
@@ -266,6 +368,8 @@ int service_register(const struct service_apply_request *request, char **result)
     if (service_definition_read(request->profile, &stored, NULL, reason) == 0) {
         if (unchanged)
             rc = converted_image_restored(request, &preparation, &stored);
+        if (rc != OK && request->stage)
+            *request->stage = SERVICE_STAGE_CONVERT;
         if (rc == OK)
             warn_of_volumes(&preparation, &stored);
     }
@@ -283,6 +387,16 @@ out:
 }
 
 /* ---- What nothing uses any more ---- */
+
+void service_settle(const char *name, int registration_held)
+{
+    struct service_registration_lock lock = { .fd = -1 };
+    if (!service_replacement_settle(name, registration_held) ||
+        (!registration_held && service_registration_lock_acquire(&lock) != 0))
+        return;
+    service_sweep_unused();
+    service_registration_lock_release(&lock);
+}
 
 void service_sweep_unused(void)
 {

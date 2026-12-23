@@ -4,24 +4,31 @@ use crate::terminal_session::{Event as TerminalEvent, Session};
 use crate::{
     model::{Request, Result},
     service,
+    termination::Termination,
     tui_keys::{self, RowKey},
     tui_state::{self, State},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use serde_json::Value;
+use std::io::Write;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Gives the terminal back, then prints the cleanup failures of queries that
-/// the screen has not shown yet (`query_process::hold_reports`).
+/// the screen has not shown yet (`query_process::hold_reports`). The terminal
+/// can be gone, and stderr with it: eprintln would panic then, and so would
+/// the panic hook of ratatui.
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
-        ratatui::restore();
+        let mut stderr = std::io::stderr();
+        if let Err(error) = ratatui::try_restore() {
+            let _ = writeln!(stderr, "hamn: cannot restore the terminal: {error}");
+        }
         for message in crate::query_process::release_reports() {
-            eprintln!("hamn: {message}");
+            let _ = writeln!(stderr, "hamn: {message}");
         }
     }
 }
@@ -163,6 +170,53 @@ fn completion_notes(value: &Value) -> (String, Option<String>) {
     (notes, problem)
 }
 
+/// What the details of a failed `vm apply` of a service say (core/control.h),
+/// as lines of the operation log: the step, what became of the service, and
+/// the last output of the build or of the service. Empty for other details.
+fn failure_notes(details: &Value) -> String {
+    use crate::tui_failure::single_line;
+    let Some(stage) = details["stage"].as_str() else {
+        return String::new();
+    };
+    let mut notes = format!("Failed step: {}\n", single_line(stage));
+    let mut note = |text: String| {
+        notes.push_str(&text);
+        notes.push('\n');
+    };
+    match (details["rolledBack"].as_bool(), details["previousRunning"].as_bool()) {
+        (None, _) => note("Nothing was replaced".into()),
+        (Some(false), _) => note("The previous version is not known to be back; vm status shows the unfinished replacement".into()),
+        (Some(true), Some(false)) => note("The previous version is back, and stopped".into()),
+        (Some(true), _) => note("The previous version is back".into()),
+    }
+    if let Some(port) = details["waitedForPort"].as_u64() {
+        let open: Vec<_> = details["listening"].as_array().into_iter().flatten().map(ToString::to_string).collect();
+        note(format!("Waited for port {port}; open in the VM: {}", if open.is_empty() { "none".into() } else { single_line(&open.join(", ")) }));
+    }
+    if let Some(code) = details["exitCode"].as_i64() {
+        note(format!("The service ended with exit code {code}"));
+    }
+    if let Some(signal) = details["exitSignal"].as_i64() {
+        note(format!("The service was ended by signal {signal}"));
+    }
+    if details["oom"] == true {
+        note("The VM ran out of memory".into());
+    }
+    if details["dataDiskNotRolledBack"] == true {
+        note("What the new version wrote to the data disk stays".into());
+    }
+    let output: Vec<_> = details["output"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !output.is_empty() {
+        note("Last output:".into());
+        for line in output {
+            // One entry is one line, whatever it holds. The indentation of a
+            // Dockerfile excerpt is kept.
+            note(format!("  {}", tui_state::clean(&line.replace(['\n', '\r'], " "))));
+        }
+    }
+    notes
+}
+
 impl Job {
     // Normal completion and shutdown draining must consume the same result.
     fn finish_mutation(&mut self, result: Result<Value>, state: &mut State, other: &mut State) {
@@ -178,6 +232,9 @@ impl Job {
             if let Some(problem) = problem.filter(|_| result.is_ok()) {
                 progress.warn(problem);
             }
+        }
+        if let Err(Some(details)) = result.as_ref().map_err(|error| error.details.as_ref()) {
+            progress.operation_log.push_str(&failure_notes(details));
         }
         let (status, error) = match result {
             Ok(_) => ("Operation completed".into(), None),
@@ -967,20 +1024,15 @@ pub async fn run(request: Request) -> std::io::Result<()> {
     }
     let mut events = EventStream::new();
     let mut refresh = tokio::time::interval(std::time::Duration::from_millis(250));
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut terminate = Termination::new()?;
     #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(unix)]
     let mut suspend =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGTSTP))?;
-    // A closing console stands in for SIGTERM; there is no job control.
+    // There is no job control.
     #[cfg(windows)]
-    let (mut terminate, mut interrupt, mut suspend) = (
-        tokio::signal::windows::ctrl_close()?,
-        tokio::signal::windows::ctrl_c()?,
-        NoSuspend,
-    );
+    let (mut interrupt, mut suspend) = (tokio::signal::windows::ctrl_c()?, NoSuspend);
     let mut draw_error = None;
     loop {
         // Every change of the Kubernetes context or kubeconfig passes here
@@ -1490,6 +1542,11 @@ pub async fn run(request: Request) -> std::io::Result<()> {
         let _ = task.await;
     }
     drop(_restore);
+    // When the terminal is gone, so is stderr, and ratatui panics while it
+    // tells that the cursor could not be shown.
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    }
     write_outcomes(std::io::stderr().lock(), &[&state, &other])?;
     match draw_error {
         Some(error) => Err(error),
@@ -1809,6 +1866,25 @@ mod tests {
         assert!(state.operation_log.contains("db failed: no room\n"), "{}", state.operation_log);
         assert_eq!(state.operation_status, "operationFailed: service web did not answer");
         assert!(state.message.is_empty(), "{}", state.message);
+    }
+
+    #[test]
+    fn a_failed_apply_logs_the_step_the_way_back_and_the_last_output() {
+        let notes = |details: Value| failure_notes(&details);
+        let failed = notes(serde_json::json!({"stage": "start", "rolledBack": true, "previousRunning": true,
+            "output": ["listening on 3000", "a\nb \u{1b}]0;title\u{7}"], "waitedForPort": 8080, "listening": [3000, 9000],
+            "exitCode": null, "exitSignal": null, "oom": false, "dataDiskNotRolledBack": true}));
+        assert_eq!(failed, "Failed step: start\nThe previous version is back\n\
+            Waited for port 8080; open in the VM: 3000, 9000\nWhat the new version wrote to the data disk stays\n\
+            Last output:\n  listening on 3000\n  a b ]0;title\n");
+        let build = notes(serde_json::json!({"stage": "build", "rolledBack": null, "previousRunning": null, "output": []}));
+        assert_eq!(build, "Failed step: build\nNothing was replaced\n");
+        let ended = notes(serde_json::json!({"stage": "start", "rolledBack": true, "previousRunning": false, "exitCode": 1, "oom": true}));
+        assert_eq!(ended, "Failed step: start\nThe previous version is back, and stopped\nThe service ended with exit code 1\nThe VM ran out of memory\n");
+        let unknown = notes(serde_json::json!({"stage": "start", "rolledBack": false, "exitSignal": 9, "waitedForPort": 80, "listening": []}));
+        assert!(unknown.contains("not known to be back; vm status") && unknown.contains("signal 9") && unknown.contains("open in the VM: none"), "{unknown}");
+        // The details of another failure have no step.
+        assert_eq!(notes(serde_json::json!({"startedTargets": []})), "");
     }
 
     #[test]

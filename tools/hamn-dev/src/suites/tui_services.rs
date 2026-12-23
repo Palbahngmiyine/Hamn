@@ -109,6 +109,9 @@ fn the_keys_of_a_service_say_what_they_do_to_it() {
     harness.write(b":vm apply --profile db --file db.yaml\r");
     harness.until_all(&["Confirm vm apply", "Profile: \"db\"", "Definition file: \"db.yaml\"", "the root disk is replaced", "y = execute"]);
     cancel(&mut harness);
+    harness.write(b":vm apply --profile db --file db.yaml --start\r");
+    harness.until_all(&["Confirm vm apply", "Profile: \"db\"", "Starts the service: yes", "previous settings and root disk come back", "y = execute"]);
+    cancel(&mut harness);
     harness.send(b"c", "vm apply changes the settings of a service");
 }
 

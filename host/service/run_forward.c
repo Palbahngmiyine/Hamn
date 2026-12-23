@@ -437,6 +437,18 @@ void service_forward_from_guest(struct service_forward *forward, int fd)
         close(fd);
 }
 
+const struct service_list *service_forward_connects(
+    const struct service_forward *forward)
+{
+    return service_mesh_connects(forward->mesh);
+}
+
+void service_forward_refused(struct service_forward *forward, size_t target,
+                             unsigned count, enum service_relay_reason reason)
+{
+    service_mesh_refused(forward->mesh, target, count, reason);
+}
+
 void service_forward_end(struct service_forward *forward, int abort)
 {
     forward->vm = NULL;

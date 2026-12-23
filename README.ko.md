@@ -99,9 +99,7 @@ Containers 화면에서 **A**를 누르면 작업 폴더별 프로필과 VM 상�
 
 서비스는 이미지 하나만 실행하는 작은 VM입니다. Docker Engine, SSH, 공유
 디렉터리가 없습니다. `idleSeconds`를 적으면 연결이 없을 때 잠들고, 그 주소로
-다음 연결이 오면 깨어납니다. 파일에 정의를 적고 적용합니다. 이미지는
-`image.profile`에 적은 프로필의 Docker Engine에 있어야 하고, 그 VM이 실행 중이어야
-합니다.
+다음 연결이 오면 깨어납니다. 파일에 정의를 적고 적용합니다.
 
 ```yaml
 apiVersion: hamn/v1
@@ -110,9 +108,10 @@ metadata:
   name: web
 spec:
   image:
-    profile: work
-    reference: nginx:1.27
-  port: 80
+    profile: work   # 이미지를 빌드할 Docker VM. 실행 중이어야 합니다
+    build:
+      context: .    # Dockerfile이 있는, 이 파일의 폴더
+  port: 8080
   listen: 127.0.0.1:20080
   protocol: http
   cpus: 1
@@ -121,29 +120,64 @@ spec:
   idleSeconds: 600
 ```
 
+그 Docker VM에 이미 있는 이미지는 빌드하지 않아도 됩니다. `build` 대신
+`reference: nginx:1.27`처럼 적습니다.
+
 ```sh
 hamn --headless vm schema
-hamn --headless vm apply --profile web --file web.yaml --yes
-hamn --headless vm start --profile web --yes
-hamn --headless vm status --profile web
-hamn --headless vm logs --profile web --tail 50
+hamn --headless vm apply --profile web --file web.yaml --dry-run
+hamn --headless vm apply --profile web --file web.yaml --start --yes
 ```
 
-- `vm schema`는 정의 파일의 JSON Schema와 예시를 출력합니다. 프로필이 없어도
-  됩니다.
-- `vm apply`는 멈춘 서비스만 바꿉니다. 이미지나 `rootGiB`가 달라지면 루트
-  디스크를 새로 만들므로, 데이터 디스크 밖에 쓴 파일은 모두 사라집니다. 같은 태그가
-  새 이미지를 가리켜도 다른 이미지입니다. `--dry-run`은 파일에서 `image`나
-  `rootGiB`가 바뀌면 경고하지만 이미지를 확인하지는 않습니다.
+1. `vm schema`는 정의 파일의 JSON Schema와, Dockerfile을 포함한 예시를 출력합니다.
+   프로필이 없어도 됩니다.
+2. `vm apply --dry-run`은 아무것도 바꾸지 않습니다. 바뀔 항목을 보여 주고, Docker VM이
+   실행 중이면 Docker의 Dockerfile 검사 결과(`buildCheck`)도 보여 줍니다. 루트
+   디스크가 교체되거나 실행 중인 버전이 멈출 때는 경고합니다. 정의는 그대로지만 이미지를
+   빌드해야 하면 `action`이 `unknown`입니다. 서비스가 교체될지는 빌드해야 알 수 있습니다.
+3. `vm apply --start`는 이미지를 빌드해 서비스를 시작하고, 포트가 응답할 때까지
+   기다립니다.
+4. 실패하면 `error.details`에 이유가 있습니다. `stage`는 실패한 단계, `output`은 빌드나
+   서비스가 마지막으로 출력한 줄들입니다. `waitedForPort`와 `listening`으로 포트가
+   잘못됐는지, `exitCode`, `exitSignal`, `oom`으로 서비스가 어떻게 끝났는지 알 수
+   있습니다. 소스나 정의 파일을 고치고 3번을 반복하세요.
+
+알아 둘 점:
+
+- 빌드하는 동안 실행 중인 버전은 계속 응답합니다. `--start`는 새 이미지의 변환과 데이터
+  디스크 준비가 끝나면 실행 중인 버전을 멈추며, 그때 열려 있던 연결은 끊깁니다. 새 루트
+  디스크는 그다음에 만듭니다. 이 단계가 실패하거나 새 버전이 응답하지 않으면 이전 설정과
+  루트 디스크로 돌아갑니다(`rolledBack`이 `true`). 돌아가기까지 최대 220초가 걸릴 수 있고,
+  그동안 서비스는 응답하지 않습니다. 데이터 디스크는 되돌리지 않으므로 새
+  버전이 쓴 내용이 남습니다. 교체하기 전에 실패했으면 `rolledBack`이 `null`이고, 되돌리지
+  못했으면 `false`입니다. `false`이면 `vm status`를 확인하세요.
+- `--timeout`(기본 600초)은 빌드와 시작을 합한 시간입니다. 이전 버전으로 돌아가는 데는
+  더 걸릴 수 있습니다.
+- `--start`가 없으면 `vm apply`는 멈춘 서비스만 바꾸고, 시작은 `vm start`로 합니다.
+- 이미지나 `rootGiB`가 달라지면 루트 디스크를 새로 만들므로, 데이터 디스크 밖에 쓴
+  파일은 모두 사라집니다. 같은 태그가 새 이미지를 가리켜도 다른 이미지입니다.
+- 빌드에는 이 Mac의 `docker` 명령과 buildx, 저장된 레지스트리 로그인을 쓰지만 대상은 항상
+  `image.profile`의 Docker VM입니다. 빌드 컨텍스트는 정의 파일이 있는 폴더 안에 있어야
+  합니다. 컨텍스트로 홈 폴더를 쓸 수 없고, Dockerfile을 홈 폴더 바로 아래에 둘 수도 없습니다.
+- 다른 곳에서 받은 정의 파일과 Dockerfile은 적용하기 전에 읽어 보세요. Dockerfile은
+  `build.secrets`에 적힌 모든 이름의 값을 받으며, 거기서 실행하는 명령이 그 값을 밖으로
+  보낼 수 있습니다.
+- `build.args`에는 비밀값을 넣지 마세요. 이미지에 값이 남을 수 있고, 빌드하는 동안 이
+  Mac의 다른 사용자가 프로세스 목록에서 볼 수 있으며, `vm apply`가 출력하고 실패했을 때
+  돌려주는 빌드 출력에도 값이 나옵니다. 비밀값은 환경변수 이름을 `build.secrets`에
+  적고 `RUN --mount=type=secret`으로 읽습니다.
+- `build.secrets`와 `secretEnv`의 값은 `vm apply`의 환경변수에서 가져옵니다. `output`을
+  포함해 어떤 결과에도 그 값이 나오지 않습니다. 다만 값이 여러 줄이면 괄호와 쉼표로만 된
+  줄은 보일 수 있습니다. `vm logs`는 서비스가 직접 출력한 내용을 그대로 보여 주고,
+  `vm diagnostics`는 그 내용을 넣지 않습니다.
 - `vm list`와 `vm status`는 상태(`asleep`은 연결이 오면 깨어난다는 뜻), 마지막
   시작이 실패한 이유, 열린 연결 수, 지금 깨울 여유가 있는지를 알려 줍니다. 어느
   서비스가 연결했는지는 `vm status`가 알려 줍니다. 두 명령과 `vm logs`는 서비스를
   깨우지 않습니다.
 - `vm logs`는 서비스가 출력한 마지막 줄들을 보여 줍니다. 이어서 보여 주지는
   않으므로 `--watch`로 반복하세요.
-- `vm delete`는 데이터 디스크를 남깁니다. `vm delete --purge`는 지웁니다.
-- `secretEnv`에 적은 이름의 값은 `vm apply`의 환경변수에서 가져옵니다. 어떤 명령도
-  그 값을 보여 주지 않으며, `vm diagnostics`는 서비스가 출력한 내용을 넣지 않습니다.
+- `vm delete`는 데이터 디스크를 남깁니다. `vm delete --purge`는 지웁니다. 두 경우 모두
+  Docker VM의 빌드 캐시는 남습니다.
 - Docker 명령, `vm env`, `vm access`는 서비스에 쓸 수 없습니다.
 
 VM 패널(**v**)에서 **s**는 서비스를 시작하고, **t**는 멈추고, **l**은 로그를

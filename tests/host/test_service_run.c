@@ -1119,8 +1119,11 @@ static void a_process_without_work_ends(void)
 static void a_connection_wakes_and_quiet_ends(void)
 {
     char config[4096], token[SERVICE_START_TOKEN_CAP], reply[4096];
+    char reason[SERVICE_REASON_CAP];
     begin("a wake and a sleep");
     CHECK(service_start_request_write(at(""), token) == 0);
+    /* An interrupted replacement has to know that this version answers. */
+    CHECK(service_replacement_begin("web", 1, reason) == 0);
     int client = request();
     launch(0, DEFAULT_LIMITS);
     int control = boot(config, sizeof(config));
@@ -1143,6 +1146,7 @@ static void a_connection_wakes_and_quiet_ends(void)
     CHECK(strcmp(found.request, token) == 0 &&
           found.process.pid == process.pid && !found.failures);
     service_outcome_free(&found);
+    CHECK(exists("service-answered.json"));
 
     CHECK(ctlsock_query_service(at("vmrun.sock"), reply, sizeof(reply),
                                 FAILURE_DEADLINE_MS) == CTLSOCK_QUERY_OK);
@@ -1516,6 +1520,9 @@ static void a_guest_is_not_trusted(void)
     } cases[] = {
         { 1, "{\"type\":\"ready\"}\n", "begin with hello" },
         { 1, "{\"type\":\"hello\",\"protocol\":2}\n", "wrong member" },
+        /* This service has no targets. */
+        { 0, "{\"type\":\"refused\",\"connects\":[{\"name\":\"db\","
+             "\"count\":1,\"reason\":\"busy\"}]}\n", "wrong member" },
         { 0, "{\"type\":\"hello\",\"protocol\":1}\n", "hello again" },
         { 0, "{\"type\":\"ports\",\"listening\":[]}\n", "without a question" },
         { 0, "nonsense\n", "no message" },
@@ -1909,6 +1916,10 @@ static void services_connect_to_each_other(void)
     close(refused);
 
     /* The deadline to be ready stands still while db wakes. */
+    /* What its init refused is in the numbers too. */
+    say(control, "{\"type\":\"refused\",\"connects\":[{\"name\":\"db\","
+                 "\"count\":36,\"reason\":\"busy\"}]}\n");
+
     int out = guest_connects('6');
     say(out, "{\"connect\":\"db\"}\n");
     int peer = accept_one(db);
@@ -1924,7 +1935,9 @@ static void services_connect_to_each_other(void)
     int guest = take_dial();
     CHECK(ctlsock_query_service(at("vmrun.sock"), reply, sizeof(reply),
                                 FAILURE_DEADLINE_MS) == CTLSOCK_QUERY_OK);
-    CHECK(strstr(reply, "\"name\":\"db\",\"open\":1,\"total\":1,\"failed\":0"));
+    CHECK(strstr(reply, "\"name\":\"db\",\"open\":1,\"total\":37,"
+                        "\"failed\":36,") &&
+          strstr(reply, "\"lastFailure\":\"busy\""));
     serve(guest, client,
           "HTTP/1.1 200 OK\r\n\r\nboth");
     /* An outgoing connection keeps nobody awake. */
@@ -1966,6 +1979,51 @@ static void services_connect_to_each_other(void)
     expect_line(peer, "{\"ok\":false,\"reason\":\"refused\"}");
     close(peer);
     await_exit(0);
+}
+
+/* Lines that are in order each, but without end. */
+static void a_guest_that_never_stops_speaking(void)
+{
+    static const char line[] = "{\"type\":\"refused\",\"connects\":[{"
+        "\"name\":\"db\",\"count\":1000000,\"reason\":\"failed\"}]}\n";
+    char reply[4096];
+    begin("a guest that never stops speaking");
+    define_other("db", "");
+    define(10, "  connects: [db]\n");
+    int client = request();
+    launch(0, DEFAULT_LIMITS);
+    int control = boot_ready();
+    int guest = take_dial();
+    fcntl(control, F_SETFL, fcntl(control, F_GETFL) & ~O_NONBLOCK);
+    pid_t speaker = fork();
+    if (speaker == 0) {
+        /* Or the other connections would not end when this process closes
+         * them. */
+        for (int fd = 3; fd < 256; fd++)
+            if (fd != control)
+                close(fd);
+        while (write(control, line, sizeof(line) - 1) > 0)
+            ;
+        _exit(0);
+    }
+    serve(guest, client,
+          "HTTP/1.1 200 OK\r\n\r\nall the same");
+    CHECK(ctlsock_query_service(at("vmrun.sock"), reply, sizeof(reply),
+                                FAILURE_DEADLINE_MS) == CTLSOCK_QUERY_OK);
+    CHECK(strstr(reply, "\"lastFailure\":\"failed\""));
+    kill(process.pid, SIGTERM);
+    expect_line(control, "{\"type\":\"stop\"}");
+    kill(speaker, SIGKILL);
+    waitpid(speaker, NULL, 0);
+    close(control); /* perhaps in the middle of a line */
+    command('o', 0, -1);
+    await('R');
+    await_exit(0);
+    expect_clean();
+    char *log = read_all(at("logs/service-run.log"));
+    CHECK(strstr(log, "to db were refused in the VM: failed") &&
+          strlen(log) < 4096);
+    free(log);
 }
 
 static void a_tcp_service(void)
@@ -2035,13 +2093,19 @@ static void what_a_wake_can_do_without(void)
 
 static void lines_of_the_guest(void)
 {
+#define REFUSED(entry) "{\"type\":\"refused\",\"connects\":[{" entry "}]}"
     static const char *const good[] = {
         "{\"type\":\"hello\",\"protocol\":1}",
         "{\"type\":\"ready\"}",
         "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"a \\\"b\\\"\"}",
         "{\"type\":\"ports\",\"listening\":[1,65535]}",
         "{\"type\":\"exited\",\"code\":255,\"signal\":64,\"oom\":true}",
+        "{\"type\":\"refused\",\"connects\":["
+            "{\"name\":\"db\",\"count\":1000000,\"reason\":\"busy\"},"
+            "{\"name\":\"api\",\"count\":1,\"reason\":\"failed\"}]}",
     };
+    static char *names[] = { "api", "db" };
+    const struct service_list connects = { names, 2 };
     static const char *const bad[] = {
         "", "{}", "[]", "null", "{\"type\":1}", "{\"type\":\"ready\"} x",
         "{\"type\":\"ready\",\"type\":\"ready\"}",
@@ -2058,36 +2122,93 @@ static void lines_of_the_guest(void)
         "{\"type\":\"exited\",\"code\":-1,\"signal\":0,\"oom\":false}",
         "{\"type\":\"exited\",\"code\":0,\"signal\":65,\"oom\":false}",
         "{\"type\":\"exited\",\"code\":0,\"signal\":0,\"oom\":0}",
+        "{\"type\":\"refused\"}", "{\"type\":\"refused\",\"connects\":[]}",
+        "{\"type\":\"refused\",\"connects\":{}}",
+        "{\"type\":\"refused\",\"connects\":[1]}",
+        REFUSED("\"name\":\"mail\",\"count\":1,\"reason\":\"busy\""),
+        REFUSED("\"name\":\"DB\",\"count\":1,\"reason\":\"busy\""),
+        REFUSED("\"name\":1,\"count\":1,\"reason\":\"busy\""),
+        REFUSED("\"name\":\"db\",\"count\":0,\"reason\":\"busy\""),
+        REFUSED("\"name\":\"db\",\"count\":-1,\"reason\":\"busy\""),
+        REFUSED("\"name\":\"db\",\"count\":1000001,\"reason\":\"busy\""),
+        REFUSED("\"name\":\"db\",\"count\":1.5,\"reason\":\"busy\""),
+        REFUSED("\"name\":\"db\",\"count\":\"1\",\"reason\":\"busy\""),
+        REFUSED("\"name\":\"db\",\"count\":1,\"reason\":\"stopped\""),
+        REFUSED("\"name\":\"db\",\"count\":1,\"reason\":null"),
+        REFUSED("\"name\":\"db\",\"count\":1"),
+        REFUSED("\"name\":\"db\",\"count\":1,\"count\":1"),
+        REFUSED("\"name\":\"db\",\"count\":1,\"reason\":\"busy\",\"x\":1"),
+        REFUSED("\"name\":\"db\",\"count\":1,\"reason\":\"busy\"},"
+                "{\"name\":\"db\",\"count\":1,\"reason\":\"busy\""),
+        ("{\"type\":\"refused\",\"x\":1,\"connects\":[{\"name\":\"db\","
+         "\"count\":1,\"reason\":\"busy\"}]}"),
     };
+#undef REFUSED
     struct service_guest_message message;
     const char *reason;
     case_name = "the guest's lines";
     for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
-        CHECK(service_guest_parse(good[i], strlen(good[i]), &message,
+        CHECK(service_guest_parse(good[i], strlen(good[i]), &connects, &message,
                                   &reason) == 0 &&
               message.type == (enum service_guest_type)i);
         for (size_t cut = 0; cut < strlen(good[i]); cut++)
-            CHECK(service_guest_parse(good[i], cut, &message, &reason) == -1);
+            CHECK(service_guest_parse(good[i], cut, &connects, &message,
+                                      &reason) == -1);
     }
+    CHECK(service_guest_parse(good[5], strlen(good[5]), &connects, &message,
+                              &reason) == 0);
+    CHECK(message.refused_count == 2 && message.refused[0].target == 1 &&
+          message.refused[0].count == 1000000 &&
+          message.refused[0].reason == SERVICE_RELAY_BUSY &&
+          message.refused[1].target == 0 && message.refused[1].count == 1 &&
+          message.refused[1].reason == SERVICE_RELAY_FAILED);
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
-        if (service_guest_parse(bad[i], strlen(bad[i]), &message, &reason) == 0)
+        if (service_guest_parse(bad[i], strlen(bad[i]), &connects, &message,
+                                &reason) == 0)
             fail_case("accepted %s", bad[i]);
     char many[400] = "{\"type\":\"ports\",\"listening\":[1";
     for (int i = 1; i < 33; i++)
         strcat(many, ",1");
     strcat(many, "]}");
-    CHECK(service_guest_parse(many, strlen(many), &message, &reason) == -1);
+    CHECK(service_guest_parse(many, strlen(many), &connects, &message,
+                              &reason) == -1);
+
+    /* All targets with the longest names and numbers fit one line. */
+    static char long_names[32][PROFILE_NAME_CAP], all[SERVICE_GUEST_LINE_MAX];
+    char *longest[32];
+    const struct service_list most = { longest, 32 };
+    strcpy(all, "{\"type\":\"refused\",\"connects\":[");
+    for (int i = 0; i < 32; i++) {
+        size_t used = strlen(all);
+        snprintf(long_names[i], sizeof(long_names[i]), "%063d", i);
+        longest[i] = long_names[i];
+        CHECK((size_t)snprintf(all + used, sizeof(all) - used,
+                               "%s{\"name\":\"%s\",\"count\":1000000,"
+                               "\"reason\":\"failed\"}", i ? "," : "",
+                               longest[i]) < sizeof(all) - used - 2);
+    }
+    strcat(all, "]}");
+    CHECK(service_guest_parse(all, strlen(all), &most, &message, &reason) == 0 &&
+          message.refused_count == 32 && message.refused[31].target == 31);
 
     /* No input may do more than be refused, and what is taken is in range. */
     for (int round = 0; round < 200000; round++) {
-        char line[128];
-        const char *from = good[random_below(5)];
+        char line[256];
+        const char *from =
+            good[random_below(sizeof(good) / sizeof(good[0]))];
         size_t length = strlen(from);
         memcpy(line, from, length);
         for (uint32_t changes = 1 + random_below(3); changes > 0; changes--)
             line[random_below((uint32_t)length)] = (char)random_below(256);
-        if (service_guest_parse(line, length, &message, &reason) == 0)
-            CHECK(message.port_count <= SERVICE_GUEST_PORTS_MAX &&
+        if (service_guest_parse(line, length, &connects, &message,
+                                &reason) != 0)
+            continue;
+        CHECK(message.refused_count <= 2);
+        for (size_t i = 0; i < message.refused_count; i++)
+            CHECK(message.refused[i].target < 2 &&
+                  message.refused[i].count >= 1 &&
+                  message.refused[i].count <= SERVICE_GUEST_REFUSED_MAX);
+        CHECK(message.port_count <= SERVICE_GUEST_PORTS_MAX &&
                   message.code >= 0 && message.code <= 255 &&
                   message.signal >= 0 && message.signal <= 64 &&
                   strlen(message.detail) <= SERVICE_GUEST_DETAIL_MAX);
@@ -2184,6 +2305,7 @@ static const struct {
     CASE(connections_have_a_limit),
     CASE(a_guest_that_takes_no_connection),
     CASE(services_connect_to_each_other),
+    CASE(a_guest_that_never_stops_speaking),
     CASE(a_tcp_service),
     CASE(the_sockets_cannot_be_taken),
     CASE(what_a_wake_can_do_without),
