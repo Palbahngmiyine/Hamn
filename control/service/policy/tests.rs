@@ -346,7 +346,9 @@ fn handles_are_send() {
 }
 
 /// Two readers of one format disagree sooner or later: C reads definitions, and
-/// the YAML crate of Rust reads kubeconfig files alone.
+/// the YAML crate of Rust reads kubeconfig files alone. The sources are the same
+/// everywhere and may be missing where the test runs, so macOS looks at them.
+#[cfg(target_os = "macos")]
 #[test]
 fn no_rust_reads_the_yaml_of_a_definition() {
     fn visit(directory: &std::path::Path, found: &mut Vec<String>) {

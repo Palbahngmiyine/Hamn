@@ -13,7 +13,8 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "macos" {
         // The C core, Apple frameworks and Apple's compiler runtime are
         // macOS-only; other targets take the version as a Rust constant
-        // (control/platform reads HAMN_VERSION_STR).
+        // (control/platform reads HAMN_VERSION_STR). The part of the C code
+        // that they share, the policy of services, comes from policy-sys.
         let version = release_version(&root);
         assert!(!version.is_empty(), "HAMN_VERSION or version.txt must name a version");
         println!("cargo:rustc-env=HAMN_VERSION_STR={version}");

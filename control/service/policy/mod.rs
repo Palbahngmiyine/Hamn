@@ -20,6 +20,11 @@ use std::{
     ptr::{self, NonNull},
 };
 
+// Nothing names the crate, whose library a linker would then leave out. On
+// macOS the C core that build.rs links has the same functions.
+#[cfg(not(target_os = "macos"))]
+use hamn_policy_sys as _;
+
 #[cfg(test)]
 mod tests;
 

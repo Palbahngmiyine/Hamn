@@ -11,8 +11,9 @@ path = "control/main.rs"
 
 # tools/hamn-dev holds build, test and release tooling. It is never shipped;
 # plain `cargo build` and `cargo test` still act on the product only.
+# policy-sys compiles the shared C policy code where there is no C core.
 [workspace]
-members = ["tools/hamn-dev"]
+members = ["tools/hamn-dev", "policy-sys"]
 default-members = ["."]
 
 [profile.release]
@@ -41,6 +42,10 @@ vt100 = "0.16.2"
 sha2 = "0.10"
 flate2 = "1"
 tar = "0.4"
+
+# macOS has this code in its C core, which build.rs links.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+hamn-policy-sys = { path = "policy-sys" }
 
 # Windows API bindings for the Job Object, named pipe and ConPTY layers. The
 # version is the one other dependencies already resolve in Cargo.lock.

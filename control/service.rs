@@ -5,8 +5,6 @@ use crate::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-// Its C is in the core of macOS alone until other systems compile it too.
-#[cfg(target_os = "macos")]
 pub mod policy;
 
 pub async fn execute_stream(
