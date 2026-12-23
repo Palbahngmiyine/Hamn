@@ -197,14 +197,19 @@ static void obey(struct replacing *replacing, const struct profile *handle,
                  enum before now)
 {
     char reason[SERVICE_REASON_CAP];
+    enum service_wish earlier = replacing->wishes.last;
     service_wishes_read(handle, &replacing->wishes);
+    /* It does not count, and takes nothing back that was asked for before. */
+    int failed_start = replacing->wishes.last == SERVICE_WISH_AWAKE &&
+        start_failed(handle, now);
+    if (failed_start)
+        replacing->wishes.last = earlier;
     if (replacing->wishes.last == SERVICE_WISH_STOPPED)
         replacing->before = STOPPED;
     else if (replacing->wishes.last == SERVICE_WISH_OPEN &&
              replacing->before == STOPPED)
         replacing->before = ASLEEP;
-    else if (replacing->wishes.last == SERVICE_WISH_AWAKE &&
-             !start_failed(handle, now))
+    else if (replacing->wishes.last == SERVICE_WISH_AWAKE && !failed_start)
         replacing->before = AWAKE;
     if (service_replacement_update(replacing->name,
                                    replacing->before == STOPPED, NULL,

@@ -120,6 +120,9 @@ static int fake_launchctl(int argc, char **argv)
         return exists(fake("registered")) ? 0 : 113;
     }
     if (strcmp(argv[1], "bootstrap") == 0) {
+        /* A stop in another process. */
+        if (exists(fake("list-goes")))
+            assert(unlink(argv[3]) == 0);
         if (code)
             return code;
         write_text(fake("loaded"), read_text(argv[3]));
@@ -493,6 +496,20 @@ static void a_file_in_the_sockets_place_undoes_the_registration(void)
     expect_undone(EEXIST, "not a socket");
 }
 
+/* Whether launchd misses the list or has read it before the stop: the caller
+ * learns that nothing was wrong with the registration. */
+static void a_registration_that_a_stop_ends_says_so(void)
+{
+    begin("home");
+    write_text(fake("list-goes"), "");
+    write_text(fake("bootstrap-rc"), "5");
+    expect_undone(EIDRM, "was stopped");
+    assert(unlink(fake("bootstrap-rc")) == 0);
+    write_text(fake("mesh"), "none");
+    mesh_socket_ms = SHORT_MS;
+    expect_undone(EIDRM, "was stopped");
+}
+
 static void cancel(int signal)
 {
     (void)signal;
@@ -799,6 +816,7 @@ static const struct {
     CASE(a_refused_registration_is_undone),
     CASE(a_registration_without_a_socket_is_undone),
     CASE(a_file_in_the_sockets_place_undoes_the_registration),
+    CASE(a_registration_that_a_stop_ends_says_so),
     CASE(a_cancelled_registration_is_undone),
     CASE(a_rollback_that_fails_is_told),
     CASE(an_unregistration_waits_for_the_process),

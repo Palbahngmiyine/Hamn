@@ -138,8 +138,14 @@ int step_profile_mutation_lock(const struct profile *profile)
 int step_service_job_register(const struct service_job *job,
                               const struct service_job_settings *settings)
 {
-    return step("service_job_register") ? -1 :
-        service_job_register(job, settings);
+    if (step("service_job_register") ||
+        service_job_register(job, settings) != 0)
+        return -1;
+    /* Once: what a vm stop does before it has the lifecycle lock, right after
+     * the registration. */
+    if (unlink(at("ended-at-once")) == 0)
+        REQUIRE(service_job_unregister(job) == 0);
+    return 0;
 }
 
 int step_service_job_unregister(const struct service_job *job)
@@ -218,6 +224,13 @@ static int run_start_with_steps(const char *name)
 {
     steps.process = getpid();
     return run_start(name);
+}
+
+/* vm stop, with the fault that was chosen. */
+static int run_stop_with_steps(const char *name)
+{
+    steps.process = getpid();
+    return hamn_control_stop(name);
 }
 
 static int run_dry(const char *name)
@@ -1261,6 +1274,162 @@ static void a_stop_between_the_steps_is_obeyed(void)
     one_is_back(STATE_STOPPED);
 }
 
+/* ---- vm stop, before it can say that it was here ----
+ *
+ * It ends the registration first and only then waits for the lifecycle lock,
+ * under which it writes its record. The replacement can see the end of its
+ * start and have the lock before it. */
+
+/* The next command with steps stands still before the step only, the nth of that
+ * name after the step after, until FAKE/go is there. */
+static void stand_before(const char *only, const char *after, int nth)
+{
+    unlink(at("step"));
+    unlink(at("go"));
+    steps.fault = FAULT_WAITS;
+    steps.chosen = nth;
+    steps.only = only;
+    steps.after = after;
+}
+
+static pid_t begin_standing(int (*command)(const char *))
+{
+    pid_t pid = begin(command, "web");
+    memset(&steps, 0, sizeof(steps));
+    return pid;
+}
+
+/* vm stop has ended the registration, and stands still before the lock. */
+static pid_t a_stop_without_the_lock(void)
+{
+    stand_before("vm_lifecycle_lock_acquire_within", NULL, 1);
+    pid_t stop = begin_standing(run_stop_with_steps);
+    wait_for(at("step"), 1);
+    REQUIRE(!registered("web"));
+    return stop;
+}
+
+static void ends_as_the_stop_asked(pid_t command)
+{
+    REQUIRE(finish(command) == FAILED);
+    REQUIRE(strstr(why, "as vm stop asked"));
+    TOLD("rolledBack", "true");
+    TOLD("previousRunning", "false");
+    one_is_back(STATE_STOPPED);
+}
+
+/* Regression: the version before was started again, and said to answer. */
+static void a_stop_that_ended_the_start_needs_no_record(void)
+{
+    begin_with_one(STATE_AWAKE);
+    plan("two", "hold");
+    define("two", "");
+    unlink(at("holds-web"));
+    pid_t command = begin(run_replace, "web");
+    wait_for(at("holds-web"), 1);
+    pid_t stop = a_stop_without_the_lock();
+    ends_as_the_stop_asked(command);
+    put(at("go"), "");
+    REQUIRE(finish(stop) == OK);
+    one_is_back(STATE_STOPPED);
+}
+
+/* Regression: the same while launchd is asked to register the new version. */
+static void a_stop_that_ended_the_registration_needs_no_record(void)
+{
+    begin_with_one(STATE_AWAKE);
+    plan("two", "ready");
+    define("two", "");
+    put(at("bootstrap-waits"), "");
+    pid_t command = begin(run_replace, "web");
+    wait_for(at("bootstrap-stands"), 1);
+    /* It removes the property list, and then waits for launchd. */
+    pid_t stop = begin(hamn_control_stop, "web");
+    wait_for(HAMN("web/service.plist"), 0);
+    REQUIRE(kill(stop, SIGSTOP) == 0);
+    put(at("go"), "");
+    ends_as_the_stop_asked(command);
+    REQUIRE(kill(stop, SIGCONT) == 0);
+    REQUIRE(finish(stop) == OK);
+    one_is_back(STATE_STOPPED);
+    remove_service();
+    /* Right after it, for the new version and for the one before. */
+    begin_with_one(STATE_AWAKE);
+    plan("two", "ready");
+    define("two", "");
+    put(at("ended-at-once"), "");
+    ends_as_the_stop_asked(begin(run_replace, "web"));
+    remove_service();
+    begin_with_one(STATE_AWAKE);
+    plan("two", "failed");
+    define("two", "");
+    stand_before("service_job_register", "/config.yaml", 1);
+    command = begin_standing(run_replace);
+    wait_for(at("step"), 1);
+    put(at("ended-at-once"), "");
+    put(at("go"), "");
+    ends_as_the_stop_asked(command);
+}
+
+/* two is on its way up without the lock when the user starts it again, and then
+ * stops it: only the start has a record, and it is not the last word. */
+static void a_stop_after_a_start_needs_no_record(void)
+{
+    begin_with_one(STATE_AWAKE);
+    plan("two", "late");
+    define("two", "");
+    unlink(at("late-web"));
+    pid_t command = begin(run_replace, "web");
+    wait_for(at("late-web"), 1);
+    unlink(at("late-web"));
+    pid_t start = begin(run_start, "web");
+    wait_for(at("late-web"), 1);
+    struct profile handle = { .name = "web" };
+    REQUIRE(profile_locate(&handle) == 0);
+    for (int i = 0; service_control_wish(&handle) != SERVICE_WISH_AWAKE; i++) {
+        REQUIRE(i < 3000);
+        usleep(5 * 1000);
+    }
+    pid_t stop = a_stop_without_the_lock();
+    ends_as_the_stop_asked(command);
+    REQUIRE(finish(start) == FAILED);
+    put(at("go"), "");
+    REQUIRE(finish(stop) == OK);
+    one_is_back(STATE_STOPPED);
+}
+
+/* A vm start after the stop that ended the start is the last word, unless it
+ * fails. */
+static void a_start_after_the_stop_counts_if_it_succeeds(void)
+{
+    for (int answers = 0; answers < 2; answers++) {
+        begin_with_one(answers ? STATE_STOPPED : STATE_AWAKE);
+        plan("two", "hold");
+        define("two", "");
+        unlink(at("holds-web"));
+        /* The first lock after the start of two is that of the look for a
+         * result, and the second that of its undoing. */
+        stand_before("vm_lifecycle_lock_acquire_within", "service_job_start",
+                     2);
+        pid_t command = begin_standing(run_replace);
+        wait_for(at("holds-web"), 1);
+        EXPECT(hamn_control_stop, "web", OK, NULL);
+        wait_for(at("step"), 1);
+        plan("two", answers ? "ready" : "failed");
+        EXPECT(run_start, "web", answers ? OK : FAILED, NULL);
+        put(at("go"), "");
+        if (!answers) {
+            ends_as_the_stop_asked(command);
+        } else {
+            REQUIRE(finish(command) == FAILED);
+            TOLD("rolledBack", "true");
+            TOLD("previousRunning", "true");
+            one_is_back(STATE_AWAKE);
+        }
+        remove_service();
+    }
+}
+
 static void a_reset_does_not_take_back_a_stop(void)
 {
     static int (*const last[])(const char *) = { hamn_control_reset,
@@ -1799,6 +1968,10 @@ static const struct world_case cases[] = {
     CASE(a_version_that_does_not_fit_any_more_is_not_brought_back),
     CASE(a_version_that_answered_once_counts_whatever_came_later),
     CASE(a_stop_between_the_steps_is_obeyed),
+    CASE(a_stop_that_ended_the_start_needs_no_record),
+    CASE(a_stop_that_ended_the_registration_needs_no_record),
+    CASE(a_stop_after_a_start_needs_no_record),
+    CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
     CASE(a_version_that_did_not_answer_before_is_no_failed_return),
     CASE(a_dry_run_tells_what_becomes_of_the_root_disk),

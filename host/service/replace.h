@@ -49,7 +49,10 @@
  *     the state that it would get back; the new one is started all the same;
  *   from the record until the new version has answered, vm stop ends the
  *     replacement, whatever step that is at: the service then has the previous
- *     definition and stays stopped;
+ *     definition and stays stopped. One that has ended the start of a version
+ *     is obeyed before it has the lifecycle lock and its record. One that has
+ *     only begun to wait for that lock is not known yet: a version can still
+ *     answer first, and vm stop ends it before it returns;
  *   a vm start that finds the old version still in config.yaml opens that
  *     again. The replacement goes on when it has not stopped the old one yet,
  *     and otherwise ends with 4 and the old version awake.

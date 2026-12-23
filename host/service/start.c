@@ -79,6 +79,7 @@ struct wake {
     int registered_here;  /* by this call, which has to undo it */
     /* The property list that this call wrote; st_ino 0: none. */
     struct stat plist;
+    int ended_early;      /* a stop removed it before this call could look */
     /* The request of this call, "" before it was written, and its file. */
     char token[SERVICE_START_TOKEN_CAP];
     struct stat request;
@@ -312,11 +313,15 @@ static int register_job(struct wake *wake)
             .program = program,
             .listen = definition->listen ? &listen : NULL,
             .always_on = definition->idle_seconds == 0,
-            .at_login = definition->at_login }) != 0)
+            .at_login = definition->at_login }) != 0) {
+        wake->ended_early = errno == EIDRM;
         return -1;
+    }
     if (lstat(definition->at_login ? wake->job.login_plist : wake->job.plist,
-              &wake->plist) != 0)
-        memset(&wake->plist, 0, sizeof(wake->plist)); /* vm stop was here */
+              &wake->plist) != 0) {
+        memset(&wake->plist, 0, sizeof(wake->plist));
+        wake->ended_early = 1;
+    }
     return 0;
 }
 
@@ -348,6 +353,27 @@ static enum registration registration(const struct wake *wake)
 static int is_stopped(const struct wake *wake)
 {
     return registration(wake) != REGISTRATION_STAYS;
+}
+
+/* After a failure of what was opened with how: whether a stop ended the
+ * registration, which none has made anew. The stop comes before the lifecycle
+ * lock and its record, so wishes, unless NULL, learns of it here: it is the last
+ * one, but for a vm start that is recorded, or ends, after this look. */
+static int ended_by_stop(const struct wake *wake, enum opened how,
+                         struct service_wishes *wishes)
+{
+    struct service_wishes stop;
+    if (how == OPEN_FAILED && !wake->plist.st_ino && !wake->ended_early)
+        return 0;
+    /* First: a vm start that has its record by now had registered the service
+     * before, and that is what the stop ended. */
+    service_wishes_begin(&wake->handle, &stop);
+    if (registration(wake) != REGISTRATION_ENDED)
+        return 0;
+    stop.last = SERVICE_WISH_STOPPED;
+    if (wishes)
+        *wishes = stop;
+    return 1;
 }
 
 /* When the process that launchctl named began. For some milliseconds it still
@@ -725,8 +751,7 @@ unlock:
     vm_lifecycle_lock_release(&lock);
     if (rc == OK && *how == OPEN_LAUNCHED)
         rc = wait_for_result(&wake, failed);
-    if (rc != OK && (*how != OPEN_FAILED || wake.plist.st_ino) &&
-        registration(&wake) == REGISTRATION_ENDED)
+    if (rc != OK && ended_by_stop(&wake, *how, wishes))
         *stopped = 1;
     /* A target keeps its registration: launchd starts one that never sleeps
      * again, and for another it is what lets a connection wake it. */

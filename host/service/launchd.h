@@ -109,10 +109,12 @@ int service_job_program_gone(const struct service_job *job,
  * be at mesh (EEXIST); a socket is one that nobody serves any more and is
  * replaced. Returns 0 once the new mesh.sock is there. After a failure the
  * service is not registered and no property list is left; the reason says so
- * when even that could not be reached. Does not tell whether the listen port
- * was free: check before, and see service_sockets_take. A bind(2) is no such
- * check for some 30 s after a service had connections: it fails, also with
- * SO_REUSEADDR, while launchd can open the port again at once.
+ * when even that could not be reached. errno is EIDRM when a stop, which does
+ * not wait for the lifecycle lock, ended the registration meanwhile.
+ * Does not tell whether the listen port was free: check before, and see
+ * service_sockets_take. A bind(2) is no such check for some 30 s after a
+ * service had connections: it fails, also with SO_REUSEADDR, while launchd can
+ * open the port again at once.
  */
 int service_job_register(const struct service_job *job,
                          const struct service_job_settings *settings);

@@ -557,13 +557,21 @@ int service_job_register(const struct service_job *job,
         return -1;
     if (there && fs_unlink_if_exists(job->mesh) != 0)
         return fail("cannot remove", job->mesh);
-    if (write_plist(job, settings) == 0 &&
-        bootstrap(job, settings->at_login ? job->login_plist : job->plist) ==
-            0)
+    const char *plist = settings->at_login ? job->login_plist : job->plist;
+    int written = write_plist(job, settings) == 0;
+    if (written && bootstrap(job, plist) == 0)
         return 0;
 
     int saved = errno;
     char reason[1024];
+    struct stat status;
+    /* Without its list the registration was ended by a stop, and what launchctl
+     * or the wait for the socket says of that is no reason. */
+    if (written && lstat(plist, &status) != 0 && errno == ENOENT) {
+        saved = EIDRM;
+        logerr("service %s was stopped while it was being registered",
+               job->name);
+    }
     snprintf(reason, sizeof(reason), "%s", log_last_error());
     /* Also after a cancellation: nobody else would end it. */
     proc_cleanup_begin();

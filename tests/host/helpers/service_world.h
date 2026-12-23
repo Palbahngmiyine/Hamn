@@ -467,6 +467,8 @@ static int play_launchctl(int argc, char **argv)
         const char *plist = text_of(argv[3]);
         if (code)
             return code;
+        if (!there(argv[3]))
+            return 5; /* a stop has removed it */
         const char *key = strstr(plist, "<key>Label</key>");
         REQUIRE(key && sscanf(strstr(key, "<string>"), "<string>%127[^<]",
                               label) == 1);

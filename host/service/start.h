@@ -61,7 +61,9 @@ void service_start_report_release(struct service_start_report *report);
  * wishes is NULL for vm start. Otherwise this process replaces the service
  * (service/replace.h), and the operation has the name vm apply. The wishes are
  * read once more, and when the last one is that the service is to be stopped,
- * nothing is started: 1 with report->stopped.
+ * nothing is started: 1 with report->stopped. A vm stop that ends this start is
+ * the last one in wishes when the call returns, also before that command has
+ * its record.
  *
  * name is a valid profile name of a service. Call in a fresh, single-threaded
  * worker without any lock. The wait has no short deadline of its own, since the
