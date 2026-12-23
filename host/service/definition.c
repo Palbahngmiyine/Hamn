@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -24,6 +23,10 @@
 #include "service/definition_internal.h"
 #include "util/fs.h"
 #include "util/proc.h"
+
+/* The symbols have a prefix because other files have a `fail` of their own. */
+#define fail(...) service_fail(__VA_ARGS__)
+#define no_memory(reason) service_no_memory(reason)
 
 #define CONFIG_FILE "config.yaml"
 #define LOCK_POLL_US (100 * 1000)
@@ -279,11 +282,7 @@ static int is_child(const struct service_field *field, const char *parent)
 
 /* ---- Reasons ---- */
 
-static int fail(char *reason, int error, const char *format, ...)
-    __attribute__((format(printf, 3, 4)));
-
-/* Sets the reason and errno; returns -1. */
-static int fail(char *reason, int error, const char *format, ...)
+int service_fail(char *reason, int error, const char *format, ...)
 {
     va_list arguments;
     va_start(arguments, format);
@@ -298,12 +297,33 @@ static int fail(char *reason, int error, const char *format, ...)
     return -1;
 }
 
-static int no_memory(char *reason)
+int service_no_memory(char *reason)
 {
     return fail(reason, ENOMEM, "%s", strerror(ENOMEM));
 }
 
 /* ---- Values ---- */
+
+/* strdup, which is not in C11. */
+static char *copy_text(const char *text)
+{
+    size_t size = strlen(text) + 1;
+    char *copy = malloc(size);
+    return copy ? memcpy(copy, text, size) : NULL;
+}
+
+/* Whether two ASCII texts are equal apart from the case of letters. */
+static int equal_without_case(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char left = *a >= 'A' && *a <= 'Z' ? (char)(*a + ('a' - 'A')) : *a;
+        char right = *b >= 'A' && *b <= 'Z' ? (char)(*b + ('a' - 'A')) : *b;
+        if (left != right)
+            return 0;
+        if (!left)
+            return 1;
+    }
+}
 
 void service_list_free(struct service_list *list)
 {
@@ -365,7 +385,7 @@ const char *service_map_get(const struct service_map *map, const char *name)
 int service_map_set(struct service_map *map, const char *name,
                     const char *value)
 {
-    char *copy = strdup(value);
+    char *copy = copy_text(value);
     if (!copy)
         return -1;
     struct service_pair *found = map_find(map, name);
@@ -374,7 +394,7 @@ int service_map_set(struct service_map *map, const char *name,
         found->value = copy;
         return 0;
     }
-    char *key = strdup(name);
+    char *key = copy_text(name);
     struct service_pair *items = key ?
         realloc(map->items, (map->count + 1) * sizeof(*items)) : NULL;
     if (!items) {
@@ -496,15 +516,14 @@ static int field_present(const struct service_definition *definition,
 
 /* ---- Rules that relate settings, or that no pattern can say ---- */
 
-int service_address_parse(const char *text, struct service_address *address)
+int service_address_split(const char *text, char host[16], uint16_t *port,
+                          int *is_ipv6)
 {
     static const struct {
-        const char *prefix;
-        int family;
-        const char *host;
+        const char *prefix, *host;
     } hosts[] = {
-        { "127.0.0.1:", AF_INET, "127.0.0.1" },
-        { "[::1]:", AF_INET6, "::1" },
+        { "127.0.0.1:", "127.0.0.1" },
+        { "[::1]:", "::1" },
     };
     for (size_t index = 0; index < sizeof(hosts) / sizeof(hosts[0]); index++) {
         size_t length = strlen(hosts[index].prefix);
@@ -514,16 +533,14 @@ int service_address_parse(const char *text, struct service_address *address)
         size_t count = strspn(digits, "0123456789");
         if (count == 0 || count > 5 || digits[count] || digits[0] == '0')
             break;
-        unsigned long port = strtoul(digits, NULL, 10);
-        if (port > 65535)
+        unsigned long number = strtoul(digits, NULL, 10);
+        if (number > 65535)
             break;
-        memset(address, 0, sizeof(*address));
-        address->family = hosts[index].family;
-        snprintf(address->host, sizeof(address->host), "%s", hosts[index].host);
-        address->port = (uint16_t)port;
+        snprintf(host, 16, "%s", hosts[index].host);
+        *port = (uint16_t)number;
+        *is_ipv6 = index == 1;
         return 0;
     }
-    errno = EINVAL;
     return -1;
 }
 
@@ -539,9 +556,9 @@ static int reads_as_number(const char *name)
 /* The names that hamn-init gives to the loopback addresses. */
 static int is_local_name(const char *name)
 {
-    return strcasecmp(name, "localhost") == 0 ||
-           strcasecmp(name, "ip6-localhost") == 0 ||
-           strcasecmp(name, "ip6-loopback") == 0;
+    return equal_without_case(name, "localhost") ||
+           equal_without_case(name, "ip6-localhost") ||
+           equal_without_case(name, "ip6-loopback");
 }
 
 /* hamn-init mounts its own file systems there. */
@@ -566,10 +583,10 @@ static int check_connects(const struct service_definition *definition,
         else if (!profile_name_valid(name))
             problem = "is not a valid service name";
         /* The guest compares host names without case. */
-        else if (strcasecmp(name, definition->name) == 0)
+        else if (equal_without_case(name, definition->name))
             problem = "is the service itself";
         for (size_t other = 0; !problem && other < index; other++) {
-            if (strcasecmp(name, connects->items[other]) == 0)
+            if (equal_without_case(name, connects->items[other]))
                 problem = "is there twice";
         }
         if (problem)
@@ -606,9 +623,11 @@ static int definition_violation(const struct service_definition *definition,
     /* An empty first word can never name a program. */
     if (definition->command.count > 0 && !definition->command.items[0][0])
         return fail(reason, EINVAL, "%scommand[0] must not be empty", prefix);
-    struct service_address address;
+    char host[16];
+    uint16_t port;
+    int is_ipv6;
     if (definition->listen &&
-        service_address_parse(definition->listen, &address) != 0)
+        service_address_split(definition->listen, host, &port, &is_ipv6) != 0)
         return fail(reason, EINVAL, "%slisten must be 127.0.0.1:<port> or "
                     "[::1]:<port>, with a port from 1 to 65535", prefix);
     if (definition->listen && definition->protocol == SERVICE_PROTOCOL_NONE)
@@ -730,7 +749,7 @@ static char *read_text(const yaml_node_t *node,
     *invalid = !text || node->data.scalar.length < min ||
         node->data.scalar.length > max ||
         !service_field_matches((size_t)(field - service_fields), text);
-    return *invalid ? NULL : strdup(text);
+    return *invalid ? NULL : copy_text(text);
 }
 
 static int read_list(struct reader *reader, const yaml_node_t *node,
@@ -1268,27 +1287,70 @@ static int needs_escape(uint32_t character)
            character == 0xfffe || character == 0xffff;
 }
 
-static int write_quoted(FILE *out, const char *value)
+/* A text that grows; its bytes always end with a NUL. After `failed` nothing is
+ * added any more. */
+struct buffer {
+    char *data;
+    size_t length, capacity;
+    int failed; /* no memory */
+};
+
+static void put(struct buffer *out, const char *bytes, size_t length)
 {
-    fputc('"', out);
-    for (const unsigned char *cursor = (const unsigned char *)value; *cursor;) {
+    if (out->failed)
+        return;
+    size_t needed = out->length + length + 1;
+    if (needed > out->capacity) {
+        size_t capacity = needed < 2048 ? 4096 : 2 * needed;
+        char *data = realloc(out->data, capacity);
+        if (!data) {
+            out->failed = 1;
+            return;
+        }
+        out->data = data;
+        out->capacity = capacity;
+    }
+    memcpy(out->data + out->length, bytes, length);
+    out->length += length;
+    out->data[out->length] = '\0';
+}
+
+static void put_text(struct buffer *out, const char *text)
+{
+    put(out, text, strlen(text));
+}
+
+static void put_indent(struct buffer *out, int columns)
+{
+    for (int column = 0; column < columns; column++)
+        put(out, " ", 1);
+}
+
+static int write_quoted(struct buffer *out, const char *value)
+{
+    put(out, "\"", 1);
+    for (const char *cursor = value; *cursor;) {
         uint32_t character;
-        size_t length = utf8_decode(cursor, &character);
+        size_t length = utf8_decode((const unsigned char *)cursor, &character);
+        char escape[8];
         if (length == 0)
             return -1;
-        if (needs_escape(character))
-            fprintf(out, "\\u%04x", character);
-        else if (character == '"' || character == '\\')
-            fprintf(out, "\\%c", (int)character);
-        else
-            fwrite(cursor, 1, length, out);
+        if (needs_escape(character)) {
+            snprintf(escape, sizeof(escape), "\\u%04x", (unsigned)character);
+            put_text(out, escape);
+        } else {
+            if (character == '"' || character == '\\')
+                put(out, "\\", 1);
+            put(out, cursor, length);
+        }
         cursor += length;
     }
-    fputc('"', out);
+    put(out, "\"", 1);
     return 0;
 }
 
-static int write_field(FILE *out, const struct service_definition *definition,
+static int write_field(struct buffer *out,
+                       const struct service_definition *definition,
                        const struct service_field *field)
 {
     const void *value = value_of(definition, field);
@@ -1297,29 +1359,37 @@ static int write_field(FILE *out, const struct service_definition *definition,
     int indent = 0;
     for (size_t index = 0; index <= parent && parent; index++)
         indent += field->key[index] == '.' ? 2 : 0;
-    fprintf(out, "%*s%s:", indent, "", key);
+    put_indent(out, indent);
+    put_text(out, key);
+    put_text(out, ":");
     int rc = 0;
     switch (field->type) {
     case SERVICE_FIELD_OBJECT:
         break;
-    case SERVICE_FIELD_NUMBER:
-        fprintf(out, " %u", *(const unsigned *)value);
+    case SERVICE_FIELD_NUMBER: {
+        char number[16];
+        snprintf(number, sizeof(number), " %u", *(const unsigned *)value);
+        put_text(out, number);
         break;
+    }
     case SERVICE_FIELD_BOOLEAN:
-        fprintf(out, " %s", *(const int *)value ? "true" : "false");
+        put_text(out, *(const int *)value ? " true" : " false");
         break;
     case SERVICE_FIELD_WORD:
-        fprintf(out, " %s",
-                field->words[*(const enum service_protocol *)value - 1]);
+        put_text(out, " ");
+        put_text(out,
+                 field->words[*(const enum service_protocol *)value - 1]);
         break;
     case SERVICE_FIELD_TEXT:
-        fputc(' ', out);
+        put_text(out, " ");
         rc = write_quoted(out, *(char *const *)value);
         break;
     case SERVICE_FIELD_LIST: {
         const struct service_list *list = value;
         for (size_t index = 0; index < list->count && rc == 0; index++) {
-            fprintf(out, "\n%*s- ", indent + 2, "");
+            put_text(out, "\n");
+            put_indent(out, indent + 2);
+            put_text(out, "- ");
             rc = write_quoted(out, list->items[index]);
         }
         break;
@@ -1327,16 +1397,17 @@ static int write_field(FILE *out, const struct service_definition *definition,
     case SERVICE_FIELD_MAP: {
         const struct service_map *map = value;
         for (size_t index = 0; index < map->count && rc == 0; index++) {
-            fprintf(out, "\n%*s", indent + 2, "");
+            put_text(out, "\n");
+            put_indent(out, indent + 2);
             rc = write_quoted(out, map->items[index].name);
-            fputs(": ", out);
+            put_text(out, ": ");
             if (rc == 0)
                 rc = write_quoted(out, map->items[index].value);
         }
         break;
     }
     }
-    fputc('\n', out);
+    put_text(out, "\n");
     return rc;
 }
 
@@ -1350,19 +1421,18 @@ int service_definition_text(const struct service_definition *definition,
     /* An index for `words` must be in range before it is written. */
     if ((unsigned)definition->protocol > SERVICE_PROTOCOL_TCP)
         return fail(reason, EINVAL, "protocol must be http or tcp");
-    FILE *out = open_memstream(text, length);
-    if (!out)
-        return no_memory(reason);
+    struct buffer out = { NULL, 0, 0, 0 };
     /* First: a file that is damaged further down still shows its kind. */
-    fputs("kind: Service\n", out);
+    put_text(&out, "kind: Service\n");
     const struct service_field *bad = NULL;
     for (size_t index = 0; index < SERVICE_FIELDS && !bad; index++) {
         if (field_present(definition, index) &&
-            write_field(out, definition, &service_fields[index]) != 0)
+            write_field(&out, definition, &service_fields[index]) != 0)
             bad = &service_fields[index];
     }
-    int broken = ferror(out);
-    if (fclose(out) != 0 || broken || !*text) {
+    *text = out.data;
+    *length = out.length;
+    if (out.failed) {
         no_memory(reason);
         goto fail;
     }
@@ -1626,6 +1696,20 @@ cJSON *service_definition_json(const struct service_definition *definition)
 
 /* ---- Beside the rest of Hamn ---- */
 
+int service_address_parse(const char *text, struct service_address *address)
+{
+    struct service_address parsed;
+    int is_ipv6;
+    memset(&parsed, 0, sizeof(parsed));
+    if (service_address_split(text, parsed.host, &parsed.port, &is_ipv6) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    parsed.family = is_ipv6 ? AF_INET6 : AF_INET;
+    *address = parsed;
+    return 0;
+}
+
 void service_definition_profile(const struct service_definition *definition,
                                 struct profile *profile)
 {
@@ -1860,7 +1944,7 @@ static int walk_visit(struct walk *walk, const char *name)
     if (!service)
         return fail(walk->reason, EINVAL, "%s is not a registered service",
                     name);
-    if (list_take(&walk->path, strdup(name)) != 0)
+    if (list_take(&walk->path, copy_text(name)) != 0)
         return no_memory(walk->reason);
     for (size_t index = 0; index < service->connects.count; index++) {
         if (walk_visit(walk, service->connects.items[index]) != 0)
@@ -1920,7 +2004,7 @@ int service_set_users(const struct service_set *set, const char *name,
         const struct service_entry *entry = &set->entries[index];
         if (entry->state == SERVICE_ENTRY_SERVICE &&
             list_has(&entry->definition.connects, name) &&
-            list_take(names, strdup(entry->name)) != 0) {
+            list_take(names, copy_text(entry->name)) != 0) {
             service_list_free(names);
             return no_memory(reason);
         }

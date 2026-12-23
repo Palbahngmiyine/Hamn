@@ -62,6 +62,7 @@ SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
 SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
 SERVICE_POLICY_TEST := $(BUILD)/tests/test_service_policy
 SERVICE_PATTERNS_TEST := $(BUILD)/tests/test_service_patterns
+SERVICE_DEFINITION_FAULTS_TEST := $(BUILD)/tests/test_service_definition_faults
 SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
 SERVICE_CONTROL_TEST := $(BUILD)/tests/test_service_control
 SERVICE_REPLACE_TEST := $(BUILD)/tests/test_service_replace
@@ -255,6 +256,19 @@ $(SERVICE_POLICY_TEST): tests/host/test_service_policy.c host/service/policy.h \
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
 		$(SERVICE_POLICY_SRCS) \
 		$(filter-out $(SERVICE_POLICY_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# Whatever allocates in the policy code is compiled into this test again, with
+# the allocator renamed to functions of the test that fail on request.
+SERVICE_FAULTS_SRCS := host/service/policy.c host/service/definition.c \
+	vendor/libyaml/src/api.c
+$(SERVICE_DEFINITION_FAULTS_TEST): tests/host/test_service_definition_faults.c \
+		host/service/policy.h $(SERVICE_FAULTS_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		$(foreach name,malloc calloc realloc strdup free,-D$(name)=fault_$(name)) \
+		$< $(SERVICE_FAULTS_SRCS) \
+		$(filter-out $(SERVICE_FAULTS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
 # The process of a service is compiled for this test a second time, with the
@@ -747,6 +761,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
 		$(SERVICE_POLICY_TEST) $(SERVICE_PATTERNS_TEST) \
+		$(SERVICE_DEFINITION_FAULTS_TEST) \
 		$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
@@ -775,6 +790,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_RECORD_TEST)
 	$(SERVICE_POLICY_TEST)
 	$(SERVICE_PATTERNS_TEST)
+	$(SERVICE_DEFINITION_FAULTS_TEST)
 	$(SERVICE_APPLY_TEST)
 	$(SERVICE_CONTROL_TEST)
 	$(SERVICE_REPLACE_TEST)

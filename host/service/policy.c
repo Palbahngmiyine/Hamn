@@ -1,11 +1,9 @@
 #include "service/policy.h"
 
 #include <errno.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 
 #include "service/definition.h"
 #include "service/definition_internal.h"
@@ -314,14 +312,15 @@ const char *hamn_policy_secret(const struct hamn_policy_definition *definition,
 int32_t hamn_policy_listen(const struct hamn_policy_definition *definition,
                            int32_t *is_ipv6, uint16_t *port)
 {
-    struct service_address address;
+    char host[16];
+    int ipv6 = 0;
     *is_ipv6 = 0;
     *port = 0;
     if (!definition->value.listen ||
-        service_address_parse(definition->value.listen, &address) != 0)
+        service_address_split(definition->value.listen, host, port,
+                              &ipv6) != 0)
         return 0;
-    *is_ipv6 = address.family == AF_INET6;
-    *port = address.port;
+    *is_ipv6 = ipv6;
     return 1;
 }
 

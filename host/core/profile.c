@@ -1,6 +1,5 @@
 #include "core/profile.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -46,11 +45,11 @@ int profile_name_valid(const char *name)
 {
     if (!name || !name[0] || strlen(name) >= PROFILE_NAME_CAP)
         return 0;
-    for (const unsigned char *cursor = (const unsigned char *)name; *cursor;
-         cursor++) {
-        if (!(isalnum(*cursor) || *cursor == '-' || *cursor == '_'))
-            return 0;
-    }
+    /* Not isalnum, which asks the locale. */
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    if (name[strspn(name, allowed)])
+        return 0;
     return strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
            strcmp(name, "cache") != 0;
 }
