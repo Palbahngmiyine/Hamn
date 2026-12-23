@@ -71,11 +71,12 @@ const PRIVATE: [Subnet; 3] = [
     Subnet { base: 0xc0a8_0000, prefix: 16 },
 ];
 
-/// Where a range is looked for, in this order. Docker cuts the networks of the
-/// user from 172.17.0.0 to 172.31.255.255 and from 192.168.0.0/16, and one
-/// service in such a network takes all of it from the user. So those come
-/// last, except in every third attempt, see [`service_range`].
-const SEARCHED: [Subnet; 4] = [PRIVATE[0], Subnet { base: PRIVATE[1].base, prefix: 16 }, PRIVATE[2], PRIVATE[1]];
+/// Where a range is looked for first. Docker cuts the networks of the user from
+/// 172.17.0.0 to 172.31.255.255 and from 192.168.0.0/16, and one service in
+/// such a network takes all of it from the user. Nothing of that is here.
+const NOT_OF_DOCKER: [Subnet; 2] = [PRIVATE[0], Subnet { base: PRIVATE[1].base, prefix: 16 }];
+/// Where it is looked for when those are full: better than no service.
+const OF_DOCKER: [Subnet; 2] = [PRIVATE[2], PRIVATE[1]];
 
 /// A shorter prefix names no private network but "everything else": the
 /// default route, or the two halves of it that a VPN puts before the default
@@ -108,8 +109,8 @@ impl fmt::Display for NoRange {
 /// read. `seed` spreads the services, for example a hash of home and name.
 /// When the engine still answers that the range overlaps, ask again with that
 /// range added to `taken` and the next `attempt`, a few times: it looks
-/// somewhere else. Every third attempt begins in 192.168.0.0/16, in case the
-/// engine has an objection to all of the others.
+/// somewhere else, by turns first in 10.0.0.0/8 and in 172.16.0.0/16. No
+/// attempt takes a default range of Docker while one of these two has room.
 pub fn service_range(taken: Option<&[Subnet]>, seed: u64, attempt: u32) -> Result<Subnet, NoRange> {
     let taken: Vec<_> =
         taken.ok_or(NoRange::Unknown)?.iter().filter(|subnet| subnet.prefix >= LEAST_PREFIX).collect();
@@ -126,8 +127,8 @@ pub fn service_range(taken: Option<&[Subnet]>, seed: u64, attempt: u32) -> Resul
         None
     };
     let place = mix(seed.wrapping_add(attempt.into()));
-    let first = SEARCHED[attempt as usize % PRIVATE.len()];
-    for block in std::iter::once(first).chain(SEARCHED) {
+    let first = NOT_OF_DOCKER[attempt as usize % NOT_OF_DOCKER.len()];
+    for block in std::iter::once(first).chain(NOT_OF_DOCKER).chain(OF_DOCKER) {
         let ranges = (block.end() - block.start()) / SERVICE_SIZE;
         let middle = block.start() + place % ranges * SERVICE_SIZE;
         if let Some(range) = first_free(middle, block.end()).or_else(|| first_free(block.start(), middle)) {
@@ -246,15 +247,16 @@ mod tests {
         let docker = subnets(&["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "172.24.0.0/13", "192.168.0.0/16"]);
         let of_docker = |range: Subnet| docker.iter().any(|subnet| subnet.overlaps(range));
         for seed in 0..200 {
-            for attempt in 0..2 {
+            // The first one, and the next ones after the engine saw an overlap.
+            for attempt in 0..6 {
                 assert!(!of_docker(range(&[], seed, attempt).unwrap()), "{seed} {attempt}");
                 // A VPN that takes all of 10.0.0.0/8, or a cloud 172.16.0.0/16.
                 assert!(!of_docker(range(&["10.0.0.0/8"], seed, attempt).unwrap()), "{seed} {attempt}");
                 assert!(!of_docker(range(&["172.16.0.0/16"], seed, attempt).unwrap()), "{seed} {attempt}");
+                // Better than no service.
+                assert!(of_docker(range(&["10.0.0.0/8", "172.16.0.0/16"], seed, attempt).unwrap()));
+                assert!(of_docker(range(&["10.0.0.0/8", "172.16.0.0/16", "192.168.0.0/16"], seed, attempt).unwrap()));
             }
-            // Better than no service.
-            assert!(of_docker(range(&["10.0.0.0/8", "172.16.0.0/16"], seed, 0).unwrap()));
-            assert!(of_docker(range(&["10.0.0.0/8", "172.16.0.0/16", "192.168.0.0/16"], seed, 0).unwrap()));
         }
     }
 
@@ -270,9 +272,11 @@ mod tests {
     #[test]
     fn a_next_attempt_looks_elsewhere() {
         // The engine refuses for a reason that is not in `taken`.
-        let blocks: Vec<_> = (0..3).map(|attempt| range(&[], 7, attempt).unwrap().to_string()).collect();
-        assert!(blocks[0].starts_with("10.") && blocks[1].starts_with("172.") && blocks[2].starts_with("192.168."));
-        assert_ne!(range(&[], 7, 0), range(&[], 7, 3));
+        let ranges: Vec<_> = (0..4).map(|attempt| range(&[], 7, attempt).unwrap().to_string()).collect();
+        for (range, block) in ranges.iter().zip(["10.", "172.16.", "10.", "172.16."]) {
+            assert!(range.starts_with(block), "{ranges:?}");
+        }
+        assert!(ranges[0] != ranges[2] && ranges[1] != ranges[3], "{ranges:?}");
         assert_eq!(range(&[], 7, 0), range(&[], 7, 0));
         assert!(range(&[], u64::MAX, u32::MAX).is_ok());
     }
