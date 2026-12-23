@@ -1,5 +1,6 @@
 //! macOS backend: the C virtualization core and profile Docker sockets.
-//! Only this file and `core.rs` declare C core symbols. No other target links them.
+//! Only this file and `core.rs` declare symbols of the core that acts on the
+//! Mac. `service/policy` declares the pure policy code of services.
 
 use crate::{
     core,

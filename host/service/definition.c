@@ -22,6 +22,7 @@
 
 #include "core/lifecycle.h"
 #include "core/log.h"
+#include "service/definition_internal.h"
 #include "util/fs.h"
 #include "util/proc.h"
 
@@ -643,6 +644,19 @@ static void pattern_close(const struct service_field *field, regex_t *regex)
 {
     if (field->pattern)
         regfree(regex);
+}
+
+int service_field_matches(size_t field, const char *text)
+{
+    regex_t regex;
+    if (!service_fields[field].pattern)
+        return 1;
+    if (regcomp(&regex, service_fields[field].pattern,
+                REG_EXTENDED | REG_NOSUB) != 0)
+        return -1;
+    int rc = regexec(&regex, text, 0, NULL, 0) == 0;
+    regfree(&regex);
+    return rc;
 }
 
 /* A copy of the node's text when it is a scalar of min to max bytes that

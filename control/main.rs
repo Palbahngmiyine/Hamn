@@ -5,7 +5,8 @@ mod cluster_kinds;
 mod command_input;
 #[cfg(windows)]
 mod conpty;
-// The C core's Rust side; only control/platform/macos.rs calls it.
+// The C core's Rust side; only control/platform/macos.rs calls it. The policy
+// code of services has its own, service/policy.
 #[cfg(target_os = "macos")]
 mod core;
 mod docker;

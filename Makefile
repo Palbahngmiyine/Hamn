@@ -60,6 +60,7 @@ SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
 SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
 SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
 SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
+SERVICE_POLICY_TEST := $(BUILD)/tests/test_service_policy
 SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
 SERVICE_CONTROL_TEST := $(BUILD)/tests/test_service_control
 SERVICE_REPLACE_TEST := $(BUILD)/tests/test_service_replace
@@ -241,6 +242,17 @@ $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST): $(BUILD)/tests/%: \
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
 		$(SERVICE_SETTINGS_SRCS) \
 		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# Everything behind the interface for Rust, compiled again for the sanitizers.
+SERVICE_POLICY_SRCS := host/service/policy.c host/service/machine.c \
+	host/service/schema.c $(SERVICE_SETTINGS_SRCS)
+$(SERVICE_POLICY_TEST): tests/host/test_service_policy.c host/service/policy.h \
+		$(SERVICE_POLICY_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(SERVICE_POLICY_SRCS) \
+		$(filter-out $(SERVICE_POLICY_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
 # The process of a service is compiled for this test a second time, with the
@@ -732,6 +744,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
+		$(SERVICE_POLICY_TEST) \
 		$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
@@ -758,6 +771,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_IMAGE_TEST)
 	$(SERVICE_DEFINITION_TEST)
 	$(SERVICE_RECORD_TEST)
+	$(SERVICE_POLICY_TEST)
 	$(SERVICE_APPLY_TEST)
 	$(SERVICE_CONTROL_TEST)
 	$(SERVICE_REPLACE_TEST)

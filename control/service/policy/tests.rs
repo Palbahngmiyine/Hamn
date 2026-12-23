@@ -1,0 +1,268 @@
+//! The interface to C as Rust sees it: numbers and layouts of both sides, what
+//! each accessor gives, and that a secret comes out in one way only.
+use super::*;
+use std::mem::{offset_of, size_of};
+
+const FULL: &str = r#"apiVersion: hamn/v1
+kind: Service
+metadata: {name: web}
+spec:
+  image:
+    profile: default
+    build: {context: ., args: {MODE: build-value}, secrets: [TOKEN]}
+  command: [run]
+  args: [argument-value, ""]
+  port: 8080
+  listen: "[::1]:18080"
+  protocol: http
+  cpus: 2
+  memoryMiB: 512
+  rootGiB: 4
+  data: {mountPoint: /data, sizeGiB: 10}
+  connects: [db]
+  env: {B: environment-value, A: "é"}
+  secretEnv: [KEY]
+  atLogin: true
+"#;
+
+/// The smallest definition, with more settings behind it.
+fn small(name: &str, more: &str) -> Definition {
+    let text = format!(
+        "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: {name}}}\nspec:\n  \
+         image: {{profile: default, reference: nginx}}\n  port: 80\n  cpus: 1\n  \
+         memoryMiB: 128\n  rootGiB: 1\n{more}"
+    );
+    Definition::parse(Host::Posix, text.as_bytes()).unwrap()
+}
+
+fn field(key: &str) -> Field {
+    Field::named(key).unwrap_or_else(|| panic!("no field {key}"))
+}
+
+/// FULL with what vm apply adds before it stores a definition.
+fn stored() -> Definition {
+    let mut web = Definition::parse(Host::Posix, FULL.as_bytes()).unwrap();
+    web.set(field("image.build.context"), "/srv").unwrap();
+    web.set(field("image.build.dockerfile"), "/srv/Dockerfile").unwrap();
+    web.set(field("stored.imageId"), &format!("sha256:{}", "0a".repeat(32))).unwrap();
+    web.set(field("stored.rootDisk"), "root-1.img").unwrap();
+    web.set_secret("KEY", "secret-value").unwrap();
+    web
+}
+
+#[test]
+fn every_number_has_the_name_that_c_gives_it() {
+    let kinds: [(&str, &[&str], usize); 6] = [
+        ("event", EventType::NAMES, EventType::ALL.len()),
+        ("action", Action::NAMES, Action::ALL.len()),
+        ("listen", Listening::NAMES, Listening::ALL.len()),
+        ("result", Outcome::NAMES, Outcome::ALL.len()),
+        ("reason", FailureReason::NAMES, FailureReason::ALL.len()),
+        ("state", State::NAMES, State::ALL.len()),
+    ];
+    for (kind, names, count) in kinds {
+        assert_eq!(names.len(), count);
+        for index in 0..=count {
+            assert_eq!(machine_name(kind, index as u32), names.get(index).copied(), "{kind} {index}");
+        }
+    }
+    assert_eq!(machine_name("other", 0), None);
+}
+
+#[test]
+fn every_struct_has_the_layout_of_c() {
+    assert_eq!(
+        layout(3),
+        [
+            size_of::<MachineLimits>(),
+            offset_of!(MachineLimits, lock_wait_ms),
+            offset_of!(MachineLimits, ready_ms),
+            offset_of!(MachineLimits, stop_ms),
+            offset_of!(MachineLimits, force_stop_ms),
+            offset_of!(MachineLimits, hold_ms),
+        ]
+    );
+    assert_eq!(
+        layout(4),
+        [
+            size_of::<RawEvent>(),
+            offset_of!(RawEvent, idle_ms),
+            offset_of!(RawEvent, failure_age_ms),
+            offset_of!(RawEvent, kind),
+            offset_of!(RawEvent, failures),
+        ]
+    );
+    assert_eq!(
+        layout(5),
+        [
+            size_of::<RawOutput>(),
+            offset_of!(RawOutput, deadline_ms),
+            offset_of!(RawOutput, retry_after_ms),
+            offset_of!(RawOutput, actions),
+            offset_of!(RawOutput, action_count),
+            offset_of!(RawOutput, listen),
+            offset_of!(RawOutput, deadline_is_awake),
+            offset_of!(RawOutput, result),
+            offset_of!(RawOutput, reason),
+            offset_of!(RawOutput, failures_changed),
+            offset_of!(RawOutput, failures),
+            offset_of!(RawOutput, state),
+            offset_of!(RawOutput, open_connections),
+            offset_of!(RawOutput, reserved),
+        ]
+    );
+    assert!(layout(6).is_empty());
+}
+
+#[test]
+fn a_definition_is_read_setting_by_setting() {
+    let web = Definition::parse(Host::Posix, FULL.as_bytes()).unwrap();
+    assert_eq!(web.name(), "web");
+    assert_eq!(web.number(field("memoryMiB")), Some(512));
+    assert_eq!(web.number(field("atLogin")), Some(1));
+    assert_eq!(web.number(field("idleSeconds")), None);
+    assert_eq!(web.number(field("listen")), None);
+    assert_eq!(web.string(field("protocol")), Some("http"));
+    assert_eq!(web.string(field("image.build.context")), Some("."));
+    assert_eq!(web.string(field("image.reference")), None);
+    assert_eq!(web.listen(), Some(Listen { ipv6: true, port: 18080 }));
+    let entries = |key| web.entries(field(key)).collect::<Vec<_>>();
+    assert_eq!(entries("args"), [(None, "argument-value"), (None, "")]);
+    assert_eq!(entries("env"), [(Some("A"), "é"), (Some("B"), "environment-value")]);
+    assert_eq!(entries("port"), []);
+    assert_eq!(small("db", "").listen(), None);
+    assert_eq!(Field::named("image.build.Context"), None);
+    // The table ends where Rust thinks it does.
+    assert_eq!(field("stored.secrets").bit(), 1 << (FIELDS - 1));
+}
+
+#[test]
+fn a_secret_comes_out_by_its_name_only() {
+    let web = stored();
+    assert_eq!(web.secret("KEY").unwrap().expose(), "secret-value");
+    assert_eq!(web.secret("OTHER"), None);
+    assert_eq!(web.entries(field("stored.secrets")).count(), 0);
+    let json = web.json().unwrap();
+    let shown = std::str::from_utf8(json.as_bytes()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(shown).unwrap();
+    assert_eq!(value["name"], "web");
+    assert_eq!(value["env"], serde_json::json!(["A", "B"]));
+    for hidden in ["secret-value", "environment-value", "argument-value", "root-1.img"] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
+    let text = web.text().unwrap();
+    assert!(std::str::from_utf8(text.as_bytes()).unwrap().contains("secret-value"));
+    assert!(!format!("{:?} {:?}", text, web.secret("KEY")).contains("secret-value"));
+}
+
+#[test]
+fn what_is_stored_reads_back_as_the_same() {
+    let web = stored();
+    let text = web.text().unwrap();
+    assert_eq!(text.length, text.as_bytes().len());
+    let mut again = Definition::parse_stored(Host::Posix, "web", text.as_bytes()).unwrap();
+    assert_eq!(web.diff(&again), 0);
+    again.set(field("stored.rootDisk"), "root-2.img").unwrap();
+    again.set_secret("KEY", "other-value").unwrap();
+    assert_eq!(web.diff(&again), field("stored.rootDisk").bit() | field("stored.secrets").bit());
+    let changes = web.changes(&again).unwrap();
+    assert_eq!(changes.as_bytes(), br#"[{"key":"secretEnv","names":["KEY"]}]"#);
+}
+
+#[test]
+fn a_refusal_names_the_rule_and_a_failure_its_kind() {
+    let refused = |result: Result<Definition, Error>| match result {
+        Err(Error::Invalid(reason)) => reason,
+        _ => panic!("not refused"),
+    };
+    assert_eq!(refused(Definition::parse(Host::Posix, b"kind: Profile\n")), "kind must be Service");
+    assert_eq!(refused(Definition::parse_stored(Host::Posix, "a/b", b"")), "invalid profile name");
+    // A name that goes on behind a NUL is no name.
+    assert_eq!(refused(Definition::parse_stored(Host::Posix, "a\0b", b"")), "invalid profile name");
+    let mut web = stored();
+    assert_eq!(
+        web.set(field("stored.rootDisk"), "data.img"),
+        Err(Error::Invalid("stored.rootDisk is not a valid value".into()))
+    );
+    assert!(matches!(web.set(field("port"), "80"), Err(Error::Invalid(_))));
+    assert!(matches!(web.set_secret("KEY", "a\0b"), Err(Error::Invalid(_))));
+    assert_eq!(web.secret("KEY").unwrap().expose(), "secret-value");
+}
+
+#[test]
+fn settings_that_fit_one_by_one_can_be_too_much_together() {
+    let variables: String = (0..4).map(|index| format!("    V{index}: \"{}\"\n", "a".repeat(16300))).collect();
+    let mut large = small("large", &format!("  env:\n{variables}  secretEnv: [KEY]\n"));
+    large.set(field("stored.imageId"), &format!("sha256:{}", "00".repeat(32))).unwrap();
+    large.set(field("stored.rootDisk"), "root-1.img").unwrap();
+    large.set_secret("KEY", "s").unwrap();
+    assert!(large.text().is_ok());
+    large.set_secret("KEY", &"s".repeat(16384)).unwrap();
+    assert!(matches!(large.text(), Err(Error::NotStorable(reason)) if reason.contains(&TEXT_CAP.to_string())));
+}
+
+#[test]
+fn a_set_answers_and_keeps_what_it_was_given() {
+    let mut set = Set::new().unwrap();
+    set.add(small("db", "")).unwrap();
+    set.add(small("queue", "  connects: [db]\n")).unwrap();
+    set.add_deleted("old").unwrap();
+    assert_eq!(set.add(small("db", "")), Err(Error::Invalid(String::new())));
+    assert_eq!(set.check(&small("web", "  connects: [queue]\n")), Ok(()));
+    set.add(small("web", "  connects: [queue]\n")).unwrap();
+    assert_eq!(set.targets("web").unwrap(), ["db", "queue"]);
+    assert_eq!(set.users("db").unwrap(), ["queue"]);
+    assert_eq!(set.users("web").unwrap(), [""; 0]);
+    let Err(Error::Invalid(reason)) = set.check(&small("db", "  connects: [web]\n")) else { panic!("a cycle") };
+    assert_eq!(reason, "connects makes a cycle: db -> web -> queue -> db");
+    set.add_unreadable("torn", "a line\nand another").unwrap();
+    assert!(matches!(set.users("db"), Err(Error::Invalid(reason)) if reason.contains("a line?and another")));
+}
+
+#[test]
+fn the_machine_answers_in_the_words_of_machine_h() {
+    let mut machine = Machine::new(None).unwrap();
+    let at = |elapsed_ms, awake_ms| Time { elapsed_ms, awake_ms };
+    let output = machine.step(EventType::Start.into(), at(1000, 500));
+    assert_eq!(output.actions, [Action::AcquireLock]);
+    assert_eq!((output.state, output.listen), (State::Locking, Listening::Leave));
+    assert_eq!(output.deadline, Some(Deadline::Awake(30_500)));
+    let locked = Event { kind: EventType::Locked, idle_ms: 0, failures: 0, failure_age_ms: 0 };
+    assert_eq!(machine.step(locked, at(1001, 501)).actions, [Action::Prepare]);
+    let failed = machine.step(EventType::StepFailed.into(), at(1002, 502));
+    assert_eq!((failed.outcome, failed.reason), (Outcome::Failed, FailureReason::Prepare));
+    assert_eq!(failed.failures, Some(1));
+    assert_eq!(failed.retry_after_ms, 1000);
+    assert_eq!(failed.actions, [Action::Record, Action::ReleaseLock, Action::FailWaiting]);
+}
+
+/// A handle can move to another thread, and a text with it.
+#[test]
+fn handles_are_send() {
+    fn is_send<T: Send>(value: T) -> T {
+        value
+    }
+    let web = is_send(stored());
+    let text = std::thread::spawn(move || web.text().unwrap()).join().unwrap();
+    assert!(text.as_bytes().starts_with(b"kind: Service\n"));
+    drop(is_send(Set::new().unwrap()));
+    drop(is_send(Machine::new(None).unwrap()));
+}
+
+/// Two readers of one format disagree sooner or later: C reads definitions, and
+/// the YAML crate of Rust reads kubeconfig files alone.
+#[test]
+fn no_rust_reads_the_yaml_of_a_definition() {
+    fn visit(directory: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path()) {
+            if entry.is_dir() {
+                visit(&entry, found);
+            } else if std::fs::read_to_string(&entry).is_ok_and(|text| text.contains(concat!("serde", "_yaml"))) {
+                found.push(entry.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("control"), &mut found);
+    assert_eq!(found, ["kubernetes.rs"]);
+}
