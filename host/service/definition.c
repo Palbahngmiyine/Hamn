@@ -6,7 +6,6 @@
 #include <errno.h>
 #include <limits.h>
 #include <netinet/in.h>
-#include <regex.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,6 +155,97 @@ const struct service_field service_fields[SERVICE_FIELDS] = {
                                0, 64, 16384, VARIABLE_PATTERN, NULL,
                                AT(secrets) },
 };
+
+/* ---- What a pattern of the table accepts ---- */
+
+#define UPPER "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+#define LOWER "abcdefghijklmnopqrstuvwxyz"
+#define DIGITS "0123456789"
+#define LETTERS UPPER LOWER
+
+/* One byte of first and then none that is not in rest. */
+static int is_word(const char *text, const char *first, const char *rest)
+{
+    return text[0] && strchr(first, text[0]) &&
+           !text[1 + strspn(text + 1, rest)];
+}
+
+static int is_profile_name(const char *text)
+{
+    return is_word(text, LETTERS DIGITS "_-", LETTERS DIGITS "_-");
+}
+
+static int is_variable(const char *text)
+{
+    return is_word(text, LETTERS "_", LETTERS DIGITS "_");
+}
+
+static int is_env_name(const char *text)
+{
+    return is_word(text, LETTERS "_", LETTERS DIGITS "_.-");
+}
+
+static int is_reference(const char *text)
+{
+    return is_word(text, LETTERS DIGITS, LETTERS DIGITS "._/:@-");
+}
+
+static int is_listen(const char *text)
+{
+    static const char *const hosts[] = { "127.0.0.1:", "[::1]:" };
+    for (size_t index = 0; index < 2; index++) {
+        size_t length = strlen(hosts[index]);
+        if (strncmp(text, hosts[index], length) == 0)
+            return is_word(text + length, "123456789", DIGITS) &&
+                   strlen(text + length) <= 5;
+    }
+    return 0;
+}
+
+static int is_absolute(const char *text)
+{
+    return text[0] == '/';
+}
+
+static int is_image_id(const char *text)
+{
+    static const char prefix[] = "sha256:";
+    size_t length = sizeof(prefix) - 1;
+    return strncmp(text, prefix, length) == 0 &&
+           strspn(text + length, DIGITS "abcdef") == 64 && !text[length + 64];
+}
+
+static int is_root_disk(const char *text)
+{
+    size_t length = strlen(SERVICE_ROOT_DISK_PREFIX);
+    if (strncmp(text, SERVICE_ROOT_DISK_PREFIX, length) != 0)
+        return 0;
+    size_t id = strspn(text + length, LETTERS DIGITS "-");
+    return id >= 1 && id <= 64 && strcmp(text + length + id, ".img") == 0;
+}
+
+/* The same as the pattern of each entry of service_fields, which stays the
+ * text that a schema prints: Windows has no regcomp. An entry here for each
+ * pattern there and for no other; test_service_patterns.c compares them. */
+static int (*const matchers[SERVICE_FIELDS])(const char *text) = {
+    [FIELD_IMAGE_PROFILE] = is_profile_name,
+    [FIELD_BUILD_ARGS] = is_variable,
+    [FIELD_BUILD_SECRETS] = is_variable,
+    [FIELD_IMAGE_REFERENCE] = is_reference,
+    [FIELD_LISTEN] = is_listen,
+    [FIELD_DATA_MOUNT_POINT] = is_absolute,
+    [FIELD_CONNECTS] = is_profile_name,
+    [FIELD_ENV] = is_env_name,
+    [FIELD_SECRET_ENV] = is_variable,
+    [FIELD_STORED_IMAGE_ID] = is_image_id,
+    [FIELD_STORED_ROOT_DISK] = is_root_disk,
+    [FIELD_STORED_SECRETS] = is_variable,
+};
+
+int service_field_matches(size_t field, const char *text)
+{
+    return !matchers[field] || matchers[field](text);
+}
 
 /* The member of a definition that a field describes. */
 static void *member(struct service_definition *definition,
@@ -629,51 +719,22 @@ static int read_word(struct reader *reader, const yaml_node_t *node,
                 reader->prefix, field->key, allowed, line_of(node));
 }
 
-/* Compiles the field's pattern, if any, into *regex. */
-static int pattern_open(struct reader *reader,
-                        const struct service_field *field, regex_t *regex)
-{
-    if (!field->pattern)
-        return 0;
-    int rc = regcomp(regex, field->pattern, REG_EXTENDED | REG_NOSUB);
-    assert(rc == 0 || rc == REG_ESPACE); /* the patterns are constants */
-    return rc == 0 ? 0 : no_memory(reader->reason);
-}
-
-static void pattern_close(const struct service_field *field, regex_t *regex)
-{
-    if (field->pattern)
-        regfree(regex);
-}
-
-int service_field_matches(size_t field, const char *text)
-{
-    regex_t regex;
-    if (!service_fields[field].pattern)
-        return 1;
-    if (regcomp(&regex, service_fields[field].pattern,
-                REG_EXTENDED | REG_NOSUB) != 0)
-        return -1;
-    int rc = regexec(&regex, text, 0, NULL, 0) == 0;
-    regfree(&regex);
-    return rc;
-}
-
 /* A copy of the node's text when it is a scalar of min to max bytes that
- * matches regex (NULL: any), otherwise NULL with *invalid set, or without it
+ * matches the pattern of field, otherwise NULL with *invalid set, or without it
  * when there is no memory. */
-static char *read_text(const yaml_node_t *node, unsigned min, unsigned max,
-                       const regex_t *regex, int *invalid)
+static char *read_text(const yaml_node_t *node,
+                       const struct service_field *field, unsigned min,
+                       unsigned max, int *invalid)
 {
     const char *text = scalar_text(node);
     *invalid = !text || node->data.scalar.length < min ||
         node->data.scalar.length > max ||
-        (regex && regexec(regex, text, 0, NULL, 0) != 0);
+        !service_field_matches((size_t)(field - service_fields), text);
     return *invalid ? NULL : strdup(text);
 }
 
 static int read_list(struct reader *reader, const yaml_node_t *node,
-                     const struct service_field *field, const regex_t *regex,
+                     const struct service_field *field,
                      struct service_list *out)
 {
     if (node->type != YAML_SEQUENCE_NODE)
@@ -689,11 +750,12 @@ static int read_list(struct reader *reader, const yaml_node_t *node,
         const yaml_node_t *item = yaml_document_get_node(
             reader->document, node->data.sequence.items.start[index]);
         int invalid;
-        char *text = read_text(item, 0, field->item_max, regex, &invalid);
+        char *text = read_text(item, field, 0, field->item_max, &invalid);
         if (invalid)
             return fail(reader->reason, EINVAL, "%s%s[%zu] must be %s of at "
                         "most %u bytes (line %zu)", reader->prefix, field->key,
-                        index, regex ? "a name" : "text", field->item_max,
+                        index, field->pattern ? "a name" : "text",
+                        field->item_max,
                         line_of(item));
         if (list_take(out, text) != 0)
             return no_memory(reader->reason);
@@ -702,7 +764,7 @@ static int read_list(struct reader *reader, const yaml_node_t *node,
 }
 
 static int read_map(struct reader *reader, const yaml_node_t *node,
-                    const struct service_field *field, const regex_t *regex,
+                    const struct service_field *field,
                     struct service_map *out)
 {
     if (node->type != YAML_MAPPING_NODE)
@@ -721,7 +783,7 @@ static int read_map(struct reader *reader, const yaml_node_t *node,
         const yaml_node_t *value =
             yaml_document_get_node(reader->document, pair->value);
         int invalid;
-        char *name = read_text(key, 1, SERVICE_MAP_NAME_MAX, regex, &invalid);
+        char *name = read_text(key, field, 1, SERVICE_MAP_NAME_MAX, &invalid);
         if (!name)
             return invalid ?
                 fail(reader->reason, EINVAL, "%s%s has an entry whose name is "
@@ -761,34 +823,25 @@ static int read_field(struct reader *reader, const yaml_node_t *node,
         return read_boolean(reader, node, field, out);
     case SERVICE_FIELD_WORD:
         return read_word(reader, node, field, out);
-    default:
+    case SERVICE_FIELD_LIST:
+        return read_list(reader, node, field, out);
+    case SERVICE_FIELD_MAP:
+        return read_map(reader, node, field, out);
+    case SERVICE_FIELD_TEXT:
         break;
     }
-    regex_t compiled;
-    if (pattern_open(reader, field, &compiled) != 0)
-        return -1;
-    const regex_t *regex = field->pattern ? &compiled : NULL;
-    int rc = 0, invalid;
-    if (field->type == SERVICE_FIELD_LIST) {
-        rc = read_list(reader, node, field, regex, out);
-    } else if (field->type == SERVICE_FIELD_MAP) {
-        rc = read_map(reader, node, field, regex, out);
-    } else {
-        char *text = read_text(node, field->min, field->max, regex, &invalid);
-        if (invalid && field->offset == AT(listen))
-            rc = fail(reader->reason, EINVAL, "%slisten must be "
-                      "127.0.0.1:<port> or [::1]:<port>: only programs on this "
-                      "Mac may connect (line %zu)", reader->prefix,
-                      line_of(node));
-        else if (invalid)
-            rc = fail(reader->reason, EINVAL, "%s%s is not a valid value (line "
-                      "%zu)", reader->prefix, field->key, line_of(node));
-        else if (!text)
-            rc = no_memory(reader->reason);
-        *(char **)out = text;
-    }
-    pattern_close(field, &compiled);
-    return rc;
+    int invalid;
+    char *text = read_text(node, field, field->min, field->max, &invalid);
+    *(char **)out = text;
+    if (invalid && field->offset == AT(listen))
+        return fail(reader->reason, EINVAL, "%slisten must be "
+                    "127.0.0.1:<port> or [::1]:<port>: only programs on this "
+                    "Mac may connect (line %zu)", reader->prefix,
+                    line_of(node));
+    if (invalid)
+        return fail(reader->reason, EINVAL, "%s%s is not a valid value (line "
+                    "%zu)", reader->prefix, field->key, line_of(node));
+    return text ? 0 : no_memory(reader->reason);
 }
 
 /* Whether key is a setting of a Docker VM, whose keys profile_setting_key

@@ -61,6 +61,7 @@ SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
 SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
 SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
 SERVICE_POLICY_TEST := $(BUILD)/tests/test_service_policy
+SERVICE_PATTERNS_TEST := $(BUILD)/tests/test_service_patterns
 SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
 SERVICE_CONTROL_TEST := $(BUILD)/tests/test_service_control
 SERVICE_REPLACE_TEST := $(BUILD)/tests/test_service_replace
@@ -232,11 +233,12 @@ $(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
 		$(filter-out $(BUILD)/host/service/image.o,$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
-# The sources that parse are compiled into these two tests a second time, for
-# the sanitizers.
+# The sources that parse are compiled into these tests a second time, for the
+# sanitizers.
 SERVICE_SETTINGS_SRCS := host/service/definition.c host/service/record.c \
 	host/core/profile.c
-$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST): $(BUILD)/tests/%: \
+$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
+		$(SERVICE_PATTERNS_TEST): $(BUILD)/tests/%: \
 		tests/host/%.c $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
@@ -744,7 +746,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
-		$(SERVICE_POLICY_TEST) \
+		$(SERVICE_POLICY_TEST) $(SERVICE_PATTERNS_TEST) \
 		$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
@@ -772,6 +774,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(SERVICE_DEFINITION_TEST)
 	$(SERVICE_RECORD_TEST)
 	$(SERVICE_POLICY_TEST)
+	$(SERVICE_PATTERNS_TEST)
 	$(SERVICE_APPLY_TEST)
 	$(SERVICE_CONTROL_TEST)
 	$(SERVICE_REPLACE_TEST)

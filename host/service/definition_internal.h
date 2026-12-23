@@ -6,9 +6,8 @@
 /* For service/policy.c and the tests of the definition: what
  * service/definition.h does not offer to the rest of Hamn. */
 
-/* Whether text matches the pattern of service_fields[field]: 1 or 0, and 1 for
- * a field without one. The lengths of the field are not looked at. -1 without
- * memory. */
+/* Whether text matches the pattern of service_fields[field]; true for a field
+ * without one. The lengths of the field are not looked at. */
 int service_field_matches(size_t field, const char *text);
 
 #endif

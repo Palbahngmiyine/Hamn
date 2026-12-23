@@ -343,12 +343,8 @@ hamn_policy_status hamn_policy_set_text(
     char *copy = valid ? text_copy(text, length) : NULL;
     if (valid && !copy)
         return no_memory(reason);
-    if (valid)
-        valid = service_field_matches((size_t)field, copy);
-    if (valid != 1) {
+    if (!valid || !service_field_matches((size_t)field, copy)) {
         free(copy);
-        if (valid < 0)
-            return no_memory(reason);
         snprintf(reason, HAMN_POLICY_REASON_CAP, "%s is not a valid value",
                  entry->key);
         return HAMN_POLICY_INVALID;
@@ -378,17 +374,16 @@ hamn_policy_status hamn_policy_set_secret(
     }
     char *name_text = text_copy(name, name_length);
     char *value_text = text_copy(value, length);
-    int matches = name_text && value_text ?
-        service_field_matches(field, name_text) : -1;
-    int rc = matches == 1 ? service_map_set(&definition->value.secrets,
-                                            name_text, value_text) : 0;
+    int valid = name_text && service_field_matches(field, name_text);
+    int stored = valid && value_text &&
+        service_map_set(&definition->value.secrets, name_text,
+                        value_text) == 0;
+    int refused = name_text && !valid;
     free(name_text);
     hamn_policy_text_free(value_text);
-    if (matches < 0 || rc != 0)
-        return no_memory(reason);
-    if (!matches)
+    if (refused)
         return refuse(reason, "a secret has a name that is not a valid one");
-    return HAMN_POLICY_OK;
+    return stored ? HAMN_POLICY_OK : no_memory(reason);
 }
 
 /* ---- Several services ---- */
