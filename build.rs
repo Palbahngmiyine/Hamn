@@ -7,9 +7,13 @@ use std::{
 // The kit's form is shared with the release builder, which tests it.
 #[path = "tools/hamn-dev/src/release/boot_kit.rs"]
 mod boot_kit;
+#[path = "control/service/helper_kit.rs"]
+#[allow(dead_code)] // It parses more than a build asks.
+mod helper_kit;
 
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rustc-check-cfg=cfg(helper_kit)");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "macos" {
         // The C core, Apple frameworks and Apple's compiler runtime are
         // macOS-only; other targets take the version as a Rust constant
@@ -20,6 +24,7 @@ fn main() {
         println!("cargo:rustc-env=HAMN_VERSION_STR={version}");
         println!("cargo:rerun-if-changed=version.txt");
         println!("cargo:rerun-if-env-changed=HAMN_VERSION");
+        embed_helper_kit();
         return;
     }
     // Nix toolchain wrappers can replace SDKROOT after the CI shell selects it.
@@ -140,17 +145,52 @@ fn embed_boot_kit() {
     }
 }
 
-/// Lowercase hex SHA-256 of a file, by the system's own tool: the build script
-/// has no dependencies.
+/// Puts the helper kit in the directory `HAMN_HELPER_KIT_DIR` where
+/// control/service/helper_image.rs includes it, and sets `cfg(helper_kit)`.
+/// Unset or empty, the build succeeds and the executable refuses to run
+/// services in an engine. Any other value must be an absolute path to a
+/// well-formed kit (control/service/helper_kit.rs), or the build fails.
+fn embed_helper_kit() {
+    println!("cargo:rerun-if-env-changed=HAMN_HELPER_KIT_DIR");
+    let Some(kit) = env::var_os("HAMN_HELPER_KIT_DIR").filter(|value| !value.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    assert!(kit.is_absolute(), "HAMN_HELPER_KIT_DIR must be an absolute path");
+    let files = ["manifest", "amd64", "arm64"];
+    for name in &files {
+        println!("cargo:rerun-if-changed={}", kit.join(name).display());
+    }
+    helper_kit::validate(&kit, &sha256).unwrap_or_else(|error| panic!("HAMN_HELPER_KIT_DIR: {error}"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("helper-kit");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir(&out).expect("cannot create the helper kit output directory");
+    for name in &files {
+        fs::copy(kit.join(name), out.join(name)).expect("cannot copy the helper kit");
+    }
+    println!("cargo:rustc-cfg=helper_kit");
+}
+
+/// Lowercase hex SHA-256 of a file, by the building system's own tool: the
+/// build script has no dependencies.
 fn sha256(path: &Path) -> Result<String, String> {
-    let output = Command::new("/usr/bin/shasum")
-        .args(["-a", "256", "-b"])
+    let (tool, arguments): (&str, &[&str]) = if cfg!(windows) {
+        ("certutil.exe", &["-hashfile"])
+    } else if cfg!(target_os = "macos") {
+        ("/usr/bin/shasum", &["-a", "256", "-b"])
+    } else {
+        ("sha256sum", &["-b"])
+    };
+    let output = Command::new(tool)
+        .args(arguments)
         .arg(path)
+        .args(if cfg!(windows) { &["SHA256"][..] } else { &[] })
         .output()
-        .map_err(|error| format!("/usr/bin/shasum: {error}"))?;
+        .map_err(|error| format!("{tool}: {error}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let digest = text.split(' ').next().unwrap_or_default();
-    // shasum starts the line with a backslash when it escapes the file name.
+    // certutil writes a line about the file first. The others start theirs
+    // with a backslash when they escape the file name.
+    let line = text.lines().nth(usize::from(cfg!(windows))).unwrap_or_default();
+    let digest = line.split(' ').next().unwrap_or_default();
     let digest = digest.strip_prefix('\\').unwrap_or(digest);
     if output.status.success() && digest.len() == 64 {
         Ok(digest.to_owned())

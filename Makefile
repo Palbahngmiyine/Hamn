@@ -101,7 +101,7 @@ SERVICE_TEST_CFLAGS := $(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLA
 
 -include $(HOST_DEPS)
 
-.PHONY: FORCE host hamn-dev install clean test-portable test-qcow2 test-control \
+.PHONY: FORCE host hamn-dev helper-kit install clean test-portable test-qcow2 test-control \
 	test-profile-state test-guest-deployment test-diagnostics test-install \
 	test-uninstall test-update test-release-artifacts test-hosted-validation \
 	test-release-gate test-release-publish \
@@ -140,6 +140,14 @@ $(BUILD)/libhamn_core.a: $(HOST_OBJS)
 # set of dependency artifacts.
 hamn-dev:
 	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) cargo build --locked --profile $(CARGO_PROFILE) -p hamn-dev
+
+# make helper-kit AMD64=FILE ARM64=FILE OUT=DIR writes the helper kit that
+# HAMN_HELPER_KIT_DIR gives to a Linux or Windows build. The files are what
+# make -C guest helper gives for each architecture.
+helper-kit: hamn-dev
+	@test -n "$(AMD64)" && test -n "$(ARM64)" && test -n "$(OUT)" || { \
+		echo "helper-kit: set AMD64, ARM64 and OUT" >&2; exit 2; }
+	$(HAMN_DEV) release helper-kit "$(AMD64)" "$(ARM64)" "$(OUT)"
 
 $(HOST_BIN): FORCE host/entitlements.plist hamn-dev
 	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) $(HAMN_DEV) build-host $@ $(VERSION) $(CARGO_PROFILE)

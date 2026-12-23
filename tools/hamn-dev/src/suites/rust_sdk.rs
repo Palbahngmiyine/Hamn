@@ -18,6 +18,10 @@ pub fn main(filters: &[String]) -> ExitCode {
         // unittest's order: test methods sorted by name.
         vec![
             case(
+                "helper_kit_reaches_linux_and_windows_builds_only",
+                helper_kit_reaches_linux_and_windows_builds_only,
+            ),
+            case(
                 "test_direct_cargo_build_uses_release_version_and_explicit_override",
                 test_direct_cargo_build_uses_release_version_and_explicit_override,
             ),
@@ -155,6 +159,70 @@ fn test_direct_cargo_build_uses_release_version_and_explicit_override() {
     environment.insert("HAMN_VERSION".into(), "0.1.0-dev".into());
     succeed(&environment);
     assert!(native_args().contains(&"VERSION=0.1.0-dev".to_owned()), "{:?}", native_args());
+}
+
+/// The headers of a static Linux program for the ELF machine MACHINE.
+fn program(machine: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 120];
+    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    // The kind, the machine, where the segments are, their size and number,
+    // and the type of the only one.
+    for (at, value) in [(16, 2), (18, machine), (32, 64), (54, 56), (56, 1), (64, 1)] {
+        bytes[at] = value;
+    }
+    bytes
+}
+
+/// Linux and Windows run services in containers and need the helper; macOS
+/// does not and is never given one. Without a kit the build still succeeds.
+fn helper_kit_reaches_linux_and_windows_builds_only() {
+    let directory = TempDir::new_in(&std::env::temp_dir(), "hamn-helper-kit-");
+    let root = directory.path();
+    fs::write(root.join("version.txt"), "0.1.0\n").unwrap();
+    let runtime = root.join("runtime.a");
+    fs::write(&runtime, "").unwrap();
+    let (kit, out) = (root.join("a kit"), root.join("out"));
+    fs::create_dir(&out).unwrap();
+    let inputs = [("amd64", program(62)), ("arm64", program(183))].map(|(name, bytes)| {
+        fs::write(root.join(name), bytes).unwrap();
+        root.join(name).to_str().unwrap().to_owned()
+    });
+    crate::release::helper_kit_build::main(&[&inputs[..], &[kit.to_str().unwrap().to_owned()]].concat()).unwrap();
+    let (script, environment) = prepare(root, root, &runtime);
+    let build = |target: &str, kit: &str| {
+        let mut current = environment.clone();
+        current.insert("CARGO_CFG_TARGET_OS".into(), target.into());
+        current.insert("HAMN_HELPER_KIT_DIR".into(), kit.into());
+        let result = run(&script, &current);
+        let embedded = text(&result.stdout).lines().any(|line| line == "cargo:rustc-cfg=helper_kit");
+        (result.status.success(), embedded, text(&result.stderr))
+    };
+    let path = kit.to_str().unwrap();
+    for target in ["linux", "windows"] {
+        assert_eq!(build(target, ""), (true, false, String::new()));
+        assert!(!out.join("helper-kit").exists());
+        // Again over what the build before it left.
+        for _ in 0..2 {
+            assert_eq!(build(target, path), (true, true, String::new()));
+            for name in ["manifest", "amd64", "arm64"] {
+                assert_eq!(fs::read(out.join("helper-kit").join(name)).unwrap(), fs::read(kit.join(name)).unwrap());
+            }
+        }
+        fs::remove_dir_all(out.join("helper-kit")).unwrap();
+        for wrong in ["relative", root.join("missing").to_str().unwrap()] {
+            let (success, embedded, stderr) = build(target, wrong);
+            assert!(!success && !embedded && stderr.contains("HAMN_HELPER_KIT_DIR"), "{stderr}");
+        }
+    }
+    let (success, embedded, stderr) = build("macos", path);
+    assert!(success && !embedded && !out.join("helper-kit").exists(), "{stderr}");
+
+    // One changed byte in a program that no longer has its digest.
+    let mut bytes = fs::read(kit.join("arm64")).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(kit.join("arm64"), bytes).unwrap();
+    let (success, embedded, _) = build("linux", path);
+    assert!(!success && !embedded && !out.join("helper-kit").exists());
 }
 
 /// The former /bin/sh stubs: `make` writes its arguments, one per line, to

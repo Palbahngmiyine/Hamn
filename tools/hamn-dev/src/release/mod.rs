@@ -16,6 +16,9 @@ pub mod embedded_kit;
 pub mod export;
 pub mod files;
 pub mod github;
+#[path = "../../../../control/service/helper_kit.rs"]
+pub mod helper_kit;
+pub mod helper_kit_build;
 pub mod hosted;
 pub mod kubernetes;
 pub mod physical;
@@ -34,6 +37,7 @@ const COMMANDS: &[(&str, &str, Command)] = &[
     ("build-candidate", "(env)", candidate::build_candidate),
     ("hosted-validation", "(env)", hosted::hosted_validation),
     ("gate", "(env)", physical::gate),
+    ("helper-kit", "AMD64 ARM64 OUT", helper_kit_build::main),
     ("validate-candidate", "DIR TAG COMMIT TREE", validate_candidate),
     ("publish", "STABLE_TAG RC_TAG COMMIT INPUT_DIR OUTPUT_DIR (env)", publish::publish),
     ("validate-manifest", "STABLE_TAG COMMIT CANDIDATE_DIR OUTPUT_FILE (env)", publish::validate_manifest_command),
