@@ -70,6 +70,12 @@ const PRIVATE: [Subnet; 3] = [
     Subnet { base: 0xc0a8_0000, prefix: 16 },
 ];
 
+/// Where a range is looked for, in this order. Docker cuts the networks of the
+/// user from 172.17.0.0 to 172.31.255.255 and from 192.168.0.0/16, and one
+/// service in such a network takes all of it from the user. So those come only
+/// when nothing else is free.
+const SEARCHED: [Subnet; 4] = [PRIVATE[0], Subnet { base: PRIVATE[1].base, prefix: 16 }, PRIVATE[2], PRIVATE[1]];
+
 /// A shorter prefix names no private network but "everything else": the
 /// default route, or the two halves of it that a VPN puts before the default
 /// route.
@@ -101,7 +107,8 @@ impl fmt::Display for NoRange {
 /// read. `seed` spreads the services, for example a hash of home and name.
 /// When the engine still answers that the range overlaps, ask again with that
 /// range added to `taken` and the next `attempt`, a few times: it looks
-/// somewhere else.
+/// somewhere else. Every third attempt begins in 192.168.0.0/16, in case the
+/// engine has an objection to all of the others.
 pub fn service_range(taken: Option<&[Subnet]>, seed: u64, attempt: u32) -> Result<Subnet, NoRange> {
     let taken: Vec<_> =
         taken.ok_or(NoRange::Unknown)?.iter().filter(|subnet| subnet.prefix >= LEAST_PREFIX).collect();
@@ -118,8 +125,8 @@ pub fn service_range(taken: Option<&[Subnet]>, seed: u64, attempt: u32) -> Resul
         None
     };
     let place = mix(seed.wrapping_add(attempt.into()));
-    for turn in 0..PRIVATE.len() {
-        let block = PRIVATE[(attempt as usize % PRIVATE.len() + turn) % PRIVATE.len()];
+    let first = SEARCHED[attempt as usize % PRIVATE.len()];
+    for block in std::iter::once(first).chain(SEARCHED) {
         let ranges = (block.end() - block.start()) / SERVICE_SIZE;
         let middle = block.start() + place % ranges * SERVICE_SIZE;
         if let Some(range) = first_free(middle, block.end()).or_else(|| first_free(block.start(), middle)) {
@@ -227,6 +234,26 @@ mod tests {
             let mut last = subnets(&full);
             last.push(Subnet::parse("192.168.95.95/32").unwrap());
             assert_eq!(service_range(Some(&last), seed, 0), Err(NoRange::Full));
+        }
+    }
+
+    /// Docker divides 172.17.0.0 to 172.31.255.255 into 15 networks and
+    /// 192.168.0.0/16 into 16 for the user (libnetwork/ipamutils), and a
+    /// service in one of them takes it as a whole.
+    #[test]
+    fn the_ranges_of_docker_are_the_last_ones_to_be_used() {
+        let docker = subnets(&["172.17.0.0/16", "172.18.0.0/15", "172.20.0.0/14", "172.24.0.0/13", "192.168.0.0/16"]);
+        let of_docker = |range: Subnet| docker.iter().any(|subnet| subnet.overlaps(range));
+        for seed in 0..200 {
+            for attempt in 0..2 {
+                assert!(!of_docker(range(&[], seed, attempt).unwrap()), "{seed} {attempt}");
+                // A VPN that takes all of 10.0.0.0/8, or a cloud 172.16.0.0/16.
+                assert!(!of_docker(range(&["10.0.0.0/8"], seed, attempt).unwrap()), "{seed} {attempt}");
+                assert!(!of_docker(range(&["172.16.0.0/16"], seed, attempt).unwrap()), "{seed} {attempt}");
+            }
+            // Better than no service.
+            assert!(of_docker(range(&["10.0.0.0/8", "172.16.0.0/16"], seed, 0).unwrap()));
+            assert!(of_docker(range(&["10.0.0.0/8", "172.16.0.0/16", "192.168.0.0/16"], seed, 0).unwrap()));
         }
     }
 
