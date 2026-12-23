@@ -33,6 +33,7 @@ pub mod accounting;
 pub mod addresses;
 pub mod change;
 pub mod engine;
+pub mod folders;
 pub mod identity;
 pub mod limits;
 pub mod resources;

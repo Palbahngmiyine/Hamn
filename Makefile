@@ -80,6 +80,7 @@ VZ_DISK_CONFIG_TEST := $(BUILD)/tests/test_vz_disk_config
 MANAGED_GUEST_IMAGE_TEST := $(BUILD)/tests/test_managed_guest_image
 SSH_OPTIONS_TEST := $(BUILD)/tests/test_ssh_options
 PROFILE_READ_TEST := $(BUILD)/tests/test_profile_read
+SERVICE_FOLDERS_TEST := $(BUILD)/tests/test_service_folders
 PROFILE_APPLY_TEST := $(BUILD)/tests/test_profile_apply
 PROFILE_APPLY_FAULTS_TEST := $(BUILD)/tests/test_profile_apply_faults
 PROFILE_PURGE_TEST := $(BUILD)/tests/test_profile_purge
@@ -271,6 +272,15 @@ $(SERVICE_DEFINITION_FAULTS_TEST): tests/host/test_service_definition_faults.c \
 		$(foreach name,malloc calloc realloc strdup free,-D$(name)=fault_$(name)) \
 		$< $(SERVICE_FAULTS_SRCS) \
 		$(filter-out $(SERVICE_FAULTS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# Its cases are those of control/service/policy/folders.rs.
+$(SERVICE_FOLDERS_TEST): tests/host/test_service_folders.c \
+		tests/host/service_folders.txt $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(SERVICE_SETTINGS_SRCS) \
+		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
 # The process of a service is compiled for this test a second time, with the
@@ -771,7 +781,8 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(START_DOCKER_CONTEXT_RETRY_TEST) $(RAW_CACHE_TEST) $(VMRUN_IDENTITY_TEST) \
 		$(PROFILE_APPLY_TEST) $(PROFILE_APPLY_FAULTS_TEST) \
 		$(PROFILE_PURGE_TEST) $(ADMISSION_TEST) $(WORKSPACE_TEST) $(VMRUN_WORKSPACE_TEST) \
-		$(PROFILE_YAML_FAULTS_TEST) $(GUEST_WAIT_DEADLINES_TEST)
+		$(PROFILE_YAML_FAULTS_TEST) $(GUEST_WAIT_DEADLINES_TEST) \
+		$(SERVICE_FOLDERS_TEST)
 	rm -rf $(BUILD)/tests/raw-cache-data && mkdir -p $(BUILD)/tests/raw-cache-data
 	$(RAW_CACHE_TEST) $(BUILD)/tests/raw-cache-data
 	rm -rf $(BUILD)/tests/raw-cache-data
@@ -808,6 +819,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(START_DOCKER_CONTEXT_RETRY_TEST)
 	$(GUEST_WAIT_DEADLINES_TEST)
 	$(LIFECYCLE_LOCK_TEST)
+	$(SERVICE_FOLDERS_TEST)
 	$(VMRUN_IDENTITY_TEST)
 	$(PROFILE_APPLY_TEST)
 	$(PROFILE_APPLY_FAULTS_TEST)
