@@ -6,7 +6,8 @@
  * Out of memory is no rule that a definition breaks: every function must
  * answer HAMN_POLICY_NO_MEMORY for each allocation that can fail, alone and
  * with all that follow it, give nothing out, change nothing it was given and
- * release whatever it had taken. */
+ * release whatever it had taken. An input that is refused leaves nothing behind
+ * either, although no allocation fails. */
 #undef malloc
 #undef calloc
 #undef realloc
@@ -340,6 +341,112 @@ static const struct {
     { "machine_new", make_machine, 1 },
 };
 
+/* ---- Refused without a fault: each still releases what it is given ---- */
+
+/* The good file with one line more, which is read after all others. */
+static hamn_policy_status refuse_file(const char *line)
+{
+    char text[sizeof(file) + 64];
+    struct hamn_policy_definition *definition;
+    snprintf(text, sizeof(text), "%s%s\n", file, line);
+    hamn_policy_status status = hamn_policy_parse(
+        HAMN_POLICY_POSIX, text, strlen(text), &definition, reason);
+    return keep(definition, status);
+}
+
+static hamn_policy_status refuse_key(void)
+{
+    return refuse_file("  nothing: here");
+}
+
+static hamn_policy_status refuse_relation(void)
+{
+    return refuse_file("    KEY: also a secret");
+}
+
+static hamn_policy_status refuse_yaml(void)
+{
+    return refuse_file("  args: [");
+}
+
+static hamn_policy_status refuse_stored(void)
+{
+    struct hamn_policy_definition *definition;
+    hamn_policy_status status = hamn_policy_parse_stored(
+        HAMN_POLICY_WINDOWS, "web", 3, stored, stored_length, &definition,
+        reason); /* its paths are those of POSIX */
+    return keep(definition, status);
+}
+
+static hamn_policy_status refuse_text(void)
+{
+    struct hamn_policy_definition *definition = parsed(file);
+    char *text;
+    size_t length;
+    hamn_policy_status status =
+        hamn_policy_definition_text(definition, &text, &length, reason);
+    hamn_policy_definition_free(definition);
+    return keep_text(text, status);
+}
+
+static hamn_policy_status refuse_settings(void)
+{
+    static const char key[] = "stored.rootDisk";
+    REQUIRE(hamn_policy_set_secret(web, "A-B", 3, "x", 1, reason) ==
+            HAMN_POLICY_INVALID);
+    REQUIRE(hamn_policy_set_secret(web, "KEY", 3, "a\0b", 3, reason) ==
+            HAMN_POLICY_INVALID);
+    return hamn_policy_set_text(web, hamn_policy_field(key, strlen(key)),
+                                "root-/1.img", 11, reason);
+}
+
+/* set_add takes the definition although the name is there already. */
+static hamn_policy_status refuse_second_entry(void)
+{
+    REQUIRE(hamn_policy_set_add_deleted(set, "db", 2) == HAMN_POLICY_INVALID);
+    REQUIRE(hamn_policy_set_add_unreadable(set, "db", 2, "why", 3) ==
+            HAMN_POLICY_INVALID);
+    return hamn_policy_set_add(set, small("db", ""));
+}
+
+static hamn_policy_status refuse_cycle(void)
+{
+    struct hamn_policy_definition *candidate = small("db", "web");
+    hamn_policy_status status = hamn_policy_set_check(set, candidate, reason);
+    hamn_policy_definition_free(candidate);
+    return status;
+}
+
+/* The walk has names in hand when it meets one that is not there. */
+static hamn_policy_status refuse_missing_target(void)
+{
+    struct hamn_policy_set *broken = hamn_policy_set_new();
+    struct hamn_policy_names *names;
+    REQUIRE(broken);
+    REQUIRE(hamn_policy_set_add(broken, small("db", "")) == HAMN_POLICY_OK);
+    REQUIRE(hamn_policy_set_add(broken, small("web", "db, queue")) ==
+            HAMN_POLICY_OK);
+    hamn_policy_status status =
+        hamn_policy_set_targets(broken, "web", 3, &names, reason);
+    hamn_policy_set_free(broken);
+    return keep_names(names, 0, status);
+}
+
+static const struct {
+    const char *name;
+    hamn_policy_status (*run)(void);
+} refusals[] = {
+    { "an unknown key", refuse_key },
+    { "a broken relation", refuse_relation },
+    { "broken YAML", refuse_yaml },
+    { "the rules of another system", refuse_stored },
+    { "text without the stored settings", refuse_text },
+    { "values that are not valid", refuse_settings },
+    { "a second entry of a name", refuse_second_entry },
+    { "a cycle", refuse_cycle },
+    { "a target that is not there", refuse_missing_target },
+};
+
 /* What an operation left behind. libyaml itself, which is not changed here,
  * loses one block at one place: yaml_parser_load_mapping (and _sequence) does
  * not release the new list of a node that has no room among the others. */
@@ -379,6 +486,13 @@ int main(void)
         REQUIRE(operations[at].run() == HAMN_POLICY_OK);
         REQUIRE(held == before);
         printf("%s: %ld allocations\n", operation, count);
+    }
+    for (size_t at = 0; at < sizeof(refusals) / sizeof(refusals[0]); at++) {
+        operation = refusals[at].name;
+        long before = held;
+        REQUIRE(refusals[at].run() == HAMN_POLICY_INVALID);
+        REQUIRE(held == before);
+        REQUIRE(hamn_policy_diff(web, twin) == 0);
     }
     hamn_policy_definition_free(web);
     hamn_policy_definition_free(twin);

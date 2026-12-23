@@ -3,8 +3,9 @@
  * unknown number and a NUL within a text do, and what a failure leaves. The
  * rules themselves are those of test_service_definition.c and
  * test_service_machine.c; control/service/policy/tests.rs calls the same
- * functions from Rust. Built with HAMN_TEST_SANITIZERS=1, a leak or a use after
- * release fails here.
+ * functions from Rust. Built with HAMN_TEST_SANITIZERS=1, a use after release
+ * or a read beyond a text fails here. A leak does not, since the sanitizer of
+ * macOS sees none: test_service_definition_faults.c counts the blocks.
  */
 #include <stdio.h>
 #include <stdlib.h>
