@@ -15,11 +15,12 @@
 //!   would keep a second, nameless entry of the same image.
 use super::helper_kit::{Architecture, Manifest, check_program};
 use crate::{
-    docker::{failure, mutation_failure},
+    docker::{confirmation_failure, failure, mutation_failure, unreached},
     model::{Failure, Result},
 };
 use bollard::{
     Docker, body_full,
+    errors::Error,
     query_parameters::{ImportImageOptions, TagImageOptions},
 };
 use futures_util::TryStreamExt;
@@ -201,12 +202,16 @@ impl HelperImage {
     /// Two processes that find it missing at the same time both load it: the
     /// ID is right all the same, and the containerd store keeps one nameless
     /// entry. The caller holds a lock when it wants none.
+    ///
+    /// Fails as `crate::docker` does: `dockerUnreachable` when a request was
+    /// never sent, without the endpoint, which only the caller knows;
+    /// `outcomeUnknown` when the engine may have the image now.
     pub async fn ensure(&self, docker: &Docker, repository: &str) -> Result<String> {
-        if let Some((id, names)) = self.find(docker).await? {
+        if let Some((id, names)) = self.find(docker, before_sending).await? {
             let name = format!("{repository}:{}", self.tag());
             if !names.contains(&name) {
                 let options = TagImageOptions { repo: Some(repository.into()), tag: Some(self.tag().into()) };
-                docker.tag_image(&id, Some(options)).await.map_err(mutation_failure)?;
+                docker.tag_image(&id, Some(options)).await.map_err(sending)?;
             }
             return Ok(id);
         }
@@ -214,8 +219,8 @@ impl HelperImage {
             .import_image(ImportImageOptions::default(), body_full(self.tar(repository).into()), None)
             .try_collect::<Vec<_>>()
             .await
-            .map_err(mutation_failure)?;
-        match self.find(docker).await? {
+            .map_err(sending)?;
+        match self.find(docker, confirmation_failure).await? {
             Some((id, _)) => Ok(id),
             None => Err(Failure::new(
                 "engineError",
@@ -225,19 +230,34 @@ impl HelperImage {
     }
 
     /// The ID and the names of this image in the engine.
-    async fn find(&self, docker: &Docker) -> Result<Option<(String, Vec<String>)>> {
+    async fn find(&self, docker: &Docker, failed: fn(Error) -> Failure) -> Result<Option<(String, Vec<String>)>> {
         for id in self.ids() {
             match docker.inspect_image(&id).await {
                 // An engine may find it by the digest of a part of it, too.
                 Ok(image) if image.id.as_ref().is_some_and(|found| self.ids().contains(found)) => {
                     return Ok(Some((image.id.unwrap_or(id), image.repo_tags.unwrap_or_default())));
                 }
-                Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
-                Err(error) => return Err(failure(error)),
+                Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, .. }) => {}
+                Err(error) => return Err(failed(error)),
             }
         }
         Ok(None)
     }
+}
+
+/// The failure of a read before anything was changed.
+fn before_sending(error: Error) -> Failure {
+    never_sent(&error).unwrap_or_else(|| failure(error))
+}
+
+/// The failure of a request that changes the engine.
+fn sending(error: Error) -> Failure {
+    never_sent(&error).unwrap_or_else(|| mutation_failure(error))
+}
+
+fn never_sent(error: &Error) -> Option<Failure> {
+    let cause = unreached(error)?;
+    Some(Failure::new("dockerUnreachable", format!("cannot reach the Docker Engine: {cause}")))
 }
 
 /// A tar of regular files of root, without anything that differs between two

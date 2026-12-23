@@ -44,7 +44,7 @@ pub(crate) fn mutation_failure(error: bollard::errors::Error) -> Failure {
     }
 }
 
-fn confirmation_failure(error: bollard::errors::Error) -> Failure {
+pub(crate) fn confirmation_failure(error: bollard::errors::Error) -> Failure {
     Failure::new(
         "outcomeUnknown",
         format!("mutation accepted; final state could not be read: {error}"),
@@ -124,22 +124,24 @@ fn classify(
     error: bollard::errors::Error,
     otherwise: fn(bollard::errors::Error) -> Failure,
 ) -> Failure {
-    let unreached = match &error {
+    match unreached(&error) {
+        Some(cause) if name_unreachable_endpoint => Failure::new(
+            "dockerUnreachable",
+            format!("cannot reach the Docker Engine at {endpoint}: {cause}"),
+        ),
+        _ => otherwise(error),
+    }
+}
+
+/// Why the Engine was not reached, so that the request was never sent; `None`
+/// for every other error (see `classify`).
+pub(crate) fn unreached(error: &bollard::errors::Error) -> Option<String> {
+    let unreached = match error {
         bollard::errors::Error::SocketNotFoundError(_) => true,
-        bollard::errors::Error::HyperLegacyError { err } => err.is_connect() && !timed_out(&error),
+        bollard::errors::Error::HyperLegacyError { err } => err.is_connect() && !timed_out(error),
         _ => false,
     };
-    if name_unreachable_endpoint && unreached {
-        Failure::new(
-            "dockerUnreachable",
-            format!(
-                "cannot reach the Docker Engine at {endpoint}: {}",
-                root_cause(&error)
-            ),
-        )
-    } else {
-        otherwise(error)
-    }
+    unreached.then(|| root_cause(error))
 }
 
 /// A client for `endpoint` (as `connect`) that has negotiated the API version

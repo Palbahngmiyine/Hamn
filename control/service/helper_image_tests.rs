@@ -305,6 +305,64 @@ async fn another_image_or_a_failed_engine_gives_no_id() {
     }
 }
 
+/// A client of an engine that gives these answers, one per connection, and
+/// has gone before the client reads the last of them.
+async fn leaves_after(answers: Vec<(u16, &'static str)>) -> Docker {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let docker = crate::docker::connect(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    if answers.is_empty() {
+        return docker; // the listener is dropped here
+    }
+    tokio::spawn(async move {
+        let (mut listener, count) = (Some(listener), answers.len());
+        for (index, (status, body)) in answers.into_iter().enumerate() {
+            let mut reader = BufReader::new(listener.as_ref().unwrap().accept().await.unwrap().0);
+            let (mut line, mut size) = (String::new(), 0);
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; size]).await.unwrap();
+            if index + 1 == count {
+                listener = None;
+            }
+            let length = body.len();
+            let reply = format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    docker
+}
+
+/// An engine that stops at each step: what was never sent did not happen, and
+/// what was accepted may have.
+#[tokio::test]
+async fn an_engine_that_is_gone_is_unreachable_until_the_image_was_sent() {
+    let image = image(Architecture::Arm64);
+    let missing = (404, r#"{"message":"No such image"}"#);
+    let found: &'static str = json!({"Id": image.ids()[0], "RepoTags": []}).to_string().leak();
+    for (step, answers, code) in [
+        ("before the first request", vec![], "dockerUnreachable"),
+        ("before the load", vec![missing, missing], "dockerUnreachable"),
+        ("before the name", vec![(200, found)], "dockerUnreachable"),
+        ("after the load", vec![missing, missing, (200, r#"{"stream":"Loaded image"}"#)], "outcomeUnknown"),
+    ] {
+        let failure = image.ensure(&leaves_after(answers).await, REPOSITORY).await.unwrap_err();
+        assert_eq!(failure.code, code, "{step}: {}", failure.message);
+        if code == "dockerUnreachable" {
+            // The operating system's reason, not only "client error".
+            let reason = failure.message.strip_prefix("cannot reach the Docker Engine: ").expect(step);
+            assert!(reason.contains("os error"), "{step}: {reason}");
+        } else {
+            assert!(failure.message.starts_with("mutation accepted; "), "{step}: {}", failure.message);
+        }
+    }
+}
+
 /// The IDs above against those that a real engine gives, which no other test
 /// here settles. `HAMN_HELPER_TEST_ENGINE` is its endpoint, and
 /// `HAMN_HELPER_TEST_PROGRAM` a helper for its architecture. It removes the
