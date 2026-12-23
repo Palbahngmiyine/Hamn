@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -301,15 +302,26 @@ static uint32_t next_random(uint32_t below)
     return state % below;
 }
 
+/* A mutated file keeps its length, so its bytes are changed in memory that the
+ * file is mapped to: 6000 writes make the test wait for minutes when the disk
+ * is busy. */
 static void mutated_files_never_break_a_reader(uint32_t seed)
 {
     static char good[4][8192], text[8192];
+    char *mapped[4];
+    int refused = 0;
     static const char *const pieces[] = { "\"", "\\", "{", "}", "[", "]", ",",
         ":", "-1", "1e999", "0.5", "\\u0000", "\\ud800", "null", "\xff", "" };
     write_all();
-    for (size_t index = 0; index < 4; index++)
+    for (size_t index = 0; index < 4; index++) {
         snprintf(good[index], sizeof(good[index]), "%s",
                  contents(readers[index].file));
+        int fd = open(in_hamn(readers[index].file), O_RDWR);
+        REQUIRE(fd >= 0);
+        mapped[index] = mmap(NULL, strlen(good[index]), PROT_READ | PROT_WRITE,
+                             MAP_SHARED, fd, 0);
+        REQUIRE(mapped[index] != MAP_FAILED && close(fd) == 0);
+    }
     state = seed;
     for (int round = 0; round < 6000; round++) {
         size_t index = next_random(4);
@@ -324,9 +336,13 @@ static void mutated_files_never_break_a_reader(uint32_t seed)
             else
                 text[at] = (char)next_random(256);
         }
-        write_bytes(readers[index].file, text, length);
-        (void)checked_read(&readers[index]);
+        memcpy(mapped[index], text, length);
+        refused += checked_read(&readers[index]) == -1;
     }
+    /* The readers saw the changes. */
+    REQUIRE(refused > 0);
+    for (size_t index = 0; index < 4; index++)
+        REQUIRE(munmap(mapped[index], strlen(good[index])) == 0);
 }
 
 /* ---- The result of a wake ---- */
