@@ -69,7 +69,10 @@ pub fn local_address(system: System, endpoint: &str) -> Result<Address, NotLocal
         (System::Windows, "npipe") => {
             let rest = rest.replace('\\', "/");
             let (computer, name) = rest.strip_prefix("//").and_then(|rest| rest.split_once("/pipe/")).ok_or(form)?;
-            if !clean || name.is_empty() || computer.is_empty() || computer.contains('/') {
+            // Windows resolves dots in this form of a path, and drops them and
+            // blanks at an end: `../UNC/server/pipe/a` is on another computer.
+            let leads_away = name.split('/').any(|part| part.trim_matches(['.', ' ']).is_empty());
+            if !clean || leads_away || computer.is_empty() || computer.contains('/') {
                 Err(form)
             } else if computer != "." {
                 Err(NotLocal::Remote)
@@ -375,6 +378,23 @@ mod tests {
         use crate::platform::{Platform, host_endpoint};
         for (system, platform) in [(System::Linux, Platform::LinuxHost), (System::Windows, Platform::Wsl)] {
             assert!(local_address(system, &host_endpoint(platform, None).unwrap()).is_ok());
+        }
+    }
+
+    /// Windows resolves `..` in a path below `\\.\`, so that such a name leaves
+    /// the pipes of this computer: `\\.\UNC\server\...` is another one.
+    #[test]
+    fn a_pipe_name_cannot_lead_away_from_the_pipes_of_this_computer() {
+        for name in ["../UNC/server/pipe/docker_engine", "a/../../UNC/server/pipe/docker_engine", "..", ".", "a/..", "a/./b",
+            "a//b", "/a", "a/", ".. /a", " ", "...", "a/. ."] {
+            for endpoint in [format!("npipe:////./pipe/{name}"), format!(r"npipe://\\.\pipe\{}", name.replace('/', r"\"))] {
+                let refused = Err(NotLocal::Form(System::Windows));
+                assert_eq!(local_address(System::Windows, &endpoint), refused, "{endpoint}");
+            }
+        }
+        for name in ["ProtectedPrefix/Administrators/docker", ".docker", "docker..engine", "podman-machine-default"] {
+            let expected = Ok(Address::Pipe(name.into()));
+            assert_eq!(local_address(System::Windows, &format!("npipe:////./pipe/{name}")), expected);
         }
     }
 
