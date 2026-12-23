@@ -26,9 +26,12 @@ pub struct Running<'a> {
 
 /// The record that a service was switched on, which its own container's end
 /// removes. Leave out one from before the computer of the engine started
-/// again; for an engine on Windows, from before Windows started. That cannot
-/// be seen here: on Windows a `boot_id` that is not the kernel's own can be
-/// that of another virtual machine, and then its memory counts.
+/// again. That cannot be seen here: on Windows a `boot_id` that is not the
+/// kernel's own can be that of another virtual machine, and then its memory
+/// counts. The engines in WSL, Docker Desktop's with it, share one kernel, so
+/// of theirs leave out each with another `boot_id` than WSL has now. When the
+/// virtual machine of an engine cannot be asked, leave out what is older than
+/// the start of Windows.
 #[derive(Clone, Copy, Debug)]
 pub struct Record<'a> {
     /// The kernel it was switched on under.

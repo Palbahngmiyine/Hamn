@@ -73,8 +73,8 @@ const PRIVATE: [Subnet; 3] = [
 
 /// Where a range is looked for, in this order. Docker cuts the networks of the
 /// user from 172.17.0.0 to 172.31.255.255 and from 192.168.0.0/16, and one
-/// service in such a network takes all of it from the user. So those come only
-/// when nothing else is free.
+/// service in such a network takes all of it from the user. So those come
+/// last, except in every third attempt, see [`service_range`].
 const SEARCHED: [Subnet; 4] = [PRIVATE[0], Subnet { base: PRIVATE[1].base, prefix: 16 }, PRIVATE[2], PRIVATE[1]];
 
 /// A shorter prefix names no private network but "everything else": the
