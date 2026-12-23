@@ -8,7 +8,10 @@
  *
  * admission_decide is the decision, a pure function of a snapshot, the
  * request and the limits. admission_measure reads the snapshot.
- * admission_admit runs both under the admission lock.
+ * admission_admit runs both under the admission lock. The functions that
+ * measure nothing (admission_decide, admission_needed_items,
+ * admission_reason_code, admission_limits_explain) are in admission_decide.c,
+ * which every system compiles.
  *
  * Concurrency: a start holds the admission lock from its measurement until
  * the VM it launches is visible to vm_process_probe (or until it fails), so
@@ -118,6 +121,13 @@ enum admission_reason {
 unsigned admission_decide(const struct admission_snapshot *snapshot,
                           const struct admission_request *request,
                           const struct admission_limits *limits);
+/* The admission_item bits that the enabled limits use, as admission_decide
+ * describes. */
+unsigned admission_needed_items(const struct admission_snapshot *snapshot,
+                                const struct admission_limits *limits);
+/* The word for one bit of admission_reason in a result, such as "memory";
+ * NULL for any other value. The bits have no gap. */
+const char *admission_reason_code(unsigned reason);
 
 /* The texts of the four variables below, from this process's environment or
  * from where vm start stored them for a service, whose process launchd starts
@@ -137,7 +147,13 @@ struct admission_settings {
  *   HAMN_ADMISSION_MAX_LOAD_PER_CPU     a positive decimal such as 1.5;
  *                                       no limit
  *   HAMN_ADMISSION_MIN_BATTERY_PERCENT  decimal 0 to 100; 0
- * Returns 0, or -1 after logerr names the variable and the rule. */
+ * Returns 0 with an empty reason, or -1 with one that names the variable and
+ * the rule; *limits must not be used then. */
+#define ADMISSION_REASON_CAP 128
+int admission_limits_explain(const struct admission_settings *settings,
+                             struct admission_limits *limits,
+                             char reason[ADMISSION_REASON_CAP]);
+/* The same, with logerr for the reason. */
 int admission_limits_parse(const struct admission_settings *settings,
                            struct admission_limits *limits);
 /* The same from this process's environment. */

@@ -387,6 +387,94 @@ static void the_machine_takes_only_events(void)
             !hamn_policy_machine_name("state", UINT32_MAX));
 }
 
+/* Admits; each test changes one value of it. */
+static const struct hamn_policy_snapshot calm = {
+    .total_memory_mib = 16384, .running_memory_mib = 4096, .load_1m = 2.0,
+    .pressure = HAMN_POLICY_PRESSURE_NORMAL, .logical_cpus = 8,
+    .power = HAMN_POLICY_POWER_BATTERY, .battery_percent = 50,
+};
+
+static void a_setting_of_admission_gives_a_limit_or_a_reason(void)
+{
+    struct hamn_policy_limits limits;
+    REQUIRE(hamn_policy_admission_limits(&(struct hamn_policy_settings){ 0 },
+                                         &limits, reason) == HAMN_POLICY_OK);
+    REQUIRE(!reason[0] && limits.memory_reserve_mib == 0 &&
+            limits.refused_pressure == HAMN_POLICY_PRESSURE_CRITICAL &&
+            limits.min_battery_percent == 0 && limits.max_load_per_cpu > 1e300);
+    REQUIRE(hamn_policy_admission_limits(
+                &(struct hamn_policy_settings){ "1024", "warn", "1.5", "20" },
+                &limits, reason) == HAMN_POLICY_OK);
+    REQUIRE(limits.memory_reserve_mib == 1024 &&
+            limits.refused_pressure == HAMN_POLICY_PRESSURE_WARN &&
+            limits.min_battery_percent == 20 && limits.max_load_per_cpu == 1.5);
+    REQUIRE(hamn_policy_admission_limits(
+                &(struct hamn_policy_settings){ "1024", "warn", "1.5", "101" },
+                &limits, reason) == HAMN_POLICY_INVALID);
+    REQUIRE(strcmp(reason, "HAMN_ADMISSION_MIN_BATTERY_PERCENT must be a "
+                   "decimal number from 0 to 100") == 0);
+    REQUIRE(limits.memory_reserve_mib == 0 && limits.max_load_per_cpu == 0);
+}
+
+static uint32_t decide(struct hamn_policy_snapshot snapshot, uint32_t memory)
+{
+    struct hamn_policy_limits limits;
+    REQUIRE(hamn_policy_admission_limits(
+                &(struct hamn_policy_settings){ "1024", "warn", "1.5", "20" },
+                &limits, reason) == HAMN_POLICY_OK);
+    return hamn_policy_admission_decide(&snapshot, memory, &limits);
+}
+
+static void a_start_is_refused_for_each_reason(void)
+{
+    struct hamn_policy_snapshot host = calm;
+    /* 16384 - 1024 - 4096 are free. */
+    REQUIRE(decide(calm, 11264) == 0);
+    REQUIRE(decide(calm, 11265) == 4);
+    host.pressure = HAMN_POLICY_PRESSURE_WARN;
+    REQUIRE(decide(host, 1) == 2);
+    host = calm;
+    host.load_1m = 12.5;
+    REQUIRE(decide(host, 1) == 8);
+    host = calm;
+    host.battery_percent = 19;
+    REQUIRE(decide(host, 1) == 16);
+    host.power = HAMN_POLICY_POWER_AC;
+    REQUIRE(decide(host, 1) == 0);
+    host = calm;
+    host.unread = HAMN_POLICY_ITEM_TOTAL_MEMORY;
+    REQUIRE(decide(host, UINT32_MAX) == 1);
+
+    static const char *const codes[] = { "measurementFailed", "memoryPressure",
+                                         "memory", "load", "battery" };
+    for (uint32_t index = 0; index < 5; index++)
+        REQUIRE(strcmp(hamn_policy_admission_code(UINT32_C(1) << index),
+                       codes[index]) == 0);
+    REQUIRE(!hamn_policy_admission_code(0) && !hamn_policy_admission_code(3) &&
+            !hamn_policy_admission_code(32));
+}
+
+/* Such a value is a mistake of the caller; admission must not follow it. */
+static void a_value_that_no_host_has_admits_nothing(void)
+{
+    struct hamn_policy_snapshot host = calm;
+    host.logical_cpus = 0;
+    REQUIRE(decide(host, 1) == 1);
+    host.load_1m = 0; /* 0 of 0 CPUs is no number */
+    REQUIRE(decide(host, 1) == 1);
+    host = calm;
+    host.load_1m = -1;
+    REQUIRE(decide(host, 1) == 1);
+    host.load_1m = strtod("nan", NULL);
+    REQUIRE(decide(host, 1) == 1);
+    host = calm;
+    host.pressure = 0;
+    REQUIRE(decide(host, 1) == 1);
+    host = calm;
+    host.power = 3;
+    REQUIRE(decide(host, 1) == 1);
+}
+
 static void a_layout_fits_its_buffer(void)
 {
     size_t values[16];
@@ -410,6 +498,9 @@ int main(void)
     a_set_owns_what_it_takes();
     the_schema_is_a_text();
     the_machine_takes_only_events();
+    a_setting_of_admission_gives_a_limit_or_a_reason();
+    a_start_is_refused_for_each_reason();
+    a_value_that_no_host_has_admits_nothing();
     a_layout_fits_its_buffer();
     puts("ok: the policy interface owns, refuses and releases as it says");
     return 0;

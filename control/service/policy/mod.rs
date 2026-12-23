@@ -442,6 +442,151 @@ pub fn schema(host: Host) -> Result<Text, Error> {
     .ok_or(Error::NoMemory)
 }
 
+/// The pressure of a host's memory, with the numbers of policy.h.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Pressure {
+    Normal = 1,
+    Warn = 2,
+    Critical = 4,
+}
+
+/// What a host draws its power from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Power {
+    Ac = 0,
+    Battery = 1,
+    Ups = 2,
+}
+
+/// The host at one moment. `None` is a value that could not be read, and
+/// refuses the start when a limit needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Snapshot {
+    pub pressure: Option<Pressure>,
+    pub total_memory_mib: Option<u64>,
+    /// What the running services and VMs may use.
+    pub running_memory_mib: Option<u64>,
+    /// The load of one minute, not of one CPU.
+    pub load: Option<f64>,
+    pub logical_cpus: Option<u32>,
+    pub power: Option<Power>,
+    pub battery: Option<Battery>,
+}
+
+/// The internal battery of a host that has been looked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Battery {
+    Missing,
+    /// 0 to 100.
+    Percent(u8),
+}
+
+/// `struct hamn_policy_snapshot`.
+#[repr(C)]
+struct RawSnapshot {
+    total_memory_mib: u64,
+    running_memory_mib: u64,
+    load_1m: f64,
+    unread: u32,
+    pressure: u32,
+    logical_cpus: u32,
+    power: u32,
+    battery_percent: i32,
+    reserved: u32,
+}
+
+impl From<&Snapshot> for RawSnapshot {
+    fn from(host: &Snapshot) -> Self {
+        // The bits of HAMN_POLICY_ITEM_*, in their order.
+        let missing = [
+            host.pressure.is_none(),
+            host.total_memory_mib.is_none(),
+            host.running_memory_mib.is_none(),
+            host.load.is_none(),
+            host.logical_cpus.is_none(),
+            host.power.is_none(),
+            host.battery.is_none(),
+        ];
+        let unread = missing.iter().enumerate().fold(0, |bits, (index, missing)| bits | u32::from(*missing) << index);
+        Self {
+            total_memory_mib: host.total_memory_mib.unwrap_or_default(),
+            running_memory_mib: host.running_memory_mib.unwrap_or_default(),
+            load_1m: host.load.unwrap_or_default(),
+            unread,
+            pressure: host.pressure.map_or(0, |pressure| pressure as u32),
+            logical_cpus: host.logical_cpus.unwrap_or_default(),
+            power: host.power.map_or(0, |power| power as u32),
+            battery_percent: match host.battery {
+                Some(Battery::Percent(percent)) => i32::from(percent),
+                Some(Battery::Missing) | None => -1,
+            },
+            reserved: 0,
+        }
+    }
+}
+
+/// The texts of the variables `HAMN_ADMISSION_*`; `None` or "" is the default.
+#[derive(Clone, Copy, Default)]
+pub struct Settings<'a> {
+    pub memory_reserve_mib: Option<&'a CStr>,
+    pub memory_pressure: Option<&'a CStr>,
+    pub max_load_per_cpu: Option<&'a CStr>,
+    pub min_battery_percent: Option<&'a CStr>,
+}
+
+/// `struct hamn_policy_settings`.
+#[repr(C)]
+struct RawSettings {
+    memory_reserve_mib: *const c_char,
+    memory_pressure: *const c_char,
+    max_load_per_cpu: *const c_char,
+    min_battery_percent: *const c_char,
+}
+
+/// `struct hamn_policy_limits`: what the settings of a user mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Limits {
+    memory_reserve_mib: u64,
+    max_load_per_cpu: f64,
+    refused_pressure: u32,
+    min_battery_percent: u32,
+}
+
+impl Limits {
+    /// The reason of a refused setting names its variable.
+    pub fn parse(settings: Settings<'_>) -> Result<Self, Error> {
+        let raw = |text: Option<&CStr>| text.map_or(ptr::null(), CStr::as_ptr);
+        let settings = RawSettings {
+            memory_reserve_mib: raw(settings.memory_reserve_mib),
+            memory_pressure: raw(settings.memory_pressure),
+            max_load_per_cpu: raw(settings.max_load_per_cpu),
+            min_battery_percent: raw(settings.min_battery_percent),
+        };
+        let mut limits = Self::default();
+        let mut reason = Reason::new();
+        // SAFETY: each text is NULL or outlives the call, and both outputs are
+        // valid for writes.
+        let status = unsafe { hamn_policy_admission_limits(&settings, &mut limits, reason.as_mut_ptr()) };
+        reason.result(status).map(|()| limits)
+    }
+
+    /// Every reason against starting a service of `memory_mib` on `host`, as
+    /// the words of a result (`memory`); empty when it may start.
+    pub fn refusals(&self, host: &Snapshot, memory_mib: u32) -> Vec<&'static str> {
+        // SAFETY: both structs are valid and laid out as policy.h has them.
+        let refused = unsafe { hamn_policy_admission_decide(&host.into(), memory_mib, self) };
+        (0..u32::BITS)
+            .map(|index| refused & 1 << index)
+            .filter(|bit| *bit != 0)
+            // SAFETY: the words are static.
+            .map(|bit| unsafe { borrowed(hamn_policy_admission_code(bit)) }.expect("a word for each reason"))
+            .collect()
+    }
+}
+
 /// An enum of `host/service/machine.h` with the numbers of C. The names are
 /// those of C, and a test compares each with `hamn_policy_machine_name`.
 macro_rules! numbered {
@@ -831,6 +976,9 @@ unsafe extern "C" {
         reason: *mut c_char,
     ) -> i32;
     fn hamn_policy_schema(host: i32, text: *mut *mut c_char) -> i32;
+    fn hamn_policy_admission_limits(settings: *const RawSettings, limits: *mut Limits, reason: *mut c_char) -> i32;
+    fn hamn_policy_admission_decide(snapshot: *const RawSnapshot, memory_mib: u32, limits: *const Limits) -> u32;
+    fn hamn_policy_admission_code(bit: u32) -> *const c_char;
     fn hamn_policy_machine_new(limits: *const MachineLimits) -> *mut RawMachine;
     fn hamn_policy_machine_free(machine: *mut RawMachine);
     fn hamn_policy_machine_step(

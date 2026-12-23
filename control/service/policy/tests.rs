@@ -75,6 +75,41 @@ fn every_number_has_the_name_that_c_gives_it() {
 #[test]
 fn every_struct_has_the_layout_of_c() {
     assert_eq!(
+        layout(0),
+        [
+            size_of::<RawSnapshot>(),
+            offset_of!(RawSnapshot, total_memory_mib),
+            offset_of!(RawSnapshot, running_memory_mib),
+            offset_of!(RawSnapshot, load_1m),
+            offset_of!(RawSnapshot, unread),
+            offset_of!(RawSnapshot, pressure),
+            offset_of!(RawSnapshot, logical_cpus),
+            offset_of!(RawSnapshot, power),
+            offset_of!(RawSnapshot, battery_percent),
+            offset_of!(RawSnapshot, reserved),
+        ]
+    );
+    assert_eq!(
+        layout(1),
+        [
+            size_of::<Limits>(),
+            offset_of!(Limits, memory_reserve_mib),
+            offset_of!(Limits, max_load_per_cpu),
+            offset_of!(Limits, refused_pressure),
+            offset_of!(Limits, min_battery_percent),
+        ]
+    );
+    assert_eq!(
+        layout(2),
+        [
+            size_of::<RawSettings>(),
+            offset_of!(RawSettings, memory_reserve_mib),
+            offset_of!(RawSettings, memory_pressure),
+            offset_of!(RawSettings, max_load_per_cpu),
+            offset_of!(RawSettings, min_battery_percent),
+        ]
+    );
+    assert_eq!(
         layout(3),
         [
             size_of::<MachineLimits>(),
@@ -220,6 +255,60 @@ fn a_set_answers_and_keeps_what_it_was_given() {
     assert_eq!(reason, "connects makes a cycle: db -> web -> queue -> db");
     set.add_unreadable("torn", "a line\nand another").unwrap();
     assert!(matches!(set.users("db"), Err(Error::Invalid(reason)) if reason.contains("a line?and another")));
+}
+
+/// Each value of a snapshot decides, and each missing one is seen: a wrong bit
+/// or number between Rust and C would admit or refuse here.
+#[test]
+fn admission_refuses_for_what_was_measured_and_for_what_was_not() {
+    let settings = Settings {
+        memory_reserve_mib: Some(c"1024"),
+        memory_pressure: Some(c"warn"),
+        max_load_per_cpu: Some(c"1.5"),
+        min_battery_percent: Some(c"20"),
+    };
+    let limits = Limits::parse(settings).unwrap();
+    let calm = Snapshot {
+        pressure: Some(Pressure::Normal),
+        total_memory_mib: Some(16384),
+        running_memory_mib: Some(4096),
+        load: Some(12.0),
+        logical_cpus: Some(8),
+        power: Some(Power::Battery),
+        battery: Some(Battery::Percent(20)),
+    };
+    let refusals = |host: Snapshot| limits.refusals(&host, 11264);
+    assert_eq!(refusals(calm), [""; 0]);
+    assert_eq!(limits.refusals(&calm, 11265), ["memory"]);
+    for pressure in [Pressure::Warn, Pressure::Critical] {
+        assert_eq!(refusals(Snapshot { pressure: Some(pressure), ..calm }), ["memoryPressure"]);
+    }
+    assert_eq!(refusals(Snapshot { load: Some(12.1), ..calm }), ["load"]);
+    let low = Snapshot { battery: Some(Battery::Percent(19)), ..calm };
+    assert_eq!(refusals(low), ["battery"]);
+    assert_eq!(refusals(Snapshot { battery: Some(Battery::Missing), ..calm }), ["battery"]);
+    for power in [Power::Ac, Power::Ups] {
+        assert_eq!(refusals(Snapshot { power: Some(power), ..low }), [""; 0]);
+    }
+    let busy = Snapshot { load: Some(99.0), pressure: Some(Pressure::Critical), ..low };
+    assert_eq!(limits.refusals(&busy, u32::MAX), ["memoryPressure", "memory", "load", "battery"]);
+    for unread in [
+        Snapshot { pressure: None, ..calm },
+        Snapshot { total_memory_mib: None, ..calm },
+        Snapshot { running_memory_mib: None, ..calm },
+        Snapshot { load: None, ..calm },
+        Snapshot { logical_cpus: None, ..calm },
+        Snapshot { power: None, ..calm },
+        Snapshot { battery: None, ..calm },
+    ] {
+        assert_eq!(refusals(unread), ["measurementFailed"], "{unread:?}");
+    }
+    // By default only the memory and its pressure count.
+    let default = Limits::parse(Settings::default()).unwrap();
+    let little = Snapshot { load: None, logical_cpus: None, power: None, battery: None, ..calm };
+    assert_eq!(default.refusals(&little, 12288), [""; 0]);
+    let wrong = Settings { max_load_per_cpu: Some(c"fast"), ..Settings::default() };
+    assert!(matches!(Limits::parse(wrong), Err(Error::Invalid(reason)) if reason.contains("MAX_LOAD_PER_CPU")));
 }
 
 #[test]

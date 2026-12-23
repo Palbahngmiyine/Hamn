@@ -250,7 +250,8 @@ $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
 
 # Everything behind the interface for Rust, compiled again for the sanitizers.
 SERVICE_POLICY_SRCS := host/service/policy.c host/service/machine.c \
-	host/service/schema.c $(SERVICE_SETTINGS_SRCS)
+	host/service/schema.c host/core/admission_decide.c \
+	$(SERVICE_SETTINGS_SRCS)
 $(SERVICE_POLICY_TEST): tests/host/test_service_policy.c host/service/policy.h \
 		$(SERVICE_POLICY_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)

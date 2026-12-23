@@ -127,6 +127,64 @@ hamn_policy_status hamn_policy_set_users(const struct hamn_policy_set *set,
 /* {"schema","example"} of vm schema. */
 hamn_policy_status hamn_policy_schema(int32_t host, char **text);
 
+/* ---- Admission ---- */
+
+#define HAMN_POLICY_PRESSURE_NORMAL 1
+#define HAMN_POLICY_PRESSURE_WARN 2
+#define HAMN_POLICY_PRESSURE_CRITICAL 4
+#define HAMN_POLICY_POWER_AC 0
+#define HAMN_POLICY_POWER_BATTERY 1
+#define HAMN_POLICY_POWER_UPS 2
+/* Bits of unread. */
+#define HAMN_POLICY_ITEM_PRESSURE 1u
+#define HAMN_POLICY_ITEM_TOTAL_MEMORY 2u
+#define HAMN_POLICY_ITEM_RUNNING_MEMORY 4u
+#define HAMN_POLICY_ITEM_LOAD 8u
+#define HAMN_POLICY_ITEM_CPUS 16u
+#define HAMN_POLICY_ITEM_POWER 32u
+#define HAMN_POLICY_ITEM_BATTERY 64u
+/* The host at one moment, as struct admission_snapshot of core/admission.h.
+ * A value whose bit is in unread counts for nothing. */
+struct hamn_policy_snapshot {
+    uint64_t total_memory_mib;
+    uint64_t running_memory_mib;
+    double load_1m;
+    uint32_t unread;
+    uint32_t pressure;
+    uint32_t logical_cpus; /* at least 1 */
+    uint32_t power;
+    int32_t battery_percent; /* -1: none */
+    uint32_t reserved;       /* 0 */
+};
+/* From hamn_policy_admission_limits; struct admission_limits. */
+struct hamn_policy_limits {
+    uint64_t memory_reserve_mib;
+    double max_load_per_cpu; /* infinity: no limit */
+    uint32_t refused_pressure;
+    uint32_t min_battery_percent;
+};
+/* The texts of HAMN_ADMISSION_*; NULL or "": the default. Unlike other texts
+ * they need a NUL at the end. */
+struct hamn_policy_settings {
+    const char *memory_reserve_mib;
+    const char *memory_pressure;
+    const char *max_load_per_cpu;
+    const char *min_battery_percent;
+};
+/* INVALID: reason names the variable and the rule, and *limits is all 0. */
+hamn_policy_status hamn_policy_admission_limits(
+    const struct hamn_policy_settings *settings,
+    struct hamn_policy_limits *limits, char *reason);
+/* Whether a service of memory_mib may start: 0 admits, else every reason that
+ * refuses, as bits. The rules are those of admission_decide. A value that no
+ * host has (no CPU, a load below 0 or that is no number, a pressure or a power
+ * source without a number here) counts as unread. */
+uint32_t hamn_policy_admission_decide(
+    const struct hamn_policy_snapshot *snapshot, uint32_t memory_mib,
+    const struct hamn_policy_limits *limits);
+/* "memory" and so on for one bit; NULL for another value. Static. */
+const char *hamn_policy_admission_code(uint32_t bit);
+
 /* ---- The state machine: service/machine.h has its contract ---- */
 
 struct hamn_policy_machine_limits {
@@ -167,9 +225,10 @@ hamn_policy_status hamn_policy_machine_step(
  * test compares its enums with these, so no order can drift. Static. */
 const char *hamn_policy_machine_name(const char *kind, uint32_t index);
 
-/* Size, then the offset of each member, of struct number which (3 machine
- * limits, 4 event, 5 output); returns how many values it wrote, at most cap,
- * and 0 for another number. For the layout test. */
+/* Size, then the offset of each member, of struct number which (0 snapshot, 1
+ * limits, 2 settings, 3 machine limits, 4 event, 5 output); returns how many
+ * values it wrote, at most cap, and 0 for another number. For the layout
+ * test. */
 size_t hamn_policy_layout(uint32_t which, size_t *values, size_t cap);
 
 #endif

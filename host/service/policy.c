@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/admission.h"
 #include "service/definition.h"
 #include "service/definition_internal.h"
 #include "service/machine.h"
@@ -16,8 +17,26 @@ _Static_assert(HAMN_POLICY_REASON_CAP == SERVICE_REASON_CAP,
                "a reason is written into the caller's buffer");
 _Static_assert(HAMN_POLICY_TEXT_CAP == PROFILE_DEFINITION_CAP,
                "Rust reads at most this much of a file");
+_Static_assert(HAMN_POLICY_REASON_CAP >= ADMISSION_REASON_CAP,
+               "and that of a refused setting as well");
 _Static_assert(HAMN_POLICY_ACTIONS_MAX == SERVICE_ACTIONS_MAX,
                "an output holds every action");
+
+#define SAME(number, value) \
+    _Static_assert((unsigned)(number) == (unsigned)(value), #number)
+SAME(HAMN_POLICY_PRESSURE_NORMAL, ADMISSION_PRESSURE_NORMAL);
+SAME(HAMN_POLICY_PRESSURE_WARN, ADMISSION_PRESSURE_WARN);
+SAME(HAMN_POLICY_PRESSURE_CRITICAL, ADMISSION_PRESSURE_CRITICAL);
+SAME(HAMN_POLICY_POWER_AC, ADMISSION_POWER_AC);
+SAME(HAMN_POLICY_POWER_BATTERY, ADMISSION_POWER_BATTERY);
+SAME(HAMN_POLICY_POWER_UPS, ADMISSION_POWER_UPS);
+SAME(HAMN_POLICY_ITEM_PRESSURE, ADMISSION_ITEM_PRESSURE);
+SAME(HAMN_POLICY_ITEM_TOTAL_MEMORY, ADMISSION_ITEM_TOTAL_MEMORY);
+SAME(HAMN_POLICY_ITEM_RUNNING_MEMORY, ADMISSION_ITEM_RUNNING_MEMORY);
+SAME(HAMN_POLICY_ITEM_LOAD, ADMISSION_ITEM_LOAD);
+SAME(HAMN_POLICY_ITEM_CPUS, ADMISSION_ITEM_CPUS);
+SAME(HAMN_POLICY_ITEM_POWER, ADMISSION_ITEM_POWER);
+SAME(HAMN_POLICY_ITEM_BATTERY, ADMISSION_ITEM_BATTERY);
 
 struct hamn_policy_definition {
     struct service_definition value;
@@ -552,6 +571,80 @@ hamn_policy_status hamn_policy_schema(int32_t host, char **text)
     return json_text(service_schema(), text);
 }
 
+/* ---- Admission ---- */
+
+hamn_policy_status hamn_policy_admission_limits(
+    const struct hamn_policy_settings *settings,
+    struct hamn_policy_limits *limits, char *reason)
+{
+    struct admission_limits parsed;
+    memset(limits, 0, sizeof(*limits));
+    if (admission_limits_explain(
+            &(struct admission_settings){
+                .memory_reserve_mib = settings->memory_reserve_mib,
+                .memory_pressure = settings->memory_pressure,
+                .max_load_per_cpu = settings->max_load_per_cpu,
+                .min_battery_percent = settings->min_battery_percent,
+            }, &parsed, reason) != 0)
+        return HAMN_POLICY_INVALID;
+    limits->memory_reserve_mib = parsed.memory_reserve_mib;
+    limits->max_load_per_cpu = parsed.max_load_per_cpu;
+    limits->refused_pressure = (uint32_t)parsed.refused_pressure;
+    limits->min_battery_percent = parsed.min_battery_percent;
+    return HAMN_POLICY_OK;
+}
+
+/* The items whose value no host has. */
+static unsigned impossible_items(const struct hamn_policy_snapshot *snapshot)
+{
+    unsigned items = 0;
+    if (snapshot->pressure != HAMN_POLICY_PRESSURE_NORMAL &&
+        snapshot->pressure != HAMN_POLICY_PRESSURE_WARN &&
+        snapshot->pressure != HAMN_POLICY_PRESSURE_CRITICAL)
+        items |= ADMISSION_ITEM_PRESSURE;
+    if (snapshot->logical_cpus == 0)
+        items |= ADMISSION_ITEM_CPUS;
+    if (!(snapshot->load_1m >= 0)) /* also a NaN, which no limit refuses */
+        items |= ADMISSION_ITEM_LOAD;
+    if (snapshot->power > HAMN_POLICY_POWER_UPS)
+        items |= ADMISSION_ITEM_POWER;
+    return items;
+}
+
+uint32_t hamn_policy_admission_decide(
+    const struct hamn_policy_snapshot *snapshot, uint32_t memory_mib,
+    const struct hamn_policy_limits *limits)
+{
+    struct admission_snapshot measured = {
+        .unread = snapshot->unread | impossible_items(snapshot),
+        .pressure = (enum admission_pressure)snapshot->pressure,
+        .total_memory_mib = snapshot->total_memory_mib,
+        .running_memory_mib = snapshot->running_memory_mib,
+        .load_1m = snapshot->load_1m,
+        .logical_cpus = snapshot->logical_cpus,
+        .power = (enum admission_power)snapshot->power,
+        .battery_percent = snapshot->battery_percent,
+    };
+    return admission_decide(&measured,
+                            &(struct admission_request){
+                                .memory_mib = memory_mib,
+                            },
+                            &(struct admission_limits){
+                                .memory_reserve_mib =
+                                    limits->memory_reserve_mib,
+                                .refused_pressure = (enum admission_pressure)
+                                    limits->refused_pressure,
+                                .max_load_per_cpu = limits->max_load_per_cpu,
+                                .min_battery_percent =
+                                    limits->min_battery_percent,
+                            });
+}
+
+const char *hamn_policy_admission_code(uint32_t bit)
+{
+    return admission_reason_code(bit);
+}
+
 /* ---- The state machine ---- */
 
 struct hamn_policy_machine *hamn_policy_machine_new(
@@ -686,6 +779,32 @@ const char *hamn_policy_machine_name(const char *kind, uint32_t index)
 size_t hamn_policy_layout(uint32_t which, size_t *values, size_t cap)
 {
 #define AT(type, member) offsetof(struct type, member)
+    static const size_t snapshot[] = {
+        sizeof(struct hamn_policy_snapshot),
+        AT(hamn_policy_snapshot, total_memory_mib),
+        AT(hamn_policy_snapshot, running_memory_mib),
+        AT(hamn_policy_snapshot, load_1m),
+        AT(hamn_policy_snapshot, unread),
+        AT(hamn_policy_snapshot, pressure),
+        AT(hamn_policy_snapshot, logical_cpus),
+        AT(hamn_policy_snapshot, power),
+        AT(hamn_policy_snapshot, battery_percent),
+        AT(hamn_policy_snapshot, reserved),
+    };
+    static const size_t limits[] = {
+        sizeof(struct hamn_policy_limits),
+        AT(hamn_policy_limits, memory_reserve_mib),
+        AT(hamn_policy_limits, max_load_per_cpu),
+        AT(hamn_policy_limits, refused_pressure),
+        AT(hamn_policy_limits, min_battery_percent),
+    };
+    static const size_t settings[] = {
+        sizeof(struct hamn_policy_settings),
+        AT(hamn_policy_settings, memory_reserve_mib),
+        AT(hamn_policy_settings, memory_pressure),
+        AT(hamn_policy_settings, max_load_per_cpu),
+        AT(hamn_policy_settings, min_battery_percent),
+    };
     static const size_t machine_limits[] = {
         sizeof(struct hamn_policy_machine_limits),
         AT(hamn_policy_machine_limits, lock_wait_ms),
@@ -722,6 +841,9 @@ size_t hamn_policy_layout(uint32_t which, size_t *values, size_t cap)
         const size_t *values;
         size_t count;
     } layouts[] = {
+        [0] = { snapshot, COUNT(snapshot) },
+        [1] = { limits, COUNT(limits) },
+        [2] = { settings, COUNT(settings) },
         [3] = { machine_limits, COUNT(machine_limits) },
         [4] = { event, COUNT(event) },
         [5] = { output, COUNT(output) },
