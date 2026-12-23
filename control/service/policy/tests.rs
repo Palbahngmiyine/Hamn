@@ -174,8 +174,16 @@ fn a_definition_is_read_setting_by_setting() {
     assert_eq!(entries("port"), []);
     assert_eq!(small("db", "").listen(), None);
     assert_eq!(Field::named("image.build.Context"), None);
-    // The table ends where Rust thinks it does.
+}
+
+/// C answers for the keys that Rust knows, and not how many there are. Its
+/// header says that, and C does not compile when the table has another length.
+#[test]
+fn the_table_of_settings_ends_where_rust_thinks_it_does() {
     assert_eq!(field("stored.secrets").bit(), 1 << (FIELDS - 1));
+    let header = include_str!("../../../host/service/definition.h");
+    let sizes: Vec<_> = header.lines().filter_map(|line| line.strip_prefix("#define SERVICE_FIELDS ")).collect();
+    assert_eq!(sizes, [FIELDS.to_string()]);
 }
 
 #[test]

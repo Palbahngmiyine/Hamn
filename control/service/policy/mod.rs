@@ -167,7 +167,8 @@ impl fmt::Debug for Secret<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field(i32);
 
-/// The number of settings: a field's bit is `1 << index`, below this.
+/// The number of settings, `SERVICE_FIELDS` of C, which a test compares: a
+/// field's bit is `1 << index`, below this.
 pub const FIELDS: u32 = 28;
 
 impl Field {

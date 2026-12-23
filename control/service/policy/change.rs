@@ -111,7 +111,7 @@ pub fn classify(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::{FIELDS, Field}, *};
     use Change::*;
 
     fn index(key: &str) -> Option<u32> {
@@ -177,37 +177,13 @@ mod tests {
         assert_eq!(classify(1, |_| Some(32), true), Err(Unclassified(1)));
     }
 
-    /// Against the table of the C core itself, which only macOS links today.
-    /// The wrapper of host/service/policy.h can ask `hamn_policy_field`
-    /// instead, on every OS.
-    #[cfg(target_os = "macos")]
+    /// Every key of C by its name, and no key beside them: `FIELDS` is the length
+    /// of the table in C (`tests.rs`).
     #[test]
     fn every_setting_of_the_c_core_has_a_class_and_no_other() {
-        use std::ffi::{CStr, c_char, c_int, c_uint};
-        #[repr(C)]
-        struct ServiceField {
-            key: *const c_char,
-            kind: c_int,
-            flags: c_uint,
-            min: c_uint,
-            max: c_uint,
-            item_max: c_uint,
-            pattern: *const c_char,
-            words: *const *const c_char,
-            offset: usize,
+        assert_eq!(CLASSES.len(), FIELDS as usize);
+        for (index, (key, _)) in CLASSES.iter().enumerate() {
+            assert_eq!(Field::named(key).map(Field::bit), Some(1 << index), "{key}");
         }
-        unsafe extern "C" {
-            // struct service_field of host/service/definition.h.
-            static service_fields: [ServiceField; 28];
-        }
-        // The length is not in the binary, and a key added at the end would
-        // not be seen below.
-        assert!(include_str!("../../../host/service/definition.h").contains("\n#define SERVICE_FIELDS 28\n"));
-        // Constant data of the C core; every key is a string literal.
-        let keys: Vec<_> = unsafe { &service_fields }
-            .iter()
-            .map(|field| unsafe { CStr::from_ptr(field.key) }.to_str().unwrap())
-            .collect();
-        assert_eq!(keys, CLASSES.map(|(key, _)| key));
     }
 }
