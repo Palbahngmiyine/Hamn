@@ -186,7 +186,8 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
             return Ok(());
         }
         let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
-        if service.settle()?.is_none() {
+        // The next registration sweeps as well.
+        if service.settle()?.is_none() && !wake::distribution_is_off(context).await {
             objects::sweep(&wake::reach(context).await?.0, service).await?.into_iter().for_each(crate::query_process::report);
         }
         Result::Ok(())

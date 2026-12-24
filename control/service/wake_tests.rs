@@ -235,3 +235,85 @@ fn a_helper_can_do_nothing_else() {
 fn random_bytes_differ() {
     assert_ne!(random::<16>().unwrap(), random::<16>().unwrap());
 }
+
+const UBUNTU: &str = "Ubuntu";
+
+/// Requirement 15.8 and design 17.6: a connection starts the distribution, and
+/// waits for the engine that comes up in it.
+#[tokio::test]
+async fn a_connection_starts_the_distribution_and_waits_for_its_engine() {
+    let (bench, installed) = Bench::in_wsl("w-cold").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.open("web").await;
+    bench.engine.off(true);
+    installed.turn(UBUNTU, false);
+    let waiting = tokio::spawn(client(web));
+    // What a request for the engine does there, though nothing listens yet.
+    until("it waits for the engine", async || bench.report("web").await.is_some_and(|run| run.state == "starting")).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!waiting.is_finished() && bench.outcome("web").is_none());
+    installed.turn(UBUNTU, true);
+    bench.engine.on();
+    waiting.await.unwrap().unwrap();
+    bench.stop("web").await.unwrap();
+    assert_eq!((bench.busy(), bench.promised("web")), (Vec::new(), false));
+}
+
+/// Requirement 15.11: whoever turned the distribution off ended the container
+/// with it, and no end of a run and no command turns it on again.
+#[tokio::test]
+async fn a_distribution_that_was_turned_off_is_not_started_to_stop_a_service() {
+    let (bench, installed) = Bench::in_wsl("w-term").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.start("web").await.unwrap();
+    assert!(bench.promised("web"));
+    installed.turn(UBUNTU, false);
+    let before = bench.engine.requests().len();
+    bench.stop("web").await.unwrap();
+    assert_eq!(bench.engine.requests()[before..], [""; 0]);
+    assert!(!bench.promised("web") && client(web).await.is_err());
+    bench.stop("web").await.unwrap();
+    assert_eq!(bench.engine.requests().len(), before);
+}
+
+/// The record that it is on stays while nobody knows.
+#[tokio::test]
+async fn a_service_is_not_called_stopped_when_wsl_does_not_answer() {
+    let (bench, installed) = Bench::in_wsl("w-unknown").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.start("web").await.unwrap();
+    installed.fails(true);
+    let failure = bench.stop("web").await.unwrap_err();
+    assert_eq!(failure.code, "platformUnavailable", "{}", failure.message);
+    assert!(failure.message.contains("its address is closed") && bench.promised("web"), "{}", failure.message);
+    installed.fails(false);
+    bench.stop("web").await.unwrap();
+    assert!(!bench.promised("web") && bench.busy().is_empty());
+}
+
+/// Requirement 15.12.
+#[tokio::test]
+async fn too_little_memory_of_windows_starts_no_distribution() {
+    let (bench, installed) = Bench::in_wsl("w-look").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let available = |bytes| *bench.engines.windows.instead.as_ref().unwrap().available_bytes.lock().unwrap() = bytes;
+    for (bytes, reason, words) in [
+        (Some((128 << 20) - 1), "memoryPressure", "Windows has less than the 128 MiB"),
+        (None, "measurementFailed", "cannot be measured"),
+    ] {
+        installed.turn(UBUNTU, false);
+        let before = bench.engine.requests().len();
+        available(bytes);
+        let failure = bench.start("web").await.err().unwrap();
+        assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+        assert!(failure.message.contains(words), "{}", failure.message);
+        let details = failure.details.unwrap();
+        assert_eq!((&details["reasons"], &details["runningProfiles"]), (&serde_json::json!([reason]), &serde_json::json!([])));
+        assert_eq!(bench.engine.requests()[before..], [""; 0]);
+        assert!(client(web).await.is_err() && !bench.promised("web"));
+    }
+    available(Some(128 << 20));
+    installed.turn(UBUNTU, true);
+    bench.start("web").await.unwrap();
+    bench.stop("web").await.unwrap();
+}

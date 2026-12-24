@@ -636,3 +636,91 @@ fn files(bench: &Bench) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     }
     found
 }
+
+fn windows_has(bench: &Bench, mib: u64) {
+    *bench.engines.windows.instead.as_ref().unwrap().available_bytes.lock().unwrap() = Some(mib << 20);
+}
+
+/// Requirement 15.12: both have passed the first look at the same memory.
+#[tokio::test]
+async fn two_services_are_not_promised_the_same_memory_of_windows() {
+    let (bench, _wsl) = Bench::in_wsl("m-wsl-two").await;
+    uses(&bench.engine, 28);
+    for name in ["web", "db"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    bench.start("web").await.unwrap();
+    // web may still take 100 MiB.
+    for (mib, fits) in [(228, true), (227, false)] {
+        windows_has(&bench, mib);
+        let db = bench.store.service("db").unwrap();
+        let spec = db.spec().unwrap().unwrap();
+        assert_eq!(first_look(&bench.engines.windows, db, &spec, Some(0)).unwrap(), Ok(()));
+        let judged = asked(&bench, "db").await.unwrap();
+        assert_eq!(judged.is_ok(), fits, "{mib}");
+        if let Err(refusal) = judged {
+            assert_eq!(refusal["reasons"], json!(["memoryPressure"]));
+            assert_eq!(refusal["runningProfiles"], json!([row("web", 128, true)]));
+        }
+    }
+    bench.stop("web").await.unwrap();
+}
+
+/// What a replacement ends gives its memory back; what cannot be read refuses.
+#[tokio::test]
+async fn a_first_look_counts_what_a_replacement_frees() {
+    let (bench, _wsl) = Bench::in_wsl("m-wsl-first").await;
+    bench.register("web", &bench.app, IDLE).await;
+    let web = bench.store.service("web").unwrap();
+    let spec = web.spec().unwrap().unwrap();
+    windows_has(&bench, 100);
+    let look = |used| first_look(&bench.engines.windows, web, &spec, used).unwrap();
+    assert!(look(Some(28 << 20)).is_ok());
+    let refusal = look(Some((28 << 20) - 1)).unwrap_err();
+    assert_eq!((&refusal["measured"]["memoryPressure"], &refusal["request"]["memoryMiB"]), (&json!("critical"), &json!(128)));
+    assert_eq!(look(None).unwrap_err()["reasons"], json!(["measurementFailed"]));
+    let linux = Store { root: bench.store.root.clone(), home: bench.store.home.clone(), system: System::Linux };
+    let web = linux.service("web").unwrap();
+    assert!(first_look(&Windows::default(), web, &spec, None).unwrap().is_ok(), "Linux has no such look");
+}
+
+/// Design 17.7: all distributions have one kernel, and whatever ran under
+/// another one ended when WSL did. The record of it can still be there while its
+/// engine does not answer.
+#[tokio::test]
+async fn a_service_from_before_wsl_was_started_again_counts_no_more() {
+    let (mut bench, wsl) = Bench::in_wsl("m-wsl-kernel").await;
+    has(&bench.engine, HERE, 8192);
+    for name in ["web", "far"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    asked(&bench, "web").await.unwrap().unwrap();
+    let place = Place::Wsl { distribution: "Debian".into(), socket: "/var/run/docker.sock".into() };
+    bench.engines.besides.push((place.clone(), ([127, 0, 0, 1], 9).into()));
+    wsl.turn("Debian", true);
+    let far = bench.store.service("far").unwrap();
+    far.update_holdings(|holdings| (holdings.place, holdings.engine_id) = (place.clone(), "debian".into())).unwrap();
+    total(&bench.engine, 255);
+    for (boot_id, fits) in [(HERE, false), (THERE, true)] {
+        let on = On {
+            schema_version: 1,
+            place: place.clone(),
+            engine_id: "debian".into(),
+            memory_mib: 128,
+            boot_id: boot_id.into(),
+            host_boot: boot().unwrap(),
+        };
+        far.write(Record::On, &on).unwrap();
+        assert_eq!(asked(&bench, "web").await.unwrap().is_ok(), fits, "{boot_id}");
+    }
+}
+
+/// Requirement 15.8: `vm list` and `vm status` ask no distribution.
+#[tokio::test]
+async fn an_outlook_on_windows_asks_nobody() {
+    let (bench, wsl) = Bench::in_wsl("m-asks").await;
+    bench.add("web", &bench.app, IDLE).await;
+    let (requests, asked) = (bench.engine.requests().len(), wsl.asked.lock().unwrap().len());
+    assert!(outlook(&bench.engines, &bench.store, &["web".into()]).await.is_empty());
+    assert_eq!((bench.engine.requests().len(), wsl.asked.lock().unwrap().len()), (requests, asked));
+}

@@ -610,7 +610,8 @@ async fn too_much_memory(
     spec: &Spec,
     targets: &[(String, &'static str, Option<String>)],
 ) -> Option<String> {
-    if targets.is_empty() {
+    // Only the run itself may start a distribution, after its look at the memory.
+    if targets.is_empty() || wake::distribution_is_off(context).await {
         return None;
     }
     let of = |name: &String| Some(context.store.service(name).ok()?.spec().ok()??.wanted.memory_mib);

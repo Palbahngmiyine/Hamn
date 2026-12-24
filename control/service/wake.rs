@@ -22,7 +22,7 @@ use super::{
     probe::{self, Site},
     relay::Relay,
     spec::{self, Spec},
-    store::{LockName, Passed, Record, Replacement, Service, Store},
+    store::{LockName, Passed, Place, Record, Replacement, Service, Store},
 };
 use crate::{
     docker_context,
@@ -161,22 +161,53 @@ fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
     Ok(helper_image::fixture(architecture))
 }
 
+/// What came of `prepare`.
+pub enum Ready {
+    Prepared(Prepared),
+    /// Windows has no memory for it, and nothing was started to find that out.
+    Refused { idle_ms: u64, refusal: Value },
+}
+/// How long the engine of a distribution has that was just started for it, and
+/// that of one which was on: another service may have started it a moment ago.
+const STARTING: Duration = Duration::from_secs(60);
+const ON: Duration = Duration::from_secs(20);
+
 /// Everything up to the judgement (design 17.8, each wake). Lifecycle lock
 /// held. No limit of its own but those of the calls: the image of the helper
-/// may have to be loaded.
-pub async fn prepare(context: &Context) -> Result<Prepared> {
+/// may have to be loaded, and a distribution may have to start.
+pub async fn prepare(context: &Context) -> Result<Ready> {
     let service = context.service();
     let spec = service.spec()?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
-    clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
-    // `site` starts a distribution on Windows, so the first look at the memory
-    // there belongs before it.
+    let place = service.holdings()?.map(|holdings| holdings.place);
+    let listens = async |within| {
+        let Some(place @ Place::Wsl { .. }) = &place else { return Ok(()) };
+        let listens = context.engines.engine(place)?.listens(within).await;
+        listens.map_err(|fault| fault.failure("wait for the engine"))
+    };
+    let was_off = match &place {
+        Some(place) => context.engines.is_off(place).await?,
+        None => false,
+    };
+    if !was_off {
+        listens(ON).await?;
+    }
+    let sweep = || clean(context, GRACE, Duration::from_secs(40), Probes::Remove);
+    sweep().await?;
+    if let Err(refusal) = admission::first_look(&context.engines.windows, service, &spec, Some(0))? {
+        return Ok(Ready::Refused { idle_ms: spec.idle_ms, refusal });
+    }
+    if was_off {
+        listens(STARTING).await?;
+        // The first one had nobody to ask.
+        sweep().await?;
+    }
     let mut again = true;
     loop {
         let made = async {
             let site = site(context).await?;
             let container = objects::ensure(&site, service, &spec).await?.id;
             let isolation = isolated(service, &site).await?;
-            Ok(Prepared { spec: spec.clone(), site, container, isolation })
+            Ok(Ready::Prepared(Prepared { spec: spec.clone(), site, container, isolation }))
         }
         .await;
         match made {
@@ -359,8 +390,11 @@ pub async fn connect(context: &Context, prepared: &Prepared, relay: &Relay) -> R
         Ok(())
     }
     .await;
-    match (&connected, prepared.site.engine.container(&prepared.container).await) {
-        (Err(_), Ok(Some(service))) if !service.running => Ok(()),
+    if connected.is_ok() || distribution_is_off(context).await {
+        return connected;
+    }
+    match prepared.site.engine.container(&prepared.container).await {
+        Ok(Some(service)) if !service.running => Ok(()),
         _ => connected,
     }
 }
@@ -381,10 +415,22 @@ pub async fn stop(
     stop: &CancellationToken,
 ) -> Option<Vec<u16>> {
     let ports = if ask { relay.ports().await } else { Vec::new() };
-    let _ = prepared.site.engine.stop(&prepared.container, GRACE).await;
+    // Asking the engine of a distribution that was turned off would start it.
+    if !distribution_is_off(context).await {
+        let _ = prepared.site.engine.stop(&prepared.container, GRACE).await;
+    }
     relay.finish(Duration::from_secs(3)).await;
     output::finish(output).await;
     confirm(context, GRACE, stop).await.then_some(ports)
+}
+/// Whether the engine of the service is in a distribution that is off, or that
+/// cannot be asked whether it is: a request to the engine would start it.
+pub async fn distribution_is_off(context: &Context) -> bool {
+    let place = context.service().holdings().ok().flatten().map(|holdings| holdings.place);
+    match place {
+        Some(place @ Place::Wsl { .. }) => context.engines.is_off(&place).await.unwrap_or(true),
+        _ => false,
+    }
 }
 /// Off now: resets every connection first, since unread bytes keep the engine
 /// from ending a container.

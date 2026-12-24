@@ -22,6 +22,7 @@ use super::{
     },
     store::Place,
     transport,
+    wsl::Windows,
 };
 use crate::{
     docker_build::{BUILT, Cli, LABEL},
@@ -138,6 +139,8 @@ pub struct Engines {
     /// In place of the Docker CLI. "" is none.
     #[cfg(test)]
     pub program: std::ffi::OsString,
+    /// Tells which distributions are on. No engine on Linux needs it.
+    pub windows: Windows,
 }
 impl Engines {
     /// Connects to nothing. Whether it is the recorded one is `wake::reach`'s.
@@ -167,12 +170,7 @@ impl Engines {
     pub async fn is_off(&self, place: &Place) -> crate::model::Result<bool> {
         match place {
             Place::Unix(_) | Place::Pipe(_) => Ok(false),
-            // Nothing registers a service there yet. A guess in either
-            // direction would start the distribution or forget what runs.
-            Place::Wsl { .. } => Err(Failure::new(
-                "unsupportedOnPlatform",
-                "Hamn cannot run services on the Docker Engine of a WSL distribution yet",
-            )),
+            Place::Wsl { distribution, .. } => Ok(!self.windows.is_running(distribution).await?),
         }
     }
     /// Whether a mere question would start it: systemd holds its socket, as

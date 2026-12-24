@@ -863,6 +863,12 @@ impl TestHome {
         let store = Self::store_at(&path);
         Self { path: fs::canonicalize(path).unwrap(), store }
     }
+    /// The same with the rules of Windows, on every system.
+    pub fn of_windows(label: &str) -> Self {
+        let mut home = Self::new(label);
+        Arc::get_mut(&mut home.store).expect("just made").system = System::Windows;
+        home
+    }
     /// For a folder that the test makes and removes itself.
     pub fn store_at(home: &Path) -> Arc<Store> {
         Arc::new(Store::at(Some(home.into()), "1000", None).unwrap())
@@ -1020,10 +1026,10 @@ mod tests {
     /// that is not there and call `web` stopped.
     #[test]
     fn on_windows_one_folder_has_one_name() {
-        let home = TestHome::new("case");
+        let home = TestHome::of_windows("case");
         home.add("web", TestHome::CONFIG);
-        let on = |system| Store { root: home.store.root.clone(), home: home.store.home.clone(), system };
-        let windows = on(System::Windows);
+        let linux = Store { root: home.store.root.clone(), home: home.store.home.clone(), system: System::Linux };
+        let windows = &home.store;
         for name in ["Web", "WEB", "Cache", "cache"] {
             assert_eq!(code(windows.service(name)), "invalidRequest", "{name}");
         }
@@ -1031,7 +1037,7 @@ mod tests {
         assert_eq!(windows.spelled("WEB").unwrap().as_deref(), Some("web"));
         assert!(windows.service("web").is_ok() && windows.service("webs").is_ok());
         assert_eq!(windows.services().unwrap(), ["web"]);
-        assert!(on(System::Linux).service("Web").is_ok());
+        assert!(linux.service("Web").is_ok());
     }
 
     #[test]

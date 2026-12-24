@@ -4,6 +4,7 @@ use super::{
     transport::small::{http, serve},
     *,
 };
+use crate::service::wsl::tests::Installed;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -530,5 +531,9 @@ async fn only_a_distribution_can_be_off() {
     assert!(!engines.is_off(&Place::Unix("/run/docker.sock".into())).await.unwrap());
     assert!(!engines.is_off(&Place::Pipe("docker_engine".into())).await.unwrap());
     let wsl = Place::Wsl { distribution: "Ubuntu".into(), socket: "/run/docker.sock".into() };
-    assert_eq!(engines.is_off(&wsl).await.unwrap_err().code, "unsupportedOnPlatform");
+    let (installed, windows) = Installed::new(&[("Ubuntu", 2)]);
+    let engines = Engines { windows, ..Engines::default() };
+    assert!(engines.is_off(&wsl).await.unwrap());
+    installed.turn("Ubuntu", true);
+    assert!(!engines.is_off(&wsl).await.unwrap());
 }

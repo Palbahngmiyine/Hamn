@@ -18,7 +18,7 @@ use super::{
     relay::{self, Relay},
     spec::Protocol,
     store::{LockName, Outcome, Record, Start},
-    wake::{self, Context, Prepared, Watched},
+    wake::{self, Context, Prepared, Ready, Watched},
 };
 use crate::{model::Result, platform, private_files::Lock};
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,7 @@ pub async fn report(status: &Status) -> Report {
 
 enum Done {
     Locked(Result<Lock>),
-    Prepared(Result<Arc<Prepared>>),
+    Prepared(Result<Ready>),
     Admitted(Result<std::result::Result<admission::Promise, Value>>),
     Started(Result<()>),
     Connected(Result<()>),
@@ -118,6 +118,8 @@ struct Driver<'a> {
     running: Option<(CancellationToken, JoinHandle<()>)>,
     lock: Option<Lock>,
     prepared: Option<Arc<Prepared>>,
+    /// Instead of `prepared`. The machine hears of it as the answer to ADMIT.
+    refused: Option<Value>,
     promise: Option<admission::Promise>,
     /// From START_VM to RELEASE_VM; the steps borrow it. A step that is given up
     /// must not take the open connections with it: the machine waits for the end
@@ -167,6 +169,7 @@ pub async fn run(
         running: None,
         lock: None,
         prepared: None,
+        refused: None,
         promise: None,
         relay: None,
         output: output::Shared::default(),
@@ -284,7 +287,11 @@ impl Driver<'_> {
                 }
                 self.lock = None;
             }
-            Action::Prepare => self.begin(async move { Done::Prepared(wake::prepare(&context).await.map(Arc::new)) }),
+            Action::Prepare => self.begin(async move { Done::Prepared(wake::prepare(&context).await) }),
+            Action::Admit if self.refused.is_some() => {
+                let refusal = self.refused.take().expect("just seen");
+                self.begin(async move { Done::Admitted(Ok(Err(refusal))) })
+            }
             Action::Admit => {
                 let prepared = self.prepared.clone().expect("PREPARED came first");
                 self.begin(async move { Done::Admitted(wake::admit(&context, &prepared).await) })
@@ -390,9 +397,13 @@ impl Driver<'_> {
                     event.failure_age_ms = self.history.1.map_or(0, |at| clock::wall_ms() - at);
                     event
                 }
-                Done::Prepared(Ok(prepared)) => {
+                Done::Prepared(Ok(Ready::Refused { idle_ms, refusal })) => {
+                    self.refused = Some(refusal);
+                    Event { idle_ms, ..EventType::Prepared.into() }
+                }
+                Done::Prepared(Ok(Ready::Prepared(prepared))) => {
                     let idle_ms = prepared.spec.idle_ms;
-                    self.prepared = Some(prepared);
+                    self.prepared = Some(Arc::new(prepared));
                     Event { idle_ms, ..EventType::Prepared.into() }
                 }
                 Done::Admitted(Ok(Ok(promise))) => {

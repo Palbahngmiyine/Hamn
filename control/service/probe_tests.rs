@@ -524,7 +524,7 @@ async fn an_engine_that_was_started_again_starts_nothing() {
     bench.add("db", &bench.app, "idleSeconds: 60").await;
     bench.add("web", &bench.app, "idleSeconds: 60\nconnects: [db]").await;
     let context = bench.context("web");
-    let prepared = wake::prepare(&context).await.unwrap();
+    let wake::Ready::Prepared(prepared) = wake::prepare(&context).await.unwrap() else { panic!("refused") };
     let promise = wake::admit(&context, &prepared).await.unwrap().unwrap();
     bench.engine.off(true);
     bench.engine.apart(false);

@@ -1,0 +1,248 @@
+use super::*;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+
+/// A Windows with `wsl.exe`: a command in a distribution turns that on.
+pub struct Installed {
+    on: Mutex<BTreeSet<String>>,
+    all: Mutex<Vec<(String, u8)>>,
+    /// What a command in a distribution prints, by its first words.
+    replies: Mutex<Vec<(String, std::result::Result<String, String>)>>,
+    pub asked: Mutex<Vec<String>>,
+    broken: Mutex<bool>,
+}
+impl Installed {
+    /// Names with their versions; all are off. 4 GiB are available.
+    pub fn new(all: &[(&str, u8)]) -> (Arc<Self>, Windows) {
+        let installed = Arc::new(Self {
+            on: Mutex::default(),
+            all: Mutex::new(all.iter().map(|(name, version)| (name.to_string(), *version)).collect()),
+            replies: Mutex::default(),
+            asked: Mutex::default(),
+            broken: Mutex::default(),
+        });
+        let wsl = installed.clone();
+        let fake = Fake {
+            available_bytes: Mutex::new(Some(4 << 30)),
+            wsl: Box::new(move |arguments| wsl.answer(arguments)),
+        };
+        (installed, Windows { instead: Some(Arc::new(fake)) })
+    }
+    pub fn turn(&self, name: &str, on: bool) {
+        let mut all = self.on.lock().unwrap();
+        if on { all.insert(name.into()) } else { all.remove(name) };
+    }
+    pub fn remove(&self, name: &str) {
+        self.turn(name, false);
+        self.all.lock().unwrap().retain(|(known, _)| known != name);
+    }
+    /// `wsl.exe` fails from now on.
+    pub fn fails(&self, does: bool) {
+        *self.broken.lock().unwrap() = does;
+    }
+    fn says(&self, command: &str, reply: std::result::Result<&str, &str>) {
+        self.replies.lock().unwrap().insert(0, (command.into(), reply.map(str::to_owned).map_err(str::to_owned)));
+    }
+    fn answer(&self, arguments: &[&str]) -> std::result::Result<String, String> {
+        self.asked.lock().unwrap().push(arguments.join(" "));
+        if *self.broken.lock().unwrap() {
+            return Err("Error code: Wsl/0x80070422\r\n".into());
+        }
+        let all = self.all.lock().unwrap().clone();
+        let mut on = self.on.lock().unwrap();
+        if arguments == RUNNING {
+            return Ok(on.iter().map(|name| format!("{name}\r\n")).collect());
+        }
+        if arguments == wsl_parse::LIST_VERBOSE {
+            let rows = all.iter().map(|(name, version)| {
+                format!("  {name}  {}  {version}\r\n", if on.contains(name) { "Running" } else { "Stopped" })
+            });
+            return if all.is_empty() { Err("none".into()) } else { Ok(["  NAME STATE VERSION\r\n".into()].into_iter().chain(rows).collect()) };
+        }
+        if arguments == wsl_parse::LIST_QUIET {
+            return Ok(all.iter().map(|(name, _)| format!("{name}\r\n")).collect());
+        }
+        let ["--distribution", name, "--exec", command @ ..] = arguments else { panic!("{arguments:?}") };
+        if !all.iter().any(|(known, _)| known == name) {
+            return Err("Error code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n".into());
+        }
+        on.insert(name.to_string());
+        let command = command.join(" ");
+        let replies = self.replies.lock().unwrap();
+        let reply = replies.iter().find(|(begins, _)| command.starts_with(begins.as_str()));
+        reply.unwrap_or_else(|| panic!("{command}")).1.clone()
+    }
+}
+const CONTEXT: &str = "docker context inspect --format {{.Endpoints.docker.Host}}";
+fn ubuntu() -> (Arc<Installed>, Windows) {
+    let (installed, windows) = Installed::new(&[("Ubuntu-24.04", 2), ("Old", 1), ("default", 2)]);
+    installed.says(CONTEXT, Ok("unix:///run/user/1000/docker.sock\n"));
+    (installed, windows)
+}
+fn place(socket: &str) -> Place {
+    Place::Wsl { distribution: "Ubuntu-24.04".into(), socket: socket.into() }
+}
+
+/// Requirement 15.11: off, gone and unknown are three answers.
+#[tokio::test]
+async fn off_is_told_from_gone_and_from_unknown() {
+    let (installed, windows) = ubuntu();
+    let state = async || (windows.is_running("ubuntu-24.04").await.unwrap(), windows.is_gone(&place("/a")).await.unwrap());
+    assert_eq!(state().await, (false, false));
+    installed.turn("Ubuntu-24.04", true);
+    assert_eq!(state().await, (true, false));
+    assert!(!windows.is_running("Ubuntu-24").await.unwrap(), "a part of a name is no name");
+    installed.remove("Ubuntu-24.04");
+    assert_eq!(state().await, (false, true));
+    for name in ["Old", "default"] {
+        installed.remove(name);
+    }
+    assert_eq!(state().await, (false, true), "the last one is gone too");
+    assert!(!windows.is_gone(&Place::Pipe("docker_engine".into())).await.unwrap());
+    installed.fails(true);
+    assert_eq!(windows.is_running("Ubuntu-24.04").await.unwrap_err().code, "platformUnavailable");
+    windows.is_gone(&place("/a")).await.unwrap_err();
+    assert!(installed.asked.lock().unwrap().iter().all(|asked| asked.starts_with("--list")), "nothing was started");
+}
+
+/// Requirement 15.2.
+#[tokio::test]
+async fn an_engine_is_picked_by_the_name_of_its_distribution() {
+    let (installed, windows) = ubuntu();
+    let refused = windows.pick("ubuntu-24.04", false).await.unwrap_err();
+    assert_eq!(refused.code, "dockerUnreachable");
+    assert!(!windows.is_running("Ubuntu-24.04").await.unwrap());
+    let picked = windows.pick("ubuntu-24.04", true).await.unwrap();
+    assert_eq!(picked.place, place("/run/user/1000/docker.sock"));
+    assert!(picked.remarks[0].contains("Ubuntu-24.04 was off"), "{:?}", picked.remarks);
+    assert_eq!(windows.pick("Ubuntu-24.04", false).await.unwrap().remarks, [""; 0]);
+    for (name, words) in [("Debian", "must be default or"), ("Old", "WSL 1"), ("Default", "must be default or")] {
+        let refused = windows.pick(name, true).await.unwrap_err();
+        assert_eq!(refused.code, "configurationInvalid", "{name}");
+        assert!(refused.message.contains(words), "{}", refused.message);
+    }
+    // Every other address leads out of the distribution.
+    for address in ["tcp://10.0.0.1:2375", "ssh://host", "", "unix://relative"] {
+        installed.says(CONTEXT, Ok(address));
+        assert_eq!(windows.pick("Ubuntu-24.04", true).await.unwrap_err().code, "dockerUnreachable", "{address:?}");
+    }
+    installed.says(CONTEXT, Err("execvpe(docker) failed: No such file or directory"));
+    let refused = windows.pick("Ubuntu-24.04", true).await.unwrap_err();
+    assert!(refused.message.contains("no docker command"), "{}", refused.message);
+}
+
+#[tokio::test]
+async fn the_engine_of_windows_needs_no_wsl() {
+    let (installed, windows) = ubuntu();
+    let hidden = windows.pick("default", true).await.unwrap();
+    assert!(hidden.remarks[0].contains("the distribution default cannot be chosen"), "{:?}", hidden.remarks);
+    installed.fails(true);
+    assert_eq!(windows.pick("default", true).await.unwrap(), Picked { place: hidden.place, remarks: Vec::new() });
+    let of = |address: &str| here(Some(address.as_ref())).map_err(|failure| failure.code);
+    assert_eq!(here(None).unwrap(), Place::Pipe("docker_engine".into()));
+    assert_eq!(of("npipe:////./pipe/other").unwrap(), Place::Pipe("other".into()));
+    for elsewhere in ["tcp://127.0.0.1:2375", "npipe:////server/pipe/a", "unix:///run/docker.sock"] {
+        assert_eq!(of(elsewhere).unwrap_err(), "operationFailed", "{elsewhere}");
+    }
+}
+
+/// Requirement 15.4: WSL ignores the case of a name.
+#[test]
+fn a_name_is_free_only_without_a_distribution_of_it() {
+    let distributions = wsl_parse::parse_list_verbose("  NAME STATE VERSION\r\n* Web Running 1\r\n").unwrap();
+    for name in ["web", "WEB"] {
+        assert_eq!(name_is_free(name, &distributions).unwrap_err().code, "conflict", "{name}");
+    }
+    assert!(name_is_free("web2", &distributions).is_ok() && name_is_free("web", &[]).is_ok());
+    let beside = beside(namesake("web", &distributions).unwrap());
+    assert!(beside.contains("means the service") && beside.contains("wsl --terminate Web"), "{beside}");
+}
+
+/// Requirement 15.10.
+#[test]
+fn a_path_is_converted_by_its_form() {
+    let of = |path: &str| converted("Ubuntu", Path::new(path));
+    let drive = |path: &str| Ok(Converted::Drive(path.into()));
+    let inside = |path: &str| Ok(Converted::Inside(path.into()));
+    assert_eq!(of(r"\\?\C:\Users\me\app"), drive(r"C:\Users\me\app"));
+    assert_eq!(of(r"d:\a b"), drive(r"d:\a b"));
+    for form in [r"\\wsl.localhost\Ubuntu\home\me", r"\\?\UNC\wsl.localhost\ubuntu\home\me", r"\\WSL$\Ubuntu\home\me"] {
+        assert_eq!(of(form), inside("/home/me"), "{form}");
+    }
+    assert_eq!(of(r"\\wsl.localhost\Ubuntu"), inside("/"));
+    for (other, why) in [
+        (r"\\wsl.localhost\Debian\home\me", "in the distribution Debian"),
+        (r"\\server\share\app", "another computer"),
+        (r"\\?\UNC\server\share\app", "another computer"),
+        (r"\\server", "another computer"),
+        (r"relative\app", "not that of a drive"),
+        (r"C:relative", "not that of a drive"),
+        (r"\\?\Volume{0}\app", "no text"),
+    ] {
+        assert!(of(other).unwrap_err().contains(why), "{other}: {:?}", of(other));
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_the_distribution_cannot_read_is_refused_before_the_build() {
+    let (installed, windows) = ubuntu();
+    let path = Path::new(r"C:\Users\me\app");
+    let read = async || windows.path("Ubuntu-24.04", path).await.map_err(|failure| failure.message);
+    installed.says("test -r /win/c/Users/me/app", Ok(""));
+    installed.says("wslpath -a -u C:\\Users\\me\\app", Ok("/win/c/Users/me/app\n"));
+    assert_eq!(read().await.unwrap(), "/win/c/Users/me/app");
+    installed.says("test -r /win/c/Users/me/app", Err(""));
+    assert!(read().await.unwrap_err().contains("not readable as /win/c"));
+    installed.says("wslpath", Err("wslpath: C:\\Users\\me\\app: Invalid argument"));
+    assert!(read().await.unwrap_err().contains("not mounted"));
+    installed.says("wslpath", Ok("\n"));
+    assert!(read().await.unwrap_err().contains("no path"));
+}
+
+/// Requirement 15.10: no value in an argument.
+#[tokio::test]
+async fn a_secret_goes_into_a_file_and_not_into_an_argument() {
+    let (installed, windows) = Installed::new(&[("Ubuntu", 2)]);
+    let folder = std::env::temp_dir().join(format!("hamn-wsl-secret-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    // The path of a drive, which only `wslpath` has to understand.
+    let given = [("TOKEN".to_owned(), OsString::from("very secret"))];
+    let made = secrets(&windows, "Ubuntu", &folder.join("private"), &given).await;
+    let written = std::fs::read(folder.join("private/secret-0")).unwrap();
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(folder.join("private/secret-0")).unwrap().permissions());
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(written, b"very secret");
+    #[cfg(unix)]
+    {
+        assert_eq!(mode & 0o777, 0o600);
+        // A path of this Mac is none of Windows.
+        assert_eq!(made.unwrap_err().code, "invalidRequest");
+    }
+    #[cfg(windows)]
+    drop(made);
+    assert!(!installed.asked.lock().unwrap().iter().any(|asked| asked.contains("very secret")));
+}
+
+#[test]
+fn docker_in_a_distribution_gets_the_recorded_engine_and_no_shell() {
+    let command = docker("Ubuntu 24.04", "/run/docker.sock", &["buildx", "build", "--build-arg", "A=$(b) c"]);
+    let arguments: Vec<_> = command.as_std().get_args().map(|argument| argument.to_str().unwrap()).collect();
+    assert_eq!(command.as_std().get_program(), "wsl.exe");
+    assert_eq!(arguments[..4], ["--distribution", "Ubuntu 24.04", "--exec", "env"]);
+    assert_eq!(arguments[6..9], ["docker", "--host", "unix:///run/docker.sock"]);
+    assert_eq!(arguments[9..], ["buildx", "build", "--build-arg", "A=$(b) c"]);
+}
+
+/// Hosted runners have no distribution, and `wsl.exe` says so or is missing:
+/// either is an answer, and none of them is a distribution that is on.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_tells_its_memory_and_that_a_distribution_is_not_on() {
+    let windows = Windows::default();
+    let available = windows.available_bytes().expect("Windows knows its memory");
+    assert!((1 << 20..1 << 50).contains(&available), "{available}");
+    assert!(!windows.is_running("hamn-has-no-such-distribution").await.unwrap_or(false));
+}

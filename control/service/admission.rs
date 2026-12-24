@@ -21,6 +21,7 @@ use super::{
     spec::Spec,
     store::{Holdings, LockName, On, Place, Record, Service, Store},
     wake::not_valid,
+    wsl::Windows,
 };
 use crate::{
     model::{Failure, Result},
@@ -102,6 +103,37 @@ pub async fn look(
     let _one = one_at_a_time(service.store).await?;
     judge(engines, service, site, spec, limits).await
 }
+/// Whether Windows has the memory of `spec`, before a distribution is started for
+/// it or an image is made (requirement 15.12). Early, and only that: two
+/// services that wake at once can both pass, and `promise` sees both.
+/// `replaced_used_bytes`: what the running container uses that this start
+/// replaces, else `Some(0)`. Linux: always `Ok(Ok(()))`.
+pub fn first_look(
+    windows: &Windows,
+    service: Service<'_>,
+    spec: &Spec,
+    replaced_used_bytes: Option<u64>,
+) -> Result<std::result::Result<(), Value>> {
+    if service.store.system != System::Windows {
+        return Ok(Ok(()));
+    }
+    let pressure =
+        accounting::windows_first_look(windows.available_bytes(), replaced_used_bytes, spec.wanted.memory_mib);
+    let reason = match pressure {
+        Some(accounting::Pressure::Normal) => return Ok(Ok(())),
+        Some(accounting::Pressure::Critical) => "memoryPressure",
+        None => "measurementFailed",
+    };
+    let measured =
+        Measured { total_mib: None, running_mib: None, pressure, left_mib: None, windows_left_mib: None };
+    let known = Known::read(service.store)?;
+    let others = known.services.iter().filter(|other| other.name != service.name);
+    let on = others.filter_map(|other| Some((&other.name, other.on.as_ref().ok()?.as_ref()?)));
+    let rows: Vec<_> = on
+        .map(|(name, on)| Row { name: name.clone(), memory_mib: Some(on.memory_mib.into()), verified: false })
+        .collect();
+    Ok(Err(refusal(service.name, spec, &recorded(service)?.limits, &measured, vec![reason], &rows)))
+}
 async fn one_at_a_time(store: &Store) -> Result<Lock> {
     store.lock(LockName::Admission, Duration::from_secs(60), &CancellationToken::new()).await
 }
@@ -133,6 +165,7 @@ async fn judge(
         boot_id: &site.kernel.boot_id,
         total_bytes: site.described.total_memory_bytes,
         available_bytes,
+        windows_bytes: engines.windows.available_bytes(),
         running: &own,
     };
     weigh(service, spec, limits, &known, &ground, &others)
@@ -288,6 +321,19 @@ async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&st
     });
     join_all(looks).await.into_iter().collect()
 }
+/// The recorded engines that are off, of those that may run something. Asks none.
+async fn off(engines: &Engines, known: &Known) -> BTreeMap<String, Look> {
+    let on = known.services.iter().filter(|service| !matches!(service.on, Ok(None)));
+    let holdings: BTreeMap<_, _> = on
+        .filter_map(|service| service.holdings.as_ref())
+        .map(|holdings| (&holdings.engine_id, &holdings.place))
+        .collect();
+    let looks = holdings.into_iter().map(|(id, place)| async move {
+        let is_off = tokio::time::timeout(OTHER, engines.is_off(place)).await;
+        matches!(is_off, Ok(Ok(true))).then(|| (id.clone(), Look::Off))
+    });
+    join_all(looks).await.into_iter().flatten().collect()
+}
 async fn answer(engines: &Engines, place: &Place, id: &str, store: &Store, known: &Known) -> Option<Look> {
     let engine = engines.engine(place).ok()?;
     let described = engine.describe().await.ok().filter(|described| described.id == id)?;
@@ -301,6 +347,8 @@ struct Ground<'a> {
     boot_id: &'a str,
     total_bytes: u64,
     available_bytes: u64,
+    /// The same of Windows, where services run on that.
+    windows_bytes: Option<u64>,
     running: &'a [Runs],
 }
 /// A member of `runningProfiles`: a service that is in the sum.
@@ -337,6 +385,10 @@ fn weigh(
         }
     }
 
+    let is_wsl = |holdings: &Option<Holdings>| {
+        holdings.as_ref().is_some_and(|holdings| matches!(holdings.place, Place::Wsl { .. }))
+    };
+    let in_wsl = known.services.iter().any(|one| one.name == service.name && is_wsl(&one.holdings));
     let mut records = Vec::new();
     for other in known.services.iter().filter(|other| other.name != service.name) {
         let on = match &other.on {
@@ -354,6 +406,11 @@ fn weigh(
                 });
             }
         };
+        // All distributions have one kernel, so what ran under another one ended
+        // when WSL did.
+        if in_wsl && matches!(on.place, Place::Wsl { .. }) && on.boot_id != ground.boot_id {
+            continue;
+        }
         if on.engine_id != ground.id && matches!(others.get(&on.engine_id), Some(Look::Silent)) {
             records.push(accounting::Record { boot_id: &on.boot_id, memory_mib: on.memory_mib });
             if on.boot_id == ground.boot_id {
@@ -375,7 +432,7 @@ fn weigh(
     };
     let computer = match service.store.system {
         System::Linux => Computer::Linux,
-        System::Windows => Computer::Windows { available_bytes: None },
+        System::Windows => Computer::Windows { available_bytes: ground.windows_bytes },
     };
     let measured = measure(service.name, spec.wanted.memory_mib, &kernel, Some(&own), &others, computer);
     Ok(decide(service.name, spec, limits, &measured, &rows))
@@ -384,7 +441,6 @@ fn row(running: &Running<'_>) -> Row {
     let limit = Some(running.limit_bytes).filter(|limit| *limit != 0);
     Row { name: running.service.to_owned(), memory_mib: limit.map(|bytes| bytes.div_ceil(1 << 20)), verified: true }
 }
-/// The members of a refusal are those of `refusal_json` in host/core/admission.c.
 fn decide(
     name: &str,
     spec: &Spec,
@@ -392,12 +448,11 @@ fn decide(
     measured: &Measured,
     running: &[Row],
 ) -> std::result::Result<(), Value> {
-    let pressure = measured.pressure.map(|pressure| match pressure {
-        accounting::Pressure::Normal => (policy::Pressure::Normal, "normal"),
-        accounting::Pressure::Critical => (policy::Pressure::Critical, "critical"),
-    });
     let snapshot = Snapshot {
-        pressure: pressure.map(|(pressure, _)| pressure),
+        pressure: measured.pressure.map(|pressure| match pressure {
+            accounting::Pressure::Normal => policy::Pressure::Normal,
+            accounting::Pressure::Critical => policy::Pressure::Critical,
+        }),
         total_memory_mib: measured.total_mib,
         running_memory_mib: measured.running_mib,
         load: None,
@@ -406,11 +461,20 @@ fn decide(
         battery: None,
     };
     let reasons = limits.refusals(&snapshot, spec.wanted.memory_mib);
-    if reasons.is_empty() {
-        return Ok(());
-    }
+    if reasons.is_empty() { Ok(()) } else { Err(refusal(name, spec, limits, measured, reasons, running)) }
+}
+/// Its members are those of `refusal_json` in host/core/admission.c.
+fn refusal(
+    name: &str,
+    spec: &Spec,
+    limits: &policy::Limits,
+    measured: &Measured,
+    reasons: Vec<&'static str>,
+    running: &[Row],
+) -> Value {
+    let pressure = measured.pressure.map(word);
     let values = json!({
-        "memoryPressure": pressure.map(|(_, word)| word),
+        "memoryPressure": pressure,
         "totalMemoryMiB": measured.total_mib,
         "runningMemoryMiB": measured.running_mib,
         "loadAverage1m": null,
@@ -428,7 +492,7 @@ fn decide(
         .iter()
         .map(|row| json!({"name": row.name, "memoryMiB": row.memory_mib, "verified": row.verified}))
         .collect();
-    Err(json!({
+    json!({
         "admission": "refused",
         "profile": name,
         "request": {"cpus": spec.wanted.cpus, "memoryMiB": spec.wanted.memory_mib},
@@ -442,7 +506,13 @@ fn decide(
             "minBatteryPercent": bounds.min_battery_percent,
         },
         "runningProfiles": running,
-    }))
+    })
+}
+fn word(pressure: accounting::Pressure) -> &'static str {
+    match pressure {
+        accounting::Pressure::Normal => "normal",
+        accounting::Pressure::Critical => "critical",
+    }
 }
 /// A refusal in words, for the message beside it.
 pub fn sentence(refusal: &Value) -> String {
@@ -458,6 +528,10 @@ pub fn sentence(refusal: &Value) -> String {
                 unlimited.join(", ")
             ),
             "measurementFailed" => "its memory cannot be measured".to_owned(),
+            // Only the first look at Windows judges without the engine.
+            "memoryPressure" if measured["totalMemoryMiB"].is_null() => {
+                format!("Windows has less than the {asked} MiB of this service available")
+            }
             "memoryPressure" => {
                 format!("less than the {asked} MiB of this service are available beside what the others may still use")
             }
@@ -491,7 +565,12 @@ pub struct Outlook {
 /// be missing in it.
 pub async fn outlook(engines: &Engines, store: &Store, names: &[String]) -> Outlook {
     let Ok(known) = Known::read(store) else { return Outlook::default() };
-    let looks = ask(engines, store, &known, None).await;
+    let looks = match store.system {
+        System::Linux => ask(engines, store, &known, None).await,
+        // No engine there has the kernel of this computer, and one that is only
+        // asked for nothing would still be started or kept on.
+        System::Windows => off(engines, &known).await,
+    };
     let available_bytes = available();
     let judged = |name: &String| {
         let service = store.service(name).ok()?;
@@ -537,7 +616,7 @@ fn would(
     holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;
     let Look::Answers { total_bytes, running, .. } = looks.get(&holdings.engine_id)? else { return None };
     let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
-    let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
+    let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, windows_bytes: None, running };
     weigh(service, spec, limits, known, &ground, looks).ok()
 }
 /// The four `HAMN_ADMISSION_*` of this process; `invalidRequest` for one that
