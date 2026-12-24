@@ -10,7 +10,10 @@ use crate::service::{
     store::{Kind, On, Outcome, TestHome},
     switch::{self, Purpose, Started},
 };
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -21,6 +24,19 @@ use tokio::{
 pub const HURRY: u64 = 2000;
 fn limits(ready_ms: u64) -> MachineLimits {
     MachineLimits { ready_ms, stop_ms: 1500, force_stop_ms: 1500, hold_ms: 100, ..driver::LIMITS }
+}
+
+/// Nobody listens there, and nobody is given it before the test does: a port
+/// that the system chooses it can give to the client of another test as well.
+fn free_address() -> SocketAddr {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let port = 20_000 + (std::process::id() * 61 + NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;
+        let address = SocketAddr::from(([127, 0, 0, 1], port as u16));
+        if std::net::TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
 }
 
 pub struct Bench {
@@ -71,7 +87,7 @@ impl Bench {
     }
     /// Registers it, with its container and closed. Its address, which is free.
     pub async fn add(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let free = free_address();
         self.home.add(name, &Self::config(id, free, 7, lines));
         let context = self.context(name);
         let service = context.service();
@@ -139,10 +155,12 @@ impl Bench {
         let container = service.names().name(&Object::Service(service.spec().unwrap().unwrap().number));
         self.engine.snapshot().containers.remove(&container).unwrap_or_default()
     }
-    /// Containers of the engine that run or are helpers.
+    /// Containers of the engine that run, or that no service needs while it is
+    /// off: helpers and probes, also those that were made and never started.
     pub fn busy(&self) -> Vec<String> {
+        let is_a_service = |name: &str| name.split('.').nth(3) == Some("service");
         let containers = self.engine.snapshot().containers;
-        containers.into_iter().filter(|(_, (running, _))| *running).map(|(name, _)| name).collect()
+        containers.into_iter().filter(|(name, (running, _))| *running || !is_a_service(name)).map(|(name, _)| name).collect()
     }
     pub async fn docker(&self, name: &str) -> Engine {
         reach(&self.context(name)).await.unwrap().0

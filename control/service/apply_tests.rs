@@ -80,6 +80,7 @@ async fn a_failure_leaves_nothing() {
     let run = async |label: &str, nth: usize| {
         let bench = Bench::new(label).await;
         let context = bench.context("web");
+        let tags = |tags: Vec<String>| tags.into_iter().filter(|tag| !tag.contains("hamn/helper")).collect::<Vec<_>>();
         let before = bench.engine.snapshot();
         if nth > 0 {
             bench.engine.fail("", nth, When::After, How::Status(500, "no"));
@@ -89,6 +90,7 @@ async fn a_failure_leaves_nothing() {
             let left = bench.engine.snapshot();
             assert!(!context.service().is_registered().unwrap(), "request {nth}");
             assert_eq!((left.containers, left.networks), (before.containers, before.networks), "request {nth}");
+            assert_eq!(tags(left.tags), tags(before.tags), "request {nth}");
         }
         (answer.is_ok(), bench.engine.requests().len())
     };
