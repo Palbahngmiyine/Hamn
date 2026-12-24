@@ -89,7 +89,7 @@ enum Done {
     Locked(Result<Lock>),
     Prepared(Result<Arc<Prepared>>),
     Admitted(Result<std::result::Result<admission::Promise, Value>>),
-    Started(Result<output::Output>),
+    Started(Result<()>),
     Connected(Result<()>),
     /// With the open ports when it never answered.
     Off(Vec<u16>),
@@ -119,8 +119,10 @@ struct Driver<'a> {
     /// must not take the open connections with it: the machine waits for the end
     /// of each.
     relay: Option<Arc<Relay>>,
+    /// Of `wake::start`; whatever ends the run ends it too.
+    output: output::Shared,
     /// From GUEST_CONNECTED until the service is told to stop.
-    output: Option<output::Output>,
+    on: bool,
     /// Since when, milliseconds since 1970.
     ready: Option<i64>,
     /// The number of the START_VM, for its `Watched`.
@@ -163,7 +165,8 @@ pub async fn run(
         prepared: None,
         promise: None,
         relay: None,
-        output: None,
+        output: output::Shared::default(),
+        on: false,
         ready: None,
         run: 0,
         early: None,
@@ -207,6 +210,7 @@ pub async fn run(
             (listen, deadline, open) = (output.listen, output.deadline, output.open_connections);
         }
         if driver.given_up {
+            output::finish(&driver.output).await;
             return End::Unconfirmed;
         }
         if driver.exit && open == 0 {
@@ -215,6 +219,9 @@ pub async fn run(
             driver.refusals.close();
             let _ = tokio::time::timeout(Duration::from_secs(1), driver.refusals.wait()).await;
             return if !released {
+                // It would go on to end what the next run starts.
+                driver.give_up().await;
+                output::finish(&driver.output).await;
                 End::Unconfirmed
             } else if stopping {
                 End::Stopped
@@ -299,9 +306,10 @@ impl Driver<'_> {
                     let _ = events.send(Happened::Relay(run, event));
                 }));
                 self.relay = Some(relay.clone());
+                let output = self.output.clone();
                 self.begin(async move {
                     Done::Started(
-                        wake::start(&context, &prepared, promise, &relay, move |what| {
+                        wake::start(&context, &prepared, promise, &relay, &output, move |what| {
                             let _ = watched.send(Happened::Watched(run, what));
                         })
                         .await,
@@ -320,13 +328,15 @@ impl Driver<'_> {
             Action::ForceStop => {
                 self.give_up().await;
                 let (relay, stop) = (self.relay.clone().expect("START_VM came first"), self.stop.clone());
+                let output = self.output.clone();
                 self.begin(async move {
-                    if wake::force(&context, &relay, &stop).await { Done::Off(Vec::new()) } else { Done::GivenUp }
+                    let is_off = wake::force(&context, &relay, &output, &stop).await;
+                    if is_off { Done::Off(Vec::new()) } else { Done::GivenUp }
                 })
             }
             Action::ReleaseVm => {
                 self.relay = None;
-                self.output = None;
+                self.on = false;
                 self.early = None;
                 self.ready = None;
                 self.prepared = None;
@@ -361,10 +371,10 @@ impl Driver<'_> {
             self.relay.clone().expect("START_VM came first"),
         );
         // Nobody listens in a service that was never on.
-        let ask = self.output.is_some() && self.ready.is_none() && self.outcome.exit_code.is_none();
-        let (output, stop) = (self.output.take(), self.stop.clone());
+        let ask = std::mem::take(&mut self.on) && self.ready.is_none() && self.outcome.exit_code.is_none();
+        let (output, stop) = (self.output.clone(), self.stop.clone());
         self.begin(async move {
-            wake::stop(&context, &prepared, &relay, output, ask, &stop).await.map_or(Done::GivenUp, Done::Off)
+            wake::stop(&context, &prepared, &relay, &output, ask, &stop).await.map_or(Done::GivenUp, Done::Off)
         })
     }
     fn take(&mut self, happened: Happened) {
@@ -392,8 +402,8 @@ impl Driver<'_> {
                     self.outcome.refusal = Some(refusal);
                     EventType::Refused.into()
                 }
-                Done::Started(Ok(output)) => {
-                    self.output = Some(output);
+                Done::Started(Ok(())) => {
+                    self.on = true;
                     self.queue.push_back(EventType::GuestConnected.into());
                     if let Some(end) = self.early.take() {
                         self.take(Happened::Watched(self.run, end));
@@ -441,7 +451,7 @@ impl Driver<'_> {
             }
             // The end that a stop asked for is part of that stop.
             Happened::Watched(run, _) if run != self.run => return,
-            Happened::Watched(_, end) if self.output.is_none() => {
+            Happened::Watched(_, end) if !self.on => {
                 self.early = Some(end);
                 return;
             }

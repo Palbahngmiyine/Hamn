@@ -188,3 +188,46 @@ async fn engine_goes_and_returns() {
     until("an answer", async || client(web).await.is_ok()).await;
     assert_eq!(bench.container("web").1.len(), 2);
 }
+
+/// The engine answers a run again that has given up on it, and another run is on
+/// meanwhile.
+#[tokio::test]
+async fn a_run_that_ended_unconfirmed_does_not_touch_the_next() {
+    let (bench, web) = Bench::on("d-unconfirmed").await;
+    // The question of the stop, and that of the forced one.
+    for nth in 1..=2 {
+        bench.engine.fail("GET /containers/json", nth, When::Before, How::Hold);
+    }
+    bench.stop("web").await.unwrap();
+    bench.start("web").await.unwrap();
+    let mut client = client(web).await.unwrap();
+    bench.engine.release();
+    let read = tokio::time::timeout(Duration::from_secs(3), tokio::io::AsyncReadExt::read_u8(&mut client)).await;
+    assert!(read.is_err(), "nobody asked the second run to stop: {read:?}");
+    assert!(bench.container("web").0 && bench.promised("web"));
+}
+
+/// The engine keeps the attachment of a container that it did not start.
+#[tokio::test]
+async fn the_output_of_a_start_that_failed_is_not_written_by_the_next() {
+    let bench = Bench::new("d-twice").await;
+    bench.engine.app(App { prints: b"hello\n".to_vec(), ..App::default() });
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let id = service.holdings().unwrap().unwrap().containers["7"].id.clone();
+    bench.engine.fail(&format!("POST /containers/{id}/start"), 1, When::Before, How::Status(500, "no"));
+    assert!(bench.start("web").await.is_err());
+    // This one is given up while it waits for the engine.
+    bench.engine.fail(&format!("POST /containers/{id}/start"), 1, When::Before, How::Hold);
+    let stop = async {
+        let asked = |one: &String| one.starts_with(&format!("POST /containers/{id}/start"));
+        until("the second start", async || bench.engine.requests().iter().filter(|one| asked(one)).count() == 2).await;
+        bench.stop("web").await.unwrap();
+    };
+    assert!(tokio::join!(bench.start("web"), stop).0.is_err());
+    bench.start("web").await.unwrap();
+    drop(client(web).await.unwrap());
+    bench.stop("web").await.unwrap();
+    let (lines, _) = output::tail(&service.dir().join("logs"), 50).unwrap();
+    assert_eq!(lines, ["hello"]);
+}

@@ -177,13 +177,15 @@ pub async fn admit(context: &Context, prepared: &Prepared) -> Result<std::result
 
 /// Outer helper, then the service; returns when the engine says that it runs,
 /// and only then lets go of the promise. `watched` hears of its end once.
+/// `output` has what it prints before it is started, and also after a failure.
 pub async fn start(
     context: &Context,
     prepared: &Prepared,
     mut promise: Promise,
     relay: &Relay,
+    output: &output::Shared,
     watched: impl FnOnce(Watched) + Send + 'static,
-) -> Result<Output> {
+) -> Result<()> {
     let engine = &prepared.site.engine;
     promise.keep();
     if !prepared.spec.connects.is_empty() {
@@ -200,12 +202,12 @@ pub async fn start(
         .attach(&prepared.container, false)
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
-    let output = Output::follow(attached, context.service().dir().join("logs"));
+    *output.lock().await = Some(Output::follow(attached, context.service().dir().join("logs")));
     engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
     let (engine, id) = (engine.clone(), prepared.container.clone());
     tokio::spawn(async move { watched(watch(&engine, &id).await) });
-    Ok(output)
+    Ok(())
 }
 /// Created, attached, not started.
 async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> Result<(String, Attached)> {
@@ -318,8 +320,8 @@ pub async fn connect(context: &Context, prepared: &Prepared, relay: &Relay) -> R
 /// Off in good order: SIGTERM to the service while its connections and output
 /// still flow, 3 s for what clients have to read, then the helpers; and then
 /// `clean` until the engine confirms it. Also right after a `start` that failed
-/// (`output` is `None` then) or a service that has ended by itself: what is off
-/// already is confirmed at once. Ends only with success; the driver's deadline
+/// or a service that has ended by itself: what is off already is confirmed at
+/// once. Ends only with success; the driver's deadline
 /// drops it, or `None`: the engine cannot be reached and `stop` fired (design 17.3: a
 /// logout does not wait for it). `ask`: the service never answered; the result
 /// is the ports that it has open instead.
@@ -327,23 +329,25 @@ pub async fn stop(
     context: &Context,
     prepared: &Prepared,
     relay: &Relay,
-    output: Option<Output>,
+    output: &output::Shared,
     ask: bool,
     stop: &CancellationToken,
 ) -> Option<Vec<u16>> {
     let ports = if ask { relay.ports().await } else { Vec::new() };
     let _ = prepared.site.engine.stop(&prepared.container, GRACE).await;
     relay.finish(Duration::from_secs(3)).await;
-    if let Some(output) = output {
-        output.finish().await;
-    }
+    output::finish(output).await;
     confirm(context, GRACE, stop).await.then_some(ports)
 }
 /// Off now: resets every connection first, since unread bytes keep the engine
 /// from ending a container.
-pub async fn force(context: &Context, relay: &Relay, stop: &CancellationToken) -> bool {
+pub async fn force(context: &Context, relay: &Relay, output: &output::Shared, stop: &CancellationToken) -> bool {
     relay.cancel().await;
-    confirm(context, Duration::ZERO, stop).await
+    let is_off = confirm(context, Duration::ZERO, stop).await;
+    if is_off {
+        output::finish(output).await;
+    }
+    is_off
 }
 async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -> bool {
     context.making.close();

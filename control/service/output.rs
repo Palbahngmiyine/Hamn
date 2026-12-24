@@ -6,9 +6,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, sync::Mutex};
 
 /// Of each of the two files, which are cut there and not at a line.
 const CAP: u64 = 10 << 20;
@@ -35,13 +36,28 @@ impl Output {
         });
         Self { task }
     }
-    /// Until the end of the stream, at most 2 s.
-    pub async fn finish(mut self) {
+    /// Until the end of the stream, at most 2 s. Dropped, it has to be called
+    /// again.
+    pub async fn finish(&mut self) {
         if tokio::time::timeout(FINISH, &mut self.task).await.is_err() {
             self.task.abort();
         }
     }
 }
+/// The output of a run, there for whoever ends it from before the start of the
+/// container on. A start that failed or was given up may have run, and an engine
+/// keeps the attachment of a container that it did not start, which would write
+/// what the next start prints a second time.
+pub type Shared = Arc<Mutex<Option<Output>>>;
+/// `Output::finish`, once; a call that is dropped leaves it to the next.
+pub async fn finish(output: &Shared) {
+    let mut output = output.lock().await;
+    if let Some(output) = &mut *output {
+        output.finish().await;
+    }
+    *output = None;
+}
+
 /// One line of Hamn in the file, such as that output was not received while
 /// nobody was attached.
 pub fn note(logs: &Path, line: &str) {
