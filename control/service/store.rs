@@ -762,7 +762,7 @@ fn version(config: &[u8]) -> String {
 #[cfg(test)]
 pub struct TestHome {
     pub path: PathBuf,
-    pub store: Store,
+    pub store: std::sync::Arc<Store>,
 }
 #[cfg(test)]
 impl TestHome {
@@ -776,7 +776,7 @@ impl TestHome {
         let path = std::env::temp_dir().join(format!("h-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let store = Store::at(Some(path.clone().into()), "1000", None).unwrap();
-        Self { path: fs::canonicalize(path).unwrap(), store }
+        Self { path: fs::canonicalize(path).unwrap(), store: store.into() }
     }
     /// A registered service with holdings.
     pub fn add(&self, name: &str, config: &str) {
