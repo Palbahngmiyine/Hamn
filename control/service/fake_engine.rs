@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     future::{Future, poll_fn},
+    io::ErrorKind::AddrInUse,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
     task::Poll,
@@ -144,12 +145,10 @@ impl Drop for FakeEngine {
 impl FakeEngine {
     /// With the image `app` and no container.
     pub async fn start() -> Self {
-        let (address, port) = {
-            let listener = listening(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-            let address = listener.local_addr().unwrap();
-            let (one, other) = tokio::join!(TcpStream::connect(address), listener.accept());
-            (address, (one.unwrap(), other.unwrap().0))
-        };
+        let listener = listening(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (one, other) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let port = (one.unwrap(), other.unwrap().0);
         let core = Arc::new(Core {
             address,
             _port: port,
@@ -160,7 +159,7 @@ impl FakeEngine {
         });
         let engine = Self { core };
         engine.image("app", Image::default());
-        engine.on();
+        engine.open(listener);
         engine
     }
     pub fn address(&self) -> SocketAddr {
@@ -230,9 +229,23 @@ impl FakeEngine {
     }
     /// Answers at the same address. The default bridge is another one then.
     pub fn on(&self) {
+        // A program that another test starts has a copy of the listener that
+        // `off` closed, until it is executed.
+        let begun = std::time::Instant::now();
+        let listener = loop {
+            match listening(self.core.address) {
+                Err(error) if error.kind() == AddrInUse && begun.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                listener => break listener.unwrap(),
+            }
+        };
+        self.open(listener);
+    }
+    fn open(&self, listener: TcpListener) {
         let mut state = self.core.state();
         assert!(state.door.is_none(), "the engine is on");
-        state.door = Some(listening(self.core.address));
+        state.door = Some(listener);
         state.epoch = CancellationToken::new();
         let id = state.id("network");
         state.networks.iter_mut().find(|network| network.name == "bridge").unwrap().id = id;
@@ -279,14 +292,14 @@ impl FakeEngine {
 
 /// Its connections have a small buffer, so that a client that does not read is
 /// noticed after little.
-fn listening(address: SocketAddr) -> TcpListener {
-    let socket = TcpSocket::new_v4().unwrap();
+fn listening(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v4()?;
     // On Windows this would let two programs have the port.
     #[cfg(unix)]
-    socket.set_reuseaddr(true).unwrap();
-    socket.set_send_buffer_size(64 << 10).unwrap();
-    socket.bind(address).unwrap();
-    socket.listen(1024).unwrap()
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(64 << 10)?;
+    socket.bind(address)?;
+    socket.listen(1024)
 }
 fn digest(text: &str) -> String {
     Sha256::digest(text).iter().map(|byte| format!("{byte:02x}")).collect()
