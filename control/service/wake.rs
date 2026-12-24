@@ -1,7 +1,8 @@
 //! One run of a service in the engine, step by step (design 17.3): prepare,
 //! promise, start, connect the inner helper, stop, clean. Each step is one
 //! function that may be dropped at any await: what it left is found by name,
-//! and `clean` puts it right. When a step runs is `driver`'s decision.
+//! and `clean` puts it right. Only a helper that is being made has no name yet,
+//! so whoever ends a run waits for that first. When a step runs is `driver`'s decision.
 use super::{
     admission::{self, Promise},
     engine::{Attached, Described, Engine, Engines, Fault, Reach},
@@ -29,7 +30,7 @@ use crate::{
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use serde_json::Value;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// What every step needs. Cheap to clone.
 #[derive(Clone)]
@@ -38,6 +39,9 @@ pub struct Context {
     pub engines: Engines,
     pub mesh: Mesh,
     pub name: String,
+    /// Helpers that an engine was asked to make. It goes on when the step that
+    /// asked is dropped, and finds no name for them before it is done.
+    pub making: TaskTracker,
 }
 impl Context {
     pub fn service(&self) -> Service<'_> {
@@ -205,11 +209,13 @@ pub async fn start(
 async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> Result<(String, Attached)> {
     let service = context.service();
     let command = helper_command(service, &prepared.spec, &prepared.container, &object)?;
-    let (id, _) = prepared
-        .site
-        .engine
-        .create(&service.names().name(&object), helper_body(service, &prepared.site.helper, &object, command))
+    let (name, body) =
+        (service.names().name(&object), helper_body(service, &prepared.site.helper, &object, command));
+    let engine = prepared.site.engine.clone();
+    let made = context.making.spawn(async move { engine.create(&name, body).await });
+    let (id, _) = made
         .await
+        .unwrap_or_else(|error| Err(Fault::Unknown(error.to_string())))
         .map_err(|fault| fault.failure("make a helper"))?;
     let attached = prepared.site.engine.attach(&id, true).await.map_err(|fault| fault.failure("attach to a helper"))?;
     Ok((id, attached))
@@ -335,6 +341,8 @@ pub async fn force(context: &Context, relay: &Relay, stop: &CancellationToken) -
     confirm(context, Duration::ZERO, stop).await
 }
 async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -> bool {
+    context.making.close();
+    context.making.wait().await;
     loop {
         match off(context, grace, Duration::from_secs(15), Probes::Leave).await {
             Ok(_) => return true,

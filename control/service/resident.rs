@@ -157,7 +157,7 @@ async fn keep(
     never_sleeps: bool,
     left: bool,
 ) {
-    let context = Context { store: host.store.clone(), engines: host.engines.clone(), mesh: host.mesh.clone(), name };
+    let context = Context { store: host.store.clone(), engines: host.engines.clone(), mesh: host.mesh.clone(), name, making: Default::default() };
     if left {
         tokio::select! { _ = stop.cancelled() => return, cleaned = wake::clean(&context, GRACE, Duration::from_secs(40), Probes::Leave) => if let Err(failure) = cleaned { eprintln!("hamn: {}", failure.message); } }
     }

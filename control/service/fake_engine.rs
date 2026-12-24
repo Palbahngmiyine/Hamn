@@ -47,6 +47,8 @@ pub enum How {
     Drop,
     /// Until `release` or the client goes.
     Hold,
+    /// So long, and then it goes on, also when the client has gone.
+    Slow(Duration),
     /// 200 with this body.
     Answer(Vec<u8>),
 }
@@ -597,6 +599,10 @@ impl Core {
             How::Drop => {}
             How::Status(status, message) => write(stream, no(status, message), false).await,
             How::Answer(body) => write(stream, Reply { body, ..told(200, json!(null)) }, false).await,
+            How::Slow(time) => {
+                tokio::time::sleep(time).await;
+                return true;
+            }
             How::Hold => {
                 let mut released = self.released.subscribe();
                 tokio::select! {

@@ -1,5 +1,5 @@
 use super::{
-    bench::{Bench, client},
+    bench::{Bench, client, until},
     *,
 };
 use crate::service::fake_engine::{How, When};
@@ -59,6 +59,26 @@ async fn gap_is_noted() {
     bench.open("web").await;
     client(web).await.unwrap();
     assert_eq!(notes(), 3);
+}
+
+/// The engine makes a helper that nobody waits for any more, and until then it
+/// says that there is none.
+#[tokio::test]
+async fn a_helper_that_is_being_made_does_not_stay() {
+    let bench = Bench::new("w-making").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let before = bench.engine.snapshot().containers;
+    let helper = bench.store.service("web").unwrap().names().name(&Object::InnerHelper);
+    // The probes of a wake are made before it.
+    let request = format!("POST /containers/create?name={helper}&");
+    bench.engine.fail(&request, 1, When::Before, How::Slow(Duration::from_millis(800)));
+    bench.open("web").await;
+    let waiting = tokio::spawn(client(web));
+    until("the helper is asked for", async || bench.engine.requests().iter().any(|one| one.starts_with(&request))).await;
+    bench.stop("web").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(bench.engine.snapshot().containers.keys().eq(before.keys()), "{:?}", bench.engine.snapshot().containers);
+    assert!(waiting.await.unwrap().is_err());
 }
 
 #[tokio::test]

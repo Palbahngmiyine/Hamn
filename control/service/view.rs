@@ -162,7 +162,7 @@ mod tests {
         let store = fake.home.store.clone();
         let mesh = super::super::mesh::Mesh::Sockets(store.clone());
         let openers = Openers { instead: Some(Opener::Systemd(fake.manager.clone())) };
-        (Context { store, engines: Engines::default(), mesh, name: "web".into() }, openers)
+        (Context { store, engines: Engines::default(), mesh, name: "web".into(), making: Default::default() }, openers)
     }
 
     /// Requirements 13.22 and 14.4: asleep only when a connection wakes it.

@@ -57,6 +57,7 @@ impl Bench {
             engines: self.engine.engines(),
             mesh: Mesh::Sockets(self.store.clone()),
             name: name.into(),
+            making: Default::default(),
         }
     }
     /// config.yaml of a service of 128 MiB with the image of this ID; `lines`

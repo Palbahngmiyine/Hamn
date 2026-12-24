@@ -82,7 +82,7 @@ async fn obey(
     let context = |name: &str| {
         store.service(name)?;
         let mesh = Mesh::Sockets(store.clone());
-        Ok(Context { store: store.clone(), engines: engines.clone(), mesh, name: name.to_owned() })
+        Ok(Context { store: store.clone(), engines: engines.clone(), mesh, name: name.to_owned(), making: Default::default() })
     };
     if operation == "vm apply" {
         let (request, name) = registration(request, until)?;

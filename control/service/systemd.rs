@@ -677,7 +677,7 @@ fn finish(mode: impl Future<Output = Result<i32>>) -> i32 {
 fn context(name: &str) -> Result<Context> {
     let store = Arc::new(Store::open()?);
     store.service(name)?;
-    Ok(Context { mesh: Mesh::Sockets(store.clone()), store, engines: Engines::default(), name: name.to_owned() })
+    Ok(Context { mesh: Mesh::Sockets(store.clone()), store, engines: Engines::default(), name: name.to_owned(), making: Default::default() })
 }
 #[cfg(windows)]
 async fn run(_: &str) -> Result<End> {

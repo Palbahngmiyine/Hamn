@@ -37,7 +37,7 @@ async fn what_is_not_supported_yet_is_refused_before_anything_is_made() {
     let home = TestHome::new("a-not-yet");
     let store = home.store.clone();
     let context =
-        Context { store: store.clone(), engines: Default::default(), mesh: Mesh::Sockets(store), name: "web".into() };
+        Context { store: store.clone(), engines: Default::default(), mesh: Mesh::Sockets(store), name: "web".into(), making: Default::default() };
     let build = FILE.replace("reference: app", "build: {context: .}");
     let data = format!("{FILE}  data: {{mountPoint: /data, sizeGiB: 1}}\n");
     let mut looks = request(FILE);

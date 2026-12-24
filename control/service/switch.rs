@@ -173,7 +173,7 @@ async fn open_targets(
     let names = context.store.set()?.targets(&context.name).map_err(wake::not_valid)?;
     let mut targets = Vec::with_capacity(names.len());
     for name in names {
-        let target = Context { name: name.clone(), ..context.clone() };
+        let target = Context { name: name.clone(), making: Default::default(), ..context.clone() };
         targets.push(match open_target(&target, openers, settings, cancel).await {
             Ok(result) => (name, result, None),
             Err(failure) => (name, "failed", Some(failure.message)),
