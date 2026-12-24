@@ -7,20 +7,42 @@ use serde_json::{Value, json};
 /// a subset of the `operations` names so each has a schema there. The
 /// `capabilities` listing itself is in neither, as before.
 pub fn describe() -> Value {
+    describe_for(CURRENT)
+}
+
+fn describe_for(platform: Platform) -> Value {
     let supported: Vec<_> = OPERATIONS
         .iter()
         .map(|(name, _)| *name)
-        .filter(|name| support(CURRENT, name) == Support::Supported)
+        .filter(|name| support(platform, name) == Support::Supported)
         .collect();
-    json!({"operations": OPERATIONS.iter().map(|(name, mutation)| operation(name, *mutation)).collect::<Vec<_>>(),
-        "platform": CURRENT.name(), "supportedOperations": supported,
+    let mut described = json!({"operations": OPERATIONS.iter().map(|(name, mutation)| operation_for(name, *mutation, platform)).collect::<Vec<_>>(),
+        "platform": platform.name(), "supportedOperations": supported,
         "formats": ["json", "ndjson"], "schemaVersion": 1,
         "invocation": "hamn --headless <operation> [--<argument> <value>]; vm operations name their VM with --profile <name>, vm up and vm down their directory with --workspace <path>",
         "runAsService": "To run an image, or an app with a Dockerfile, as a service on macOS: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. It sleeps when unused if idleSeconds is set, and vm status tells how it is.",
         "confirmation": "Mutations require explicit targets and --yes. TUI always confirms the target and impact.",
-        "cancellation": "Timeout and cancellation do not undo accepted mutations, except that vm apply --start goes back to the previous version; uncertain mutation results use outcomeUnknown."})
+        "cancellation": "Timeout and cancellation do not undo accepted mutations, except that vm apply --start goes back to the previous version; uncertain mutation results use outcomeUnknown."});
+    if platform == Platform::LinuxHost {
+        for (member, text) in [
+            ("invocation", "hamn --headless <operation> [--<argument> <value>]; vm operations name their service with --profile <name>"),
+            ("runAsService", "To run an image, or an app with a Dockerfile, as a service on Linux: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. A service is a container of the Docker Engine of this computer (Docker 25 or later); one on another computer is refused. It sleeps when unused if idleSeconds is set, and vm status tells how it is."),
+            ("serviceIsolation", "A service is a container and shares the kernel of the engine's computer with every other container; on macOS it has a VM of its own. It has the default rights of a Docker container without CAP_NET_RAW, a network of its own, no folder of the host and no published port. Programs on this computer can reach it by its IP address, also without listen. Services reach each other only by the names in connects. The values of env and secretEnv can be read with docker inspect by everyone who can use the engine."),
+            ("addressHeldBy", "While a service sleeps, a socket of the systemd user manager holds its address, and no process of Hamn runs. Without a systemd user manager the process hamn service-host holds the addresses of all services; when it ends, none of them wakes until the next vm start. Without loginctl enable-linger the user manager ends at the last logout, and the addresses with it. vm status tells which one in openedBy."),
+        ] {
+            described[member] = text.into();
+        }
+        described["notApplied"] = json!({
+            "rootGiB": "The engine sets no limit on the disk of a container.",
+            "data.sizeGiB": "The engine sets no limit on a volume. The number still cannot change.",
+            "cpus": "More than the engine has are lowered to what it has; an engine without a CPU limit sets none.",
+            "swap": "On an engine without a swap limit a service can use swap beyond memoryMiB.",
+        });
+    }
+    described
 }
 
+#[cfg(test)]
 fn operation(name: &str, mutation: bool) -> Value {
     operation_for(name, mutation, CURRENT)
 }
@@ -35,6 +57,8 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let access = name == "vm access";
     let vm_logs = name == "vm logs";
     let workspace = matches!(name, "vm up" | "vm down");
+    // Every supported operation of Linux is one on a service.
+    let linux_service = platform == Platform::LinuxHost && domain == "vm" && support(platform, name) == Support::Supported;
     let namespaced = domain == "k8s" && !matches!(resource, "contexts" | "namespaces" | "nodes");
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
@@ -69,7 +93,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
             if platform == Platform::Wsl {
                 json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}, "description":"Name of the WSL distribution, as vm list shows it"})
             } else {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}, "description":"Name of the VM, a Docker VM or a service, as vm list shows it"})
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}, "description": if linux_service { "Name of the service, as vm list shows it" } else { "Name of the VM, a Docker VM or a service, as vm list shows it" }})
             },
             domain == "vm" && !access,
         );
@@ -125,7 +149,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         }
     }
     if domain == "vm" && matches!(action, "create" | "configure" | "start" | "up")
-        && !(platform == Platform::Wsl && action == "start") {
+        && !(platform != Platform::MacVm && action == "start") {
         for (flag, unit) in [
             ("cpu", "virtual CPUs"),
             ("memory", "GiB of memory"),
@@ -148,17 +172,17 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if apply {
         add(
             "file",
-            json!({"type":"string", "minLength":1, "description":"Definition file: one YAML document with apiVersion hamn/v1, metadata.name equal to profile, and kind Profile (a Docker VM: spec holds the config.yaml settings, and omitted keys take their defaults) or Service (a VM that runs one image and sleeps when unused: vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read"}),
+            json!({"type":"string", "minLength":1, "description":if linux_service { "Definition file: one YAML document with apiVersion hamn/v1, kind Service and metadata.name equal to profile (vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read" } else { "Definition file: one YAML document with apiVersion hamn/v1, metadata.name equal to profile, and kind Profile (a Docker VM: spec holds the config.yaml settings, and omitted keys take their defaults) or Service (a VM that runs one image and sleeps when unused: vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read" }}),
             true,
         );
         add(
             "dry-run",
-            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for. For a service, version is the stored definition, the same value as definitionVersion of vm status; definitionVersion here is the hash of the file, and differs from it also when nothing changed"}),
+            json!({"type":"boolean", "default":false, "description":if linux_service { "Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none or unknown: the definition is unchanged, and only the build tells whether the image is. It asks the Docker Engine for the image and for Docker's check of image.build. warnings say what the change would lose, interrupt or be refused for, such as the files outside the data volume. version is the stored definition, the same value as definitionVersion of vm status" } else { "Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for. For a service, version is the stored definition, the same value as definitionVersion of vm status; definitionVersion here is the hash of the file, and differs from it also when nothing changed" }}),
             false,
         );
         add(
             "start",
-            json!({"type":"boolean", "default":false, "description":"For kind Service: start it with this definition and wait until it answers. A running version is stopped only once the new image is converted and the data disk is ready, and comes back if the new root disk cannot be made or the new version does not answer; the data disk is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer"}),
+            json!({"type":"boolean", "default":false, "description":if linux_service { "Start the service with this definition and wait until it answers. A running version is stopped only once the new container is there, and comes back if the new version does not answer; the data volume is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer" } else { "For kind Service: start it with this definition and wait until it answers. A running version is stopped only once the new image is converted and the data disk is ready, and comes back if the new root disk cannot be made or the new version does not answer; the data disk is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer" }}),
             false,
         );
     }
@@ -193,7 +217,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent"}),
+            json!({"type":"boolean", "default":false, "description":if linux_service { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
             false,
         );
     }
@@ -285,7 +309,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let mut operation = json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
         "arguments":arguments,
         "output": if request.streams_logs() {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}});
-    if platform == Platform::MacVm && let Some(impact) = request.service_impact() {
+    if platform == Platform::MacVm && let Some(impact) = request.service_impact(platform) {
         operation["serviceImpact"] = impact.into();
         // A caller that reads only the first one would take it for a service.
         operation["impact"] = format!("For a Docker VM: {} For a service see serviceImpact.", request.impact_for(platform)).into();
@@ -296,7 +320,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
 #[cfg(test)]
 mod platform {
     use super::*;
-    use crate::platform::Platform::*;
+    use crate::{platform::Platform::*, service::policy::resources::NotApplied};
 
     #[test]
     fn host_schema_distinguishes_engines_from_distributions() {
@@ -314,6 +338,56 @@ mod platform {
         assert_eq!(args["profile"]["pattern"], "^[A-Za-z0-9._-]+$");
         for flag in ["cpu", "memory", "disk"] {
             assert!(args.get(flag).is_none());
+        }
+    }
+
+    /// What Linux supports of `vm` is for services, so nothing there speaks of
+    /// a Docker VM or of the Mac.
+    #[test]
+    fn linux_describes_services_in_containers() {
+        let described = describe_for(LinuxHost);
+        let supported = described["supportedOperations"].as_array().unwrap();
+        let services = described["operations"].as_array().unwrap().iter().filter(|operation| {
+            supported.contains(&operation["name"]) && operation["name"].as_str().unwrap().starts_with("vm ")
+        });
+        let mut count = 0;
+        for operation in services {
+            count += 1;
+            let text = operation.to_string();
+            for word in ["VM", "Mac", "guest", "root disk", "data disk"] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+            assert!(operation.get("serviceImpact").is_none(), "{text}");
+            for flag in ["cpu", "memory", "disk"] {
+                assert!(operation["arguments"]["properties"].get(flag).is_none(), "{flag}: {text}");
+            }
+            for (option, schema) in operation["arguments"]["properties"].as_object().unwrap() {
+                assert!(schema["description"].is_string(), "{option}: {text}");
+            }
+        }
+        assert_eq!(count, 9);
+        assert!(described["runAsService"].as_str().unwrap().contains("as a service on Linux"));
+        // Requirement 13.13.
+        assert!(described["serviceIsolation"].as_str().unwrap().contains("shares the kernel"));
+        for holder in ["systemd", "hamn service-host", "enable-linger"] {
+            assert!(described["addressHeldBy"].as_str().unwrap().contains(holder), "{holder}");
+        }
+        let settings: Vec<_> = described["notApplied"].as_object().unwrap().keys().map(String::as_str).collect();
+        let known = [NotApplied::Cpus { applied: None }, NotApplied::DataGib, NotApplied::RootGib, NotApplied::Swap];
+        assert_eq!(settings, known.map(NotApplied::key));
+    }
+
+    /// Windows says what it said until it has services too, and macOS has its
+    /// own words.
+    #[test]
+    fn only_linux_has_the_texts_of_containers() {
+        for os in [MacVm, Wsl] {
+            let described = describe_for(os);
+            for member in ["serviceIsolation", "addressHeldBy", "notApplied"] {
+                assert!(described.get(member).is_none(), "{os:?} {member}");
+            }
+            assert!(described["runAsService"].as_str().unwrap().contains("as a service on macOS"));
+            assert!(!described.to_string().contains("docker inspect"));
         }
     }
 }
