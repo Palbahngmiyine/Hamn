@@ -23,6 +23,9 @@ pub struct Build {
     pub dockerfile: std::path::PathBuf,
     pub args: Vec<(String, String)>,
     pub secrets: Vec<String>,
+    /// Names whose values no output of the build may show: those of `secrets` and
+    /// of `secretEnv`.
+    pub hidden: Vec<String>,
 }
 
 /// Holds the values of `env` and `secretEnv`: no Debug, no Serialize.
@@ -118,6 +121,7 @@ pub fn source(definition: &Definition) -> Source {
             .filter_map(|(name, value)| Some((name?.to_owned(), value.to_owned())))
             .collect(),
         secrets: list(definition, "image.build.secrets"),
+        hidden: ["image.build.secrets", "secretEnv"].iter().flat_map(|key| list(definition, key)).collect(),
     });
     Source { reference: text(definition, "image.reference"), build }
 }
@@ -190,6 +194,7 @@ stored:
         assert_eq!(build.context, std::path::Path::new("/srv/web"));
         assert_eq!(build.dockerfile, std::path::Path::new("/srv/web/Dockerfile.web"));
         assert_eq!((build.args, build.secrets), (vec![("MODE".into(), "fast".into())], vec!["TOKEN".into()]));
+        assert_eq!(build.hidden, ["TOKEN", "KEY"]);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use super::{
     store::Place,
     transport,
 };
-use crate::model::Failure;
+use crate::{docker_build::Cli, model::Failure};
 use bollard::{
     Docker, body_full,
     errors::Error,
@@ -32,7 +32,7 @@ use bollard::{
         VolumeCreateRequest,
     },
     query_parameters::{
-        ContainerArchiveInfoOptions, CreateContainerOptions, DownloadFromContainerOptions, InspectContainerOptions,
+        ContainerArchiveInfoOptions, CreateContainerOptions, CreateImageOptions, DownloadFromContainerOptions, InspectContainerOptions,
         InspectNetworkOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, RemoveImageOptions,
         RemoveVolumeOptions, StartContainerOptions, StatsOptions, StopContainerOptions, TagImageOptions,
         UploadToContainerOptions, WaitContainerOptions,
@@ -44,6 +44,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt, io,
     net::Ipv4Addr,
+    path::PathBuf,
     pin::{Pin, pin},
     task::{Context, Poll, ready},
     time::Duration,
@@ -124,6 +125,9 @@ pub struct Engines {
     /// Places that have a fake engine of their own.
     #[cfg(test)]
     pub besides: Vec<(Place, std::net::SocketAddr)>,
+    /// In place of the Docker CLI. "" is none.
+    #[cfg(test)]
+    pub program: std::ffi::OsString,
 }
 impl Engines {
     /// Connects to nothing. Whether it is the recorded one is `wake::reach`'s.
@@ -140,7 +144,7 @@ impl Engines {
         if let Some(address) =
             self.besides.iter().find(|(other, _)| other == place).map(|(_, address)| *address).or(self.instead)
         {
-            return Engine::new(Reach::Tcp(address));
+            return Ok(Engine { program: self.program.clone(), ..Engine::new(Reach::Tcp(address))? });
         }
         Engine::new(Reach::Place(place.clone()))
     }
@@ -168,6 +172,8 @@ pub struct Engine {
     /// What goes on in this engine when its caller is dropped. That of
     /// `wake::Context` for an engine from `wake::reach`.
     pub making: TaskTracker,
+    #[cfg(test)]
+    program: std::ffi::OsString,
 }
 
 /// How long a call may take, from its connection to the last byte of the answer.
@@ -248,10 +254,34 @@ impl Engine {
     /// Connects to nothing yet.
     pub fn new(reach: Reach) -> crate::model::Result<Self> {
         let docker = transport::client(&reach).map_err(|error| Failure::new("operationFailed", error))?;
-        Ok(Self { docker, reach, patience: PATIENCE, making: TaskTracker::new() })
+        Ok(Self {
+            docker,
+            reach,
+            patience: PATIENCE,
+            making: TaskTracker::new(),
+            #[cfg(test)]
+            program: Default::default(),
+        })
     }
     pub fn docker(&self) -> &Docker {
         &self.docker
+    }
+    /// The Docker CLI, bound to this engine; `folder` is where it works.
+    pub fn cli(&self, folder: PathBuf) -> crate::model::Result<Cli> {
+        let endpoint = match &self.reach {
+            Reach::Place(Place::Wsl { distribution, .. }) => Err(Failure::new(
+                "unsupportedOnPlatform",
+                format!("Hamn cannot build an image in the distribution {distribution} yet"),
+            )),
+            Reach::Place(place) => Ok(place.to_string()),
+            #[cfg(test)]
+            Reach::Tcp(address) => Ok(format!("tcp://{address}")),
+        };
+        #[cfg(test)]
+        let program = self.program.clone();
+        #[cfg(not(test))]
+        let program = "docker".into();
+        Ok(Cli { program, endpoint: endpoint?, folder })
     }
     /// `Refused` for an engine that cannot run services: too old, or one for
     /// other containers.
@@ -428,9 +458,34 @@ impl Engine {
         let options = None::<RemoveVolumeOptions>;
         absent_is_done(self.ask(Call::Change, self.docker.remove_volume(name, options)).await)
     }
-    /// ID, architecture and declared `VOLUME`s.
+    /// By name, digest or ID.
     pub async fn image(&self, name: &str) -> Answer<Option<Image>> {
         self.find(name, self.docker.inspect_image(name)).await?.map(|found| self.image_of(found)).transpose()
+    }
+    /// Gets it from its registry as the engine does without a login, and nothing
+    /// but this one tag or digest. `progress` hears of each step. No limit of
+    /// its own: a pull that is dropped ends, and what came of it stays in the
+    /// engine for the next one.
+    pub async fn pull(&self, name: &str, mut progress: impl FnMut(&str)) -> Answer<()> {
+        let (repository, tag) = name.split_once('@').or_else(|| self.parts(name).ok()).unwrap_or((name, "latest"));
+        let options =
+            CreateImageOptions { from_image: Some(repository.into()), tag: Some(tag.into()), ..Default::default() };
+        let mut steps = pin!(self.docker.create_image(Some(options), None, None));
+        while let Some(step) = steps.next().await {
+            let step = step.map_err(|error| match error {
+                Error::DockerStreamError { error } => {
+                    Fault::Refused { status: 500, message: format!("{} answers: {}", self.reach, shown(&error)) }
+                }
+                error => self.fault(&error, Call::Change),
+            })?;
+            // The bytes of a layer come many times a second, with a member of
+            // their own; the rest is what happened.
+            if let Some(status) = step.status.filter(|_| step.progress_detail.is_none_or(|detail| detail.current.is_none()))
+            {
+                progress(&shown(&step.id.map_or(status.clone(), |id| format!("{id}: {status}"))));
+            }
+        }
+        Ok(())
     }
     pub async fn tag(&self, image_id: &str, tag: &str) -> Answer<()> {
         let (repository, tag) = self.parts(tag)?;
@@ -617,8 +672,9 @@ impl Engine {
         let (id, architecture) =
             found.id.zip(found.architecture).ok_or_else(|| self.broken("leaves out what every image has"))?;
         let config = found.config.unwrap_or_default();
+        let has_command = [config.entrypoint, config.cmd].into_iter().flatten().any(|words| !words.is_empty());
         let (volumes, user) = (config.volumes.unwrap_or_default(), config.user.unwrap_or_default());
-        Ok(Image { id, architecture, volumes, user })
+        Ok(Image { id, architecture, volumes, user, has_command })
     }
 }
 
@@ -628,6 +684,8 @@ pub struct Image {
     pub architecture: String,
     pub volumes: Vec<String>,
     pub user: String,
+    /// Its own `ENTRYPOINT` or `CMD`.
+    pub has_command: bool,
 }
 
 fn labelled(label: &str) -> Option<HashMap<String, Vec<String>>> {

@@ -3,7 +3,8 @@
 //!
 //! - `rules.rs` asks it and a real engine the same questions. Not asked there:
 //!   an engine that goes off and comes back (seen by hand with dockerd 29.1.3),
-//!   one without `MemoryLimit`, and the removal of an image that is in use.
+//!   one without `MemoryLimit`, the removal of an image that is in use, and a
+//!   pull, since a test downloads nothing.
 //! - A request that it does not know is 501, never a guess.
 //! - A change goes on when its client leaves, as in the real one, and ends when
 //!   the engine goes off.
@@ -181,6 +182,10 @@ impl FakeEngine {
         state.images.retain(|there| there.id != id);
         state.images.push(Stored { id: id.clone(), names: vec![name], image, helper: false });
         id
+    }
+    /// An image that the engine does not have and a pull gets.
+    pub fn registry(&self, name: &str, image: Image) {
+        self.core.state().registry.push((with_tag(name), image));
     }
     /// An image with the connection helper, as after a load. Its ID.
     pub fn helper(&self) -> String {
@@ -434,6 +439,7 @@ struct State {
     info: Value,
     version: Value,
     images: Vec<Stored>,
+    registry: Vec<(String, Image)>,
     containers: Vec<Container>,
     networks: Vec<Network>,
     volumes: BTreeMap<String, Volume>,
@@ -713,6 +719,7 @@ impl Core {
                 None => Err(no(404, format!("get {name}: no such volume"))),
             },
             ("DELETE", ["volumes", name]) => state.remove_volume(name),
+            ("POST", ["images", "create"]) => state.pull(&format!("{}:{}", request.text("fromImage"), request.text("tag"))),
             ("POST", ["images", "load"]) => state.load(&request.body),
             ("GET", ["images", name @ .., "json"]) => {
                 state.image(&name.join("/")).map(|at| told(200, state.images[at].json()))
@@ -1314,6 +1321,7 @@ impl State {
                 "KernelVersion": "6.8.0-139-generic", "Platform": {"Name": ""}, "Components": [],
             }),
             images: Vec::new(),
+            registry: Vec::new(),
             containers: Vec::new(),
             networks: vec![network("bridge", "172.17.0.0/16"), network("host", ""), network("none", "")],
             volumes: BTreeMap::new(),
@@ -1825,6 +1833,18 @@ impl State {
         let (full, id) = (with_tag(name), format!("sha256:{}", name.trim_start_matches("sha256:")));
         let found = self.images.iter().position(|image| image.id == id || image.names.contains(&full));
         found.ok_or_else(|| no(404, format!("No such image: {name}")))
+    }
+    fn pull(&mut self, name: &str) -> Answer {
+        let Some((name, image)) = self.registry.iter().find(|(there, _)| there == name).cloned() else {
+            let why = "repository does not exist or may require 'docker login'";
+            return Err(no(404, format!("pull access denied for {name}, {why}")));
+        };
+        let id = format!("sha256:{}", digest(&name));
+        self.images.push(Stored { id: id.clone(), names: vec![name.clone()], image, helper: false });
+        let layer = json!({"status": "Downloading", "progressDetail": {"current": 1, "total": 2}, "id": "0011223344"});
+        let steps = [json!({"status": format!("Pulling from {name}")}), layer, json!({"status": format!("Digest: {id}")})];
+        let body = steps.iter().map(|step| format!("{step}\r\n")).collect::<String>().into_bytes();
+        Ok(Reply { body, ..told(200, json!(null)) })
     }
     fn tag(&mut self, name: &str, request: &Request) -> Answer {
         let at = self.image(name)?;
