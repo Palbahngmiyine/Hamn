@@ -7,18 +7,20 @@
 //! answer of a step that was given up is dropped. Nothing that sends to the
 //! driver is ever awaited by it, except a step that was told to end.
 use super::{
-    clock,
+    admission, clock,
     listener::{Incoming, Listener},
+    mesh,
     mux::Refusal,
     output,
     policy::{
         Action, Event, EventType, FailureReason, Listening, Machine, MachineLimits, Outcome as Answered, Output, State,
     },
     relay::{self, Relay},
+    spec::Protocol,
     store::{LockName, Outcome, Record, Start},
     wake::{self, Context, Prepared, Watched},
 };
-use crate::{model::Result, private_files::Lock};
+use crate::{model::Result, platform, private_files::Lock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -26,7 +28,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Below TimeoutStopSec=30 together: 10 s grace, 3 s for the clients, 2 s for
 /// the output and 3 s for the helpers; then a kill and its confirmation.
@@ -68,14 +70,24 @@ pub struct Report {
     /// Of the program that runs it.
     pub program: String,
 }
-pub async fn report(_status: &Status) -> Report {
-    todo!()
+pub async fn report(status: &Status) -> Report {
+    Report {
+        state: status.state.into(),
+        token: status.token.clone(),
+        version: status.version.clone(),
+        ready_since_ms: status.ready_since_ms,
+        counts: match &status.relay {
+            Some(relay) => Some(relay.counts().await),
+            None => None,
+        },
+        program: platform::version().into(),
+    }
 }
 
 enum Done {
     Locked(Result<Lock>),
     Prepared(Result<Arc<Prepared>>),
-    Admitted(Result<std::result::Result<super::admission::Promise, Value>>),
+    Admitted(Result<std::result::Result<admission::Promise, Value>>),
     Started(Result<output::Output>),
     Connected(Result<()>),
     /// With the open ports when it never answered.
@@ -101,7 +113,7 @@ struct Driver<'a> {
     running: Option<(CancellationToken, JoinHandle<()>)>,
     lock: Option<Lock>,
     prepared: Option<Arc<Prepared>>,
-    promise: Option<super::admission::Promise>,
+    promise: Option<admission::Promise>,
     /// From START_VM to RELEASE_VM; the steps borrow it. A step that is given up
     /// must not take the open connections with it: the machine waits for the end
     /// of each.
@@ -115,6 +127,8 @@ struct Driver<'a> {
     /// An end that was seen before `Started` was.
     early: Option<Watched>,
     outcome: Outcome,
+    /// Failure answers on their way to clients.
+    refusals: TaskTracker,
     /// Failures in a row and the time of the last, as the file has them.
     history: (u32, Option<i64>),
     stop: CancellationToken,
@@ -153,6 +167,7 @@ pub async fn run(
         run: 0,
         early: None,
         outcome: Outcome::default(),
+        refusals: TaskTracker::new(),
         history: (0, None),
         stop: stop.clone(),
         exit: false,
@@ -194,6 +209,10 @@ pub async fn run(
             return End::Unconfirmed;
         }
         if driver.exit && open == 0 {
+            // The process can end with this run, and an answer with it. After
+            // a hold all have gone long ago; a `vm stop` waits for them a second.
+            driver.refusals.close();
+            let _ = tokio::time::timeout(Duration::from_secs(1), driver.refusals.wait()).await;
             return if !released {
                 End::Unconfirmed
             } else if stopping {
@@ -368,6 +387,7 @@ impl Driver<'_> {
                     EventType::Admitted.into()
                 }
                 Done::Admitted(Ok(Err(refusal))) => {
+                    self.outcome.message = Some(admission::sentence(&refusal));
                     self.outcome.refusal = Some(refusal);
                     EventType::Refused.into()
                 }
@@ -463,8 +483,26 @@ impl Driver<'_> {
         self.queue.push_back(EventType::ConnectionOpened.into());
         self.relay.as_ref().expect("the machine accepts only while the service is ready").forward(incoming);
     }
-    fn refuse(&self, _incoming: Incoming, _why: Refusal, _retry_after_ms: u64) {
-        todo!("spawn Conn::refuse or mesh::asked and Asked::refuse")
+    fn refuse(&self, incoming: Incoming, why: Refusal, retry_after_ms: u64) {
+        let context = self.context.clone();
+        // Nothing is prepared when the lock or `prepare` failed. A definition
+        // that cannot be read names no protocol, and then the answer is a reset.
+        let protocol = || match &self.prepared {
+            Some(prepared) => prepared.spec.protocol,
+            None => context.service().spec().ok().flatten().map_or(Protocol::Tcp, |spec| spec.protocol),
+        };
+        match incoming {
+            Incoming::Client(client) => {
+                self.refusals.spawn(client.refuse(protocol(), why, retry_after_ms));
+            }
+            Incoming::Service(stream) => {
+                self.refusals.spawn(async move {
+                    if let Some(asked) = mesh::asked(&context.store, &context.name, stream).await {
+                        asked.refuse(why).await;
+                    }
+                });
+            }
+        }
     }
     fn record(&mut self, output: &Output) {
         let mut outcome = std::mem::take(&mut self.outcome);
