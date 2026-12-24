@@ -24,7 +24,6 @@ containers! {
     engine transport store spec clock
 }
 #[cfg(test)]
-#[allow(dead_code, reason = "the tests that use it come with those bodies")]
 mod fake_engine;
 #[cfg(test)]
 mod send_check;
