@@ -1,9 +1,14 @@
 //! Whether the memory is there: what is measured, under which lock, and the
-//! record that promises it. The decision itself is `policy::Limits`.
-//! A refusal is the object of macOS.
+//! record that promises it. The decision itself is `policy::Limits`, and
+//! `policy::accounting` has what counts. A refusal is the object of macOS.
+//!
+//! Every engine that a service of this home is recorded in is asked, since
+//! those on one kernel share its memory. The engine of the service itself has
+//! to answer. Another one has `OTHER` for it, because a wake holds the lock
+//! meanwhile; without an answer its services count as their on-records say.
 use super::{
     clock,
-    engine::Engines,
+    engine::{Answer, Engine, Engines},
     policy::{
         self, Snapshot,
         accounting::{self, Computer, Kernel, Measured, Other, Running, measure},
@@ -12,17 +17,20 @@ use super::{
     },
     probe::{self, Site},
     spec::Spec,
-    store::{LockName, On, Record, Service, Store},
+    store::{Holdings, LockName, On, Place, Record, Service, Store},
     wake::not_valid,
 };
 use crate::{
     model::{Failure, Result},
     private_files::Lock,
 };
-use futures_util::future::join_all;
+use futures_util::future::{join_all, try_join_all};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::CString, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+/// How long an engine has that nobody needs for this start.
+const OTHER: Duration = Duration::from_secs(2);
 
 /// The lock is held until this is dropped: when the engine says that the
 /// container runs, or the start has failed. Dropped before `keep`, it also
@@ -49,16 +57,16 @@ impl Drop for Promise {
 /// its own that does not answer, or a value that cannot be read, is an `Err`;
 /// so is a damaged on-record of a service that this engine does not have.
 /// The limits are those of service-admission.json. Writes the on-record before
-/// it returns `Ok(Ok(_))`.
+/// it returns `Ok(Ok(_))`. Lifecycle lock held.
 pub async fn promise(
-    _engines: &Engines,
+    engines: &Engines,
     service: Service<'_>,
     site: &Site,
     spec: &Spec,
 ) -> Result<std::result::Result<Promise, Value>> {
     let limits = recorded(service)?.limits;
     let lock = one_at_a_time(service.store).await?;
-    if let Err(refusal) = judge(service, site, spec, &limits).await? {
+    if let Err(refusal) = judge(engines, service, site, spec, &limits).await? {
         return Ok(Err(refusal));
     }
     let on = On {
@@ -77,15 +85,23 @@ pub async fn promise(
 }
 /// The same question before a replacement: `spec` with `limits`, while what
 /// the service has now counts as gone (requirement 12.21). Promises nothing.
+/// Lifecycle lock not held: it is taken here (60 s) where a helper has to read
+/// the memory, whose name is that of a helper of a wake.
 pub async fn look(
-    _engines: &Engines,
+    engines: &Engines,
     service: Service<'_>,
     site: &Site,
     spec: &Spec,
     limits: &policy::Limits,
 ) -> Result<std::result::Result<(), Value>> {
+    let _alone = if site.kernel.here {
+        None
+    } else {
+        let lifecycle = LockName::Lifecycle(service.name.to_owned());
+        Some(service.store.lock(lifecycle, Duration::from_secs(60), &CancellationToken::new()).await?)
+    };
     let _one = one_at_a_time(service.store).await?;
-    judge(service, site, spec, limits).await
+    judge(engines, service, site, spec, limits).await
 }
 async fn one_at_a_time(store: &Store) -> Result<Lock> {
     store.lock(LockName::Admission, Duration::from_secs(60), &CancellationToken::new()).await
@@ -93,97 +109,269 @@ async fn one_at_a_time(store: &Store) -> Result<Lock> {
 fn boot() -> Result<String> {
     clock::boot().map_err(|error| Failure::new("operationFailed", format!("cannot tell the boot: {error}")))
 }
-/// What another service of this home may use.
-struct Row {
-    name: String,
-    memory_mib: u64,
-    /// Seen in its engine, not only recorded.
-    verified: bool,
-}
-/// Admission lock held. The containers of this home in the engine of `site`,
-/// and what is recorded as on in others, which are not asked.
+/// Admission lock held.
 async fn judge(
+    engines: &Engines,
     service: Service<'_>,
     site: &Site,
     spec: &Spec,
     limits: &policy::Limits,
 ) -> Result<std::result::Result<(), Value>> {
-    let (engine, store) = (&site.engine, service.store);
-    let (mut ids, mut elsewhere, mut rows) = (Vec::new(), Vec::new(), Vec::new());
-    let here = boot()?;
-    for name in store.services()? {
-        let other = store.service(&name)?;
-        // Without its holdings one of this engine counts all the same, by the
-        // labels of what runs, as nobody's that a start would replace.
-        let mut is_here = name == service.name;
-        if let Ok(Some(holdings)) = other.recorded() {
-            is_here |= holdings.engine_id == site.described.id;
-            ids.extend(holdings.containers.into_values().map(|made| made.id));
-        }
-        if !is_here
-            && let Some(on) = other.read::<On>(Record::On).map_err(|failure| Failure {
-                message: format!(
-                    "whether service {name} is on cannot be told: {}; vm stop --profile {name} ends it",
-                    failure.message
-                ),
-                ..failure
-            })?
-            && on.host_boot == here
-            && on.engine_id != site.described.id
-        {
-            rows.push(Row { name, memory_mib: on.memory_mib.into(), verified: false });
-            elsewhere.push((on.boot_id, on.memory_mib));
-        }
-    }
-    let measuring = "measure the memory of the running services";
-    let listed = engine.containers(&store.home.label()).await.map_err(|fault| fault.failure(measuring))?;
-    let counted: Vec<_> = listed
-        .iter()
-        .filter(|container| container.running)
-        .filter_map(|container| {
-            let recorded = ids.contains(&container.id);
-            Some((container, store.home.counted(&container.name, &container.labels, recorded)?))
-        })
-        .collect();
-    let used = join_all(counted.iter().map(|(container, _)| engine.used_bytes(&container.id))).await;
-    let mut own = Vec::new();
-    for ((container, what), used) in counted.iter().zip(used) {
-        let limit_bytes = container.limits.memory.max(0) as u64;
-        own.push(Running {
-            id: &container.id,
-            service: &what.service,
-            owned: what.owned,
-            limit_bytes,
-            used_bytes: used.map_err(|fault| fault.failure(measuring))?,
-        });
-        if !(what.owned && what.service == service.name) {
-            rows.push(Row { name: what.service.clone(), memory_mib: limit_bytes >> 20, verified: true });
-        }
-    }
-    let recorded: Vec<_> =
-        elsewhere.iter().map(|(boot_id, memory_mib)| accounting::Record { boot_id, memory_mib: *memory_mib }).collect();
-    let kernel = Kernel {
-        boot_id: &site.kernel.boot_id,
-        total_bytes: Some(site.described.total_memory_bytes),
-        available_bytes: Some(available(service, site).await?),
+    let known = Known::read(service.store)?;
+    let id = site.described.id.as_str();
+    let (own, others) =
+        tokio::join!(running(&site.engine, service.store, &known), ask(engines, service.store, &known, Some(id)));
+    let own = own.map_err(|fault| fault.failure("measure the memory of the running services"))?;
+    // After what the services use: what one of them takes meanwhile is counted
+    // twice then, and in the other order not at all.
+    let available_bytes = if site.kernel.here {
+        available().ok_or_else(|| Failure::new("operationFailed", "cannot read the available memory of this computer"))?
+    } else {
+        probe::machine(&site.engine, service, &site.helper).await?.available_bytes
     };
-    let computer = match store.system {
+    let ground = Ground {
+        id,
+        boot_id: &site.kernel.boot_id,
+        total_bytes: site.described.total_memory_bytes,
+        available_bytes,
+        running: &own,
+    };
+    weigh(service, spec, limits, &known, &ground, &others)
+}
+/// `MemAvailable` of this computer.
+fn available() -> Option<u64> {
+    accounting::available_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// What is recorded of the services of this home.
+struct Known {
+    /// Of this computer, now.
+    boot: String,
+    services: Vec<Recorded>,
+}
+struct Recorded {
+    name: String,
+    /// `None`: none, or not readable. What runs is found by its labels then,
+    /// and counts as nobody's that a start would replace.
+    holdings: Option<Holdings>,
+    /// Without one from before this computer started.
+    on: Result<Option<On>>,
+}
+impl Known {
+    fn read(store: &Store) -> Result<Self> {
+        let boot = boot()?;
+        let mut services = Vec::new();
+        for name in store.services()? {
+            let service = store.service(&name)?;
+            let on = service.read::<On>(Record::On);
+            let on = on.map(|on| on.filter(|on| clock::same_boot(&on.host_boot, &boot)));
+            services.push(Recorded { holdings: service.recorded().ok().flatten(), on, name });
+        }
+        Ok(Self { boot, services })
+    }
+    fn on(&self) -> impl Iterator<Item = &On> {
+        self.services.iter().filter_map(|service| service.on.as_ref().ok()?.as_ref())
+    }
+    /// The recorded engines by their IDs, and the places that lead to each.
+    fn engines(&self) -> BTreeMap<&str, Vec<&Place>> {
+        let mut engines = BTreeMap::<_, Vec<_>>::new();
+        let holdings = self.services.iter().filter_map(|service| service.holdings.as_ref());
+        let holdings = holdings.map(|holdings| (holdings.engine_id.as_str(), &holdings.place));
+        for (id, place) in holdings.chain(self.on().map(|on| (on.engine_id.as_str(), &on.place))) {
+            let places = engines.entry(id).or_default();
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        engines
+    }
+    /// The kernel of another engine, as its services were switched on. A helper
+    /// there could be left behind, where nothing looks for it. An engine of
+    /// which this is not known shares the memory of `own`, which can only refuse.
+    fn kernel<'a>(&'a self, engine_id: &str, own: &'a str) -> &'a str {
+        let mut holdings = self.services.iter().filter_map(|service| service.holdings.as_ref());
+        if holdings.any(|holdings| holdings.engine_id == engine_id && holdings.shared_kernel.is_some()) {
+            return &self.boot;
+        }
+        let kernels = || self.on().filter(|on| on.engine_id == engine_id).map(|on| on.boot_id.as_str());
+        kernels().find(|kernel| *kernel == own).or(kernels().next()).unwrap_or(own)
+    }
+}
+
+/// A running service container, see `accounting::Running`.
+struct Runs {
+    id: String,
+    service: String,
+    owned: bool,
+    limit_bytes: u64,
+    used_bytes: Option<u64>,
+}
+impl Runs {
+    fn counted(&self) -> Running<'_> {
+        Running {
+            id: &self.id,
+            service: &self.service,
+            owned: self.owned,
+            limit_bytes: self.limit_bytes,
+            used_bytes: self.used_bytes,
+        }
+    }
+}
+/// The service containers of this home that run in `engine`.
+async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<Vec<Runs>> {
+    let recorded = |id: &String| {
+        let mut holdings = known.services.iter().filter_map(|service| service.holdings.as_ref());
+        holdings.any(|holdings| holdings.containers.values().any(|made| made.id == *id))
+    };
+    let listed = engine.containers(&store.home.label()).await?;
+    let counted = listed.iter().filter(|container| container.running).filter_map(|container| {
+        Some((container, store.home.counted(&container.name, &container.labels, recorded(&container.id))?))
+    });
+    let running = counted.map(|(container, what)| async move {
+        let used_bytes = engine.used_bytes(&container.id).await?;
+        // A service that went to sleep since the list has no memory to read,
+        // and none is promised to it.
+        if used_bytes.is_none() && !engine.container(&container.id).await?.is_some_and(|now| now.running) {
+            return Ok(None);
+        }
+        Ok(Some(Runs {
+            id: container.id.clone(),
+            service: what.service,
+            owned: what.owned,
+            limit_bytes: container.limits.memory.max(0) as u64,
+            used_bytes,
+        }))
+    });
+    Ok(try_join_all(running).await?.into_iter().flatten().collect())
+}
+
+/// What an engine says that has only to be looked at.
+enum Look {
+    Answers { total_bytes: u64, running: Vec<Runs> },
+    /// Not reached, not in time, not to the end, or another engine is there.
+    Silent,
+    /// Nothing can run there.
+    Off,
+}
+/// All recorded engines but `except`, side by side, within `OTHER`.
+async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&str>) -> BTreeMap<String, Look> {
+    let recorded = known.engines().into_iter().filter(|(id, _)| Some(*id) != except);
+    let looks = recorded.map(|(id, places)| async move {
+        let look = async {
+            let mut off = 0;
+            for place in &places {
+                match engines.is_off(place).await {
+                    Ok(true) => off += 1,
+                    Ok(false) => {
+                        if let Some(answer) = answer(engines, place, id, store, known).await {
+                            return answer;
+                        }
+                    }
+                    // Asking a distribution that may be off could start it.
+                    Err(_) => {}
+                }
+            }
+            if off == places.len() { Look::Off } else { Look::Silent }
+        };
+        (id.to_owned(), tokio::time::timeout(OTHER, look).await.unwrap_or(Look::Silent))
+    });
+    join_all(looks).await.into_iter().collect()
+}
+async fn answer(engines: &Engines, place: &Place, id: &str, store: &Store, known: &Known) -> Option<Look> {
+    let engine = engines.engine(place).ok()?;
+    let described = engine.describe().await.ok().filter(|described| described.id == id)?;
+    let running = running(&engine, store, known).await.ok()?;
+    Some(Look::Answers { total_bytes: described.total_memory_bytes, running })
+}
+
+/// The engine of the service that would start, and the kernel under it.
+struct Ground<'a> {
+    id: &'a str,
+    boot_id: &'a str,
+    total_bytes: u64,
+    available_bytes: u64,
+    running: &'a [Runs],
+}
+/// A member of `runningProfiles`: a service that is in the sum.
+struct Row {
+    name: String,
+    /// `None`: its container has no limit.
+    memory_mib: Option<u64>,
+    /// Seen in its engine, not only recorded.
+    verified: bool,
+}
+/// Whether `service` with `spec` may start on `ground`, beside what runs there
+/// and in `others`. `Err`: that cannot be told, because of a damaged on-record
+/// of a service that this engine does not have.
+fn weigh(
+    service: Service<'_>,
+    spec: &Spec,
+    limits: &policy::Limits,
+    known: &Known,
+    ground: &Ground<'_>,
+    others: &BTreeMap<String, Look>,
+) -> Result<std::result::Result<(), Value>> {
+    let own: Vec<_> = ground.running.iter().map(Runs::counted).collect();
+    let mut rows: Vec<_> = own.iter().filter(|runs| !(runs.owned && runs.service == service.name)).map(row).collect();
+
+    let mut answers = Vec::new();
+    for (id, look) in others.iter().filter(|(id, _)| *id != ground.id) {
+        if let Look::Answers { running, .. } = look {
+            let running: Vec<_> = running.iter().map(Runs::counted).collect();
+            let boot_id = known.kernel(id, ground.boot_id);
+            if boot_id == ground.boot_id {
+                rows.extend(running.iter().map(row));
+            }
+            answers.push((boot_id, running));
+        }
+    }
+
+    let mut records = Vec::new();
+    for other in known.services.iter().filter(|other| other.name != service.name) {
+        let on = match &other.on {
+            Ok(Some(on)) => on,
+            Ok(None) => continue,
+            // What this engine runs of it has been counted.
+            Err(_) if other.holdings.as_ref().is_some_and(|holdings| holdings.engine_id == ground.id) => continue,
+            Err(failure) => {
+                return Err(Failure {
+                    message: format!(
+                        "whether service {} is on cannot be told: {}; vm stop --profile {0} ends it",
+                        other.name, failure.message
+                    ),
+                    ..failure.clone()
+                });
+            }
+        };
+        if on.engine_id != ground.id && matches!(others.get(&on.engine_id), Some(Look::Silent)) {
+            records.push(accounting::Record { boot_id: &on.boot_id, memory_mib: on.memory_mib });
+            if on.boot_id == ground.boot_id {
+                rows.push(Row { name: other.name.clone(), memory_mib: Some(on.memory_mib.into()), verified: false });
+            }
+        }
+    }
+    rows.sort_by(|one, other| one.name.cmp(&other.name));
+
+    let others: Vec<_> = answers
+        .iter()
+        .map(|(boot_id, running)| Other::Answers { boot_id, running })
+        .chain([Other::Silent { recorded: &records }])
+        .collect();
+    let kernel = Kernel {
+        boot_id: ground.boot_id,
+        total_bytes: Some(ground.total_bytes),
+        available_bytes: Some(ground.available_bytes),
+    };
+    let computer = match service.store.system {
         System::Linux => Computer::Linux,
         System::Windows => Computer::Windows { available_bytes: None },
     };
-    let others = [Other::Silent { recorded: &recorded }];
     let measured = measure(service.name, spec.wanted.memory_mib, &kernel, Some(&own), &others, computer);
     Ok(decide(service.name, spec, limits, &measured, &rows))
 }
-/// `MemAvailable` of the kernel under the engine.
-async fn available(service: Service<'_>, site: &Site) -> Result<u64> {
-    if site.kernel.here
-        && let Ok(text) = std::fs::read_to_string("/proc/meminfo")
-        && let Some(bytes) = accounting::available_bytes(&text)
-    {
-        return Ok(bytes);
-    }
-    Ok(probe::machine(&site.engine, service, &site.helper).await?.available_bytes)
+fn row(running: &Running<'_>) -> Row {
+    let limit = Some(running.limit_bytes).filter(|limit| *limit != 0);
+    Row { name: running.service.to_owned(), memory_mib: limit.map(|bytes| bytes.div_ceil(1 << 20)), verified: true }
 }
 /// The members of a refusal are those of `refusal_json` in host/core/admission.c.
 fn decide(
@@ -250,8 +438,14 @@ pub fn sentence(refusal: &Value) -> String {
     let asked = &refusal["request"]["memoryMiB"];
     let measured = &refusal["measured"];
     let reasons = refusal["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let running = || refusal["runningProfiles"].as_array().into_iter().flatten();
+    let unlimited: Vec<_> = running().filter(|row| row["memoryMiB"].is_null()).filter_map(|row| row["name"].as_str()).collect();
     let mut words: Vec<_> = reasons
         .map(|reason| match reason {
+            "measurementFailed" if !unlimited.is_empty() => format!(
+                "the memory of the running services cannot be summed up, since a container with the labels of {} has no memory limit",
+                unlimited.join(", ")
+            ),
             "measurementFailed" => "its memory cannot be measured".to_owned(),
             "memoryPressure" => {
                 format!("less than the {asked} MiB of this service are available beside what the others may still use")
@@ -263,8 +457,7 @@ pub fn sentence(refusal: &Value) -> String {
             other => other.to_owned(),
         })
         .collect();
-    let running = refusal["runningProfiles"].as_array().into_iter().flatten();
-    let running: Vec<_> = running.filter_map(|row| row["name"].as_str()).collect();
+    let running: Vec<_> = running().filter_map(|row| row["name"].as_str()).collect();
     words.push(if running.is_empty() {
         "no other service runs".into()
     } else {
@@ -274,13 +467,28 @@ pub fn sentence(refusal: &Value) -> String {
 }
 /// For `vm list` and `vm status`: what a wake of each would be told now, from
 /// one look at the engines, within 2 s. Runs no helper and starts no
-/// distribution; a service that cannot be judged without is absent.
+/// distribution; a service that cannot be judged without is absent. Waits for
+/// no lock, so a service that starts at this moment can be missing in it.
 pub async fn outlook(
-    _engines: &Engines,
-    _store: &Store,
-    _names: &[String],
+    engines: &Engines,
+    store: &Store,
+    names: &[String],
 ) -> BTreeMap<String, std::result::Result<(), Value>> {
-    todo!()
+    let Ok(known) = Known::read(store) else { return BTreeMap::new() };
+    let looks = ask(engines, store, &known, None).await;
+    let Some(available_bytes) = available() else { return BTreeMap::new() };
+    let judged = |name: &String| {
+        let service = store.service(name).ok()?;
+        let holdings = service.holdings().ok()??;
+        // Another kernel can only be asked from inside of its engine.
+        holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;
+        let Look::Answers { total_bytes, running } = looks.get(&holdings.engine_id)? else { return None };
+        let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
+        let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
+        let (spec, limits) = (service.spec().ok()??, recorded(service).ok()?.limits);
+        weigh(service, &spec, &limits, &known, &ground, &looks).ok()
+    };
+    names.iter().filter_map(|name| Some((name.clone(), judged(name)?))).collect()
 }
 /// The four `HAMN_ADMISSION_*` of this process; `invalidRequest` for one that
 /// is wrong or that this system cannot measure (requirement 13.19).
@@ -295,9 +503,18 @@ pub fn settings() -> Result<Settings> {
     }
     parse(texts, if cfg!(windows) { System::Windows } else { System::Linux })
 }
-/// Those that the service has now, for the way back of a replacement.
+/// Those that the service has now, for a wake and for the way back of a
+/// replacement. `recordInvalid`: a limit that is not understood is not left out.
 pub fn recorded(service: Service<'_>) -> Result<Settings> {
-    parse(service.read(Record::Admission)?.unwrap_or_default(), service.store.system)
+    let texts = service.read::<BTreeMap<String, String>>(Record::Admission)?.unwrap_or_default();
+    parse(texts, service.store.system).map_err(|failure| Failure {
+        code: "recordInvalid".into(),
+        message: format!(
+            "the recorded limits of service {0} cannot be used: {1}; after vm stop, vm start --profile {0} writes them again",
+            service.name, failure.message
+        ),
+        ..failure
+    })
 }
 const NAMES: [&str; 4] = [
     "HAMN_ADMISSION_MEMORY_RESERVE_MIB",
@@ -306,8 +523,14 @@ const NAMES: [&str; 4] = [
     "HAMN_ADMISSION_MIN_BATTERY_PERCENT",
 ];
 fn parse(texts: BTreeMap<String, String>, system: System) -> Result<Settings> {
-    let text = |name: &str| texts.get(name).and_then(|text| CString::new(text.as_str()).ok());
-    let [reserve, pressure, load, battery] = NAMES.map(text);
+    let mut given = NAMES.map(|_| None);
+    for (name, text) in &texts {
+        let at = NAMES.iter().position(|known| known == name);
+        let at = at.ok_or_else(|| Failure::new("invalidRequest", format!("{name:?} is no limit")))?;
+        let text = CString::new(text.as_str());
+        given[at] = Some(text.map_err(|_| Failure::new("invalidRequest", format!("{name} has a NUL")))?);
+    }
+    let [reserve, pressure, load, battery] = given;
     let limits = policy::Limits::parse(policy::Settings {
         memory_reserve_mib: reserve.as_deref(),
         memory_pressure: pressure.as_deref(),
