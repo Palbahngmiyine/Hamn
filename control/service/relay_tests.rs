@@ -136,8 +136,12 @@ impl Run {
     }
     async fn settle(&self, done: impl Fn(&Counts) -> bool) {
         let start = Instant::now();
-        while !done(&self.relay.counts().await) {
-            assert!(start.elapsed() < PATIENCE);
+        loop {
+            let counts = self.relay.counts().await;
+            if done(&counts) {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{counts:?}");
             sleep(Duration::from_millis(5)).await;
         }
     }
@@ -463,6 +467,39 @@ async fn sixty_four_to_a_target() {
     assert_eq!(run.relay.counts().await.targets[0].failed, 1);
     run.relay.cancel().await;
     assert!(run.is_empty());
+}
+
+/// A connection that turns from a waiting into an open one is at no moment in
+/// neither count, where one more could slip in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_that_come_with_new_requests_let_no_more_in() {
+    for round in 0..30 {
+        let mut run = Run::new(&format!("r-in{round}"), Protocol::Tcp);
+        let mut helper = run.outer().await;
+        let mut waiting = Vec::new();
+        for id in 1..=64 {
+            helper.say(OPEN, id, b"api").await;
+            waiting.push(run.target(0).await);
+        }
+        let accepting: Vec<_> = waiting.into_iter().map(|stream| tokio::spawn(accept(stream))).collect();
+        for id in 65..=128 {
+            helper.say(OPEN, id, b"api").await;
+        }
+        let mut held = Vec::new();
+        for task in accepting {
+            held.push(task.await.unwrap());
+        }
+        run.settle(|counts| counts.targets[0].total == 128).await;
+        assert_eq!(run.relay.counts().await.targets[0].failed, 64, "round {round}: refused of the 64 more");
+        run.settle(|counts| counts.targets[0].waiting == 0 && counts.targets[0].open == 64).await;
+        for _ in 0..128 {
+            let (kind, id, content) = helper.read().await.unwrap();
+            let expected = if id <= 64 { (OPENED, vec![]) } else { (REFUSED, vec![5]) };
+            assert_eq!((kind, content), expected, "round {round}, {id}");
+        }
+        run.relay.cancel().await;
+        assert!(run.is_empty());
+    }
 }
 
 #[tokio::test]

@@ -242,7 +242,7 @@ impl Relay {
         let shared = &self.shared;
         let mut state = shared.lock();
         let ending = shared.ending.is_cancelled();
-        if ending || state.places == PLACES {
+        if ending || state.places >= PLACES {
             (state.report)(Event::Closed);
             drop(state);
             let why = if ending { Refusal::Failed } else { Refusal::Busy };
@@ -482,7 +482,7 @@ impl Shared {
     fn requested(self: &Arc<Self>, state: &mut State, id: u32, target: usize) -> Option<Request> {
         let used = &mut state.targets[target].0;
         used.total += 1;
-        if state.places == PLACES || used.open + used.waiting == TARGET_PLACES || self.ending.is_cancelled() {
+        if state.places >= PLACES || used.open + used.waiting >= TARGET_PLACES || self.ending.is_cancelled() {
             state.outer.mux.answer(id, Some(Refusal::Busy));
             state.refused(target, Refusal::Busy);
             return None;
@@ -492,9 +492,8 @@ impl Shared {
         (state.report)(Event::TargetWaitBegin);
         let signals = state.outer.begin(id);
         Some(Request {
-            waiting: Waiting { shared: self.clone(), target },
+            used: Used { shared: self.clone(), target, waits: true, open: false },
             line: Line { shared: self.clone(), which: Which::Outer, id, target: Some(target), signals },
-            target,
             place: Place { shared: self.clone(), _tracked: self.connections.token(), from: None, outgoing: true },
         })
     }
@@ -550,36 +549,42 @@ impl Drop for Place {
         }
     }
 }
-/// A wait for a target that was reported, and its end when it is dropped.
-struct Waiting {
+/// One of the 64 to a target, until it is dropped. It waits first.
+struct Used {
     shared: Arc<Shared>,
     target: usize,
+    waits: bool,
+    open: bool,
 }
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.targets[self.target].0.waiting -= 1;
+impl Used {
+    /// The wait is over. Under the lock of the caller, so that nobody finds the
+    /// connection in neither count.
+    fn answered(&mut self, state: &mut State, open: bool) {
+        (self.waits, self.open) = (false, open);
+        let target = &mut state.targets[self.target].0;
+        target.waiting -= 1;
+        target.open += usize::from(open);
         (state.report)(Event::TargetWaitEnd);
+    }
+}
+impl Drop for Used {
+    fn drop(&mut self) {
+        let shared = self.shared.clone();
+        let mut state = shared.lock();
+        if self.waits {
+            self.answered(&mut state, false);
+        } else if self.open {
+            state.targets[self.target].0.open -= 1;
+        }
     }
 }
 /// Of the service, which has no answer yet. In the order in which it is dropped:
 /// the place is given back last.
 struct Request {
-    waiting: Waiting,
+    used: Used,
     line: Line,
-    target: usize,
     place: Place,
 }
-struct Answered<'a> {
-    line: &'a Line,
-    target: usize,
-}
-impl Drop for Answered<'_> {
-    fn drop(&mut self) {
-        self.line.shared.lock().targets[self.target].0.open -= 1;
-    }
-}
-
 /// One number of a helper. Dropped before both ends: a reset.
 struct Line {
     shared: Arc<Shared>,
@@ -747,7 +752,8 @@ async fn incoming_connection(incoming: Incoming, mut place: Place) {
     connect(&line, conn).await;
 }
 async fn outgoing_connection(request: Request) {
-    let Request { place: _place, line, waiting, target } = request;
+    let Request { place: _place, line, mut used } = request;
+    let target = used.target;
     let shared = line.shared.clone();
     let settings = &shared.settings;
     let dialed = tokio::select! {
@@ -757,20 +763,16 @@ async fn outgoing_connection(request: Request) {
         () = shared.ending.cancelled() => return,
         dialed = settings.mesh.dial(&settings.name, &settings.targets[target]) => dialed,
     };
-    drop(waiting);
     let conn = {
         let mut state = shared.lock();
+        used.answered(&mut state, dialed.is_ok());
         state.outer.mux.answer(line.id, dialed.as_ref().err().copied());
         state.outer.due.notify_one();
         match dialed {
-            Ok(conn) => {
-                state.targets[target].0.open += 1;
-                conn
-            }
+            Ok(conn) => conn,
             Err(why) => return state.refused(target, why),
         }
     };
-    let _answered = Answered { line: &line, target };
     connect(&line, conn).await;
 }
 
