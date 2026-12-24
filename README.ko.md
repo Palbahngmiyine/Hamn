@@ -231,6 +231,8 @@ macOS와 다른 점:
 - `rootGiB`와 `data.sizeGiB`는 적용되지 않습니다. Docker가 그 크기를 제한하지 않습니다.
   `cpus`는 엔진의 CPU 수를 넘을 수 없습니다. 적용되지 않는 설정은 `vm status`의
   `notApplied`에 나옵니다.
+- `memoryMiB`만큼의 메모리가 비어 있지 않으면 서비스를 시작하지 않습니다. 켜진 서비스의
+  연결 도우미도 메모리를 조금 쓰지만, 이 판정에는 넣지 않습니다.
 - `vm delete`는 데이터 볼륨을 남기고, `vm delete --purge`는 지웁니다.
   `docker volume prune --all` 등으로 볼륨이 없어지면 빈 볼륨으로 시작하지 않고
   실패합니다.

@@ -101,7 +101,7 @@ static const char *description(const char *key)
           "Not applied: Docker sets no limit there. Files outside of the data "
           "volume are lost with a new container, which vm reset makes, and a "
           "change of the image, rootGiB, env, secretEnv, command, args, "
-          "connects or data.") },
+          "connects or the place of data.") },
         { "data", SERVICE_WORDS("A second disk", "A Docker volume")
           " that a new image, vm reset and vm delete keep. Its folder starts empty and, as long as it is, belongs to "
           "the USER of the image." },

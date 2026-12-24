@@ -253,6 +253,8 @@ What is different from macOS:
 - `rootGiB` and `data.sizeGiB` are not applied: Docker sets no limit there.
   `cpus` cannot be more than the engine has. `vm status` lists what does not
   apply in `notApplied`.
+- A service does not start while `memoryMiB` is not free there. The connection
+  helper of a running service uses some memory beside it, which is not counted.
 - `vm delete` keeps the data volume, and `vm delete --purge` removes it. If the
   volume is missing, for example after `docker volume prune --all`, the service
   does not start with an empty one but fails.
