@@ -297,7 +297,8 @@ async fn a_target_that_does_not_answer_is_told_and_stays_open() {
     bench.engine.info("MemTotal", (100_u64 << 20).into());
     let (context, cancel) = (bench.context("web"), CancellationToken::new());
     let settings = crate::service::admission::recorded(context.service()).unwrap();
-    let targets = open_targets(&context, &bench.openers, &settings, &cancel).await.unwrap();
+    let opener = who_opens(&context, &bench.openers).await.unwrap();
+    let targets = open_targets(&context, &bench.openers, &opener, &settings, &cancel).await.unwrap();
     assert_eq!(told(&targets), [("db", "refused", "service db did not answer")]);
     assert!(bench.report("db").await.is_some());
 }

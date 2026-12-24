@@ -8,6 +8,7 @@
 use super::{
     address::{Opener, Openers, Run, Seen},
     admission::Settings,
+    driver::Report,
     objects::{GRACE, Probes},
     output,
     policy::Listen,
@@ -67,7 +68,8 @@ pub async fn bring_up(
 ) -> Result<Started> {
     let service = context.service();
     allowed(service, purpose)?;
-    let (targets, untold) = match open_targets(context, openers, settings, cancel).await {
+    let opener = who_opens(context, openers).await?;
+    let (targets, untold) = match open_targets(context, openers, &opener, settings, cancel).await {
         Ok(targets) => (targets, None),
         Err(failure) if failure.code == "cancelled" => return Err(failure),
         Err(failure) => (
@@ -89,9 +91,10 @@ pub async fn bring_up(
     };
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     let mut was_open = false;
-    for opener in openers.of(service, &context.store) {
-        match seen_clearly(&opener, service, &spec, cancel).await? {
-            Seen::Open(Run::On(run)) if run.state == "running" && run.version.as_ref() == Some(&spec.version) => {
+    for other in openers.of(service, &context.store) {
+        match seen_clearly(&other, service, &spec, cancel).await? {
+            // One of the other kind has begun since: its targets are not there.
+            Seen::Open(Run::On(run)) if other.kind() == opener.kind() && is_done(&run, &spec) => {
                 // The start that began it may be cancelled before it has seen its
                 // answer. Without the record it leaves the address open.
                 service.remove(Record::Start)?;
@@ -102,7 +105,6 @@ pub async fn bring_up(
             seen => was_open |= matches!(seen, Seen::Open(_)),
         }
     }
-    let opener = openers.choose(&context.store, recorded).await?;
     started.warnings.extend(after_a_logout(&opener, &spec).await);
     // Only one of the same kind keeps the queue of its address.
     was_open &= recorded == Some(opener.kind());
@@ -116,6 +118,26 @@ pub async fn bring_up(
     launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await?;
     started.warnings.extend(opener.remarks(service).await);
     Ok(started)
+}
+/// By whom a start opens the service and its targets. Neither kind reaches a
+/// service of the other, so all of them have to be with one; and a service that
+/// may have connections stays where it is.
+async fn who_opens(context: &Context, openers: &Openers) -> Result<Opener> {
+    let service = context.service();
+    let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
+    for opener in openers.of(service, &context.store) {
+        match opener.seen(service, &spec).await? {
+            Seen::Open(Run::On(run)) if is_done(&run, &spec) => return Ok(opener),
+            Seen::Open(Run::Silent) => return Ok(opener),
+            _ => {}
+        }
+    }
+    let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
+    openers.choose(&context.store, recorded).await
+}
+/// Nothing is left to do for a start.
+fn is_done(run: &Report, spec: &Spec) -> bool {
+    run.state == "running" && run.version.as_ref() == Some(&spec.version)
 }
 /// Whether the address is open only for a start that has no answer yet. Nobody
 /// was told then that it is, and when this one fails too, nobody closes it later.
@@ -244,6 +266,7 @@ async fn open_address(
 async fn open_targets(
     context: &Context,
     openers: &Openers,
+    opener: &Opener,
     settings: &Settings,
     cancel: &CancellationToken,
 ) -> Result<Vec<(String, &'static str, Option<String>)>> {
@@ -251,7 +274,7 @@ async fn open_targets(
     let mut targets = Vec::with_capacity(names.len());
     for name in names {
         let target = Context { name: name.clone(), making: Default::default(), ..context.clone() };
-        targets.push(match open_target(&target, openers, settings, targets.len(), cancel).await {
+        targets.push(match open_target(&target, openers, opener, settings, targets.len(), cancel).await {
             Ok(result) => (name, result, None),
             Err(failure) if failure.code == "cancelled" => return Err(failure),
             Err(failure) if failure.code == "admissionRefused" => (name, "refused", Some(failure.message)),
@@ -263,10 +286,12 @@ async fn open_targets(
 /// Under its own lifecycle lock: an open one is `unchanged`, a closed one is
 /// opened. A connection wakes it then; one that never sleeps is woken now, and
 /// answers before the next one is opened. It keeps its address in any case: one
-/// that never sleeps is tried again.
+/// that never sleeps is tried again. One that the other kind has open is moved
+/// to `opener`, which ends its connections.
 async fn open_target(
     context: &Context,
     openers: &Openers,
+    opener: &Opener,
     settings: &Settings,
     others: usize,
     cancel: &CancellationToken,
@@ -274,18 +299,14 @@ async fn open_target(
     let service = context.service();
     let lifecycle = context.store.lock(LockName::Lifecycle(context.name.clone()), WAKE, cancel).await?;
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
-    let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
-    let opener = openers.choose(&context.store, recorded).await?;
     for other in openers.of(service, &context.store) {
-        // The services of systemd do not reach one of the resident process, nor
-        // it theirs.
         if other.kind() == opener.kind() && matches!(other.seen(service, &spec).await?, Seen::Open(_)) {
             return Ok("unchanged");
         }
     }
     allowed(service, Purpose::Start)?;
     let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, stays: true, others };
-    launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await?;
+    launch.run(context, openers, opener, &spec, settings, lifecycle, cancel).await?;
     Ok(if launch.wakes { "ready" } else { "registered" })
 }
 /// The outcome with `token`, or with that of a later `vm start` that took over,
