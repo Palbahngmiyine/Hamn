@@ -209,6 +209,14 @@ The definition file and the commands are those of
 Docker Engine that this computer already has, and not a VM. You need Docker 25
 or later and the right to use it; Hamn itself needs no root.
 
+The executable has to hold the connection helper, a small Linux program that
+Hamn runs in containers of its own. A plain `cargo build` leaves it out, and
+`vm apply` then fails with `helperUnavailable`. To put it in, build the helper
+with `make -C guest helper` on an `amd64` and on an `arm64` Linux computer with a
+static C library, join both with
+`make helper-kit AMD64=<file> ARM64=<file> OUT=<folder>`, and set
+`HAMN_HELPER_KIT_DIR` to the absolute path of that folder for `cargo build`.
+
 ```sh
 hamn --headless vm schema
 hamn --headless vm apply --profile web --file web.yaml --dry-run
@@ -222,6 +230,11 @@ What is different from macOS:
   `/var/run/docker.sock`. An engine on another computer (`tcp://`, `ssh://`) is
   refused. The service stays with the engine that it was registered on. To
   move it, use `vm delete` and `vm apply`; its data volume is not moved.
+- `reference` can name an image that the engine does not have: `vm apply` pulls
+  it. One that needs a login has to be there before, by `docker pull`. A `build`
+  needs the Docker CLI with the buildx plugin on this computer, and makes an
+  image for the architecture of the engine. `--dry-run` fails too when the engine
+  does not answer.
 - A service shares the kernel with every other container; on macOS it has one
   of its own. It gets the default rights of a Docker container without
   `CAP_NET_RAW`, a network of its own and no published port. Hamn checks that

@@ -192,6 +192,13 @@ VM 패널(**v**)에서 **s**는 서비스를 시작하고, **t**는 멈추고, *
 Docker 25 이상과 그 엔진을 쓸 권한이 필요합니다. Hamn 자체에는 root 권한이
 필요하지 않습니다.
 
+실행 파일에는 연결 도우미가 들어 있어야 합니다. Hamn이 별도의 컨테이너에서 실행하는
+작은 Linux 프로그램입니다. `cargo build`만 실행하면 들어가지 않으며, 그때 `vm apply`는
+`helperUnavailable`로 실패합니다. 넣으려면 정적 C 라이브러리가 있는 `amd64`와 `arm64`
+Linux 컴퓨터에서 각각 `make -C guest helper`로 도우미를 빌드하고,
+`make helper-kit AMD64=<파일> ARM64=<파일> OUT=<폴더>`로 묶은 다음, 그 폴더의 절대 경로를
+`HAMN_HELPER_KIT_DIR`에 넣고 `cargo build`를 실행하세요.
+
 ```sh
 hamn --headless vm schema
 hamn --headless vm apply --profile web --file web.yaml --dry-run
@@ -205,6 +212,10 @@ macOS와 다른 점:
   없으면 `/var/run/docker.sock`입니다. 다른 컴퓨터의 엔진(`tcp://`, `ssh://`)은
   거부합니다. 서비스는 등록할 때의 엔진을 계속 씁니다. 엔진을 바꾸려면 `vm delete` 뒤에
   `vm apply`를 실행하세요. 데이터 볼륨은 옮겨지지 않습니다.
+- `reference`의 이미지가 엔진에 없으면 `vm apply`가 내려받습니다. 로그인이 필요한
+  이미지는 먼저 `docker pull`로 받아 두어야 합니다. `build`에는 이 컴퓨터의 Docker CLI와
+  buildx 플러그인이 필요하며, 이미지는 엔진의 아키텍처로 만듭니다. 엔진이 답하지 않으면
+  `--dry-run`도 실패합니다.
 - 서비스는 다른 컨테이너와 커널을 공유합니다. macOS에서는 서비스마다 커널이
   따로 있습니다. 컨테이너는 Docker의 기본 권한에서 `CAP_NET_RAW`를 뺀 권한과 전용
   네트워크를 받고, 공개하는 포트는 없습니다. Hamn은 다른 컨테이너가 서비스에 연결할 수
