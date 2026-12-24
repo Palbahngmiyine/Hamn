@@ -10,7 +10,7 @@ use super::{
     store::Store,
     wake::{self, Context},
 };
-use crate::model::Result;
+use crate::model::{Failure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -124,10 +124,16 @@ pub struct Client {
     store: Arc<Store>,
 }
 impl Client {
-    /// Starts the process when none answers: detached, no inherited handle,
-    /// its lock file held for its life. 5 s to answer.
-    pub async fn reach(_store: Arc<Store>, _start: bool) -> Result<Option<Self>> {
-        todo!()
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+    /// Whether the process answers. `start`: starts it when none does, detached,
+    /// no inherited handle, its lock file held for its life; 5 s to answer.
+    pub async fn reach(&self, start: bool) -> Result<bool> {
+        if !start {
+            return Ok(false);
+        }
+        Err(Failure::new("unsupportedOnPlatform", "a computer without a systemd user manager is not in this build"))
     }
     pub async fn ask(&self, _command: Command) -> Result<Value> {
         todo!()
