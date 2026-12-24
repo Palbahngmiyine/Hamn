@@ -615,7 +615,9 @@ mod tests {
                 (is, wanted) => assert_eq!(is, wanted),
             }
         }
-        drop(listener);
-        assert_eq!(get(port, "/"), Got::Refused);
+        // The port of a client never listens. That of the listener could for a
+        // moment more, in a process that another test starts.
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert_eq!(get(client.local_addr().unwrap().port(), "/"), Got::Refused);
     }
 }
