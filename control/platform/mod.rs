@@ -81,8 +81,14 @@ pub async fn docker_endpoint(request: &Request) -> Result<String> {
     backend::docker_endpoint(request).await
 }
 
-/// Whether `profile` is a service (kind Service) of this user, as far as its
-/// configuration can be read. Only macOS has services.
+/// Whether `vm` operations of this system can be about a service.
+pub fn offers_services() -> bool {
+    support(CURRENT, "vm apply") == Support::Supported
+}
+
+/// Whether `profile` is a service (kind Service) of this user among the
+/// profiles of macOS, as far as its configuration can be read. Elsewhere no
+/// profile is a Docker VM, so nothing has to be told apart: `false`.
 pub fn is_service_profile(profile: &str) -> bool {
     #[cfg(target_os = "macos")]
     return macos::is_service_profile(profile);
