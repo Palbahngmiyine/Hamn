@@ -120,7 +120,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            build-essential iproute2 nftables
+            build-essential iproute2 iputils-ping nftables
           make -s --no-print-directory -C guest test-init
           sudo make -s --no-print-directory -C guest test-init-linux
       # The connection helper runs in containers on Linux of both
