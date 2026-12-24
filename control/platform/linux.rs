@@ -11,7 +11,7 @@ use crate::{
     stream::Events,
 };
 use serde_json::Value;
-use std::ffi::OsStr;
+use std::{ffi::OsStr, io, path::Path};
 use tokio_util::sync::CancellationToken;
 
 /// A question. The caller drops it at the end of its time.
@@ -24,7 +24,18 @@ pub(super) async fn call_control(
     cancel: &CancellationToken,
     events: Option<&Events>,
 ) -> Result<Value> {
+    if request.operation() == "vm list" && !has_home(std::env::var_os("HOME").as_deref()) {
+        return Ok(Value::Array(Vec::new()));
+    }
     dispatch(&Engines::default(), &Openers::default(), request, cancel, events.cloned()).await
+}
+
+/// Without a home folder, as in some containers, there can be no service, and
+/// a list of them is empty rather than a failure.
+fn has_home(home: Option<&OsStr>) -> bool {
+    home.map(Path::new).is_some_and(|home| {
+        home.is_absolute() && !matches!(home.metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// `DOCKER_HOST` when set and non-empty, else the default socket.
@@ -65,6 +76,16 @@ mod tests {
             endpoint(Some(OsStr::new(""))).unwrap(),
             "unix:///var/run/docker.sock"
         );
+    }
+
+    #[test]
+    fn linux_without_a_home_folder_has_no_services() {
+        for home in [None, Some(""), Some("home"), Some("/nonexistent/home")] {
+            assert!(!has_home(home.map(OsStr::new)), "{home:?}");
+        }
+        assert!(has_home(Some(OsStr::new("/"))));
+        // There may be services that this user cannot see: no empty list.
+        assert!(has_home(Some(OsStr::new("/dev/null/home"))));
     }
 
     #[tokio::test]
