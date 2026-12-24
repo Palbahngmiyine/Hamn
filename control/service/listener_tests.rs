@@ -108,7 +108,7 @@ mod of_systemd {
         // As systemd does: it keeps the sockets, and each run gets its own copy.
         let run = || {
             let copies = vec![mesh.try_clone().unwrap().into(), client.try_clone().unwrap().into()];
-            Listener::from_sockets(Some(listen), copies).unwrap()
+            Listener::from_sockets(copies).unwrap()
         };
         let mut first = run();
         assert!(timeout(SOON, first.next(Listening::Watch)).await.is_err());
@@ -139,7 +139,10 @@ mod of_systemd {
         let (listen, client, mesh) = sockets(&home);
         let client = || OwnedFd::from(client.try_clone().unwrap());
         let mesh = || OwnedFd::from(mesh.try_clone().unwrap());
-        let why = |listen, sockets| Listener::from_sockets(listen, sockets).err().map(|error| error.to_string());
+        let why = |listen, sockets| {
+            let listener = Listener::from_sockets(sockets).map_err(|error| error.to_string());
+            listener.and_then(|listener| listener.is_for(listen).map_err(|error| error.to_string())).err()
+        };
         assert_eq!(why(Some(listen), vec![client(), mesh()]), None);
         assert_eq!(why(None, vec![mesh()]), None);
 
@@ -163,7 +166,7 @@ mod of_systemd {
         }
         let file = std::fs::File::open("/dev/null").unwrap();
         assert!(why(None, vec![mesh(), file.into()]).is_some());
-        assert!(Listener::inherited(None).is_err(), "nobody gave this process anything");
+        assert!(Listener::inherited().is_err(), "nobody gave this process anything");
     }
 
     /// Only as the child of the next test.
@@ -174,7 +177,8 @@ mod of_systemd {
         let listen = Listen { ipv6: false, port: port.parse().unwrap() };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let mut listener = Listener::inherited(Some(listen)).unwrap();
+            let mut listener = Listener::inherited().unwrap();
+            listener.is_for(Some(listen)).unwrap();
             for fd in [3, 4] {
                 // SAFETY: asks for the flags of an open descriptor.
                 assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, libc::FD_CLOEXEC);

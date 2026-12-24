@@ -46,10 +46,10 @@ fn address(listen: Listen) -> SocketAddr {
 
 impl Listener {
     /// The sockets of systemd (LISTEN_PID, LISTEN_FDS), told apart by family and
-    /// `getsockname`, since one socket unit gives them one name; checked to be
-    /// what the definition says. Once in a process, before it starts another.
+    /// `getsockname`, since one socket unit gives them one name. Once in a
+    /// process, before it starts another.
     #[cfg(unix)]
-    pub fn inherited(listen: Option<Listen>) -> io::Result<Self> {
+    pub fn inherited() -> io::Result<Self> {
         let number = |name| std::env::var(name).ok().and_then(|text| text.parse::<u32>().ok());
         if number("LISTEN_PID") != Some(std::process::id()) {
             return Err(io::Error::other("systemd gave this process no sockets"));
@@ -58,10 +58,10 @@ impl Listener {
         // SAFETY: LISTEN_PID says that they were opened for this process, and
         // nothing has taken them yet.
         let sockets = (3..3 + count).map(|fd| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }).collect();
-        Self::from_sockets(listen, sockets)
+        Self::from_sockets(sockets)
     }
     #[cfg(unix)]
-    fn from_sockets(listen: Option<Listen>, sockets: Vec<std::os::fd::OwnedFd>) -> io::Result<Self> {
+    fn from_sockets(sockets: Vec<std::os::fd::OwnedFd>) -> io::Result<Self> {
         let (mut client, mut mesh) = (None, None);
         for socket in sockets {
             let family = unix::listening(&socket)?;
@@ -76,12 +76,6 @@ impl Listener {
                 return Err(io::Error::other("systemd gave two sockets of one kind"));
             }
         }
-        let given = client.as_ref().map(std::net::TcpListener::local_addr).transpose()?;
-        if given != listen.map(address) {
-            let name = |address: Option<SocketAddr>| address.map_or("none".into(), |address| address.to_string());
-            let (given, asked) = (name(given), name(listen.map(address)));
-            return Err(io::Error::other(format!("the address of systemd is {given}, that of the service {asked}")));
-        }
         let mesh = mesh.ok_or_else(|| io::Error::other("systemd gave no socket for other services"))?;
         mesh.set_nonblocking(true)?;
         Ok(Self {
@@ -90,6 +84,17 @@ impl Listener {
             held: None,
             mesh_first: false,
         })
+    }
+    /// Whether the address that systemd gave is the one of the definition.
+    #[cfg(unix)]
+    pub fn is_for(&self, listen: Option<Listen>) -> io::Result<()> {
+        let given = self.client.as_ref().map(|client| client.get_ref().local_addr()).transpose()?;
+        if given == listen.map(address) {
+            return Ok(());
+        }
+        let name = |address: Option<SocketAddr>| address.map_or("none".into(), |address| address.to_string());
+        let (given, asked) = (name(given), name(listen.map(address)));
+        Err(io::Error::other(format!("the address of systemd is {given}, that of the service {asked}")))
     }
     /// The resident process. Windows: SO_EXCLUSIVEADDRUSE. Backlog 4096.
     pub fn bind(listen: Option<Listen>, mesh: mpsc::Receiver<Box<dyn Stream>>) -> io::Result<Self> {

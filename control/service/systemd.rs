@@ -688,10 +688,13 @@ async fn run(name: &str) -> Result<End> {
     use tokio::signal::unix::{SignalKind, signal};
     let doing = format!("run service {name}");
     let context = context(name)?;
-    // The driver tells a client what is wrong with the records, but only the
-    // definition tells which of the two sockets is the client's.
-    let spec = context.service().spec()?.ok_or_else(|| switch::missing(name))?;
-    let mut listener = Listener::inherited(spec.listen).map_err(|error| failed(&doing, error))?;
+    let mut listener = Listener::inherited().map_err(|error| failed(&doing, error))?;
+    // With a definition that cannot be read the driver fails, which it tells
+    // whoever waits; ended here, the connections would wake one run after another.
+    if let Ok(spec) = context.service().spec() {
+        let spec = spec.ok_or_else(|| switch::missing(name))?;
+        listener.is_for(spec.listen).map_err(|error| failed(&doing, error))?;
+    }
 
     let stop = CancellationToken::new();
     for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
