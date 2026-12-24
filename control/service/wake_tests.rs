@@ -19,10 +19,12 @@ async fn helper_is_loaded_again() {
 
 #[tokio::test]
 async fn other_engine_confirms_nothing() {
-    let (bench, _web) = Bench::on("w-other").await;
+    let (bench, web) = Bench::on("w-other").await;
     bench.engine.info("ID", "another".into());
     let failure = bench.stop("web").await.unwrap_err();
     assert_eq!(failure.code, "conflict");
+    assert!(failure.message.contains("its address is closed"), "{}", failure.message);
+    assert!(client(web).await.is_err() && bench.report("web").await.is_none());
     assert!(bench.promised("web"));
     assert_eq!(bench.store.service("web").unwrap().operation().status, "failed");
 }

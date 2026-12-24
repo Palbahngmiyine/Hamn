@@ -356,8 +356,8 @@ async fn release(context: &Context, opener: &Opener, spec: &Spec, token: &str, k
 /// Off: the address closed for good, no run, and the engine confirms that
 /// nothing of the service runs. Returns with the lifecycle lock, so that the
 /// caller changes what the next start reads before there is one. Writes no
-/// wish. Needs no readable definition. When the engine records cannot be read
-/// or used, it fails, but only after the address is closed.
+/// wish. Needs no readable definition. When the engine or its records cannot be
+/// read or used, it fails, but only after the address is closed, and says so.
 pub async fn end(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Lock> {
     let service = context.service();
     let mut rounds = 0;
@@ -375,7 +375,10 @@ pub async fn end(context: &Context, openers: &Openers, cancel: &CancellationToke
         opener.close(service).await?;
     }
     service.remove(Record::Start)?;
-    wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+    wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await.map_err(|failure| {
+        let left = "its address is closed, and nothing confirms that its container has ended";
+        Failure { message: format!("{}; {left}", failure.message), ..failure }
+    })?;
     Ok(lifecycle)
 }
 

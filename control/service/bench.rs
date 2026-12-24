@@ -3,7 +3,7 @@
 use super::*;
 use crate::service::{
     address::{Opener, Openers},
-    admission, driver,
+    admission, commands, driver,
     fake_engine::{FakeEngine, Image},
     policy::MachineLimits,
     resident::{self, Host as Resident},
@@ -119,14 +119,8 @@ impl Bench {
         let settings = admission::recorded(self.store.service(name)?)?;
         switch::bring_up(&self.context(name), &self.openers, Purpose::Start, &settings, cancel).await
     }
-    /// `commands::stop` without the status that it answers with.
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let (context, service) = (self.context(name), self.store.service(name)?);
-        switch::note(service, "vm stop", "stopping")?;
-        let off = switch::end(&context, &self.openers, &CancellationToken::new()).await;
-        let off = off.and_then(|_lifecycle| switch::note(service, "vm stop", "stopped"));
-        switch::ended(service, &off);
-        off
+        commands::stop(&self.context(name), &self.openers, &CancellationToken::new()).await.map(drop)
     }
     /// `None`: its address is closed.
     pub async fn report(&self, name: &str) -> Option<driver::Report> {

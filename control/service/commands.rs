@@ -168,14 +168,21 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
     }
 }
 
-/// The wish first, so that a replacement and a waiting `vm start` see it. An
-/// engine that is not reached, or another one: a failure with nothing removed
-/// (requirement 13.23), and the address is closed.
+/// The wish first, so that a replacement and a waiting `vm start` see it. When
+/// it cannot be written, the service is stopped all the same. An engine that is
+/// not reached, or another one: a failure with nothing removed (requirement
+/// 13.23), and the address is closed.
 pub async fn stop(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
     let service = context.service();
-    switch::note(service, "vm stop", "stopping")?;
+    if let Err(failure) = switch::note(service, "vm stop", "stopping") {
+        eprintln!("hamn: {}", failure.message);
+    }
     let off = match switch::end(context, openers, cancel).await {
-        Ok(_lifecycle) => switch::note(service, "vm stop", "stopped"),
+        Ok(_lifecycle) => switch::note(service, "vm stop", "stopped").map_err(|failure| {
+            let message =
+                format!("service {} is stopped, but its operation record was not written: {}", context.name, failure.message);
+            Failure { message, ..failure }
+        }),
         Err(failure) => Err(failure),
     };
     switch::ended(service, &off);
@@ -218,6 +225,7 @@ mod tests {
             address::Opener,
             store::{Holdings, Kind, TestHome},
             systemd::tests::Fake,
+            wake::bench::{Bench, client},
         },
         *,
     };
@@ -300,6 +308,21 @@ mod tests {
         assert_eq!(failure.code, "recordInvalid", "{}", failure.message);
         assert!(!fake.is_open() && fake.files().is_empty());
         assert_eq!(fake.web().operation().status, "failed");
+    }
+
+    /// A disk that is full keeps no service on.
+    #[tokio::test]
+    async fn a_stop_that_cannot_be_recorded_is_a_stop() {
+        let (bench, web) = Bench::on("c-record").await;
+        let service = bench.store.service("web").unwrap();
+        let record = service.dir().join("operation.json");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let failure = bench.stop("web").await.unwrap_err();
+        assert_eq!(failure.code, "operationFailed");
+        assert!(failure.message.starts_with("service web is stopped, but"), "{}", failure.message);
+        assert!(client(web).await.is_err() && bench.report("web").await.is_none());
+        assert_eq!((bench.busy(), bench.promised("web")), (Vec::new(), false));
     }
 
     #[tokio::test]
