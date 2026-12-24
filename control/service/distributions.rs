@@ -259,6 +259,27 @@ mod tests {
         until("another try", async || state("other").await == "starting").await;
     }
 
+    /// It was told to rest, and `vm apply` gives it another address meanwhile.
+    #[tokio::test]
+    async fn a_new_address_is_opened_while_the_service_rests() {
+        let (bench, _wsl) = Bench::in_wsl("d-moved").await;
+        let sync = async || {
+            bench.host.command(crate::service::resident::Command::Sync { service: "web".into() }).await.unwrap();
+        };
+        let old = bench.add("web", &bench.app, "").await;
+        change_list(&bench.store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
+        sync().await;
+        until("on", async || bench.report("web").await.unwrap().state == "running").await;
+        assert_eq!(bench.openers.rest(&bench.store, vec!["web".into()], ENDS).await.unwrap(), ["web"]);
+        let new = bench.register("web", &bench.app, "").await;
+        assert_ne!(old, new);
+        sync().await;
+        assert!(tokio::net::TcpStream::connect(old).await.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(bench.is_asleep("web").await, "nobody asked for it yet");
+        client(new).await.unwrap();
+    }
+
     /// The record comes before the end of the distribution, or there is none.
     #[tokio::test]
     async fn a_distribution_stays_on_when_its_services_cannot_be_told() {

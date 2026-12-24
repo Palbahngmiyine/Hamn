@@ -219,7 +219,6 @@ impl Host {
         // distribution on again.
         if entry.do_not_wake && let Ok(poke) = self.of(name, |open| open.poke.clone()) {
             let _ = poke.send(Poke::Rest);
-            return Ok(());
         }
         let spec = self.store.service(name)?.spec()?.ok_or_else(|| switch::missing(name))?;
         let is_so = |open: &Open| open.listen == spec.listen && open.never_sleeps == (spec.idle_ms == 0);
