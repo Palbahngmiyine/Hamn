@@ -298,22 +298,28 @@ async fn a_cancel_leaves_nothing_that_comes_late() {
 }
 
 /// Without service-engine.json nobody knows where the container and the data
-/// are, so nothing says that they were deleted.
+/// are, so nothing says that they were deleted. After a `vm delete` the data
+/// are still there.
 #[tokio::test]
 async fn a_delete_without_its_engine_record_claims_nothing() {
     let bench = with_data("a-noengine").await;
     let record = bench.store.service("web").unwrap().dir().join("service-engine.json");
-    std::fs::remove_file(&record).unwrap();
-    for purge in [true, false] {
-        let answer = deleted(&bench, purge).await;
-        assert!(answer.is_err(), "purge {purge}: {answer:?}");
-        assert!(data(&bench.engine, &bench).is_some());
-        assert!(bench.store.service("web").unwrap().definition().unwrap().is_some());
+    for was_deleted in [false, true] {
+        if was_deleted {
+            deleted(&bench, false).await.unwrap();
+        }
+        std::fs::remove_file(&record).unwrap();
+        for purge in [true, false] {
+            let failure = deleted(&bench, purge).await.unwrap_err();
+            assert_eq!(failure.code, "recordInvalid", "deleted before {was_deleted}, purge {purge}");
+            says(&failure.message, &["nothing was removed", "vm delete --forget"]);
+            assert!(data(&bench.engine, &bench).is_some() && record.with_file_name("config.yaml").exists());
+        }
+        let told = forgotten(&bench).await.unwrap();
+        says(&warnings(&told), &["whose address is not known", "docker volume ls"]);
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        says(&warnings(&answer), &["was there from an earlier registration"]);
     }
-    let told = forgotten(&bench).await.unwrap();
-    says(&warnings(&told), &["whose address is not known", "docker volume ls"]);
-    let answer = applied(&bench, &file(DATA)).await.unwrap();
-    says(&warnings(&answer), &["was there from an earlier registration"]);
 
     std::fs::remove_file(&record).unwrap();
     let before = bench.engine.snapshot();

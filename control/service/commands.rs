@@ -292,7 +292,7 @@ pub async fn delete(
         ));
     }
     // It is written before anything is made and removed last, so it was lost.
-    if service.is_registered()? && service.recorded()?.is_none() {
+    if (service.is_registered()? || service.is_deleted()?) && service.recorded()?.is_none() {
         return Err(Failure::new(
             "recordInvalid",
             format!(
@@ -405,7 +405,8 @@ fn is_unused(service: Service<'_>) -> Result<()> {
 }
 /// Whether its folder is one of ours, before all of it is removed.
 fn is_known(service: Service<'_>) -> bool {
-    !matches!(service.recorded(), Ok(None)) || matches!(service.definition(), Ok(Some(_)))
+    let is_there = |found: Result<bool>| found.unwrap_or(false);
+    !matches!(service.recorded(), Ok(None)) || is_there(service.is_registered()) || is_there(service.is_deleted())
 }
 pub fn schema(host: Host) -> Result<Value> {
     let failed = |why: String| Failure::new("operationFailed", why);
