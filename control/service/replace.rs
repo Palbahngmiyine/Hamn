@@ -11,7 +11,7 @@ use super::{
     spec,
     store::{LockName, Record, Replacement, Service},
     switch::{self, Purpose, Started},
-    wake::Context,
+    wake::{self, Context},
 };
 use crate::{
     model::{Failure, Result},
@@ -142,11 +142,21 @@ fn remember(service: Service<'_>, was_stopped: bool) -> Result<()> {
 }
 /// The checks of design 5.6 for the version that `remember` would record: other
 /// services can have changed since it was registered.
-fn can_come_back(_service: Service<'_>) -> Result<()> {
-    todo!()
+fn can_come_back(service: Service<'_>) -> Result<()> {
+    let left = service.settle()?.map(|left| left.previous_config);
+    let Some(config) = left.map_or_else(|| service.config(), |config| Ok(Some(config)))? else {
+        return Err(switch::missing(service.name));
+    };
+    let previous =
+        Definition::parse_stored(wake::host(service.store), service.name, config.as_bytes()).map_err(wake::not_valid)?;
+    service.store.set()?.check(&previous).map_err(|error| {
+        let why = wake::not_valid(error);
+        Failure { message: format!("the present version could not come back: {}", why.message), ..why }
+    })
 }
-fn text(_definition: &Definition) -> Result<String> {
-    todo!()
+fn text(definition: &Definition) -> Result<String> {
+    let text = definition.text().map_err(wake::not_valid)?;
+    Ok(String::from_utf8_lossy(text.as_bytes()).into_owned())
 }
 
 /// The way back that the record describes, whatever was changed since: its
