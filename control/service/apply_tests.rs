@@ -9,6 +9,7 @@ use crate::service::{
     store::TestHome,
     wake::bench::{Bench, HURRY, client, free_address, until},
 };
+use bollard::models::ContainerCreateBody;
 use futures_util::{StreamExt, stream};
 
 /// The service `web` of the image `app`; `lines` are further ones of `spec`.
@@ -746,6 +747,22 @@ async fn a_delete_keeps_the_volume_and_a_purge_takes_it() {
         assert_eq!(answer, json!({"deleted": true, "purged": true, "alreadyAbsent": false}));
         assert!(bench.engine.snapshot().volumes.is_empty() && !service.dir().exists());
     }
+}
+
+/// Another home may be between a look at the image and the start of a helper.
+#[tokio::test]
+async fn the_last_delete_takes_the_helper_image_unless_another_home_is_there() {
+    let bench = with_data("a-helper").await;
+    let has_helper = || bench.engine.snapshot().tags.iter().any(|tag| tag.starts_with("hamn/helper:"));
+    let engine = bench.docker("web").await;
+    let labels = [("dev.hamn.home".to_owned(), "0123456789abcdef".to_owned())].into();
+    let body = ContainerCreateBody { image: Some("app:latest".into()), labels: Some(labels), ..Default::default() };
+    let (theirs, _) = engine.create("theirs", body).await.unwrap();
+    deleted(&bench, false).await.unwrap();
+    assert!(has_helper());
+    engine.remove(&theirs).await.unwrap();
+    deleted(&bench, false).await.unwrap();
+    assert!(!has_helper());
 }
 
 /// Requirement 13.16: an empty volume in place of a lost one only after a

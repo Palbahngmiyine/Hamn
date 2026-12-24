@@ -22,6 +22,7 @@ mod together;
 
 use engine::Engine;
 use home::{Home, Lab};
+use serde_json::json;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -145,7 +146,18 @@ impl Lab {
         let lab = Self { hamn: crate::support::hamn(), engine, image, root };
         lab.sweep();
         app::load(&lab.engine, &lab.image);
+        lab.be_a_home();
         lab
+    }
+    /// A container of another home than those of the scenarios: with it none of
+    /// their `vm delete` takes the image of the connection helper, which other
+    /// suites and scenarios in this engine start helpers from.
+    fn be_a_home(&self) {
+        let name = format!("{REPOSITORY}.{}", std::process::id());
+        let body = json!({"Image": self.image, "Cmd": ["/app"], "Labels": {"dev.hamn.home": name}}).to_string();
+        let path = format!("/containers/create?name={name}");
+        let (status, answer) = self.engine.send("POST", &path, "application/json", body.as_bytes());
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&answer));
     }
     /// Removes what suites left that were killed. One that still runs has a
     /// process with the number that is in the names.
@@ -163,6 +175,13 @@ impl Lab {
                 port => drop(Home::at(self, entry.path(), port.parse().expect("the folder of a scenario"))),
             }
         }
+        let containers = self.engine.get("/containers/json?all=true").expect("a list");
+        for container in containers.as_array().into_iter().flatten() {
+            let name = container["Names"][0].as_str().unwrap_or_default();
+            if name.strip_prefix(&format!("/{REPOSITORY}.")).is_some_and(is_gone) {
+                self.engine.change("DELETE", &format!("/containers{name}"));
+            }
+        }
         let images = self.engine.get("/images/json").expect("a list");
         let tags = images.as_array().into_iter().flatten().filter_map(|image| image["RepoTags"].as_array()).flatten();
         for tag in tags.filter_map(|tag| tag.as_str()) {
@@ -175,6 +194,7 @@ impl Lab {
 }
 impl Drop for Lab {
     fn drop(&mut self) {
+        self.engine.change("DELETE", &format!("/containers/{REPOSITORY}.{}", std::process::id()));
         self.engine.change("DELETE", &format!("/images/{}", self.image));
         // Fails while another suite has a HOME in it.
         let _ = fs::remove_dir(&self.root);

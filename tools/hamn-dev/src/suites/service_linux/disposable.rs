@@ -142,6 +142,8 @@ fn second_engine(lab: &Lab) {
     assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()));
 
     home.done("delete");
+    let images = second.engine.get("/images/json").expect("a list").to_string();
+    assert!(!images.contains("hamn/helper:"), "no other home is in that engine: {images}");
     let moved = home.done("apply");
     let data = second.engine.labelled("/volumes?", &home.hash().unwrap());
     let name = data[0]["Name"].as_str().unwrap();

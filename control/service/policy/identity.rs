@@ -13,7 +13,8 @@
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt};
 
-const LABEL_HOME: &str = "dev.hamn.home";
+/// On every object of every home.
+pub const LABEL_HOME: &str = "dev.hamn.home";
 const LABEL_SERVICE: &str = "dev.hamn.service";
 const LABEL_ROLE: &str = "dev.hamn.role";
 const LABEL_NUMBER: &str = "dev.hamn.number";

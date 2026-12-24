@@ -16,7 +16,7 @@ use super::{
         self, Definition, Host,
         addresses::link_local,
         engine::Architecture,
-        identity::{Number, Object},
+        identity::{LABEL_HOME, Number, Object},
         system::System,
     },
     probe::{self, Site},
@@ -119,14 +119,19 @@ async fn helper(context: &Context, engine: &Engine, described: &Described) -> Re
 }
 const HELPER: &str = "hamn/helper";
 /// After the last service of this home: takes the name from the helper image,
-/// and the image goes with it unless something still needs it. Another home
-/// loads it again. Registration lock held. A name that stays is no failure.
+/// and the image goes with it. It stays while the engine has a container of
+/// another home, which may be about to start a helper from it. Registration lock
+/// held. A name that stays is no failure.
 pub async fn forget_helper(context: &Context, engine: &Engine) {
     let is_there = |name: &String| context.store.service(name).and_then(|service| service.is_registered()).unwrap_or(true);
     if context.store.services().is_ok_and(|names| names.iter().any(is_there)) {
         return;
     }
     let left = async {
+        let others = engine.containers(LABEL_HOME).await.map_err(|fault| fault.failure("look for other homes"))?;
+        if !others.is_empty() {
+            return Ok(());
+        }
         let architecture = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
         let image = image(kit(architecture.info.architecture))?;
         let wait = Duration::from_secs(5);
