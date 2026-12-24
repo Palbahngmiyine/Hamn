@@ -2,9 +2,11 @@
 //! answer means. The only file that names bollard's client.
 //!
 //! - Requests use API version 1.44 (Docker 25) and nothing newer is needed.
-//! - Every answer except the streams of `attach` and `wait` has at most
-//!   `ANSWER_MAX` bytes and 30 s from the first byte sent to the last read,
-//!   `stop` its grace and 20 s more, `archive` and `put_archive` 120 s.
+//! - Every answer has at most `ANSWER_MAX` bytes, except the stream of `attach`
+//!   and that of `archive`. A refusal of these has them too.
+//! - It has 30 s from the first byte sent to the last read, `stop` its grace and
+//!   20 s more, `archive` and `put_archive` 120 s; `attach` and `wait` have no
+//!   limit after the head.
 //!   What goes through `docker()` has the same limit of size, 120 s to the
 //!   head of the answer, and none for the rest: its caller has to set one.
 //! - Dropping a call closes its connection. The engine may still carry it out:

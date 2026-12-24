@@ -20,6 +20,10 @@ use std::{
     io,
     pin::{Pin, pin},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -33,8 +37,8 @@ pub const API: ClientVersion = ClientVersion { major_version: 1, minor_version: 
 /// The same in front of a path.
 pub const PREFIX: &str = "/v1.44";
 /// The most bytes of one answer with its head, `policy::engine::ANSWER_MAX`.
-/// Not for what is read piece by piece: `attach`, `wait`, `archive`, and the
-/// progress of a pull.
+/// Not for what is read piece by piece: `attach`, `archive`, and the progress of
+/// a pull, unless the engine refuses them.
 pub const ANSWER_MAX: usize = super::policy::engine::ANSWER_MAX;
 /// To open a connection. A pipe can be busy, and a computer that is short of
 /// memory slow; everything else opens at once or not at all.
@@ -148,18 +152,23 @@ async fn whole(response: Response<Incoming>) -> Result<Vec<u8>, Error> {
 
 async fn send(stream: Stream, request: BollardRequest) -> Result<Response<Incoming>, Error> {
     let (mut head, body) = request.into_parts();
-    let left = (!endless(head.uri.path())).then_some(ANSWER_MAX);
+    let left = Arc::new(AtomicUsize::new(if endless(head.uri.path()) { usize::MAX } else { ANSWER_MAX }));
     head.uri = head.uri.path_and_query().map_or("/", |path| path.as_str()).parse()?;
     head.headers.insert(HOST, HeaderValue::from_static("docker"));
-    let (mut sender, connection) = http1::handshake(TokioIo::new(Counted { stream, left })).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(Counted { stream, left: left.clone() })).await?;
     tokio::spawn(connection.with_upgrades());
-    Ok(sender.send_request(Request::from_parts(head, body)).await?)
+    let response = sender.send_request(Request::from_parts(head, body)).await?;
+    // Such a request can be refused, and the words of a refusal are read whole.
+    if !response.status().is_success() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        left.fetch_min(ANSWER_MAX, Ordering::Relaxed);
+    }
+    Ok(response)
 }
 
-/// Whether the answer to a request of this path may be of any size.
+/// Whether the success of a request of this path may be of any size.
 fn endless(path: &str) -> bool {
     let parts: Vec<_> = path.strip_prefix(PREFIX).unwrap_or(path).split('/').collect();
-    matches!(parts[..], ["", "containers", _, "attach" | "wait" | "archive"] | ["", "images", "create"])
+    matches!(parts[..], ["", "containers", _, "attach" | "archive"] | ["", "images", "create"])
 }
 
 trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -257,10 +266,10 @@ impl AsyncWrite for Child {
     }
 }
 
-/// Gives at most `left` bytes, then an error. `None`: any number.
+/// Gives at most `left` bytes, then an error.
 struct Counted {
     stream: Stream,
-    left: Option<usize>,
+    left: Arc<AtomicUsize>,
 }
 impl AsyncRead for Counted {
     fn poll_read(
@@ -271,9 +280,8 @@ impl AsyncRead for Counted {
         let before = buffer.filled().len();
         ready!(Pin::new(&mut self.stream).poll_read(context, buffer))?;
         let read = buffer.filled().len() - before;
-        if let Some(left) = &mut self.left {
-            *left = left.checked_sub(read).ok_or_else(|| io::Error::other(TooLarge))?;
-        }
+        let taken = self.left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(read));
+        taken.map_err(|_| io::Error::other(TooLarge))?;
         Poll::Ready(Ok(()))
     }
 }
@@ -353,7 +361,7 @@ pub mod small {
 #[cfg(test)]
 mod tests {
     use super::{small::*, *};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         sync::mpsc,
@@ -427,16 +435,31 @@ mod tests {
         assert_eq!(tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap(), 2 * ANSWER_MAX as u64);
     }
 
+    /// Also from a request whose success may have any size.
+    #[tokio::test]
+    async fn a_refusal_ends_at_the_limit() {
+        const ALL: usize = 8 * ANSWER_MAX;
+        for path in ["attach", "wait", "archive", "start"].map(|call| format!("/v1.44/containers/a/{call}")) {
+            let refusal = serve(|_, mut stream| async move {
+                let head = format!("HTTP/1.1 500 No\r\nContent-Length: {ALL}\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&vec![b' '; ALL]).await;
+            })
+            .await;
+            assert!(too_large(&raw(&refusal, &path).await.unwrap_err()), "{path}");
+            assert!(too_large(&switch(&refusal, &path).await.err().unwrap()), "{path}");
+        }
+    }
+
     #[test]
     fn only_what_is_read_in_pieces_has_no_limit() {
         assert_eq!(PREFIX, format!("/v{API}"));
-        for path in
-            ["/v1.44/containers/a/attach", "/v1.44/containers/a/wait", "/containers/a/archive", "/v1.44/images/create"]
-        {
+        for path in ["/v1.44/containers/a/attach", "/containers/a/archive", "/v1.44/images/create"] {
             assert!(endless(path), "{path}");
         }
         for path in [
             "/",
+            "/v1.44/containers/a/wait",
             "/info",
             "/v1.44/containers/wait/json",
             "/v1.44/volumes/wait",
