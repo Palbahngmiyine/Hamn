@@ -874,10 +874,11 @@ async fn started_meanwhile() {
 }
 
 /// A `vm apply --start` of `change` that is held when it has made config.yaml
-/// that of the new version, and another task meanwhile.
+/// that of the new version, which has not answered, and another task meanwhile.
 async fn while_replacing<T>(bench: &Bench, change: &str, meanwhile: impl Future<Output = T>) -> (Option<Result<Value>>, T) {
     let service = bench.store.service("web").unwrap();
     let before = service.config().unwrap();
+    bench.engine.app(App { ready_after: None, ..App::default() });
     let mut change = Box::pin(started(bench, change));
     let begun = until("the new version is registered", async || service.config().unwrap() != before);
     tokio::select! {
@@ -885,6 +886,7 @@ async fn while_replacing<T>(bench: &Bench, change: &str, meanwhile: impl Future<
         () = begun => {}
         ended = &mut change => return (Some(ended), meanwhile.await),
     }
+    bench.engine.app(App::default());
     // Not polled any more: as slow as it can be.
     let done = meanwhile.await;
     drop(change);
