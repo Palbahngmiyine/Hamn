@@ -1,5 +1,6 @@
 use clap::Parser;
 use std::io::{IsTerminal, Write};
+mod build_text;
 mod capabilities;
 mod cluster_kinds;
 mod command_input;

@@ -1,0 +1,401 @@
+//! A Docker command that builds an image, or checks a build: how long it may
+//! run, and what of its output is shown. Every system uses it; which command
+//! that is, and in which Docker Engine it works, is its caller's decision.
+//!
+//! - No byte of a secret that the caller names is in what comes out of here
+//!   ([`patterns`], [`redacted`]), whatever a line was cut to.
+//! - What is kept is bounded: lines of [`LINE`] bytes, a tail of
+//!   [`TAIL_LINES`] and [`TAIL_BYTES`], an answer of [`ANSWER`].
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "service::image is its caller there"))]
+use crate::{
+    model::{Failure, Result},
+    query_process::QueryProcess,
+    stream::Events,
+};
+use serde_json::{Value, json};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::VecDeque, io::Write, process::ExitStatus, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+/// How long a build may take to stop after SIGTERM.
+pub const GRACE: Duration = Duration::from_secs(10);
+/// The end of the output that a failure carries.
+const TAIL_LINES: usize = 50;
+const TAIL_BYTES: usize = 16 * 1024;
+/// The bytes of a line of output that are shown.
+const LINE: usize = 4096;
+/// The computer, as failures name it.
+const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+/// The answer of a command: that of a check holds the Dockerfile.
+const ANSWER: usize = 4 * 1024 * 1024;
+/// Entries, and characters of each, that a dry run shows of a build check.
+const FINDINGS: usize = 50;
+const FINDING: usize = 300;
+
+/// The end of a command: its cancellation or its time limit.
+pub struct Limit<'a> {
+    pub cancel: &'a CancellationToken,
+    pub end: Instant,
+    pub seconds: u64,
+    /// How long what runs at the end may take to stop.
+    pub grace: Duration,
+}
+
+impl<'a> Limit<'a> {
+    pub fn new(cancel: &'a CancellationToken, seconds: u64) -> Self {
+        Self { cancel, end: Instant::now() + Duration::from_secs(seconds), seconds, grace: GRACE }
+    }
+
+    pub fn failure(&self) -> Failure {
+        if self.cancel.is_cancelled() {
+            Failure::new("cancelled", "cancelled before anything was changed; the service is as it was")
+        } else {
+            Failure::new("timeout", format!("the time limit of {} s ended before anything was changed; the service is as it was. --timeout gives more time", self.seconds))
+        }
+    }
+
+    /// Why a dry run has no answer of Docker's check.
+    pub fn not_checked(&self, failure: Failure) -> Value {
+        not_checked(if failure.code == "timeout" {
+            format!("the check did not end within {} s", self.seconds)
+        } else {
+            failure.message
+        })
+    }
+
+    /// The seconds left, a part of one as a whole one, or the failure of the
+    /// end.
+    pub fn remaining(&self) -> Result<u64> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() || self.cancel.is_cancelled() {
+            return Err(self.failure());
+        }
+        Ok(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
+    pub async fn over(&self) -> Failure {
+        tokio::select! {
+            _ = self.cancel.cancelled() => {}
+            _ = tokio::time::sleep_until(self.end) => {}
+        }
+        self.failure()
+    }
+}
+
+/// What to look for in output to hide `values`: each value, also without the
+/// blanks around it, and each of its lines, since Docker puts its own text
+/// before every line that a step prints. How short a line is does not matter:
+/// a secret can be made of short ones. Only a line of brackets and commas
+/// tells nothing, and is in most output.
+pub fn patterns(values: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut patterns = Vec::new();
+    for value in values {
+        patterns.push(value.trim_ascii().to_vec());
+        let lines: Vec<_> = value.split(|byte| matches!(byte, b'\n' | b'\r')).map(<[u8]>::trim_ascii).collect();
+        if lines.len() > 1 {
+            patterns.extend(lines.into_iter().filter(|line| !line.iter().all(|byte| b"{}[](),".contains(byte)))
+                .map(<[u8]>::to_vec));
+        }
+        patterns.push(value);
+    }
+    patterns.retain(|pattern| !pattern.is_empty());
+    patterns
+}
+
+/// The first `limit` bytes of `text`, where every part that belongs to one of
+/// `secrets` is replaced, and no control character is left. A secret that
+/// starts within the limit has to be in `text` as a whole.
+pub fn redacted(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> String {
+    let mut hidden = vec![false; text.len()];
+    for secret in secrets {
+        for start in 0..(text.len() + 1).saturating_sub(secret.len()) {
+            if text[start..].starts_with(secret) {
+                hidden[start..start + secret.len()].fill(true);
+            }
+        }
+    }
+    let mut shown = Vec::new();
+    for (index, byte) in text.iter().enumerate().take(limit) {
+        if !hidden[index] {
+            shown.push(*byte);
+        } else if index == 0 || !hidden[index - 1] {
+            shown.extend_from_slice(b"[redacted]");
+        }
+    }
+    String::from_utf8_lossy(&shown).chars().map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control()).collect()
+}
+
+/// The stderr of the Docker CLI.
+pub struct Log {
+    pub secrets: Vec<Vec<u8>>,
+    /// The last lines, redacted and printable.
+    pub tail: VecDeque<String>,
+    /// The last line with which Docker says why it failed, without its prefix.
+    pub error: Option<String>,
+    /// Where the lines are shown while they come: on stderr (true) or as
+    /// events of the TUI. None: nowhere.
+    pub shown: Option<(bool, Option<Events>)>,
+}
+
+impl Log {
+    pub fn new(secrets: Vec<Vec<u8>>) -> Self {
+        Self { secrets, tail: VecDeque::new(), error: None, shown: None }
+    }
+
+    pub async fn read(&mut self, mut reader: impl AsyncRead + Unpin) -> std::io::Result<()> {
+        // A secret that starts in the shown part of a line is held as a whole.
+        let held = LINE + self.secrets.iter().map(Vec::len).max().unwrap_or(0);
+        let mut line = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let count = reader.read(&mut buffer).await?;
+            for byte in &buffer[..count] {
+                if *byte == b'\n' {
+                    self.add(&std::mem::take(&mut line)).await;
+                } else if line.len() < held {
+                    line.push(*byte);
+                }
+            }
+            if count == 0 {
+                if !line.is_empty() {
+                    self.add(&line).await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    async fn add(&mut self, line: &[u8]) {
+        let line = redacted(line, &self.secrets, LINE);
+        if let Some(error) = line.strip_prefix("ERROR: ") {
+            let error = error.trim_start_matches("failed to build: ").trim_start_matches("failed to solve: ");
+            self.error = Some(cut(error, 1024));
+        }
+        self.show(&line).await;
+        self.tail.push_back(line);
+        while self.tail.len() > TAIL_LINES || self.tail.iter().map(String::len).sum::<usize>() > TAIL_BYTES {
+            self.tail.pop_front();
+        }
+    }
+
+    pub async fn show(&self, line: &str) {
+        match &self.shown {
+            Some((true, _)) => {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+            // A renderer that has gone does not stop the build.
+            Some((false, Some(events))) => {
+                let _ = events.send(json!({"type":"log", "text":format!("{line}\n")})).await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Why the command failed, in Docker's words when it had some. Its last
+    /// line is none when a signal ended it: that is any line of its progress.
+    pub fn reason(&self, status: ExitStatus) -> String {
+        let last = || self.tail.iter().rev().find(|line| !line.trim().is_empty()).map(|line| cut(line, 1024));
+        self.error.clone().or_else(|| if by_signal(status) { None } else { last() })
+            .unwrap_or_else(|| format!("docker ended with {status}"))
+    }
+}
+
+#[cfg(unix)]
+fn by_signal(status: ExitStatus) -> bool {
+    std::os::unix::process::ExitStatusExt::signal(&status).is_some()
+}
+/// Windows knows no such end.
+#[cfg(not(unix))]
+fn by_signal(_: ExitStatus) -> bool {
+    false
+}
+
+pub fn cut(text: &str, characters: usize) -> String {
+    text.chars().take(characters).collect()
+}
+
+/// Runs a Docker command to its end, or stops its process group at the end of
+/// `limit`. Returns its status and stdout.
+pub async fn run(command: Command, log: &mut Log, limit: &Limit<'_>) -> Result<(ExitStatus, Vec<u8>)> {
+    let failed = |error: std::io::Error| Failure::new("operationFailed", format!("docker: {error}"));
+    let (mut process, mut stdout, stderr) = QueryProcess::spawn(command).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Failure::new("cliUnavailable", format!("docker: not found on PATH. Building an image needs the Docker CLI with buildx on {HERE}"))
+        } else {
+            Failure::new("cliUnavailable", format!("docker: {error}"))
+        }
+    })?;
+    #[cfg(unix)]
+    let group = process.group();
+    #[cfg(unix)]
+    let running = AtomicBool::new(true);
+    let work = async {
+        let answer = async {
+            let mut answer = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buffer).await? {
+                    0 => return Ok(answer),
+                    count => answer.extend_from_slice(&buffer[..count.min(ANSWER - answer.len())]),
+                }
+            }
+        };
+        let output = async { tokio::try_join!(answer, log.read(stderr)) };
+        tokio::pin!(output);
+        let mut read = None;
+        let status = loop {
+            tokio::select! {
+                status = process.wait() => break status.map_err(failed)?,
+                result = &mut output, if read.is_none() => read = Some(result),
+            }
+        };
+        #[cfg(unix)]
+        running.store(false, Ordering::Relaxed);
+        // Its group is gone; a helper that left the group may hold the pipes.
+        let read = match read {
+            Some(read) => read,
+            None => tokio::time::timeout(Duration::from_secs(2), &mut output).await
+                .unwrap_or_else(|_| Err(std::io::Error::other("a helper keeps its output open"))),
+        };
+        read.map(|(answer, ())| (status, answer)).map_err(failed)
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => result,
+        failure = limit.over() => {
+            #[cfg(unix)]
+            {
+                if running.load(Ordering::Relaxed) {
+                    // SAFETY: work has not reaped the leader, so its process group
+                    // cannot be another one's.
+                    unsafe { libc::kill(-group, libc::SIGTERM) };
+                }
+                let _ = tokio::time::timeout(limit.grace, &mut work).await;
+            }
+            // What outlives this is killed when process is dropped. Windows has
+            // nothing to ask it with first.
+            Err(failure)
+        }
+    }
+}
+
+pub fn not_checked(reason: String) -> Value {
+    json!({"checked":false, "reason":reason, "error":null, "warnings":[], "omittedWarnings":0})
+}
+
+/// The answer of `docker buildx build --call=check,format=json`, without the
+/// Dockerfile that it holds.
+pub fn findings(answer: &Value, secrets: &[Vec<u8>]) -> Value {
+    let clean = |value: &Value, secrets: &[Vec<u8>]| cut(&redacted(value.as_str().unwrap_or_default().as_bytes(), secrets, usize::MAX), FINDING);
+    let text = |value: &Value| clean(value, secrets);
+    let line = |finding: &Value| finding["location"]["ranges"][0]["start"]["line"].as_u64();
+    let warnings: Vec<_> = answer["warnings"].as_array().into_iter().flatten().collect();
+    let shown: Vec<_> = warnings.iter().take(FINDINGS).map(|warning| {
+        let message = [&warning["detail"], &warning["description"]].into_iter().map(text).find(|text| !text.is_empty());
+        // The name of a rule is Docker's own.
+        json!({"rule":clean(&warning["ruleName"], &[]), "message":message, "line":line(warning)})
+    }).collect();
+    let error = &answer["buildError"];
+    json!({"checked":true, "reason":null,
+        "error":error.is_object().then(|| json!({"message":text(&error["message"]), "line":line(error)})),
+        "omittedWarnings":warnings.len() - shown.len(), "warnings":shown})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hide(text: &str, secrets: &[&str], limit: usize) -> String {
+        redacted(text.as_bytes(), &secrets.iter().map(|secret| secret.as_bytes().to_vec()).collect::<Vec<_>>(), limit)
+    }
+
+    #[test]
+    fn every_byte_of_a_secret_is_hidden_before_a_line_is_cut() {
+        assert_eq!(hide("token=abcdef end", &["abcdef"], 99), "token=[redacted] end");
+        // One secret inside another, two that overlap, and two side by side.
+        assert_eq!(hide("x abcdef y", &["cd", "abcdef"], 99), "x [redacted] y");
+        assert_eq!(hide("x abcdefgh y", &["abcdef", "cdefgh"], 99), "x [redacted] y");
+        assert_eq!(hide("ababab", &["ab"], 99), "[redacted]");
+        assert_eq!(hide("plain", &[], 99), "plain");
+        assert_eq!(hide("a", &["longer than the text"], 99), "a");
+        // The cut is where the text was cut, whatever became shorter before:
+        // nothing of a secret that the limit splits is left.
+        for limit in 0..=20 {
+            let shown = hide("secret-1 and secret-2", &["secret-1", "secret-2"], limit);
+            assert!(!shown.replace("[redacted]", "").contains("sec"), "{limit}: {shown}");
+        }
+        // Escape sequences and other control characters are gone.
+        assert_eq!(hide("a\u{1b}[31mb\tc\r\u{7}", &[], 99), "a[31mb c");
+        assert_eq!(redacted(b"\xff ok", &[], 99), "\u{fffd} ok");
+    }
+
+    #[test]
+    fn a_value_of_several_lines_is_hidden_line_by_line() {
+        let found = |value: &str, output: &str| redacted(output.as_bytes(), &patterns(vec![value.as_bytes().to_vec()]), usize::MAX);
+        for value in ["pin 12\nxyz789", " pin 12 \r\n\n\txyz789\n"] {
+            assert_eq!(found(value, "#7 0.406 pin 12"), "#7 0.406 [redacted]", "{value:?}");
+            assert_eq!(found(value, "#7 0.406 key: xyz789, end"), "#7 0.406 key: [redacted], end", "{value:?}");
+        }
+        assert_eq!(found("{\n  \"k\": 1\n},\n7", "{ } }, \"k\": 1 7"), "{ } }, [redacted] [redacted]");
+        // A value of one line is hidden whatever it is; an empty one hides nothing.
+        assert_eq!(found("{}", "a {} b"), "a [redacted] b");
+        assert!(patterns(vec![Vec::new(), b" \n ".to_vec()]).iter().all(|pattern| pattern == b" \n "));
+    }
+
+    #[tokio::test]
+    async fn the_time_left_is_never_nothing_before_the_end() {
+        let (cancel, now) = (CancellationToken::new(), Instant::now());
+        let left = |after: Duration| Limit { cancel: &cancel, end: now + after, seconds: 1, grace: GRACE }.remaining();
+        assert_eq!(left(Duration::from_secs(3600)).unwrap(), 3600);
+        assert_eq!(left(Duration::ZERO).unwrap_err().code, "timeout");
+        cancel.cancel();
+        assert_eq!(left(Duration::from_secs(3600)).unwrap_err().code, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn the_log_keeps_a_bounded_tail_and_the_reason() {
+        let mut log = Log::new(vec![b"s3cret".to_vec()]);
+        let mut text = String::new();
+        for line in 0..100 {
+            text.push_str(&format!("line {line}\n"));
+        }
+        text.push_str("ERROR: failed to build: failed to solve: no s3cret here\nwithout a line break");
+        log.read(text.as_bytes()).await.unwrap();
+        assert_eq!(log.tail.len(), TAIL_LINES);
+        assert_eq!(log.tail.back().unwrap(), "without a line break");
+        assert_eq!(log.error.as_deref(), Some("no [redacted] here"));
+        // A secret at the cut of a long line, and one that begins after it.
+        let mut log = Log::new(vec![b"s3cret".to_vec()]);
+        let long = format!("{}s3cret{}s3cret\nnext\n", "x".repeat(LINE - 3), "y".repeat(100_000));
+        log.read(long.as_bytes()).await.unwrap();
+        assert_eq!(log.tail[0], format!("{}[redacted]", "x".repeat(LINE - 3)));
+        assert_eq!(log.tail[1], "next");
+        let mut log = Log::new(Vec::new());
+        log.read(format!("{}\n", "z".repeat(3000)).repeat(20).as_bytes()).await.unwrap();
+        assert!(log.tail.iter().map(String::len).sum::<usize>() <= TAIL_BYTES && log.tail.len() == 5);
+    }
+
+    #[test]
+    fn a_check_tells_rules_and_lines_without_the_dockerfile() {
+        // As docker buildx 0.39 answers.
+        let at = |line: u32| json!({"ranges":[{"start":{"line":line}, "end":{"line":line}}]});
+        let answer = json!({"sources":[{"filename":"Dockerfile", "data":"RlJPTQ=="}],
+            "warnings":[{"ruleName":"MaintainerDeprecated", "description":"general", "detail":"has s3cret\u{1b}", "location":at(2)}],
+            "buildError":{"message":"unknown instruction: RNU", "location":at(3)}});
+        assert_eq!(findings(&answer, &[b"s3cret".to_vec()]), json!({"checked":true, "reason":null, "omittedWarnings":0,
+            "warnings":[{"rule":"MaintainerDeprecated", "message":"has [redacted]", "line":2}],
+            "error":{"message":"unknown instruction: RNU", "line":3}}));
+        let clean = findings(&json!({"warnings":null, "sources":[]}), &[]);
+        assert!(clean["warnings"] == json!([]) && clean["error"].is_null(), "{clean}");
+        let many = findings(&json!({"warnings":vec![json!({"ruleName":"R", "description":"d".repeat(5000)}); 70]}), &[]);
+        assert!(many["warnings"].as_array().unwrap().len() == FINDINGS && many["omittedWarnings"] == 20, "{many}");
+        assert_eq!(many["warnings"][0]["message"].as_str().unwrap().len(), FINDING);
+    }
+}
