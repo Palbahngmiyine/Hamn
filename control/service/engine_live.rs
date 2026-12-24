@@ -252,7 +252,7 @@ async fn files(live: std::sync::Arc<Live>) {
     head.set_mode(0o777);
     tar.append_link(&mut head, "one", "two").unwrap();
     tar.append_link(&mut head, "two", "/data/file").unwrap();
-    engine.put_archive(&id, "/data", tar.into_inner().unwrap()).await.unwrap();
+    engine.put_archive(&id, "/data", tar.into_inner().unwrap(), false).await.unwrap();
     assert_eq!(engine.link_target(&id, "/data/one").await.unwrap().as_deref(), Some("/data/file"));
     assert_eq!(engine.link_target(&id, "/data/file").await.unwrap(), None);
     assert!(matches!(engine.link_target(&id, "/data/none").await, Err(Fault::Missing(_))));

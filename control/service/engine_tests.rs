@@ -432,7 +432,8 @@ async fn changes_are_asked_for_as_a_whole() {
     engine.update("web", &Limits { memory: 5, memory_swap: 5, nano_cpus: None }).await.unwrap();
     engine.connect("n1", "web", &[Ipv4Addr::new(169, 254, 100, 1)]).await.unwrap();
     engine.connect("n1", "web", &[]).await.unwrap();
-    engine.put_archive("web", "/data", b"tar".to_vec()).await.unwrap();
+    engine.put_archive("web", "/data", b"tar".to_vec(), true).await.unwrap();
+    engine.put_archive("web", "/", b"tar".to_vec(), false).await.unwrap();
     let requests = requests.lock().unwrap();
     let request =
         |n: usize| (requests[n].0.as_str(), serde_json::from_str::<Value>(&requests[n].1).unwrap_or_default());
@@ -448,6 +449,7 @@ async fn changes_are_asked_for_as_a_whole() {
     assert_eq!(request(7), ("POST /networks/n1/connect", json!({"Container": "web", "EndpointConfig": addresses})));
     assert_eq!(request(8).1, json!({"Container": "web", "EndpointConfig": {}}));
     assert_eq!(requests[9], ("PUT /containers/web/archive?path=%2Fdata&copyUIDGID=true".into(), "tar".into()));
+    assert_eq!(requests[10].0, "PUT /containers/web/archive?path=%2F");
 }
 
 #[tokio::test]

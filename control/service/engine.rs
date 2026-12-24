@@ -459,10 +459,14 @@ impl Engine {
         };
         self.within(self.patience.archive, Call::Read, read).await
     }
-    /// Unpacks into the folder `parent`, with the owners that the tar names.
-    pub async fn put_archive(&self, container: &str, parent: &str, tar: Vec<u8>) -> Answer<()> {
-        let options =
-            UploadToContainerOptions { path: parent.into(), copy_uidgid: Some("true".into()), ..Default::default() };
+    /// Unpacks into the folder `parent`. Everything in it gets the owner that
+    /// the tar names, or with `to_user` the user of the container, unless that
+    /// is the empty text; a user that the image does not know is `Refused`.
+    /// An engine with `userns-remap` maps the numbers of a tar to those of its
+    /// containers and those of a user not.
+    pub async fn put_archive(&self, container: &str, parent: &str, tar: Vec<u8>, to_user: bool) -> Answer<()> {
+        let copy_uidgid = to_user.then(|| "true".to_owned());
+        let options = UploadToContainerOptions { path: parent.into(), copy_uidgid, ..Default::default() };
         let sent = self.docker.upload_to_container(container, Some(options), body_full(tar.into()));
         self.within(self.patience.archive, Call::Change, sent).await
     }
