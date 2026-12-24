@@ -1,10 +1,20 @@
 use super::*;
-use random::Random;
 use std::collections::HashMap;
 
-#[path = "policy/random.rs"]
-#[allow(dead_code, reason = "policy/tests.rs uses the rest")]
-mod random;
+/// xorshift64, so that a run repeats from its seed, which must not be 0.
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// 0 to `end` - 1.
+    fn below(&mut self, end: u64) -> u64 {
+        self.next() % end
+    }
+}
 
 /// The arrays of guest/tests/helper_frame_golden.h, which the C side is checked
 /// against too: name to bytes. Tables of structs are left out.

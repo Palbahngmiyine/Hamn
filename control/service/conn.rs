@@ -9,7 +9,7 @@ use super::{
 };
 use std::{io, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -136,7 +136,7 @@ async fn reset_of(stream: &TcpStream) {
 }
 #[cfg(not(windows))]
 async fn reset_of(stream: &TcpStream) {
-    if stream.ready(Interest::ERROR).await.is_err() {
+    if stream.ready(tokio::io::Interest::ERROR).await.is_err() {
         std::future::pending().await
     }
 }
