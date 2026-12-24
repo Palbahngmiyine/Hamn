@@ -57,7 +57,7 @@ async fn what_is_not_supported_yet_is_refused_before_anything_is_made() {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn registers_once() {
     let bench = Bench::new("a-once").await;
@@ -76,7 +76,7 @@ async fn registers_once() {
 }
 
 /// Whatever fails, the engine has what it had, and nothing is registered.
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_failure_leaves_nothing() {
     let run = async |label: &str, nth: usize| {

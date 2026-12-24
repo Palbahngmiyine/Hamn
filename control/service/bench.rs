@@ -116,6 +116,13 @@ impl Bench {
         let report = self.host.command(resident::Command::Status { service: name.into() }).await.ok()?;
         Some(serde_json::from_value(report).unwrap())
     }
+    /// Its container begins: before that a run only waits and prepares.
+    pub async fn begins(&self, name: &str) {
+        until("its container begins", async || {
+            self.report(name).await.is_some_and(|report| report.state == "starting" && report.counts.is_some())
+        })
+        .await;
+    }
     pub async fn is_asleep(&self, name: &str) -> bool {
         self.report(name).await.is_some_and(|report| report.state.is_empty())
     }

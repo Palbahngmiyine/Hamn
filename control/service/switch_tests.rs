@@ -12,7 +12,7 @@ fn seconds(count: u64) -> App {
     App { ready_after: Some(Duration::from_secs(count)), ..App::default() }
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn looks_again_under_the_lock() {
     let bench = Bench::new("s-again").await;
@@ -32,14 +32,14 @@ async fn looks_again_under_the_lock() {
     assert_eq!(bench.container("web").1.len(), 1);
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn stop_wins() {
     let bench = Bench::new("s-stop").await;
     bench.engine.app(seconds(1));
     let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
     let stop = async {
-        until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+        bench.begins("web").await;
         bench.stop("web").await
     };
     let (started, stopped) = tokio::join!(bench.start("web"), stop);
@@ -52,7 +52,7 @@ async fn stop_wins() {
     assert_eq!(told, ("vm stop", "stopped", "completed"));
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn older_start_closes_nothing() {
     let bench = Bench::new("s-older").await;
@@ -60,7 +60,7 @@ async fn older_start_closes_nothing() {
     let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
     let cancel = CancellationToken::new();
     let newer = async {
-        until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+        bench.begins("web").await;
         // The run of the first has the lock, for which the second waits.
         let cancelled = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -83,7 +83,7 @@ async fn older_start_closes_nothing() {
     client(web).await.unwrap();
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_start_that_fails_closes_what_it_opened() {
     let bench = Bench::within("s-fails", HURRY).await;
@@ -100,7 +100,7 @@ async fn a_start_that_fails_closes_what_it_opened() {
 
 /// An engine that is slow, or loads the helper: longer than a run that is over
 /// is waited for.
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_run_that_prepares_is_no_run_that_ended() {
     let bench = Bench::new("s-prepares").await;
@@ -127,11 +127,21 @@ async fn a_run_that_prepares_is_no_run_that_ended() {
     assert_eq!(started.err().unwrap().code, "cancelled");
     assert!(since.elapsed() < Duration::from_secs(10));
     assert!(bench.report("web").await.is_none() && bench.busy().is_empty());
+
+    bench.engine.fail("GET /info", 1, When::Before, How::Hold);
+    let stopped = async {
+        until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+        bench.stop("web").await
+    };
+    let (started, stopped) = tokio::join!(bench.start("web"), stopped);
+    stopped.unwrap();
+    assert_eq!(started.err().unwrap().code, "stopped");
+    assert!(bench.report("web").await.is_none() && bench.busy().is_empty());
 }
 
 /// Whatever cannot be read, the address is closed and the run ends its
 /// container. Without the record of the engine nothing confirms it.
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn damaged_records() {
     for (label, file, is_confirmed) in [
@@ -150,7 +160,7 @@ async fn damaged_records() {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn other_home() {
     let (bench, web) = Bench::on("s-home").await;
@@ -164,7 +174,7 @@ async fn other_home() {
     assert!(client(web).await.is_err());
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn too_much_memory() {
     let bench = Bench::new("s-memory").await;

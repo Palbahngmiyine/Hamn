@@ -40,6 +40,19 @@ impl Two {
         let until = Instant::now() + within;
         replace(&context, &self.bench.openers, &site, next(), &settings, &registration, until, cancel).await
     }
+    /// The new version is written, and its run has prepared it.
+    async fn begins(&self) {
+        let service = self.bench.store.service("web").unwrap();
+        until("the new version", async || {
+            let version = service.version().unwrap();
+            self.bench.report("web").await.is_some_and(|report| {
+                service.config().unwrap().as_ref() != Some(&self.first)
+                    && report.state == "starting"
+                    && report.version == version
+            })
+        })
+        .await;
+    }
     /// The number in config.yaml, and whether a container runs.
     fn seen(&self) -> (String, bool) {
         let service = self.bench.store.service("web").unwrap();
@@ -49,7 +62,7 @@ impl Two {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn forward_and_back() {
     for (index, before) in [Before::Awake, Before::Asleep, Before::Stopped].into_iter().enumerate() {
@@ -71,7 +84,7 @@ async fn forward_and_back() {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn one_that_does_not_fit_or_has_no_time_stops_nothing() {
     let two = Two::new("r-fits", Before::Awake).await;
@@ -88,31 +101,47 @@ async fn one_that_does_not_fit_or_has_no_time_stops_nothing() {
     assert_eq!(two.bench.container("web"), (true, two.bench.container("web").1[..1].to_vec()));
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
-async fn stop_during_a_replacement_wins() {
+async fn what_comes_during_a_replacement() {
+    // `vm stop` wins, a cancel leads back, and `vm start` is told to wait.
+    let never = CancellationToken::new();
     let two = Two::new("r-stop", Before::Awake).await;
     let stop = async {
-        until("the new version", async || {
-            two.bench.report("web").await.is_some_and(|report| {
-                report.state == "starting"
-                    && report.version == two.bench.store.service("web").unwrap().version().unwrap()
-            })
-        })
-        .await;
+        two.begins().await;
         two.bench.stop("web").await
     };
-    let never = CancellationToken::new();
     let (went, stopped) = tokio::join!(two.replace(8, false, LONG, &never), stop);
     stopped.unwrap();
     assert!(matches!(went.unwrap(), Went::Back { rolled_back: true, previous_running: Some(false), .. }));
     assert_eq!(two.seen(), ("7".into(), false));
     assert!(two.bench.report("web").await.is_none());
+
+    let two = Two::new("r-cancel", Before::Awake).await;
+    let cancel = CancellationToken::new();
+    let cancelled = async {
+        two.begins().await;
+        cancel.cancel();
+    };
+    let (went, ()) = tokio::join!(two.replace(8, false, LONG, &cancel), cancelled);
+    let Went::Back { rolled_back, previous_running, failure } = went.unwrap() else { panic!("it went forward") };
+    assert_eq!((rolled_back, previous_running, failure.code.as_str()), (true, Some(true), "cancelled"));
+    assert_eq!(two.seen(), ("7".into(), true));
+
+    let two = Two::new("r-start", Before::Awake).await;
+    let start = async {
+        two.begins().await;
+        two.bench.start("web").await
+    };
+    let (went, started) = tokio::join!(two.replace(8, true, LONG, &never), start);
+    assert_eq!(started.err().unwrap().code, "conflict");
+    assert!(matches!(went.unwrap(), Went::Forward(_)));
+    assert_eq!(two.seen(), ("8".into(), true));
 }
 
 /// Killed after config.yaml was written. The version to go back to is the last
 /// one that answered.
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn left_replacement() {
     for (label, answered) in [("r-left", false), ("r-left-on", true)] {
