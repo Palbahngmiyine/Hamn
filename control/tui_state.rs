@@ -937,6 +937,12 @@ impl State {
         let mut request = self.request.clone();
         *request.words.last_mut().unwrap() = action.into();
         crate::platform::admit(&request)?;
+        if request.words[0] == "vm" && row["platform"] == Platform::Wsl.name()
+            && !(matches!(action, "start" | "stop") && row["targetable"] == true)
+        {
+            let why = row["reason"].as_str().unwrap_or("Hamn only starts and stops WSL 2 distributions");
+            return Err(crate::platform::unsupported(Platform::Wsl, &request.operation(), why));
+        }
         request.yes = true;
         if request.words[0] == "vm" {
             request.profile = row["name"].as_str().map(String::from);
@@ -978,6 +984,10 @@ impl State {
         };
         if row["configurationError"].is_string() {
             self.show_row_detail(&row);
+            return;
+        }
+        if row["platform"] == Platform::Wsl.name() {
+            self.warn("the settings of a WSL distribution are those of wsl.exe");
             return;
         }
         if is_service(&row) {
@@ -1529,7 +1539,8 @@ fn identity(row: &Value) -> Option<Vec<String>> {
     }
     let name = value(&row["name"]).or_else(|| value(&row["Name"]))?;
     Some(vec![
-        value(&row["environmentKind"]).unwrap_or_default(),
+        // A service and a WSL distribution can have one name.
+        value(&row["environmentKind"]).or_else(|| value(&row["platform"])).unwrap_or_default(),
         name,
     ])
 }
@@ -1617,6 +1628,7 @@ fn confirmation(request: &Request, width: u16) -> Vec<String> {
     let profile = match CURRENT {
         Platform::MacVm => "Profile",
         Platform::LinuxHost => "Service",
+        Platform::Wsl if request.service || matches!(request.operation().as_str(), "vm apply" | "vm reset" | "vm delete") => "Service",
         Platform::Wsl => "WSL distribution",
     };
     for (key, value) in [
@@ -1782,7 +1794,7 @@ fn info_lines(state: &State, width: u16, full_width: u16) -> (Vec<Line<'static>>
         Workspace::Containers => lines.push(field(
             "Environment",
             if state.vm_panel() && CURRENT == Platform::Wsl {
-                "WSL distributions".into()
+                "services and WSL distributions".into()
             } else if state.vm_panel() && CURRENT == Platform::LinuxHost {
                 if state.detail.is_some() || state.data.as_array().is_some_and(|rows| !rows.is_empty()) {
                     "services, containers of this computer's Docker Engine".into()
@@ -2021,6 +2033,7 @@ fn title(state: &State) -> Line<'static> {
         let kind = match CURRENT {
             Platform::MacVm => "Profile",
             Platform::LinuxHost => "Service",
+            Platform::Wsl if row.as_ref().is_some_and(is_service) => "Service",
             Platform::Wsl => "WSL",
         };
         spans.push(Span::styled(format!("{kind} {}", clean(profile)), theme::key(workspace)));
@@ -2519,7 +2532,7 @@ pub fn draw_choice(frame: &mut Frame, selected: usize, settings: bool, error: &s
         Line::raw(match CURRENT {
             Platform::MacVm => "Containers: install Docker CLI, then e selects a Docker context or Hamn profile.",
             Platform::LinuxHost => "Containers: install Docker CLI, then e selects a Docker context.",
-            Platform::Wsl => "Containers: e selects a Docker context. Use v to manage WSL distributions.",
+            Platform::Wsl => "Containers: e selects a Docker context. Use v for services and WSL distributions.",
         }),
         Line::raw("Kubernetes: install kubectl and configure kubeconfig; e selects an external cluster."),
         Line::styled("Connection and credentials are checked by the first resource query.", theme::dim()),
@@ -2595,7 +2608,7 @@ mod tests {
             let mut state = State::new(Request::default());
             state.docker_context = Some("work".into());
             state.native = Some(crate::native::parse("ps", &state).unwrap());
-            assert!(hints(&state).contains(&("v", "WSL distributions")));
+            assert!(hints(&state).contains(&("v", "services, WSL")));
             state.open_picker();
             state.environment_picker = true;
             let old = json!({"platform":"windows-wsl","name":"Legacy","wslVersion":1,"targetable":false});
@@ -2613,6 +2626,21 @@ mod tests {
             assert!(screen.contains("WSL 2") && screen.contains("Debian") && screen.contains("<t> stop"), "{screen}");
             assert!(!screen.contains("reset disk") && !screen.contains("settings") && !screen.contains("purge"));
             state.selected = Some(1);
+            assert!(!hints(&state).iter().any(|(key, _)| matches!(*key, "s" | "t")));
+            // A service and a distribution that has its name: only the first has
+            // actions, and a refresh in another order keeps the selected one.
+            let service = json!({"kind": "Service", "name": "Debian", "state": "asleep"});
+            let hidden = json!({"platform": "windows-wsl", "name": "Debian", "state": "running", "wslVersion": 2,
+                "default": false, "targetable": false, "reason": "wsl --terminate Debian"});
+            state.accept(Ok(json!([service, hidden])));
+            state.selected = Some(0);
+            assert!(state.action("stop").unwrap().service && state.purge().is_ok());
+            state.accept(Ok(json!([hidden, service])));
+            assert!(is_service(&state.selected().unwrap()));
+            state.selected = Some(0);
+            for action in ["start", "stop", "delete", "reset", "logs"] {
+                assert_eq!(state.action(action).unwrap_err().code, "unsupportedOnPlatform", "{action}");
+            }
             assert!(!hints(&state).iter().any(|(key, _)| matches!(*key, "s" | "t")));
             state.return_to_browser();
             assert_eq!(state.native.unwrap().args, ["--context", "work", "ps"]);

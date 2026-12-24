@@ -77,6 +77,9 @@ fn is_for_a_service(request: &Request) -> Result<bool> {
         operation => Ok(has_home() && distributions::is_service(&Store::open()?, operation, profile(request)?)?),
     }
 }
+pub(super) fn is_service_profile(name: &str) -> bool {
+    has_home() && Store::open().and_then(|store| distributions::is_service(&store, "vm status", name)).unwrap_or(false)
+}
 fn has_home() -> bool {
     super::has_home(super::config_home(true, |name| std::env::var_os(name)).as_deref())
 }

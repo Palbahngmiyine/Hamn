@@ -23,22 +23,30 @@ fn describe_for(platform: Platform) -> Value {
         "runAsService": "To run an image, or an app with a Dockerfile, as a service on macOS: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. It sleeps when unused if idleSeconds is set, and vm status tells how it is.",
         "confirmation": "Mutations require explicit targets and --yes. TUI always confirms the target and impact.",
         "cancellation": "Timeout and cancellation do not undo accepted mutations, except that vm apply --start goes back to the previous version; uncertain mutation results use outcomeUnknown."});
-    if platform == Platform::LinuxHost {
-        for (member, text) in [
+    let texts = match platform {
+        Platform::MacVm => return described,
+        Platform::LinuxHost => [
             ("invocation", "hamn --headless <operation> [--<argument> <value>]; vm operations name their service with --profile <name>"),
             ("runAsService", "To run an image, or an app with a Dockerfile, as a service on Linux: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. A service is a container of the Docker Engine of this computer (Docker 25 or later); one on another computer is refused. It sleeps when unused if idleSeconds is set, and vm status tells how it is."),
             ("serviceIsolation", "A service is a container and shares the kernel of the engine's computer with every other container; on macOS it has a VM of its own. It has the default rights of a Docker container without CAP_NET_RAW, a network of its own, no folder of the host and no published port. Programs on this computer can reach it by its IP address, also without listen. Services reach each other only by the names in connects. The values of env and secretEnv can be read with docker inspect by everyone who can use the engine."),
             ("addressHeldBy", "While a service sleeps, a socket of the systemd user manager holds its address, and no process of Hamn runs. Without a systemd user manager the process hamn service-host holds the addresses of all services; when it ends, none of them wakes until the next vm start. Without loginctl enable-linger the user manager ends at the last logout, and the addresses with it. vm status tells which one in openedBy."),
-        ] {
-            described[member] = text.into();
-        }
-        described["notApplied"] = json!({
-            "rootGiB": "The engine sets no limit on the disk of a container.",
-            "data.sizeGiB": "The engine sets no limit on a volume. The number still cannot change.",
-            "cpus": "More than the engine has are lowered to what it has; an engine without a CPU limit sets none.",
-            "swap": "On an engine without a swap limit a service can use swap beyond memoryMiB.",
-        });
+        ],
+        Platform::Wsl => [
+            ("invocation", "hamn --headless <operation> [--<argument> <value>]; vm operations name their service or WSL distribution with --profile <name>, and a name that a service has means the service"),
+            ("runAsService", "To run an image, or an app with a Dockerfile, as a service on Windows: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. A service is a container of a Docker Engine (Docker 25 or later) on this computer: image.profile default is that of DOCKER_HOST or the default pipe of Windows, as of Docker Desktop, and the name of a WSL 2 distribution is that of the engine in it. It sleeps when unused if idleSeconds is set, and vm status tells how it is."),
+            ("serviceIsolation", "A service is a container and shares a Linux kernel with every other container of its engine and with the WSL distributions; that kernel is in a VM apart from Windows. On macOS each service has a VM of its own. It has the default rights of a Docker container without CAP_NET_RAW, a network of its own, no folder of the host and no published port. Programs beside its engine, as in the same distribution, can reach it by its IP address, also without listen. Services reach each other only by the names in connects. The values of env and secretEnv can be read with docker inspect by everyone who can use the engine."),
+            ("addressHeldBy", "The process hamn service-host of this user holds the addresses of all services; when it ends, none of them wakes until the next vm start. It ends at the logout. With atLogin the next login starts it and opens the address again. While all services of a WSL distribution sleep, nothing of Hamn keeps that on."),
+        ],
+    };
+    for (member, text) in texts {
+        described[member] = text.into();
     }
+    described["notApplied"] = json!({
+        "rootGiB": "The engine sets no limit on the disk of a container.",
+        "data.sizeGiB": "The engine sets no limit on a volume. The number still cannot change.",
+        "cpus": "More than the engine has are lowered to what it has; an engine without a CPU limit sets none.",
+        "swap": "On an engine without a swap limit a service can use swap beyond memoryMiB.",
+    });
     described
 }
 
@@ -57,8 +65,10 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let access = name == "vm access";
     let vm_logs = name == "vm logs";
     let workspace = matches!(name, "vm up" | "vm down");
-    // Every supported operation of Linux is one on a service.
-    let linux_service = platform == Platform::LinuxHost && domain == "vm" && support(platform, name) == Support::Supported;
+    // Every supported operation of Linux is one on a service, and on Windows
+    // some are on a distribution too.
+    let container = platform != Platform::MacVm && domain == "vm" && support(platform, name) == Support::Supported;
+    let distribution = platform == Platform::Wsl && matches!(name, "vm start" | "vm stop" | "vm status");
     let namespaced = domain == "k8s" && !matches!(resource, "contexts" | "namespaces" | "nodes");
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
@@ -90,10 +100,10 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     } else if matches!(domain, "vm" | "docker") && !matches!(name, "vm list" | "vm schema") && !workspace {
         add(
             "profile",
-            if platform == Platform::Wsl {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}, "description":"Name of the WSL distribution, as vm list shows it"})
+            if distribution {
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}, "description":"Name of the service or of the WSL distribution, as vm list shows it; a registered service comes first"})
             } else {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}, "description": if linux_service { "Name of the service, as vm list shows it" } else { "Name of the VM, a Docker VM or a service, as vm list shows it" }})
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}, "description": if container { "Name of the service, as vm list shows it" } else { "Name of the VM, a Docker VM or a service, as vm list shows it" }})
             },
             domain == "vm" && !access,
         );
@@ -172,17 +182,17 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if apply {
         add(
             "file",
-            json!({"type":"string", "minLength":1, "description":if linux_service { "Definition file: one YAML document with apiVersion hamn/v1, kind Service and metadata.name equal to profile (vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read" } else { "Definition file: one YAML document with apiVersion hamn/v1, metadata.name equal to profile, and kind Profile (a Docker VM: spec holds the config.yaml settings, and omitted keys take their defaults) or Service (a VM that runs one image and sleeps when unused: vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read" }}),
+            json!({"type":"string", "minLength":1, "description":if container { "Definition file: one YAML document with apiVersion hamn/v1, kind Service and metadata.name equal to profile (vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read" } else { "Definition file: one YAML document with apiVersion hamn/v1, metadata.name equal to profile, and kind Profile (a Docker VM: spec holds the config.yaml settings, and omitted keys take their defaults) or Service (a VM that runs one image and sleeps when unused: vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read" }}),
             true,
         );
         add(
             "dry-run",
-            json!({"type":"boolean", "default":false, "description":if linux_service { "Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none or unknown: the definition is unchanged, and only the build tells whether the image is. It asks the Docker Engine for the image and for Docker's check of image.build. warnings say what the change would lose, interrupt or be refused for, such as the files outside the data volume. version is the stored definition, the same value as definitionVersion of vm status" } else { "Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for. For a service, version is the stored definition, the same value as definitionVersion of vm status; definitionVersion here is the hash of the file, and differs from it also when nothing changed" }}),
+            json!({"type":"boolean", "default":false, "description":if container { "Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none or unknown: the definition is unchanged, and only the build tells whether the image is. It asks the Docker Engine for the image and for Docker's check of image.build. warnings say what the change would lose, interrupt or be refused for, such as the files outside the data volume. version is the stored definition, the same value as definitionVersion of vm status" } else { "Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for. For a service, version is the stored definition, the same value as definitionVersion of vm status; definitionVersion here is the hash of the file, and differs from it also when nothing changed" }}),
             false,
         );
         add(
             "start",
-            json!({"type":"boolean", "default":false, "description":if linux_service { "Start the service with this definition and wait until it answers. A running version is stopped only once the new container is there, and comes back if the new version does not answer; the data volume is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer" } else { "For kind Service: start it with this definition and wait until it answers. A running version is stopped only once the new image is converted and the data disk is ready, and comes back if the new root disk cannot be made or the new version does not answer; the data disk is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer" }}),
+            json!({"type":"boolean", "default":false, "description":if container { "Start the service with this definition and wait until it answers. A running version is stopped only once the new container is there, and comes back if the new version does not answer; the data volume is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer" } else { "For kind Service: start it with this definition and wait until it answers. A running version is stopped only once the new image is converted and the data disk is ready, and comes back if the new root disk cannot be made or the new version does not answer; the data disk is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer" }}),
             false,
         );
     }
@@ -217,10 +227,10 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":if linux_service { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine; a service that does not exist is reported as alreadyAbsent, or as a conflict while the Docker Engine still has something of it" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
+            json!({"type":"boolean", "default":false, "description":if container { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine; a service that does not exist is reported as alreadyAbsent, or as a conflict while the Docker Engine still has something of it" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
             false,
         );
-        if linux_service {
+        if container {
             add(
                 "forget",
                 json!({"type":"boolean", "default":false, "description":"For a service whose Docker Engine is gone: close its address and delete its settings and records without asking an engine. mayBeLeft names the container, the network and the data volume that may still be there. Not together with purge"}),
@@ -316,10 +326,11 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let mut operation = json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
         "arguments":arguments,
         "output": if request.streams_logs() {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}});
-    if platform == Platform::MacVm && let Some(impact) = request.service_impact(platform) {
+    if (platform == Platform::MacVm || distribution) && let Some(impact) = request.service_impact(platform) {
         operation["serviceImpact"] = impact.into();
         // A caller that reads only the first one would take it for a service.
-        operation["impact"] = format!("For a Docker VM: {} For a service see serviceImpact.", request.impact_for(platform)).into();
+        let other = if distribution { "WSL distribution" } else { "Docker VM" };
+        operation["impact"] = format!("For a {other}: {} For a service see serviceImpact.", request.impact_for(platform)).into();
     }
     operation
 }
@@ -384,18 +395,47 @@ mod platform {
         assert_eq!(settings, known.map(NotApplied::key));
     }
 
-    /// Windows says what it said until it has services too, and macOS has its
-    /// own words.
+    /// Windows has both: what is only for a service, and what a distribution has
+    /// too (requirement 15.4).
     #[test]
-    fn only_linux_has_the_texts_of_containers() {
-        for os in [MacVm, Wsl] {
-            let described = describe_for(os);
-            for member in ["serviceIsolation", "addressHeldBy", "notApplied"] {
-                assert!(described.get(member).is_none(), "{os:?} {member}");
+    fn windows_describes_services_and_distributions() {
+        let described = describe_for(Wsl);
+        let count = described["supportedOperations"].as_array().unwrap().iter();
+        assert_eq!(count.filter(|name| name.as_str().unwrap().starts_with("vm ")).count(), 9);
+        for (name, mutation, both) in [
+            ("vm start", true, true),
+            ("vm stop", true, true),
+            ("vm status", false, true),
+            ("vm apply", true, false),
+            ("vm delete", true, false),
+            ("vm reset", true, false),
+            ("vm logs", false, false),
+        ] {
+            let operation = operation_for(name, mutation, Wsl);
+            let profile = &operation["arguments"]["properties"]["profile"];
+            assert_eq!(profile["pattern"].as_str().unwrap().contains('.'), both, "{operation}");
+            assert_eq!(operation["impact"].as_str().unwrap().starts_with("For a WSL distribution: "), both, "{operation}");
+            assert_eq!(operation["serviceImpact"].is_string(), both, "{operation}");
+            for word in ["Docker VM", "this Mac", "root disk", "data disk"] {
+                assert!(!operation.to_string().contains(word), "{word}: {operation}");
             }
-            assert!(described["runAsService"].as_str().unwrap().contains("as a service on macOS"));
-            assert!(!described.to_string().contains("docker inspect"));
         }
+        assert!(described["runAsService"].as_str().unwrap().contains("as a service on Windows"));
+        for (member, part) in [("serviceIsolation", "docker inspect"), ("addressHeldBy", "hamn service-host"), ("addressHeldBy", "logout")] {
+            assert!(described[member].as_str().unwrap().contains(part), "{member}");
+        }
+        assert!(!described["addressHeldBy"].as_str().unwrap().contains("systemd"));
+        assert_eq!(described["notApplied"], describe_for(LinuxHost)["notApplied"]);
+    }
+
+    #[test]
+    fn macos_has_its_own_words() {
+        let described = describe_for(MacVm);
+        for member in ["serviceIsolation", "addressHeldBy", "notApplied"] {
+            assert!(described.get(member).is_none(), "{member}");
+        }
+        assert!(described["runAsService"].as_str().unwrap().contains("as a service on macOS"));
+        assert!(!described.to_string().contains("docker inspect"));
     }
 }
 
@@ -442,7 +482,6 @@ mod tests {
             assert!(operation["serviceImpact"].as_str().unwrap().contains(kept), "{operation}");
             let impact = operation["impact"].as_str().unwrap();
             assert!(impact.starts_with("For a Docker VM: ") && impact.ends_with("For a service see serviceImpact."), "{impact}");
-            assert!(!operation_for(name, true, Platform::Wsl)["impact"].as_str().unwrap().contains("service"));
         }
         for (name, mutation) in OPERATIONS.iter().filter(|(name, _)| name.starts_with("vm ")) {
             let operation = operation_for(name, *mutation, Platform::MacVm);
@@ -450,7 +489,6 @@ mod tests {
                 assert!(schema["description"].is_string(), "{name}: {option} has no description");
             }
         }
-        assert!(operation_for("vm stop", true, Platform::Wsl)["serviceImpact"].is_null());
     }
     #[test]
     fn schema_names_and_mandatory_arguments_match_the_registry() {
@@ -494,7 +532,7 @@ mod tests {
                 "purge on {}",
                 op["name"]
             );
-            let engine_can_be_gone = op["name"] == "vm delete" && cfg!(target_os = "linux");
+            let engine_can_be_gone = op["name"] == "vm delete" && cfg!(not(target_os = "macos"));
             assert_eq!(op["arguments"]["properties"]["forget"].is_object(), engine_can_be_gone, "{}", op["name"]);
             // A workspace operation names its VM by the workspace alone.
             let workspace = op["name"] == "vm up" || op["name"] == "vm down";
