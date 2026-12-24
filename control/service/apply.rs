@@ -230,11 +230,14 @@ fn storable(next: &mut Definition) -> Result<()> {
     }
     next.text().map_err(wake::not_valid).map(|_| ())
 }
-/// As in the answer: without a value of `env` or of a secret.
+/// As in the answer: without a value of `env` or of a secret. Without an image
+/// yet, everything but that.
 pub fn changes(present: &Definition, next: &Definition) -> Result<Value> {
     let changes = present.changes(next).map_err(wake::not_valid)?;
-    serde_json::from_slice(changes.as_bytes())
-        .map_err(|error| Failure::new("operationFailed", format!("the changes are no JSON: {error}")))
+    let mut changes: Vec<Value> = serde_json::from_slice(changes.as_bytes())
+        .map_err(|error| Failure::new("operationFailed", format!("the changes are no JSON: {error}")))?;
+    changes.retain(|change| change["key"] != "image.id" || change["to"] != NO_IMAGE);
+    Ok(changes.into())
 }
 /// What the change asks for, and the keys that need a new container. Without
 /// an image yet, everything but that.

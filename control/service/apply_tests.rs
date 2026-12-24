@@ -385,6 +385,8 @@ async fn a_dry_run_makes_and_writes_nothing() {
     let told = looked(&bench, &far).await.unwrap();
     assert_eq!((&told["action"], &told["rootDisk"]), (&json!("configure"), &json!("unknown")));
     assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(false)));
+    // Which image it will be is not known, and so not told as a change.
+    assert_eq!(told["changes"], json!([{"key": "image.reference", "from": "app", "to": "far"}]));
     assert_eq!(told["version"], json!(service.version().unwrap()));
     says(&warnings(&told), &["is running", "up to 242 s", "the data volume is not rolled back", "if this is another image"]);
     assert_eq!((bench.engine.snapshot(), records()), (there, written));
@@ -433,6 +435,7 @@ async fn a_dry_run_of_a_build_says_what_only_the_build_tells() {
     context.service().set_config(&replace::text(&stored).unwrap()).unwrap();
     let told = ask(true).await.unwrap();
     assert_eq!((&told["action"], &told["rootDisk"]), (&json!("unknown"), &json!("unknown")));
+    assert_eq!(told["changes"], json!([]));
     says(&warnings(&told), &["known only after the build", "if this is another image"]);
 }
 
