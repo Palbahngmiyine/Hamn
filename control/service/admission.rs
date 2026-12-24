@@ -114,12 +114,13 @@ async fn judge(
         let other = store.service(&name)?;
         // One that cannot be read counts all the same, by the labels of what
         // runs, as nobody's that a start would replace.
-        let Ok(Some(holdings)) = other.recorded() else { continue };
-        ids.extend(holdings.containers.into_values().map(|made| made.id));
+        if let Ok(Some(holdings)) = other.recorded() {
+            ids.extend(holdings.containers.into_values().map(|made| made.id));
+        }
         if name != service.name
-            && holdings.engine_id != site.described.id
             && let Some(on) = other.read::<On>(Record::On)?
             && on.host_boot == here
+            && on.engine_id != site.described.id
         {
             rows.push(Row { name, memory_mib: on.memory_mib.into(), verified: false });
             elsewhere.push((on.boot_id, on.memory_mib));

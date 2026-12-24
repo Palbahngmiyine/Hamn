@@ -95,7 +95,7 @@ fn what_cannot_be_measured_refuses() {
     assert_eq!(sentence(&refusal), "its memory cannot be measured; running services: db");
 }
 
-#[ignore = "P5: needs the bodies of probe"]
+#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_service_that_does_not_fit_beside_another_is_refused() {
     let (bench, _web) = Bench::on("m-beside").await;
@@ -118,5 +118,36 @@ async fn a_service_that_does_not_fit_beside_another_is_refused() {
         }
         // A promise that nobody kept goes with it.
         assert!(!bench.promised("db"));
+    }
+
+    // One on in another engine counts, also when the record of its holdings
+    // cannot be read.
+    bench.add("far", &bench.app, "idleSeconds: 60").await;
+    bench.engine.info("MemTotal", (256_u64 << 20).into());
+    let site = crate::service::wake::site(&context).await.unwrap();
+    let far = bench.store.service("far").unwrap();
+    let on = On {
+        schema_version: 1,
+        place: far.holdings().unwrap().unwrap().place,
+        engine_id: "another".into(),
+        memory_mib: 128,
+        boot_id: site.kernel.boot_id.clone(),
+        host_boot: boot().unwrap(),
+    };
+    far.write(Record::On, &on).unwrap();
+    far.update_holdings(|holdings| holdings.engine_id = "another".into()).unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(far.dir().join("service-engine.json"), "{").unwrap();
+            assert!(far.recorded().is_err());
+        }
+        let refusal = promise(&context.engines, service, &site, &spec).await.unwrap().err().unwrap();
+        assert_eq!(
+            refusal["runningProfiles"],
+            json!([
+                {"name": "far", "memoryMiB": 128, "verified": false},
+                {"name": "web", "memoryMiB": 128, "verified": true},
+            ])
+        );
     }
 }
