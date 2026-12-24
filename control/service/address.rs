@@ -37,9 +37,12 @@ pub enum Seen {
 pub enum Run {
     /// No run, and none was asked for: a connection wakes it.
     Asleep,
-    /// One ends or begins and does not answer yet: the unit is
-    /// `activating` or `deactivating` or has a job; the task has not begun.
+    /// One ends or is about to begin: the unit is `activating` or
+    /// `deactivating` or has a job.
     Changing,
+    /// One is there and does not say what it does: it has just begun, this
+    /// computer is busy, or it hangs. It can have connections.
+    Silent,
     On(Report),
 }
 
@@ -174,11 +177,11 @@ impl Opener {
             Ok(Ok(Some(answer))) => match serde_json::from_value::<Report>(answer) {
                 Ok(report) if report.state.is_empty() => Seen::Open(Run::Asleep),
                 Ok(report) => Seen::Open(Run::On(report)),
-                Err(_) => Seen::Open(Run::Changing),
+                Err(_) => Seen::Open(Run::Silent),
             },
             Ok(Ok(None)) => Seen::Lost("the process that holds the address does not run".into()),
             Ok(Err(failure)) => Seen::Lost(failure.message),
-            Err(_) => Seen::Open(Run::Changing),
+            Err(_) => Seen::Open(Run::Silent),
         })
     }
     /// `None`: the resident process does not run. `start`: then it is started.

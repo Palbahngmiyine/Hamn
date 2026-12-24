@@ -551,7 +551,7 @@ impl Manager {
             _ if run.job => Run::Changing,
             "inactive" | "failed" => Run::Asleep,
             "active" => match status_of(&service.dir()).await {
-                None => Run::Changing,
+                None => Run::Silent,
                 // A run that holds a refusal, or has not begun.
                 Some(report) if report.state.is_empty() => Run::Asleep,
                 Some(report) => Run::On(report),
@@ -903,7 +903,7 @@ Unit=hamn-0a1b-web.socket
     pub struct State {
         calls: Vec<String>,
         /// These calls, counted from 0, fail without an effect.
-        broken: Vec<usize>,
+        pub broken: Vec<usize>,
         pub socket: &'static str,
         pub run: &'static str,
         run_job: bool,
@@ -958,7 +958,7 @@ Unit=hamn-0a1b-web.socket
             change(&mut self.state.lock().unwrap());
         }
         /// The verbs since the last call of this, without the questions.
-        fn done(&self) -> Vec<String> {
+        pub fn done(&self) -> Vec<String> {
             let calls = std::mem::take(&mut self.state.lock().unwrap().calls);
             calls.into_iter().filter(|call| !call.starts_with("show")).collect()
         }
@@ -982,6 +982,11 @@ Unit=hamn-0a1b-web.socket
         }
         pub fn is_open(&self) -> bool {
             self.state.lock().unwrap().socket == "active"
+        }
+        /// The run answers on its socket until this is dropped.
+        pub fn answers(&self, state: &str, version: String) -> tokio::task::JoinSet<()> {
+            let report = driver::Report { state: state.into(), version: Some(version), ..driver::Report::default() };
+            answers(&self.web().dir().join("run.sock"), "web".into(), move || std::future::ready(report.clone())).unwrap()
         }
     }
     impl State {
@@ -1340,6 +1345,7 @@ Unit=hamn-0a1b-web.socket
             Seen::Lost(why) => format!("lost: {why}"),
             Seen::Open(Run::Asleep) => "asleep".into(),
             Seen::Open(Run::Changing) => "changing".into(),
+            Seen::Open(Run::Silent) => "silent".into(),
             Seen::Open(Run::On(report)) => report.state,
         };
         assert_eq!(seen().await, "closed");
@@ -1352,7 +1358,7 @@ Unit=hamn-0a1b-web.socket
             ("inactive", true, "changing"),
             ("failed", true, "changing"),
             // Nobody answers on run.sock yet.
-            ("active", false, "changing"),
+            ("active", false, "silent"),
         ] {
             fake.set(|state| (state.run, state.run_job) = (run, job));
             assert_eq!(seen().await, says, "{run} {job}");
@@ -1371,7 +1377,7 @@ Unit=hamn-0a1b-web.socket
         let socket = fake.web().dir().join("run.sock");
         // Of a run that was killed.
         drop(UnixListener::bind(&socket).unwrap());
-        assert_eq!(seen().await, "changing");
+        assert_eq!(seen().await, "silent");
         let running = answers(&socket, "web".into(), report).unwrap();
         assert_eq!(seen().await, "running");
         *state.lock().unwrap() = "";
@@ -1532,6 +1538,7 @@ while :; do sleep 0.05; done
                 Seen::Lost(why) => format!("lost: {why}"),
                 Seen::Open(Run::Asleep) => "asleep".into(),
                 Seen::Open(Run::Changing) => "changing".into(),
+                Seen::Open(Run::Silent) => "silent".into(),
                 Seen::Open(Run::On(report)) => report.state,
             }
         }
@@ -1619,7 +1626,7 @@ while :; do sleep 0.05; done
         live.manager.systemctl("reload", &["daemon-reload"]).await.unwrap();
         assert!(live.manager.listens(None, &mesh) && live.connect().is_ok());
         // Nobody answers on run.sock, and then somebody does.
-        assert_eq!(live.seen().await, "changing");
+        assert_eq!(live.seen().await, "silent");
         let report = || async { driver::Report { state: "running".into(), ..driver::Report::default() } };
         let running = answers(&live.web().dir().join("run.sock"), "web".into(), report).unwrap();
         assert_eq!(live.seen().await, "running");

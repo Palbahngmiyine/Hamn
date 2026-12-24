@@ -108,7 +108,9 @@ async fn row(service: Service<'_>, store: &Arc<Store>, openers: &Openers) -> Res
         Ok(Ok(Seen::Closed)) => ("stopped".into(), None),
         Ok(Ok(Seen::Lost(reason))) => ("closed".into(), Some(format!("{reason}; vm start opens it again"))),
         Ok(Ok(Seen::Open(Run::Asleep))) => ("asleep".into(), None),
-        Ok(Ok(Seen::Open(Run::Changing))) => ("unknown".into(), Some("a run begins or ends and does not answer yet".into())),
+        Ok(Ok(Seen::Open(Run::Changing | Run::Silent))) => {
+            ("unknown".into(), Some("a run begins or ends and does not answer yet".into()))
+        }
         Ok(Ok(Seen::Open(Run::On(report)))) => {
             row["readySinceMs"] = report.ready_since_ms.into();
             if let Some(counts) = report.counts {

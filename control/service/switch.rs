@@ -28,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 /// long for the end of the run before it.
 const WAKE: Duration = Duration::from_secs(120);
 const MARGIN: Duration = Duration::from_secs(60);
+/// For a run to say what it does: as long as one takes to end, and 5 s.
+const SILENT: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -51,8 +53,10 @@ pub struct Started {
 }
 
 /// Targets first, whose failures are only told; then the address, then one run
-/// whose outcome is waited for. After a failure or a cancel an address that
-/// this call opened is closed again, one that was open stays; targets stay.
+/// whose outcome is waited for. A run that does not say what it does is left
+/// alone: a failure that changes nothing. After another failure or a cancel an
+/// address that this call opened is closed again, one that was open stays;
+/// targets stay.
 pub async fn bring_up(
     context: &Context,
     openers: &Openers,
@@ -84,7 +88,7 @@ pub async fn bring_up(
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     let mut was_open = false;
     for opener in openers.of(service, &context.store) {
-        match opener.seen(service, &spec).await? {
+        match seen_clearly(&opener, service, &spec, cancel).await? {
             Seen::Open(Run::On(run)) if run.state == "running" && run.version.as_ref() == Some(&spec.version) => {
                 // The start that began it may be cancelled before it has seen its
                 // answer. Without the record it leaves the address open.
@@ -126,6 +130,33 @@ pub async fn bring_up(
         // The first failure says why; that the address is open has to be added.
         (Err(failure), Err(left)) => {
             Err(Failure { message: format!("{}; {}", failure.message, left.message), ..failure })
+        }
+    }
+}
+/// What `opener` sees, but not of a run that does not say what it does: that may
+/// be ready, with connections that a wake would cut. It has the time of macOS
+/// for a process that neither runs nor stops. Lifecycle lock held.
+async fn seen_clearly(opener: &Opener, service: Service<'_>, spec: &Spec, cancel: &CancellationToken) -> Result<Seen> {
+    let begun = Instant::now();
+    loop {
+        match opener.seen(service, spec).await? {
+            Seen::Open(Run::Silent) if begun.elapsed() < SILENT => {}
+            Seen::Open(Run::Silent) => {
+                return Err(Failure::new(
+                    "operationFailed",
+                    format!(
+                        "service {} runs and does not say whether it is ready; nothing was changed; vm stop ends it",
+                        service.name
+                    ),
+                ));
+            }
+            seen => return Ok(seen),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(Failure::new("cancelled", format!("the start of service {} was cancelled", service.name)));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
     }
 }

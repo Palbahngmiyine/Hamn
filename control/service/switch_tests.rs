@@ -244,6 +244,70 @@ async fn too_much_memory() {
     assert_eq!(started.targets, [("db".to_owned(), "unchanged", None)]);
 }
 
+/// Services whose units a fake of systemd has.
+#[cfg(unix)]
+mod of_systemd {
+    use super::*;
+    use crate::service::{admission, mesh::Mesh, store::Kind, systemd::tests::Fake};
+
+    async fn open(label: &str) -> (Fake, Context, Openers) {
+        let fake = Fake::new(label, TestHome::CONFIG);
+        fake.open().await.unwrap();
+        fake.web().update_holdings(|holdings| holdings.opener = Some(Kind::Systemd)).unwrap();
+        fake.done();
+        let store = fake.home.store.clone();
+        let mesh = Mesh::Sockets(store.clone());
+        let context = Context { store, engines: Default::default(), mesh, name: "web".into(), making: Default::default() };
+        let openers = Openers { instead: Some(Opener::Systemd(fake.manager.clone())) };
+        (fake, context, openers)
+    }
+    async fn start(context: &Context, openers: &Openers) -> Result<Started> {
+        let settings = admission::recorded(context.service()).unwrap();
+        bring_up(context, openers, Purpose::Start, &settings, &CancellationToken::new()).await
+    }
+    fn restarts(fake: &Fake) -> usize {
+        fake.done().iter().filter(|call| call.starts_with("restart")).count()
+    }
+
+    /// It can have connections. That it is slow does not say that it has not.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_does_not_end_a_run_that_does_not_answer() {
+        let (fake, context, openers) = open("s-silent").await;
+        fake.set(|state| state.run = "active");
+        let failure = start(&context, &openers).await.err().unwrap();
+        assert_eq!(failure.code, "operationFailed", "{}", failure.message);
+        assert!(failure.message.contains("nothing was changed"), "{}", failure.message);
+        assert!(fake.is_open());
+        assert_eq!(restarts(&fake), 0);
+
+        let version = fake.web().version().unwrap().unwrap();
+        let answers = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            fake.answers("running", version)
+        };
+        let (started, _running) = tokio::join!(start(&context, &openers), answers);
+        assert!(!started.unwrap().launched);
+        assert_eq!(restarts(&fake), 0);
+    }
+
+    /// One that ends, or waits to begin again, has nothing to lose.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_takes_over_from_a_run_that_ends() {
+        for run in ["deactivating", "activating"] {
+            let (fake, context, openers) = open(&format!("s-{run}")).await;
+            fake.set(|state| state.run = run);
+            let service = context.service();
+            let ready = async {
+                until("restarted", async || restarts(&fake) == 1).await;
+                let token = service.read::<Start>(Record::Start).unwrap().unwrap().token;
+                let outcome = Outcome { token: Some(token), result: "ready".into(), ..Outcome::default() };
+                service.write(Record::Outcome, &outcome).unwrap();
+            };
+            assert!(tokio::join!(start(&context, &openers), ready).0.unwrap().launched);
+        }
+    }
+}
+
 fn failure(label: &str, outcome: Outcome) -> Failure {
     let home = TestHome::new(label);
     home.add("web", TestHome::CONFIG);
