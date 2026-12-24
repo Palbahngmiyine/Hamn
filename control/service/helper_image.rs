@@ -71,6 +71,13 @@ pub fn embedded(architecture: Architecture) -> Result<HelperImage> {
     from_kit(EMBEDDED.as_ref(), architecture).map_err(|reason| Failure::new("helperUnavailable", reason))
 }
 
+/// The image of a program that no kernel runs, for the tests with a fake
+/// engine in a build without a kit.
+#[cfg(all(test, not(helper_kit)))]
+pub fn fixture(architecture: Architecture) -> HelperImage {
+    HelperImage::new(architecture, &super::helper_kit::fixture::program(architecture))
+}
+
 fn from_kit(kit: Option<&Kit>, architecture: Architecture) -> std::result::Result<HelperImage, String> {
     let kit = kit.ok_or(
         "this hamn was built without the connection helper, so it cannot run services here; use a released Hamn",
