@@ -534,15 +534,17 @@ fn a_start_gives_way_to_a_replacement_and_a_replacement_to_a_stop() {
     let home = TestHome::new("s-allowed");
     home.add("web", TestHome::CONFIG);
     let service = home.store.service("web").unwrap();
-    let since_ms = super::super::clock::wall_ms();
+    // Whatever the clock did since the last one.
+    let stopped_ms = Some(super::super::clock::wall_ms() + 3_600_000);
+    service.update_operation(|operation| operation.stopped_ms = stopped_ms).unwrap();
     let code = |purpose| allowed(service, purpose).err().map(|failure| failure.code);
-    for purpose in [Purpose::Start, Purpose::Replace { since_ms }, Purpose::Restore { since_ms }] {
+    for purpose in [Purpose::Start, Purpose::Replace { stopped_ms }, Purpose::Restore { stopped_ms }] {
         assert_eq!(code(purpose), None);
     }
     note(service, "vm stop", "stopping").unwrap();
     assert_eq!(code(Purpose::Start), None);
-    assert_eq!(code(Purpose::Replace { since_ms }).as_deref(), Some("stopped"));
-    assert_eq!(code(Purpose::Restore { since_ms }).as_deref(), Some("stopped"));
+    assert_eq!(code(Purpose::Replace { stopped_ms }).as_deref(), Some("stopped"));
+    assert_eq!(code(Purpose::Restore { stopped_ms }).as_deref(), Some("stopped"));
     let _replacing = home.store.try_lock(LockName::Replacing("web".into())).unwrap().unwrap();
     assert_eq!(code(Purpose::Start).as_deref(), Some("conflict"));
 }

@@ -57,7 +57,7 @@ pub async fn replace(
     cancel: &CancellationToken,
 ) -> Result<Went> {
     let service = context.service();
-    let since_ms = clock::wall_ms();
+    let stopped_ms = service.operation().stopped_ms;
     let _replacing = context
         .store
         .try_lock(LockName::Replacing(context.name.clone()))?
@@ -96,7 +96,7 @@ pub async fn replace(
         remember(service, before.0 == Before::Stopped)?;
         service.set_config(&config)?;
         drop(lifecycle);
-        switch::bring_up(context, openers, Purpose::Replace { since_ms }, settings, cancel).await
+        switch::bring_up(context, openers, Purpose::Replace { stopped_ms }, settings, cancel).await
     }
     .await;
     let went = match went {
@@ -106,7 +106,7 @@ pub async fn replace(
             }
             Went::Forward(started)
         }
-        Err(failure) => back(context, openers, since_ms, &before, failure).await,
+        Err(failure) => back(context, openers, stopped_ms, &before, failure).await,
     };
     // The container and the tag that nothing names any more. Left to the next
     // command when the engine fails here.
@@ -169,7 +169,7 @@ pub fn text(definition: &Definition) -> Result<String> {
 async fn back(
     context: &Context,
     openers: &Openers,
-    since_ms: i64,
+    stopped_ms: Option<i64>,
     before: &(Before, Settings),
     failure: Failure,
 ) -> Went {
@@ -189,7 +189,7 @@ async fn back(
             match switch::bring_up(
                 context,
                 openers,
-                if before.0 == Before::Awake { Purpose::Replace { since_ms } } else { Purpose::Restore { since_ms } },
+                if before.0 == Before::Awake { Purpose::Replace { stopped_ms } } else { Purpose::Restore { stopped_ms } },
                 &before.1,
                 &never,
             )

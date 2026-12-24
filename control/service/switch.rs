@@ -36,14 +36,15 @@ const SILENT: Duration = Duration::from_secs(35);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Start,
-    /// By `replace` and its way back, which hold `Replacing`: a `vm stop` since
-    /// this time (ms since 1970) wins.
+    /// By `replace` and its way back, which hold `Replacing`. A `vm stop` since
+    /// they began wins; `stopped_ms` is `Operation::stopped_ms` as it was then,
+    /// and any other value a later one, whatever the clock did.
     Replace {
-        since_ms: i64,
+        stopped_ms: Option<i64>,
     },
     /// As `Replace`, without waiting for an answer: the service was not up.
     Restore {
-        since_ms: i64,
+        stopped_ms: Option<i64>,
     },
 }
 pub struct Started {
@@ -266,10 +267,12 @@ fn allowed(service: Service<'_>, purpose: Purpose) -> Result<()> {
             Err(Failure::new("conflict", "vm apply --start is replacing this service"))
         }
         Purpose::Start => Ok(()),
-        Purpose::Replace { since_ms } | Purpose::Restore { since_ms } => match service.operation().stopped_ms {
-            Some(at) if at >= since_ms => Err(Failure::new("stopped", "vm stop came during the replacement")),
-            _ => Ok(()),
-        },
+        Purpose::Replace { stopped_ms } | Purpose::Restore { stopped_ms } => {
+            if service.operation().stopped_ms == stopped_ms {
+                return Ok(());
+            }
+            Err(Failure::new("stopped", format!("service {} was stopped while it was being replaced", service.name)))
+        }
     }
 }
 /// The address of `spec` by `opener`, and what its runs read. Lifecycle lock
