@@ -1442,12 +1442,12 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                             crate::native::toggle_all(invocation); state.selected = Some(0); job.refresh(&mut state);
                         }
                     },
-                    KeyCode::Char('c') if state.vm_panel() && CURRENT == Platform::MacVm => state.edit_settings(),
+                    KeyCode::Char('c') if state.vm_panel() && crate::platform::offers_services() => state.edit_settings(),
                     // A mutation: dispatch asks for confirmation with its impact.
-                    KeyCode::Char('x') if state.vm_panel() && CURRENT == Platform::MacVm => {
+                    KeyCode::Char('x') if state.vm_panel() && crate::platform::offers_services() => {
                         let request = state.action("reset"); job.dispatch(request, &mut state);
                     },
-                    KeyCode::Char('X') if state.vm_panel() && CURRENT == Platform::MacVm => {
+                    KeyCode::Char('X') if state.vm_panel() && crate::platform::offers_services() => {
                         let request = state.purge(); job.dispatch(request, &mut state);
                     },
                     KeyCode::Char('v') if !state.environment_picker && state.offers_vm_panel() => {
