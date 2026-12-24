@@ -688,12 +688,18 @@ impl Service<'_> {
     /// first and the note after it. Gives the record that is left. Registration
     /// lock held. What only that record named is for `objects::sweep`.
     pub fn settle(&self) -> Result<Option<Replacement>> {
+        let left = self.unsettled()?;
+        if left.is_none() {
+            self.forget_replacement()?;
+        }
+        Ok(left)
+    }
+    /// The record that `settle` would give, without a lock and without a change.
+    pub fn unsettled(&self) -> Result<Option<Replacement>> {
         let record = self.read::<Replacement>(Record::Replacement)?;
         let answered = self.read::<Answered>(Record::Answered)?.map(|answered| answered.version);
-        if record.is_some() && (answered.is_none() || answered != self.version()?) {
-            return Ok(record);
-        }
-        self.forget_replacement().map(|()| None)
+        let is_left = answered.is_none() || answered != self.version()?;
+        Ok(record.filter(|_| is_left))
     }
     /// It has answered or is undone. In this order: a note without a record says
     /// nothing, while a record whose note is gone would lead back too far.

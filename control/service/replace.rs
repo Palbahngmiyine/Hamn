@@ -134,14 +134,20 @@ pub fn is_left(service: Service<'_>) -> Result<bool> {
 /// for what no container has. It gets the number of that one then, whose
 /// container is still there with its contents. Registration lock held.
 pub fn takes_the_number(service: Service<'_>, next: &mut Definition) -> Result<bool> {
-    let Some(left) = service.settle()? else { return Ok(false) };
+    let Some(number) = number_before(service, service.settle()?, next)? else { return Ok(false) };
+    next.set(apply::field("stored.rootDisk"), &number).map_err(wake::not_valid).map(|()| true)
+}
+/// The same question for a dry run, which writes nothing.
+pub fn would_take_the_number(service: Service<'_>, next: &Definition) -> Result<bool> {
+    Ok(number_before(service, service.unsettled()?, next)?.is_some())
+}
+fn number_before(service: Service<'_>, left: Option<Replacement>, next: &Definition) -> Result<Option<String>> {
+    let Some(left) = left else { return Ok(None) };
     let previous = stored(service, &left.previous_config)?;
     if matches!(apply::compare(&previous, next)?.0, Change::NewContainer | Change::Refused) {
-        return Ok(false);
+        return Ok(None);
     }
-    let field = apply::field("stored.rootDisk");
-    let Some(number) = previous.string(field) else { return Ok(false) };
-    next.set(field, number).map_err(wake::not_valid).map(|()| true)
+    Ok(previous.string(apply::field("stored.rootDisk")).map(str::to_owned))
 }
 
 struct Next {

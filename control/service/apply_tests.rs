@@ -1009,6 +1009,11 @@ async fn the_original_definition_again_has_its_container() {
         assert!(while_replacing(&bench, &change, async {}).await.0.is_none(), "it was not interrupted");
         // Another limit, which that container can have too.
         let text = text.replace("memoryMiB: 128", if start { "memoryMiB: 129" } else { "memoryMiB: 128" });
+        let record = || std::fs::read(service.dir().join("service-replacement.json")).unwrap();
+        let left = record();
+        let told = looked(&bench, &text).await.unwrap();
+        assert!(told["rootDisk"] == "kept" && !warnings(&told).contains(LOST), "{told}");
+        assert_eq!(record(), left);
         let answer = if start {
             started(&bench, &text).await.unwrap()
         } else {

@@ -72,6 +72,12 @@ pub async fn plan(
             (action, apply::changes(present, &next)?, change, keys)
         }
     };
+    let change = match change {
+        Change::NewContainer if !is_new && !about.moves && replace::would_take_the_number(service, &next)? => {
+            Change::Resources
+        }
+        change => change,
+    };
     let spec = spec::spec(&next)?;
     drop(next);
     let version = present.version;
