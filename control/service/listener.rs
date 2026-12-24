@@ -106,6 +106,10 @@ impl Listener {
             // On Windows it would let another process take the address.
             #[cfg(unix)]
             socket.set_reuseaddr(true)?;
+            // Without it another process takes the address with SO_REUSEADDR, as
+            // the relay of WSL for what listens in a distribution.
+            #[cfg(windows)]
+            exclusive(&socket)?;
             socket.bind(address)?;
             let listener = socket.listen(BACKLOG)?;
             #[cfg(unix)]
@@ -194,6 +198,18 @@ impl Listener {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn exclusive(socket: &tokio::net::TcpSocket) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
+    let socket = std::os::windows::io::AsRawSocket::as_raw_socket(socket) as usize;
+    let on = 1i32;
+    // SAFETY: an open socket, and `on` has the size that is given.
+    let status = unsafe {
+        setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&raw const on).cast(), size_of_val(&on) as i32)
+    };
+    if status == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(unix)]

@@ -76,10 +76,24 @@ pub(super) fn told_to_stop() -> Result<CancellationToken> {
     }
     Ok(stop)
 }
-/// Windows has no such signals.
+/// Fires when the window is closed, the user logs out or Windows ends.
 #[cfg(windows)]
 pub(super) fn told_to_stop() -> Result<CancellationToken> {
-    Ok(CancellationToken::new())
+    use tokio::signal::windows;
+    let failed = |error| Failure::new("operationFailed", format!("cannot wait for signals: {error}"));
+    let stop = CancellationToken::new();
+    macro_rules! at {
+        ($($kind:ident)*) => {$(
+            let mut asked = windows::$kind().map_err(failed)?;
+            let told = stop.clone();
+            tokio::spawn(async move {
+                asked.recv().await;
+                told.cancel();
+            });
+        )*};
+    }
+    at!(ctrl_c ctrl_break ctrl_close ctrl_logoff ctrl_shutdown);
+    Ok(stop)
 }
 
 #[cfg(test)]

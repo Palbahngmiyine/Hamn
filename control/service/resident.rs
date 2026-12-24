@@ -7,6 +7,7 @@ use super::{
     driver::{self, End, Status},
     engine::Engines,
     listener::Listener,
+    login,
     mesh::Mesh,
     modes,
     objects::{GRACE, Probes},
@@ -16,6 +17,8 @@ use super::{
     switch,
     wake::{self, Context},
 };
+#[cfg(windows)]
+use super::wsl;
 use crate::model::{Failure, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -23,9 +26,11 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use tokio::{
     process::Child,
     sync::{Notify, OwnedMutexGuard, mpsc, watch},
@@ -68,34 +73,47 @@ pub fn listed(store: &Store) -> Result<OpenList> {
     let mut list = store.open_list()?;
     let boot = clock::boot()
         .map_err(|error| Failure::new("operationFailed", format!("cannot tell when this computer started: {error}")))?;
-    if !is_same_boot(&list.boot, &boot) {
+    if !clock::same_boot(&list.boot, &boot) {
         list.open.retain(|name, _| opens_at_login(store, name));
         list.boot = boot;
     }
     Ok(list)
 }
-fn is_same_boot(one: &str, other: &str) -> bool {
-    // There it is a time in seconds, which moves when the clock is set.
-    if cfg!(windows)
-        && let (Ok(one), Ok(other)) = (one.parse::<i64>(), other.parse::<i64>())
-    {
-        return one.abs_diff(other) <= 60;
-    }
-    one == other
-}
 fn opens_at_login(store: &Store, name: &str) -> bool {
-    match store.service(name).and_then(|service| service.spec()) {
-        Ok(spec) => spec.is_some_and(|spec| spec.at_login),
-        Err(_) => true,
-    }
+    login::opens(store, name).unwrap_or(true)
 }
 /// The only way to write it.
 pub async fn change_list(store: &Store, change: impl FnOnce(&mut BTreeMap<String, Opened>)) -> Result<OpenList> {
     let held = store.lock(LockName::OpenList, Duration::from_secs(5), &CancellationToken::new()).await?;
     let mut list = listed(store)?;
+    logged_in_again(store, &mut list, clock::session())?;
     change(&mut list.open);
+    #[cfg(windows)]
+    let at_login = login::is_wanted(store, &list);
+    // Of the two that a crash can leave, an entry that opens nothing is the
+    // harmless one.
+    #[cfg(windows)]
+    if at_login == Some(true) {
+        login::set(store, &std::env::current_exe().unwrap_or_default())?;
+    }
     store.set_open_list(&list, &held)?;
+    #[cfg(windows)]
+    if at_login == Some(false) {
+        login::clear(store);
+    }
     Ok(list)
+}
+/// Windows ends the process with the session of the user, and a new login is as
+/// a restart (requirement 13.21). Only looked at while there is no process:
+/// commands also come from other sessions, as those of ssh are.
+fn logged_in_again(store: &Store, list: &mut OpenList, session: Option<String>) -> Result<()> {
+    let Some(session) = session else { return Ok(()) };
+    let Some(_none) = store.try_lock(LockName::Host)? else { return Ok(()) };
+    if list.session.as_ref().is_some_and(|before| *before != session) {
+        list.open.retain(|name, _| opens_at_login(store, name));
+    }
+    list.session = Some(session);
+    Ok(())
 }
 
 /// The process itself. Also used in a test, without the process.
@@ -210,7 +228,18 @@ impl Host {
         if self.ending.is_cancelled() {
             return Err(Failure::new("operationFailed", "hamn service-host was told to end; repeat the command"));
         }
-        let opened = self.opened(name, &spec, false);
+        #[allow(unused_mut, reason = "Windows only")]
+        let mut opened = self.opened(name, &spec, false);
+        // An exclusive address can be opened again when the last connection of
+        // the listener before is gone, which is after its end.
+        #[cfg(windows)]
+        for _ in 0..30 {
+            if opened.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+            opened = self.opened(name, &spec, false);
+        }
         let told = opened.as_ref().map(drop).map_err(Failure::clone);
         self.open.lock().unwrap().insert(name.to_owned(), opened);
         told
@@ -266,7 +295,16 @@ impl Host {
         let path = channel(&self.store);
         let failed =
             |error| Failure::new("operationFailed", format!("cannot open the channel {}: {error}", path.display()));
-        let door = Door::open(&path).map_err(failed)?;
+        let until = Instant::now() + Duration::from_secs(2);
+        let door = loop {
+            match Door::open(&path) {
+                // A process that was killed can lose its lock before its pipe.
+                Err(error) if cfg!(windows) && is_denied(&error) && Instant::now() < until => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                door => break door.map_err(failed)?,
+            }
+        };
         let list = change_list(&self.store, |open| open.retain(|name, _| !login || opens_at_login(&self.store, name)));
         for name in list.await?.open.into_keys() {
             self.open_again(name).await;
@@ -304,6 +342,7 @@ impl Host {
         let _ = answers.await;
         // What a command was about to open.
         self.close_all().await;
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&path);
         drop(life);
         drop(list);
@@ -402,7 +441,13 @@ async fn wakes(store: &Store, name: &str) {
     }
 }
 
+fn is_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
 fn channel(store: &Store) -> PathBuf {
+    if cfg!(windows) {
+        return format!(r"\\.\pipe\hamn-{}-service-host", store.home).into();
+    }
     store.root.join(".service-host.sock")
 }
 /// How long a process that runs has to take a command.
@@ -414,10 +459,13 @@ pub struct Client {
     store: Arc<Store>,
     /// Which is started as `service-host`.
     pub program: PathBuf,
+    /// Windows let it start only as a part of the program that runs this
+    /// command, and may end the two together.
+    pub is_tied: Arc<AtomicBool>,
 }
 impl Client {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, program: std::env::current_exe().unwrap_or_default() }
+        Self { store, program: std::env::current_exe().unwrap_or_default(), is_tied: Arc::default() }
     }
     /// `None`: no process runs for this home, so none of its addresses is open.
     /// `start`: then one is started. One that runs and does not answer is a
@@ -489,7 +537,37 @@ impl Client {
     }
     #[cfg(windows)]
     fn spawn(&self) -> std::result::Result<Child, String> {
-        Err("cannot be started on Windows by this build".into())
+        use std::process::Stdio;
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+            System::{
+                Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+                Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
+            },
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // A child gets every handle that can be inherited, such as the pipe of
+            // a script that waits for its end.
+            // SAFETY: an invalid handle is refused, and leaves nothing changed.
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+        let folder = wsl::plain(&self.store.root).ok_or("cannot be started: the path of the home is no Unicode")?;
+        let start = |flags| {
+            let mut command = tokio::process::Command::new(&self.program);
+            command.arg("service-host").current_dir(&folder);
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            // Not DETACHED_PROCESS: each wsl.exe that it starts would open a window.
+            command.creation_flags(flags | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).spawn()
+        };
+        let started = start(CREATE_BREAKAWAY_FROM_JOB).or_else(|error| {
+            if !is_denied(&error) {
+                return Err(error);
+            }
+            let started = start(0)?;
+            self.is_tied.store(true, Ordering::Relaxed);
+            Ok(started)
+        });
+        started.map_err(|error| format!("cannot be started: {error}"))
     }
 }
 
@@ -500,9 +578,32 @@ pub fn service_host(login: bool) -> i32 {
     #[cfg(unix)]
     alone();
     modes::finish(async {
+        #[cfg(windows)]
+        if login {
+            return after_login(&Arc::new(Store::open()?)).await;
+        }
         let host = Host::new(Arc::new(Store::open()?), Engines::default(), driver::LIMITS);
         Ok(if host.serve(login, modes::told_to_stop()?).await? { 0 } else { 3 })
     })
+}
+/// The program of a Run key gets a window that stays for as long as it runs, so
+/// it leaves the work to a process without one.
+#[cfg(windows)]
+async fn after_login(store: &Arc<Store>) -> Result<i32> {
+    if !starts_for_login(store).await? {
+        return Ok(3);
+    }
+    Client::new(store.clone()).spawn().map_err(|why| Failure::new("operationFailed", format!("service-host {why}")))?;
+    Ok(0)
+}
+/// Leaves in the open list what a login opens; `false` when a process runs
+/// already, whose services they are.
+async fn starts_for_login(store: &Store) -> Result<bool> {
+    let is_free = store.try_lock(LockName::Host)?.is_some();
+    if is_free {
+        change_list(store, |open| open.retain(|name, _| opens_at_login(store, name))).await?;
+    }
+    Ok(is_free)
 }
 /// Before anything of this process is open: closes what the command had that
 /// started it, such as the pipe of a script that waits for its end. All services

@@ -358,7 +358,7 @@ mod unix {
 /// security descriptor as granting read access to Everyone and the anonymous
 /// account, so every instance is created with an explicit descriptor instead.
 #[cfg(windows)]
-mod pipe {
+pub mod pipe {
     use super::{MAX_CONNECTIONS, bridge};
     use futures_util::{StreamExt, stream::FuturesUnordered};
     use std::{
@@ -376,14 +376,14 @@ mod pipe {
         Security::{
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1,
+                GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
             },
-            GetTokenInformation, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
-    pub(super) struct PrivatePipe {
+    pub struct PrivatePipe {
         /// `\\.\pipe\…`
         pub(super) name: String,
         /// A self-relative security descriptor (owner and a protected DACL
@@ -415,7 +415,7 @@ mod pipe {
             ))
         }
 
-        pub(super) fn create_named(name: String) -> io::Result<(Self, NamedPipeServer)> {
+        pub fn create_named(name: String) -> io::Result<(Self, NamedPipeServer)> {
             let pipe = Self {
                 name,
                 descriptor: private_descriptor()?,
@@ -431,7 +431,7 @@ mod pipe {
 
         /// A new listening instance with the private descriptor. Only the
         /// first passes `first_pipe_instance`, so it fails if the name exists.
-        fn instance(&self, first: bool) -> io::Result<NamedPipeServer> {
+        pub fn instance(&self, first: bool) -> io::Result<NamedPipeServer> {
             let attributes = SECURITY_ATTRIBUTES {
                 nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: self.descriptor.as_ptr().cast_mut().cast(),
@@ -448,6 +448,32 @@ mod pipe {
                     )
             }
         }
+    }
+
+    /// Whether this user made the pipe that a client is connected to.
+    pub fn is_ours(client: &impl AsRawHandle) -> io::Result<bool> {
+        let (mut owner, mut descriptor) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: the handle is open for reading, which READ_CONTROL is a part
+        // of; the out pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                client.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _free = LocalBlock(descriptor);
+        let user = token_user()?;
+        // SAFETY: `owner` points into `descriptor`, and both are valid SIDs.
+        Ok(!owner.is_null() && unsafe { EqualSid(owner, sid_of(&user)) } != 0)
     }
 
     /// Connects Engine clients and relays each through its own transport.
@@ -636,8 +662,7 @@ mod pipe {
             Foundation::{ERROR_FILE_NOT_FOUND, WAIT_OBJECT_0},
             Security::{
                 ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-                Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
-                DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+                DACL_SECURITY_INFORMATION, GetAce,
             },
             System::{
                 Pipes::PeekNamedPipe,

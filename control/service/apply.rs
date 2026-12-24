@@ -98,7 +98,7 @@ async fn applied(
     fits_beside(store, &next)?;
     if next.number(field("atLogin")) == Some(1) {
         let recorded = service.recorded()?.and_then(|holdings| holdings.opener);
-        openers.choose(store, recorded).await?.can_open(service.name, true)?;
+        openers.choose(store, recorded).await?.can_open(service, true)?;
     }
     let settings = request.start.then(admission::settings).transpose()?;
 

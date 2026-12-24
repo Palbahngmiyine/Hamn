@@ -276,6 +276,16 @@ impl Store {
         let machine = if cfg!(target_os = "linux") { machine_id(Path::new("/etc/machine-id"))? } else { None };
         Self::at(home, &user, machine.as_deref())
     }
+    /// Whether a program finds this home that Windows starts at the login of the
+    /// user, which has no HOME of a shell.
+    pub fn is_found_at_login(&self) -> bool {
+        // Those of the tests are nowhere else.
+        if cfg!(any(not(windows), test)) {
+            return true;
+        }
+        let home = crate::platform::config_home(true, |name| std::env::var_os(name).filter(|_| name != "HOME"));
+        Self::at(home, "", None).is_ok_and(|found| found.root == self.root)
+    }
     fn at(home: Option<OsString>, user: &str, machine_id: Option<&str>) -> Result<Self> {
         let unusable = |why: String| Failure::new("operationFailed", format!("no home folder: {why}"));
         let home = PathBuf::from(home.unwrap_or_default());
