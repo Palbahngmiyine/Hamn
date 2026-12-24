@@ -729,8 +729,7 @@ async fn a_purge_leaves_a_volume_that_it_does_not_know() {
     assert!(data(&bench.engine, &bench).is_some());
     // A folder that is not one of a service.
     let dir = bench.store.service("web").unwrap().dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("notes"), "mine").unwrap();
+    crate::private_files::replace(&dir.join("notes"), b"mine").unwrap();
     assert_eq!(deleted(&bench, true).await.unwrap_err().code, "conflict");
     assert!(dir.join("notes").exists());
 }

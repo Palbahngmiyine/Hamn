@@ -10,6 +10,15 @@
 /* For the files that make up service/definition.h, for service/policy.c and
  * for the tests: what that header does not offer to the rest of Hamn. */
 
+/* On macOS a service is a VM of its own and its image comes from a Docker VM of
+ * Hamn; elsewhere it is a container of the computer's Docker Engine. Texts for
+ * users name what they have. */
+#ifdef __APPLE__
+#define SERVICE_WORDS(vm, container) vm
+#else
+#define SERVICE_WORDS(vm, container) container
+#endif
+
 /* Writes a reason of up to SERVICE_REASON_CAP bytes, in which every byte that
  * is not printable ASCII becomes '?', and sets errno to error. Returns -1. */
 HAMN_PRINTF(3, 4)

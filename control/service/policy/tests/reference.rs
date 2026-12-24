@@ -7,7 +7,8 @@
 //! under those of Windows. Out of memory is left out, since its reason is the text of
 //! the C library, and so is all that depends on files, an engine or names that
 //! exist: the engine and its architecture, systemd, WSL distributions, whether a
-//! context exists, HOME, and the length of socket paths.
+//! context exists, HOME, and the length of socket paths. The few words that name
+//! a VM or a Mac are others elsewhere: `as_on_macos` and `common`.
 use super::super::*;
 use super::corpus::{self, Case, Form};
 use sha2::{Digest, Sha256};
@@ -51,10 +52,21 @@ fn brief(bytes: &[u8]) -> String {
 fn verdict<T>(result: &Result<T, Error>) -> String {
     match result {
         Ok(_) => "ok".into(),
-        Err(Error::Invalid(reason)) => format!("invalid: {reason}"),
-        Err(Error::NotStorable(reason)) => format!("not storable: {reason}"),
+        Err(Error::Invalid(reason)) => format!("invalid: {}", as_on_macos(&reason.to_string())),
+        Err(Error::NotStorable(reason)) => format!("not storable: {}", as_on_macos(&reason.to_string())),
         Err(Error::NoMemory) => panic!("no memory for this test"),
     }
+}
+
+/// The reason with the words that macOS has in it, before a digest is made.
+fn as_on_macos(reason: &str) -> String {
+    const WORDS: [(&str, &str); 4] = [
+        ("always means the VM itself", "always means the container itself"),
+        ("only programs on this Mac may", "only programs on this computer may"),
+        ("of a Docker VM and cannot", "of a Docker VM of Hamn on macOS and cannot"),
+        ("it is that of a Docker VM", "it is not that of a service"),
+    ];
+    WORDS.iter().fold(reason.to_owned(), |text, (mac, other)| text.replace(other, mac))
 }
 
 pub fn read(host: Host, form: Form, text: &[u8]) -> Result<Definition, Error> {
@@ -363,6 +375,37 @@ fn windows_output() -> String {
     text += &printable(schema(Host::Windows).unwrap().as_bytes());
     text += "\n";
     text
+}
+
+/// An output without the texts for users in the schemas, which are others
+/// outside of macOS. On macOS all of it.
+pub fn common(output: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return output.into();
+    }
+    let line = |line: &str| {
+        if !line.starts_with("{\"schema\":") {
+            return line.to_owned();
+        }
+        let mut schema = serde_json::from_str(&line.replace("\\\\", "\\")).unwrap();
+        leave_texts_out(&mut schema);
+        schema.to_string()
+    };
+    output.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+fn leave_texts_out(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(members) => {
+            for text in ["description", "definition"] {
+                if members.get(text).is_some_and(serde_json::Value::is_string) {
+                    members.remove(text);
+                }
+            }
+            members.values_mut().for_each(leave_texts_out);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(leave_texts_out),
+        _ => {}
+    }
 }
 
 /// Where two outputs part, or None for equal ones.

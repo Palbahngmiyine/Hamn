@@ -551,9 +551,23 @@ const REFERENCE: &str = include_str!("reference.txt");
 /// prints each input of block N on both systems.
 #[test]
 fn the_reference_output_is_the_same() {
-    if let Some(difference) = reference::first_difference(REFERENCE, &reference::output()) {
+    let (expected, output) = (reference::common(REFERENCE), reference::common(&reference::output()));
+    if let Some(difference) = reference::first_difference(&expected, &output) {
         panic!("{difference}");
     }
+}
+
+/// Only macOS has a VM for each service, and Docker VMs.
+#[test]
+fn the_texts_name_what_this_system_has() {
+    let schema = schema(Host::Posix).unwrap();
+    let schema = std::str::from_utf8(schema.as_bytes()).unwrap();
+    for word in ["Mac", " VM", " disk"] {
+        assert_eq!(schema.contains(word), cfg!(target_os = "macos"), "{word}: {schema}");
+    }
+    let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
+    let example = schema["example"]["definition"].as_str().unwrap();
+    Definition::parse(Host::Posix, example.as_bytes()).unwrap();
 }
 
 /// The comparison is only worth something if it sees a single change.
