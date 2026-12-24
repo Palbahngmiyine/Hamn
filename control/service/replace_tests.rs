@@ -863,7 +863,7 @@ fn all_fail(ways: impl Fn(usize) -> Vec<Way>) {
     }
     // The records are synchronous files, for which one thread would wait.
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(8));
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
