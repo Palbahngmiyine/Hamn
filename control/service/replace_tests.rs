@@ -808,6 +808,8 @@ async fn one_fails(flow: Flow, nth: usize, way: Way) {
     }
     assert_eq!(two.seen(), ("9".into(), true), "{shown}");
     client(two.web).await.unwrap();
+    // Its host lives as long as the service is open, and a thousand cases follow.
+    two.bench.stop("web").await.unwrap();
 }
 #[derive(Clone, Copy, Debug)]
 enum Flow {
