@@ -475,7 +475,7 @@ pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
         },
     };
     if let Err(failure) = service.update_operation(|record| record.status = status.into()) {
-        eprintln!("hamn: {}", failure.message);
+        crate::query_process::report(failure.message);
     }
 }
 pub fn missing(name: &str) -> Failure {

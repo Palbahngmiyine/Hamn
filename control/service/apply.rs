@@ -135,7 +135,7 @@ pub async fn apply(
                 Result::Ok(())
             };
             if let Err(failure) = left.await {
-                eprintln!("hamn: {}", failure.message);
+                crate::query_process::report(failure.message);
             }
             Some(started?)
         }

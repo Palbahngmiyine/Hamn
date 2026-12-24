@@ -164,7 +164,7 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
         Result::Ok(())
     };
     if let Err(failure) = work.await {
-        eprintln!("hamn: {}", failure.message);
+        crate::query_process::report(failure.message);
     }
 }
 
@@ -175,7 +175,7 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
 pub async fn stop(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
     let service = context.service();
     if let Err(failure) = switch::note(service, "vm stop", "stopping") {
-        eprintln!("hamn: {}", failure.message);
+        crate::query_process::report(failure.message);
     }
     let off = match switch::end(context, openers, cancel).await {
         Ok(_lifecycle) => switch::note(service, "vm stop", "stopped").map_err(|failure| {

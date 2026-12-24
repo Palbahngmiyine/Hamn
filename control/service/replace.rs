@@ -99,7 +99,7 @@ pub async fn replace(
     let went = match went {
         Ok(started) => {
             if let Err(failure) = service.forget_replacement() {
-                eprintln!("hamn: {}", failure.message);
+                crate::query_process::report(failure.message);
             }
             Went::Forward(started)
         }
@@ -108,7 +108,7 @@ pub async fn replace(
     // The container and the tag that nothing names any more. Left to the next
     // command when the engine fails here.
     if let Err(failure) = objects::sweep(&site.engine, service).await {
-        eprintln!("hamn: {}", failure.message);
+        crate::query_process::report(failure.message);
     }
     Ok(went)
 }
