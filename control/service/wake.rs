@@ -2,7 +2,9 @@
 //! promise, start, connect the inner helper, stop, clean. Each step is one
 //! function that may be dropped at any await: what it left is found by name,
 //! and `clean` puts it right. Only a helper that is being made has no name yet,
-//! so whoever ends a run waits for that first. When a step runs is `driver`'s decision.
+//! so the end of a run waits for those of `start` and `connect` first. A probe
+//! of `prepare` that was being made stays, not started, until the next wake,
+//! `vm start` or `vm stop`. When a step runs is `driver`'s decision.
 use super::{
     admission::{self, Promise},
     engine::{Attached, Described, Engine, Engines, Fault, Reach},
