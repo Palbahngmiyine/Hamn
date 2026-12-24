@@ -217,9 +217,16 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":if linux_service { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
+            json!({"type":"boolean", "default":false, "description":if linux_service { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine; a service that does not exist is reported as alreadyAbsent" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
             false,
         );
+        if linux_service {
+            add(
+                "forget",
+                json!({"type":"boolean", "default":false, "description":"For a service whose Docker Engine is gone: close its address and delete its settings and records without asking an engine. mayBeLeft names the container, the network and the data volume that may still be there. Not together with purge"}),
+                false,
+            );
+        }
     }
     if name == "vm diagnostics" {
         add(
@@ -487,6 +494,8 @@ mod tests {
                 "purge on {}",
                 op["name"]
             );
+            let engine_can_be_gone = op["name"] == "vm delete" && cfg!(target_os = "linux");
+            assert_eq!(op["arguments"]["properties"]["forget"].is_object(), engine_can_be_gone, "{}", op["name"]);
             // A workspace operation names its VM by the workspace alone.
             let workspace = op["name"] == "vm up" || op["name"] == "vm down";
             assert_eq!(

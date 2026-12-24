@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 const LONG_ABOUT: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on macOS: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it.\nvm stop keeps the disks and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.";
 /// The `vm` operations of Linux are those of a service.
-const LONG_ABOUT_LINUX: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on Linux: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it. A service is a container of this computer's Docker Engine; Hamn manages no VM here.\nvm stop keeps the contents and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the data volume and settings of a service, not its container. vm delete --purge permanently deletes one service with its data volume. vm reset permanently deletes every file outside the data volume.\nvm start refuses a service that the memory of this computer cannot take; HAMN_ADMISSION_MEMORY_RESERVE_MIB keeps some of it free.";
+const LONG_ABOUT_LINUX: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on Linux: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it. A service is a container of this computer's Docker Engine; Hamn manages no VM here.\nvm stop keeps the contents and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the data volume and settings of a service, not its container. vm delete --purge permanently deletes one service with its data volume. vm delete --forget removes what Hamn keeps of a service whose Docker Engine is gone. vm reset permanently deletes every file outside the data volume.\nvm start refuses a service that the memory of this computer cannot take; HAMN_ADMISSION_MEMORY_RESERVE_MIB keeps some of it free.";
 fn long_about(platform: Platform) -> &'static str {
     if platform == Platform::LinuxHost { LONG_ABOUT_LINUX } else { LONG_ABOUT }
 }
@@ -98,6 +98,14 @@ pub struct Request {
     )]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub purge: bool,
+    // macOS has no engine that can be gone.
+    #[cfg_attr(target_os = "macos", arg(hide = true))]
+    #[arg(
+        long,
+        help = "With vm delete: remove what Hamn keeps of a service whose Docker Engine is gone, without asking an engine, and name what may be left there"
+    )]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forget: bool,
     // vm up and vm down select their VM by this directory, not by --profile.
     // Left out of the worker request unless set, as the vm apply arguments.
     #[cfg_attr(not(target_os = "macos"), arg(hide = true))]
@@ -315,6 +323,7 @@ impl Request {
                 "vm status" => "Read the state without changing it or waking the service: running, asleep (the next connection wakes it), stopped (connections are refused until vm start), closed (its address was lost, and vm start opens it again), starting, stopping or unknown.",
                 "vm stop" => "Stop the service: its open connections end, and until the next vm start new ones are refused and do not wake it. Its container, data volume and settings are kept.",
                 "vm delete" if self.purge => "Stop the service and permanently delete it: its settings, stored secrets, logs, container and data volume with everything on it. Its open connections end.",
+                "vm delete" if self.forget => "Close the address of the service and permanently delete its settings, stored secrets, logs and records, without asking the Docker Engine. Its open connections end. If that engine is still there, the container may go on running, and it, its network and its data volume stay; the answer names them.",
                 "vm delete" => "Stop the service and remove it from active listings, with its container: every file written outside the data volume is lost. Its open connections end. Its data volume and settings are kept, and vm apply brings it back.",
                 "vm reset" => "Stop the service and replace its container with a new one of its image: every file written outside the data volume is lost. Its open connections end. Its data volume and settings are kept.",
                 "vm list" => "List the services. The address of one that was removed without vm delete is closed first; nothing else changes.",
@@ -520,6 +529,12 @@ impl Request {
         }
         if self.purge && !matches!(self.operation().as_str(), "vm delete" | "vm down") {
             return Err(invalid("--purge is only supported for vm delete and vm down"));
+        }
+        if self.forget && (platform == Platform::MacVm || self.operation() != "vm delete") {
+            return Err(invalid("--forget is only supported for vm delete on Linux and Windows"));
+        }
+        if self.forget && self.purge {
+            return Err(invalid("--forget asks no Docker Engine, so it cannot be combined with --purge"));
         }
         let apply = self.operation() == "vm apply";
         if !apply && (self.file.is_some() || self.dry_run || self.start) {
@@ -747,9 +762,32 @@ mod platform {
         let purge = Request { purge: true, ..delete };
         assert!(purge.impact_for(LinuxHost).contains("permanently delete it"));
         assert!(purge.impact_for(LinuxHost).contains("data volume with everything on it"));
+        let forget = Request { purge: false, forget: true, ..purge };
+        assert!(forget.impact_for(LinuxHost).contains("without asking the Docker Engine"));
         // What Linux refuses, and other systems, keep their words.
         assert_eq!(impact("vm create", LinuxHost), impact("vm create", MacVm));
         assert_eq!(impact("vm stop", Wsl), "Terminate the selected WSL 2 distribution and all processes in it.");
+    }
+
+    /// Requirement 13.28.
+    #[test]
+    fn forget_belongs_to_vm_delete_where_an_engine_can_be_gone() {
+        let request = |words: &str| Request {
+            words: words.split(' ').map(Into::into).collect(),
+            profile: Some("web".into()),
+            forget: true,
+            yes: true,
+            timeout: 600,
+            tail: 200,
+            ..Default::default()
+        };
+        let delete = request("vm delete");
+        delete.validate_for(LinuxHost).unwrap();
+        assert!(delete.validate_for(MacVm).unwrap_err().message.contains("only supported for vm delete"));
+        assert!(request("vm stop").validate_for(LinuxHost).unwrap_err().message.contains("only supported for vm delete"));
+        let both = Request { purge: true, ..delete.clone() };
+        assert!(both.validate_for(LinuxHost).unwrap_err().message.contains("--purge"));
+        assert!(Request { yes: false, ..delete }.validate_for(LinuxHost).is_err());
     }
 
     #[test]
