@@ -91,9 +91,9 @@ const ENDS: Duration = Duration::from_secs(20);
 
 /// Before `vm stop` turns a distribution off (requirement 15.9): the services
 /// that run there are stopped, and none of them turns it on again before a
-/// connection or a `vm start`. Gives the names of those that were on. A failure
-/// is one to write that down, and then the distribution must stay on: a service
-/// without idleSeconds would start it again.
+/// connection or a `vm start`. Gives the names of those that were on. After a
+/// failure the distribution must stay on: a service without idleSeconds would
+/// start it again.
 pub async fn rest(store: &Arc<Store>, openers: &Openers, distribution: &str) -> Result<Vec<String>> {
     let mut names = store.services()?;
     names.retain(|name| {
@@ -101,7 +101,9 @@ pub async fn rest(store: &Arc<Store>, openers: &Openers, distribution: &str) -> 
         let is_there = |place: &Place| matches!(place, Place::Wsl { distribution: of, .. } if of.eq_ignore_ascii_case(distribution));
         holdings.is_ok_and(|holdings| holdings.is_some_and(|holdings| is_there(&holdings.place)))
     });
-    openers.rest(store, names, ENDS).await
+    openers.rest(store, names, ENDS).await.map_err(|failure| {
+        Failure::new(&failure.code, format!("the distribution {distribution} was not stopped: {}", failure.message))
+    })
 }
 
 #[cfg(test)]
@@ -111,14 +113,16 @@ mod tests {
         platform::wsl_parse::parse_list_verbose,
         service::{
             commands,
+            address::{Door, Opener, answers},
             fake_engine::App,
-            resident::{change_list, listed},
+            resident::{self, change_list, listed},
             store::{LockName, TestHome},
             view,
             wake::bench::{Bench, client, until},
         },
     };
     use serde_json::json;
+    use tokio_util::sync::CancellationToken;
 
     fn installed(names: &[&str]) -> Vec<Distro> {
         let rows: String = names.iter().map(|name| format!("  {name}    Running    2\n")).collect();
@@ -288,6 +292,28 @@ mod tests {
         change_list(&bench.store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
         let _held = bench.store.try_lock(LockName::OpenList).unwrap().unwrap();
         assert_eq!(rest(&bench.store, &bench.openers, "Ubuntu").await.unwrap_err().code, "conflict");
+    }
+
+    /// What is written does not reach a run that tries again by itself.
+    #[tokio::test]
+    async fn a_distribution_stays_on_when_the_process_of_its_services_does_not_answer() {
+        let (bench, wsl) = Bench::in_wsl("d-unheard").await;
+        bench.add("web", &bench.app, "").await;
+        change_list(&bench.store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
+        let client = Opener::Resident(resident::Client::new(bench.store.clone()));
+        let openers = Openers { instead: Some(client) };
+        // None is there, and none is started for this.
+        assert_eq!(rest(&bench.store, &openers, "Ubuntu").await.unwrap(), Vec::<String>::new());
+
+        let _runs = bench.store.try_lock(LockName::Host).unwrap().unwrap();
+        let unreached = rest(&bench.store, &openers, "Ubuntu").await.unwrap_err();
+        assert!(unreached.message.starts_with("the distribution Ubuntu was not stopped: "), "{}", unreached.message);
+        let door = Door::open(&resident::channel(&bench.store)).unwrap();
+        let hangs = tokio::spawn(answers(door, 64, CancellationToken::new(), |_| std::future::pending()));
+        let silent = openers.rest(&bench.store, vec!["web".into()], Duration::from_secs(1)).await;
+        assert!(silent.unwrap_err().message.contains("did not answer"));
+        hangs.abort();
+        assert!(wsl.asked.lock().unwrap().iter().all(|asked| asked.starts_with("--list")));
     }
 
     /// Row 18-11 and requirement 15.8.

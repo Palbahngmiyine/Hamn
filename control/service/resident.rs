@@ -445,7 +445,7 @@ async fn wakes(store: &Store, name: &str) {
 fn is_denied(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::PermissionDenied
 }
-fn channel(store: &Store) -> PathBuf {
+pub fn channel(store: &Store) -> PathBuf {
     if cfg!(windows) {
         return format!(r"\\.\pipe\hamn-{}-service-host", store.home).into();
     }
@@ -472,6 +472,10 @@ impl Client {
     /// `start`: then one is started. One that runs and does not answer is a
     /// failure. A process that ends just now is waited for.
     pub async fn ask(&self, start: bool, command: Command) -> Result<Option<Value>> {
+        self.tell(start, command).await?.transpose()
+    }
+    /// The same. The inner failure is an answer, so the command was heard.
+    pub async fn tell(&self, start: bool, command: Command) -> Result<Option<Result<Value>>> {
         let failed = |why: String| Failure::new("operationFailed", format!("hamn service-host {why}"));
         let path = channel(&self.store);
         let within = match command {
@@ -483,7 +487,7 @@ impl Client {
         loop {
             let error = match Door::enter(&path).await {
                 Ok(stream) => match timeout(within, exchange(stream, &command)).await {
-                    Ok(Ok(answer)) => return answer.map(Some),
+                    Ok(Ok(answer)) => return Ok(Some(answer)),
                     Ok(Err(error)) => {
                         (broken, until) = (broken + 1, Instant::now() + REACH);
                         error

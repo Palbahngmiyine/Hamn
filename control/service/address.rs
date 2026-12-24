@@ -112,8 +112,9 @@ impl Openers {
     }
     /// Of these services, ends the runs of those that this opener holds and has
     /// none begin again by itself. Gives the names of those that were on, once
-    /// they are off or `within` has passed. A failure is one to write it down;
-    /// what a process that does not answer keeps on stays on.
+    /// they are off or `within` has passed. A failure: it could not be written
+    /// down, or the process that holds them was not reached. That would go on to
+    /// start them, whatever is written.
     pub async fn rest(&self, store: &Arc<Store>, mut names: Vec<String>, within: Duration) -> Result<Vec<String>> {
         let opener = Opener::Resident(resident::Client::new(store.clone()));
         #[cfg(test)]
@@ -124,9 +125,13 @@ impl Openers {
             return Ok(names);
         }
         let is_on = async |name: &String| {
-            let status = opener.ask(false, Command::Status { service: name.clone() });
-            let answer = tokio::time::timeout(Duration::from_secs(2), status).await;
-            matches!(answer, Ok(Ok(Some(answer))) if answer["state"].as_str().is_some_and(|state| !state.is_empty()))
+            let status = opener.tell(false, Command::Status { service: name.clone() });
+            match tokio::time::timeout(Duration::from_secs(2), status).await {
+                Ok(Ok(Some(Ok(answer)))) => answer["state"].as_str().is_some_and(|state| !state.is_empty()),
+                // It has not opened it, or there is no process.
+                Ok(Ok(_)) => false,
+                _ => true,
+            }
         };
         let on = join_all(names.iter().map(&is_on)).await;
         resident::change_list(store, |open| {
@@ -138,18 +143,28 @@ impl Openers {
             }
         })
         .await?;
-        let ended = async {
-            for told in join_all(names.iter().map(|name| opener.ask(false, Command::Sync { service: name.clone() }))).await {
-                if let Err(failure) = told {
-                    crate::query_process::report(failure.message);
-                }
+        let until = tokio::time::Instant::now() + within;
+        let told = join_all(names.iter().map(|name| opener.tell(false, Command::Sync { service: name.clone() })));
+        let told = tokio::time::timeout_at(until, told).await.map_err(|_| {
+            Failure::new("operationFailed", format!("hamn service-host did not answer in {} s", within.as_secs()))
+        })?;
+        let mut refusal = None;
+        for told in told {
+            // As for a definition that cannot be read, whose run ends all the same.
+            if let Some(Err(failure)) = told? {
+                crate::query_process::report(failure.message.clone());
+                refusal = Some(failure);
             }
+        }
+        let ended = async {
             while join_all(names.iter().map(&is_on)).await.contains(&true) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let _ = tokio::time::timeout(within, ended).await;
-        Ok(names.into_iter().zip(on).filter_map(|(name, on)| on.then_some(name)).collect())
+        match (tokio::time::timeout_at(until, ended).await, refusal) {
+            (Err(_), Some(failure)) => Err(failure),
+            _ => Ok(names.into_iter().zip(on).filter_map(|(name, on)| on.then_some(name)).collect()),
+        }
     }
     /// For `vm list` (requirement 5.6): closes what is open for a service that
     /// is not there. Files only, when there is none.
@@ -318,11 +333,15 @@ impl Opener {
     }
     /// `None`: the resident process does not run. `start`: then it is started.
     async fn ask(&self, start: bool, command: Command) -> Result<Option<Value>> {
+        self.tell(start, command).await?.transpose()
+    }
+    /// The same. The inner failure is an answer, so the command was heard.
+    async fn tell(&self, start: bool, command: Command) -> Result<Option<Result<Value>>> {
         match self {
             Self::Systemd(_) => unreachable!("systemd has no channel"),
-            Self::Resident(client) => client.ask(start, command).await,
+            Self::Resident(client) => client.tell(start, command).await,
             #[cfg(test)]
-            Self::Here(host) => host.command(command).await.map(Some),
+            Self::Here(host) => Ok(Some(host.command(command).await)),
         }
     }
 }
