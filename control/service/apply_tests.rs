@@ -102,18 +102,19 @@ async fn what_cannot_be_is_refused_before_anything_is_made() {
         making: Default::default(),
     };
     let build = |lines: &str| file("").replace("reference: app", &format!("build: {{context: .{lines}}}"));
+    // The codes of macOS: `conflict` for what another service or a record rules out.
     for (file, code, why) in [
         (file("").replace("name: web", "name: db"), "invalidRequest", "service db"),
-        (file("").replace("  port: 80\n", ""), "configurationInvalid", "port"),
-        (build(", dockerfile: hamn-has-no-such-file"), "configurationInvalid", "hamn-has-no-such-file"),
-        (file("  connects: [db]\n"), "configurationInvalid", "db"),
-        (file("  secretEnv: [HAMN_TEST_IS_NOT_SET]\n"), "configurationInvalid", "HAMN_TEST_IS_NOT_SET"),
+        (file("").replace("  port: 80\n", ""), "invalidRequest", "port"),
+        (build(", dockerfile: hamn-has-no-such-file"), "invalidRequest", "hamn-has-no-such-file"),
+        (file("  connects: [db]\n"), "conflict", "db"),
+        (file("  secretEnv: [HAMN_TEST_IS_NOT_SET]\n"), "invalidRequest", "HAMN_TEST_IS_NOT_SET"),
     ] {
         let answer = apply(&context, &Openers::default(), request(&file), &CancellationToken::new(), None).await;
         let failure = answer.unwrap_err();
         assert_eq!(failure.code, code, "{}\n{file}", failure.message);
         says(&failure.message, &[why]);
-        assert_eq!(failure.details.unwrap()["stage"], "definition");
+        assert_eq!(failure.details.unwrap(), switch::details("definition"));
         assert!(!context.store.root.exists());
     }
 }
@@ -138,7 +139,7 @@ async fn socket_path() {
     }
     let file = file("").replace("name: web", &format!("name: {}", context.name));
     let failure = apply(&context, &Openers::default(), request(&file), &CancellationToken::new(), None).await.unwrap_err();
-    assert_eq!(failure.code, "configurationInvalid");
+    assert_eq!(failure.code, "invalidRequest");
     says(&failure.message, &["use a shorter name"]);
     assert!(!context.store.root.exists());
 }
@@ -476,7 +477,7 @@ async fn size_of_a_left_volume() {
     let refused = async || {
         for answer in [applied(&bench, &two).await, looked(&bench, &two).await] {
             let failure = answer.unwrap_err();
-            assert_eq!(failure.code, "configurationInvalid", "{}", failure.message);
+            assert_eq!(failure.code, "conflict", "{}", failure.message);
             says(&failure.message, &["from 1 to 2", "vm delete --purge"]);
         }
     };
@@ -601,7 +602,7 @@ async fn secret_is_kept_or_named() {
     let bench = Bench::new("a-secret").await;
     let secrets = "secretEnv: [HAMN_TEST_IS_NOT_SET]";
     let missing = applied(&bench, &file(&format!("  {secrets}\n"))).await.unwrap_err();
-    assert_eq!(missing.code, "configurationInvalid");
+    assert_eq!(missing.code, "invalidRequest");
     says(&missing.message, &["HAMN_TEST_IS_NOT_SET"]);
     let mut stored = Definition::parse(Host::Posix, file(&format!("  {secrets}\n")).as_bytes()).unwrap();
     stored.set_secret("HAMN_TEST_IS_NOT_SET", "kept-value").unwrap();

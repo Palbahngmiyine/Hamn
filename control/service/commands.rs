@@ -66,7 +66,8 @@ async fn answer(
     }
     work.await.map_err(|failure| match failure.code.as_str() {
         "cancelled" if !cancel.is_cancelled() => {
-            Failure { message: format!("not finished within {} s", request.timeout), ..Failure::new("timeout", "") }
+            let message = format!("not finished within {} s", request.timeout);
+            Failure { details: failure.details, ..Failure::new("timeout", message) }
         }
         _ => failure,
     })
@@ -90,7 +91,7 @@ async fn obey(
         Ok(Context { store: store.clone(), engines: engines.clone(), mesh, name: name.to_owned(), making: Default::default() })
     };
     if operation == "vm apply" {
-        let (request, name) = registration(request, until)?;
+        let (request, name) = registration(request, until).map_err(|failure| apply::at("definition", failure))?;
         return apply::apply(&context(&name)?, openers, request, cancel, events.as_ref()).await;
     }
     let name = request.profile.as_deref().ok_or_else(|| Failure::new("invalidRequest", "--profile is required"))?;
@@ -473,6 +474,39 @@ mod tests {
         }
         let purge = Request { purge: true, profile: Some("never".into()), ..request("vm delete") };
         assert_eq!(told(&home.store, &openers, &purge).await.unwrap()["alreadyAbsent"], true);
+    }
+
+    /// Requirement 12.11.
+    #[tokio::test]
+    async fn a_file_that_is_no_definition_is_a_failure_with_its_stage() {
+        let home = TestHome::new("nofile");
+        let file = home.path.join("web.yaml");
+        let apply = Request { file: Some(file.to_str().unwrap().into()), ..request("vm apply") };
+        for text in [None, Some("kind: Service\n"), Some("\t")] {
+            if let Some(text) = text {
+                std::fs::write(&file, text).unwrap();
+            }
+            let failure = told(&home.store, &Openers::default(), &apply).await.unwrap_err();
+            assert_eq!(failure.code, "invalidRequest", "{}", failure.message);
+            assert_eq!(failure.details, Some(switch::details("definition")), "{text:?}");
+        }
+    }
+
+    /// Requirement 12.20: what the end of the time leaves is told as after a cancel.
+    #[tokio::test]
+    async fn an_apply_out_of_time_tells_its_stage() {
+        let (bench, home) = (Bench::new("c-late").await, TestHome::new("c-late-file"));
+        let file = home.path.join("web.yaml");
+        let text = "apiVersion: hamn/v1\nkind: Service\nmetadata: {name: web}\nspec: {image: {profile: default, reference: app}, \
+                    port: 80, cpus: 1, memoryMiB: 128, rootGiB: 1}\n";
+        std::fs::write(&file, text).unwrap();
+        let _held = bench.store.try_lock(LockName::Registration).unwrap().unwrap();
+        let late = Request { timeout: 1, file: Some(file.to_str().unwrap().into()), ..request("vm apply") };
+        let engines = &bench.context("web").engines;
+        let answer = answer(bench.store.clone(), engines, &bench.openers, &late, &CancellationToken::new(), None).await;
+        let failure = answer.unwrap_err();
+        assert_eq!((failure.code.as_str(), failure.message.as_str()), ("timeout", "not finished within 1 s"));
+        assert_eq!(failure.details, Some(switch::details("definition")));
     }
 
     #[tokio::test]

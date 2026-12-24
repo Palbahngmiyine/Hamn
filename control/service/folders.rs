@@ -51,7 +51,7 @@ pub fn resolve(definition: &mut Definition, folder: &Path, home: Option<&Path>, 
     definition.set(dockerfile, &file).map_err(wake::not_valid)
 }
 fn invalid(why: impl ToString) -> Failure {
-    Failure::new("configurationInvalid", why)
+    Failure::new("invalidRequest", why)
 }
 fn text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| invalid(format!("{} is not UTF-8", path.display())))
@@ -117,7 +117,7 @@ mod tests {
                 ["refuses", file, context, dockerfile, ..] => {
                     let why = words[4..].join(" ");
                     let refused = resolved(file, context, dockerfile).expect_err(line);
-                    assert_eq!(refused.code, "configurationInvalid", "{line}");
+                    assert_eq!(refused.code, "invalidRequest", "{line}");
                     assert!(!why.is_empty() && refused.message.contains(&why), "{line}: {}", refused.message);
                     cases += 1;
                 }

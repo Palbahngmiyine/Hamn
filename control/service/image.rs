@@ -4,7 +4,7 @@
 use super::{
     engine::{Engine, Image},
     spec::{Build, Source},
-    wake,
+    switch, wake,
 };
 use crate::{
     build_text::{Limit, Log, patterns},
@@ -52,7 +52,8 @@ pub async fn choose(
     chosen.map_err(|failure| failed(failure, &log.tail))
 }
 fn failed(failure: Failure, output: &VecDeque<String>) -> Failure {
-    let details = json!({"stage": "build", "rolledBack": null, "previousRunning": null, "output": output});
+    let mut details = switch::details("build");
+    details["output"] = json!(output);
     Failure { details: Some(details), ..failure }
 }
 /// For --dry-run: what `choose` would find, without a build or a pull.

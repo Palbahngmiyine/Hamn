@@ -13,7 +13,7 @@ use super::{
     objects::{self, GRACE, Probes, Volume},
     plan,
     policy::{
-        Definition, FIELDS, Field,
+        self, Definition, FIELDS, Field,
         change::{Change, classify},
         engine::{Address, local_address},
         identity::{Number, Object},
@@ -78,7 +78,7 @@ async fn applied(
     events: Option<&Events>,
 ) -> Result<Value> {
     let (store, service) = (&context.store, context.service());
-    let mut next = Definition::parse(wake::host(store), &request.definition).map_err(wake::not_valid)?;
+    let mut next = Definition::parse(wake::host(store), &request.definition).map_err(invalid)?;
     if next.name() != context.name {
         return Err(Failure::new(
             "invalidRequest",
@@ -159,8 +159,8 @@ async fn applied(
     }
 }
 /// `details` of macOS: the first stage that is told stays.
-fn at(stage: &str, mut failure: Failure) -> Failure {
-    let mut details = json!({"stage": stage, "rolledBack": null, "previousRunning": null, "output": []});
+pub fn at(stage: &str, mut failure: Failure) -> Failure {
+    let mut details = switch::details(stage);
     let told = failure.details.take().unwrap_or_default();
     for (member, value) in told.as_object().into_iter().flatten() {
         details[member] = value.clone();
@@ -179,6 +179,20 @@ fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
 fn secrets(definition: &Definition) -> Vec<String> {
     let names = definition.entries(field("secretEnv"));
     names.filter_map(|(_, name)| Some(definition.secret(name)?.expose().to_owned())).collect()
+}
+
+/// The file or the environment has to change, and not what is stored.
+fn invalid(error: policy::Error) -> Failure {
+    with_code("invalidRequest", error)
+}
+/// What is stored rules it out.
+pub fn conflict(error: policy::Error) -> Failure {
+    with_code("conflict", error)
+}
+fn with_code(code: &str, error: policy::Error) -> Failure {
+    let is_told = !matches!(error, policy::Error::NoMemory);
+    let failure = wake::not_valid(error);
+    if is_told { Failure { code: code.into(), ..failure } } else { failure }
 }
 
 /// What is stored before the change.
@@ -205,14 +219,14 @@ fn complete(present: Option<&Definition>, next: &mut Definition) -> Result<()> {
             Ok(given) => Some(given),
             Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(Failure::new("configurationInvalid", format!("the value of {name} is not UTF-8")));
+                return Err(Failure::new("invalidRequest", format!("the value of {name} is not UTF-8")));
             }
         };
         let kept = || Some(present?.secret(&name)?.expose().to_owned());
         let value = given.or_else(kept).ok_or_else(|| {
-            Failure::new("configurationInvalid", format!("secretEnv names {name}, which is not set in this environment"))
+            Failure::new("invalidRequest", format!("secretEnv names {name}, which is not set in this environment"))
         })?;
-        next.set_secret(&name, &value).map_err(wake::not_valid)?;
+        next.set_secret(&name, &value).map_err(invalid)?;
     }
     if let Some(number) = present.and_then(|present| present.string(field("stored.rootDisk"))) {
         next.set(field("stored.rootDisk"), number).map_err(wake::not_valid)?;
@@ -228,7 +242,7 @@ fn storable(next: &mut Definition) -> Result<()> {
         let number = Number::random(wake::random()?).root_disk();
         next.set(field("stored.rootDisk"), &number).map_err(wake::not_valid)?;
     }
-    next.text().map_err(wake::not_valid).map(|_| ())
+    next.text().map_err(invalid).map(|_| ())
 }
 /// As in the answer: without a value of `env` or of a secret. Without an image
 /// yet, everything but that.
@@ -255,7 +269,7 @@ pub fn compare(present: &Definition, next: &Definition) -> Result<(Change, Vec<&
     let change = class(differing)?;
     if change == Change::Refused {
         return Err(Failure::new(
-            "configurationInvalid",
+            "conflict",
             "data.sizeGiB cannot change; vm delete --purge removes the service with its data volume",
         ));
     }
@@ -279,7 +293,7 @@ pub fn compare(present: &Definition, next: &Definition) -> Result<(Change, Vec<&
 /// The checks among services (requirement 1.3, design 5.6): without the lock
 /// first, then again under it.
 fn fits_beside(store: &Store, next: &Definition) -> Result<()> {
-    store.set()?.check(next).map_err(wake::not_valid)
+    store.set()?.check(next).map_err(conflict)
 }
 /// Requirement 11.16. Nothing listens at a path on Windows.
 fn fits_sockets(service: Service<'_>) -> Result<()> {
@@ -288,7 +302,7 @@ fn fits_sockets(service: Service<'_>) -> Result<()> {
         return Ok(());
     }
     let why = "is too long for the Unix sockets of a service; use a shorter name";
-    Err(Failure::new("configurationInvalid", format!("{} {why}", dir.display())))
+    Err(Failure::new("invalidRequest", format!("{} {why}", dir.display())))
 }
 /// Requirement 1.7, by the record of the volume: a definition without `data`
 /// may have come between. A registration that never came to its end has not
@@ -298,7 +312,7 @@ fn fits_volume(service: Service<'_>, present: &Present, size_gib: Option<u32>) -
     let settled = volume.filter(|_| present.definition.is_some() || present.is_deleted);
     match (settled, size_gib) {
         (Some(volume), Some(size)) if volume.size_gib != size => Err(Failure::new(
-            "configurationInvalid",
+            "conflict",
             format!(
                 "data.sizeGiB cannot change from {} to {size}: the data volume {} is there; vm delete --purge removes it with its contents",
                 volume.size_gib,

@@ -420,7 +420,7 @@ fn can_come_back(service: Service<'_>) -> Result<()> {
     };
     let previous = stored(service, &config)?;
     service.store.set()?.check(&previous).map_err(|error| {
-        let why = wake::not_valid(error);
+        let why = apply::conflict(error);
         if !is_left {
             return Failure { message: format!("the present version could not come back: {}", why.message), ..why };
         }

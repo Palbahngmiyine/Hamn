@@ -921,7 +921,7 @@ fn a_version_that_could_not_come_back_is_found_before_anything_stops() {
     can_come_back(service).unwrap();
     home.add("db", TestHome::CONFIG);
     let failure = can_come_back(service).unwrap_err();
-    assert_eq!(failure.code, "configurationInvalid");
+    assert_eq!(failure.code, "conflict");
     assert!(failure.message.starts_with("the present version could not come back: "), "{}", failure.message);
     assert_eq!(can_come_back(home.store.service("other").unwrap()).unwrap_err().code, "notFound");
 }
