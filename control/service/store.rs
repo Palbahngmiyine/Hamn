@@ -210,7 +210,7 @@ pub enum LockName {
     Records(String),
     /// One write of the open list.
     OpenList,
-    /// The life of the resident process. Never waited for.
+    /// The life of the resident process. Waited for only by one that starts, 2 s.
     Host,
 }
 

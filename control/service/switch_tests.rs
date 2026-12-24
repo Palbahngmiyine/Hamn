@@ -196,10 +196,8 @@ async fn an_address_that_a_stop_closes_is_not_lost() {
     service.write(Record::Start, &Start { schema_version: 1, token: "own".into(), opens: false }).unwrap();
     // In the open list, and the process that holds the address does not run.
     let opener = Opener::Resident(crate::service::resident::Client::new(home.store.clone()));
-    let held = home.store.try_lock(LockName::OpenList).unwrap().unwrap();
-    let mut list = home.store.open_list().unwrap();
-    list.open.insert("web".into(), Default::default());
-    home.store.set_open_list(&list, &held).unwrap();
+    let open = |open: &mut std::collections::BTreeMap<_, _>| { open.insert("web".into(), Default::default()); };
+    crate::service::resident::change_list(&home.store, open).await.unwrap();
     for (operation, code) in [("vm start", "operationFailed"), ("vm stop", "stopped")] {
         note(service, operation, "running").unwrap();
         let cancel = CancellationToken::new();
@@ -322,7 +320,13 @@ async fn a_cancel_while_a_target_starts_is_the_end() {
 #[cfg(unix)]
 mod of_systemd {
     use super::*;
-    use crate::service::{admission, mesh::Mesh, store::Kind, systemd::tests::Fake};
+    use crate::service::{
+        admission,
+        mesh::Mesh,
+        resident::{Client, Host, change_list},
+        store::Kind,
+        systemd::tests::Fake,
+    };
 
     async fn open(label: &str) -> (Fake, Context, Openers) {
         let fake = Fake::new(label, TestHome::CONFIG);
@@ -341,6 +345,43 @@ mod of_systemd {
     }
     fn restarts(fake: &Fake) -> usize {
         fake.done().iter().filter(|call| call.starts_with("restart")).count()
+    }
+
+    /// Row 17-29: a computer that has a user manager since, or whose manager did
+    /// not answer before.
+    #[tokio::test]
+    async fn opener_changes() {
+        for (label, listens) in [("s-changes", true), ("s-changes-0", false)] {
+            let (fake, context, openers) = open(label).await;
+            let service = context.service();
+            fake.manager.close(service).await.unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let listen = "listen: \"127.0.0.1:18080\"\n";
+            let other = if listens { listen.replace("18080", &port.to_string()) } else { String::new() };
+            let config = TestHome::CONFIG.replace(listen, &other);
+            let config = if listens { config } else { config.replace("protocol: http\n", "") };
+            service.set_config(&config).unwrap();
+            service.update_holdings(|holdings| holdings.opener = Some(Kind::Resident)).unwrap();
+            let resident = Opener::Resident(Client::new(context.store.clone()));
+            change_list(&context.store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
+            let host = Host::new(context.store.clone(), Default::default(), crate::service::driver::LIMITS);
+            let process = tokio::spawn(host.serve(false, CancellationToken::new()));
+            let spec = service.spec().unwrap().unwrap();
+            resident.wake(service).await.unwrap();
+            let settings = admission::recorded(service).unwrap();
+            let systemd = openers.choose(&context.store, None).await.unwrap();
+            let is_bound = || std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
+            assert_eq!(is_bound(), listens);
+
+            open_address(&context, &openers, &systemd, &spec, &settings).await.unwrap();
+            assert!(fake.is_open() && !is_bound(), "{label}");
+            assert!(matches!(resident.seen(service, &spec).await.unwrap(), Seen::Closed));
+            assert_eq!(service.holdings().unwrap().unwrap().opener, Some(Kind::Systemd));
+            assert!(process.await.unwrap().unwrap(), "it had no other service");
+            // The engine of this home is not there, which the end tells last.
+            end(&context, &openers, &CancellationToken::new()).await.err().unwrap();
+            assert!(!fake.is_open() && fake.files().is_empty(), "{label}");
+        }
     }
 
     /// It can have connections. That it is slow does not say that it has not.

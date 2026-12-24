@@ -96,6 +96,7 @@ pub async fn bring_up(
                 // answer. Without the record it leaves the address open.
                 service.remove(Record::Start)?;
                 started.warnings.extend(after_a_logout(&opener, &spec).await);
+                started.warnings.extend(opener.remarks(service).await);
                 return Ok(started);
             }
             seen => was_open |= matches!(seen, Seen::Open(_)),
@@ -112,7 +113,9 @@ pub async fn bring_up(
         others: started.targets.len(),
     };
     started.launched = launch.wakes;
-    launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await.map(|()| started)
+    launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await?;
+    started.warnings.extend(opener.remarks(service).await);
+    Ok(started)
 }
 /// Whether the address is open only for a start that has no answer yet. Nobody
 /// was told then that it is, and when this one fails too, nobody closes it later.
@@ -271,14 +274,16 @@ async fn open_target(
     let service = context.service();
     let lifecycle = context.store.lock(LockName::Lifecycle(context.name.clone()), WAKE, cancel).await?;
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
-    for opener in openers.of(service, &context.store) {
-        if let Seen::Open(_) = opener.seen(service, &spec).await? {
+    let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
+    let opener = openers.choose(&context.store, recorded).await?;
+    for other in openers.of(service, &context.store) {
+        // The services of systemd do not reach one of the resident process, nor
+        // it theirs.
+        if other.kind() == opener.kind() && matches!(other.seen(service, &spec).await?, Seen::Open(_)) {
             return Ok("unchanged");
         }
     }
     allowed(service, Purpose::Start)?;
-    let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
-    let opener = openers.choose(&context.store, recorded).await?;
     let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, stays: true, others };
     launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await?;
     Ok(if launch.wakes { "ready" } else { "registered" })

@@ -82,12 +82,6 @@ pub(super) fn told_to_stop() -> Result<CancellationToken> {
     Ok(CancellationToken::new())
 }
 
-/// For a mode without a body: refused, as before it had a name here.
-pub(super) fn not_yet(mode: &str) -> i32 {
-    eprintln!("hamn: unsupportedOnPlatform: {mode} is not in this build");
-    2
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

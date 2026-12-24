@@ -4,12 +4,15 @@ use super::{
     driver::Report,
     resident::{self, Command},
     spec::Spec,
-    store::{Kind, LockName, Opened, Service, Store},
+    store::{Kind, LockName, Service, Store},
     systemd,
 };
-use crate::model::{Failure, Result};
+use crate::{
+    model::{Failure, Result},
+    platform,
+};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, future::Future, io, path::Path, sync::Arc, time::Duration};
+use std::{future::Future, io, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
@@ -62,7 +65,9 @@ impl Openers {
         if let Some(opener) = &self.instead {
             return Ok(opener.clone());
         }
-        let systemd = if cfg!(windows) { Ok(None) } else { systemd::Manager::find().await };
+        // Of a home whose sockets systemd loses it is no use.
+        let is_kept = !cfg!(windows) && store.root.to_str().is_some_and(systemd::keeps);
+        let systemd = if is_kept { systemd::Manager::find().await } else { Ok(None) };
         match systemd {
             Ok(Some(manager)) => Ok(Opener::Systemd(manager)),
             // Two would open the address, and the one that cannot be asked keeps
@@ -80,14 +85,16 @@ impl Openers {
             Err(_) if cfg!(windows) => vec![Kind::Resident],
             Err(_) => vec![Kind::Systemd, Kind::Resident],
         };
-        #[cfg(test)]
-        if let Some(opener) = &self.instead {
-            return if kinds.is_empty() { Vec::new() } else { vec![opener.clone()] };
-        }
         let opener = |kind| match kind {
             Kind::Systemd => Opener::Systemd(systemd::Manager::here()),
             Kind::Resident => Opener::Resident(resident::Client::new(store.clone())),
         };
+        // A record can name the kind that the test does not give.
+        #[cfg(test)]
+        if let Some(instead) = &self.instead {
+            let given = |kind| if kind == instead.kind() { instead.clone() } else { opener(kind) };
+            return if kinds.len() > 1 { vec![instead.clone()] } else { kinds.into_iter().map(given).collect() };
+        }
         kinds.into_iter().map(opener).collect()
     }
     /// For `vm list` (requirement 5.6): closes what is open for a service that
@@ -95,12 +102,13 @@ impl Openers {
     pub async fn sweep(&self, store: &Arc<Store>) -> Result<()> {
         #[cfg(test)]
         if let Some(opener) = &self.instead {
-            return match opener {
-                Opener::Systemd(manager) => manager.sweep(store).await,
-                _ => Ok(()),
-            };
+            return opener.sweep(store).await;
         }
-        if cfg!(target_os = "linux") { systemd::Manager::here().sweep(store).await } else { Ok(()) }
+        let resident = Opener::Resident(resident::Client::new(store.clone())).sweep(store).await;
+        if cfg!(target_os = "linux") {
+            systemd::Manager::here().sweep(store).await?;
+        }
+        resident
     }
 }
 impl Opener {
@@ -117,15 +125,23 @@ impl Opener {
         if let Self::Systemd(manager) = self {
             return manager.open(service, spec).await;
         }
+        // Requirement 14.7. On Windows the login of the user starts the process.
+        if spec.at_login && cfg!(not(windows)) && matches!(self, Self::Resident(_)) {
+            let why = "atLogin needs a systemd user manager, and none opens addresses for this home";
+            return Err(Failure::new("unsupportedOnPlatform", format!("service {}: {why}", service.name)));
+        }
+        let name = || service.name.to_owned();
         // The process reads the list and not the command, so that one that
         // starts later opens the same.
-        listed(service, |open| { open.insert(service.name.to_owned(), Opened::default()); }).await?;
-        let opened = match self.ask(true, Command::Sync { service: service.name.to_owned() }).await {
+        resident::change_list(service.store, |open| { open.insert(name(), Default::default()); }).await?;
+        let opened = match self.ask(true, Command::Sync { service: name() }).await {
             Ok(answer) => answer.map(drop).ok_or_else(|| Failure::new("operationFailed", "no process holds the address")),
             Err(failure) => Err(failure),
         };
         if opened.is_err() {
-            listed(service, |open| { open.remove(service.name); }).await?;
+            resident::change_list(service.store, |open| { open.remove(service.name); }).await?;
+            // It can have opened it after nobody waited any more.
+            let _ = self.ask(false, Command::Sync { service: name() }).await;
         }
         opened
     }
@@ -158,10 +174,10 @@ impl Opener {
             return manager.close(service).await;
         }
         self.halt(service).await?;
-        if !service.store.open_list()?.open.contains_key(service.name) {
+        if !resident::listed(service.store)?.open.contains_key(service.name) {
             return Ok(());
         }
-        listed(service, |open| { open.remove(service.name); }).await?;
+        resident::change_list(service.store, |open| { open.remove(service.name); }).await?;
         self.ask(false, Command::Sync { service: service.name.to_owned() }).await.map(drop)
     }
     /// Within 300 ms for the run, 2 s for systemd. Reads only.
@@ -169,7 +185,7 @@ impl Opener {
         if let Self::Systemd(manager) = self {
             return manager.seen(service, spec).await;
         }
-        if !service.store.open_list()?.open.contains_key(service.name) {
+        if !resident::listed(service.store)?.open.contains_key(service.name) {
             return Ok(Seen::Closed);
         }
         let status = self.ask(false, Command::Status { service: service.name.to_owned() });
@@ -179,33 +195,62 @@ impl Opener {
                 Ok(report) => Seen::Open(Run::On(report)),
                 Err(_) => Seen::Open(Run::Silent),
             },
-            Ok(Ok(None)) => Seen::Lost("the process that holds the address does not run".into()),
+            Ok(Ok(None)) => Seen::Lost("hamn service-host has ended, and no connection wakes a service of it".into()),
             Ok(Err(failure)) => Seen::Lost(failure.message),
             Err(_) => Seen::Open(Run::Silent),
         })
+    }
+    /// What a `vm start` has to say of the process that holds the address
+    /// (requirement 14.2); nothing of systemd. After `open`.
+    pub async fn remarks(&self, service: Service<'_>) -> Vec<String> {
+        if let Self::Systemd(_) = self {
+            return Vec::new();
+        }
+        let name = service.name;
+        let mut remarks = vec![format!(
+            "the process hamn service-host opens the address of service {name}, not systemd; when it ends, no connection wakes a service until the next vm start"
+        )];
+        let status = self.ask(false, Command::Status { service: name.to_owned() });
+        if let Ok(Ok(Some(answer))) = tokio::time::timeout(Duration::from_secs(2), status).await
+            && let Ok(report) = serde_json::from_value::<Report>(answer)
+            && report.program != platform::version()
+        {
+            remarks.push(format!(
+                "hamn service-host is still version {}, and this is {}; it ends with the vm stop of the last open service, and the next vm start starts the new one",
+                report.program,
+                platform::version()
+            ));
+        }
+        remarks
+    }
+    /// `Openers::sweep` of one kind. Each under its lifecycle lock, which is only
+    /// tried: held, a registration opens it just now, or a deletion closes it.
+    async fn sweep(&self, store: &Arc<Store>) -> Result<()> {
+        if let Self::Systemd(manager) = self {
+            return manager.sweep(store).await;
+        }
+        for name in resident::listed(store)?.open.into_keys() {
+            let service = store.service(&name)?;
+            if service.is_registered()? {
+                continue;
+            }
+            let Some(_lifecycle) = store.try_lock(LockName::Lifecycle(name.clone()))? else { continue };
+            if !service.is_registered()? {
+                self.close(service).await?;
+            }
+        }
+        Ok(())
     }
     /// `None`: the resident process does not run. `start`: then it is started.
     async fn ask(&self, start: bool, command: Command) -> Result<Option<Value>> {
         match self {
             Self::Systemd(_) => unreachable!("systemd has no channel"),
-            Self::Resident(client) => match client.reach(start).await? {
-                true => client.ask(command).await.map(Some),
-                false => Ok(None),
-            },
+            Self::Resident(client) => client.ask(start, command).await,
             #[cfg(test)]
             Self::Here(host) => host.command(command).await.map(Some),
         }
     }
 }
-/// Changes the open list under its lock.
-async fn listed(service: Service<'_>, change: impl FnOnce(&mut BTreeMap<String, Opened>)) -> Result<()> {
-    let store = service.store;
-    let held = store.lock(LockName::OpenList, Duration::from_secs(5), &CancellationToken::new()).await?;
-    let mut list = store.open_list()?;
-    change(&mut list.open);
-    store.set_open_list(&list, &held)
-}
-
 /// What the run says on `run.sock` of this folder; `None`: nobody answers yet or
 /// any more.
 pub async fn status_of(dir: &Path) -> Option<Report> {
@@ -275,13 +320,13 @@ pub async fn answers<F>(
     let mut open = tokio::task::JoinSet::new();
     {
         // Closed with this block: nothing new comes in while the last ones end.
-        let door = door;
+        let entrance = door;
         while !shut.is_cancelled() {
             while open.try_join_next().is_some() {}
             tokio::select! {
                 () = shut.cancelled() => {}
                 _ = open.join_next(), if open.len() >= places => {}
-                stream = door.next(), if open.len() < places => if let Some(stream) = stream {
+                stream = entrance.next(), if open.len() < places => if let Some(stream) = stream {
                     open.spawn(answer(stream, body.clone()));
                 },
             }
@@ -343,7 +388,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{super::store::TestHome, *};
+    use super::{super::store::{Opened, TestHome}, *};
 
     async fn exchange(told: &[u8], body: impl FnOnce(Command) -> Result<Value>) -> String {
         let (mut mine, theirs) = tokio::io::duplex(8 << 10);
@@ -422,6 +467,17 @@ mod tests {
         assert_eq!(of(web), if cfg!(windows) { vec![Kind::Resident] } else { vec![Kind::Systemd, Kind::Resident] });
     }
 
+    #[tokio::test]
+    async fn what_a_login_opens_needs_systemd() {
+        let home = TestHome::new("login");
+        home.add("web", &TestHome::CONFIG.replace("cpus: 1\n", "cpus: 1\natLogin: true\n"));
+        let (web, opener) =
+            (home.store.service("web").unwrap(), Opener::Resident(resident::Client::new(home.store.clone())));
+        let failure = opener.open(web, &web.spec().unwrap().unwrap()).await.unwrap_err();
+        assert_eq!(failure.code, "unsupportedOnPlatform", "{}", failure.message);
+        assert!(!home.store.root.join(".service-host.json").exists());
+    }
+
     /// The process that would hold the address does not come: the list is as it
     /// was, so no later process opens what this command could not.
     #[tokio::test]
@@ -436,7 +492,7 @@ mod tests {
         opener.close(web).await.unwrap();
         assert!(!store.root.join(".service-host.json").exists());
 
-        listed(web, |open| {
+        resident::change_list(&store, |open| {
             open.insert("web".into(), Opened::default());
             open.insert("db".into(), Opened { do_not_wake: true });
         })
