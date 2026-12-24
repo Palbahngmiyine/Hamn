@@ -109,6 +109,27 @@ async fn a_probe_that_is_being_made_does_not_stay() {
     }
 }
 
+/// An engine that does not come to an end with it holds nobody up for longer
+/// than systemd waits.
+#[tokio::test]
+async fn a_probe_that_takes_too_long_is_not_waited_for() {
+    let bench = Bench::new("w-too-long").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let request = format!(
+        "POST /containers/create?name={}&",
+        bench.store.service("web").unwrap().names().name(&Object::ProbeReceiver)
+    );
+    bench.engine.fail(&request, 1, When::Before, How::Slow(Duration::from_secs(60)));
+    bench.open("web").await;
+    let waiting = tokio::spawn(client(web));
+    until("the probe is asked for", async || {
+        bench.engine.requests().iter().any(|one| one.starts_with(&request))
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(28), bench.stop("web")).await.expect("in time").unwrap();
+    assert!(waiting.await.unwrap().is_err() && bench.container("web").1.is_empty());
+}
+
 /// `service-clean` without the lock: a registration may run a probe right now.
 #[tokio::test]
 async fn clean_leaves_probes() {

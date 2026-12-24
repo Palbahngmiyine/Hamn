@@ -1,9 +1,9 @@
 //! Questions that only a program inside the engine can answer: helpers that
 //! print lines and end. Their containers have fixed names, one set for each
 //! service: whoever calls holds the lifecycle lock. They are removed in every
-//! case, after a drop of the caller in `Engine::making`: it keeps the lock until
-//! that is done. What a killed process leaves, the next `quiet` with
-//! `Probes::Remove` removes.
+//! case, after a drop of the caller in `Engine::making`. Whoever drops one waits
+//! for `wake::made` before it gives the lock back or ends its process. What is
+//! left all the same, the next `quiet` with `Probes::Remove` removes.
 use super::{
     clock,
     engine::{Answer, Attached, Described, Engine, Fault, Network},
