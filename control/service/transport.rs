@@ -41,7 +41,8 @@ pub const ANSWER_MAX: usize = super::policy::engine::ANSWER_MAX;
 const CONNECT: Duration = Duration::from_secs(10);
 
 /// From the connection to the head of an answer; for the rest there is no limit
-/// here. More than any call of `engine` waits.
+/// here. The head for a `stop` comes only after its grace, so a grace of 100 s
+/// or more needs a higher number.
 const HEAD_SECONDS: u64 = 120;
 
 /// What `Fault::Unreached` is made of: no connection. Any other I/O error came
