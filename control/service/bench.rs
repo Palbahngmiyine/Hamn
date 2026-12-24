@@ -102,13 +102,21 @@ impl Bench {
     }
     /// Registers it, with its container and closed. Its address, which is free.
     pub async fn add(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
-        self.register(None, name, id, lines).await
+        let free = self.register(name, id, lines).await;
+        self.make(name, &self.store.service(name).unwrap().spec().unwrap().unwrap()).await;
+        free
     }
     /// The same in the engine of `beside`.
     pub async fn add_beside(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
-        self.register(Some(second_place()), name, id, lines).await
+        let free = self.record(Some(second_place()), name, id, lines).await;
+        self.make(name, &self.store.service(name).unwrap().spec().unwrap().unwrap()).await;
+        free
     }
-    async fn register(&self, place: Option<Place>, name: &str, id: &str, lines: &str) -> SocketAddr {
+    /// The records alone, with nothing in the engine.
+    pub async fn register(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
+        self.record(None, name, id, lines).await
+    }
+    async fn record(&self, place: Option<Place>, name: &str, id: &str, lines: &str) -> SocketAddr {
         let free = free_address();
         self.home.add(name, &Self::config(id, free, 7, lines));
         let context = self.context(name);
@@ -116,7 +124,6 @@ impl Bench {
         let place = place.unwrap_or_else(|| service.holdings().unwrap().unwrap().place);
         let described = self.engines.engine(&place).unwrap().describe().await.unwrap();
         service.update_holdings(|holdings| (holdings.place, holdings.engine_id) = (place, described.id)).unwrap();
-        self.make(name, &service.spec().unwrap().unwrap()).await;
         free
     }
     /// Tag and container of a version, as `vm apply` makes them.
@@ -125,6 +132,9 @@ impl Bench {
         let site = site(&context).await.unwrap();
         let tag = context.service().names().image_tag(&spec.image_id).unwrap();
         site.engine.tag(&spec.image_id, &tag).await.unwrap();
+        if spec.data_mount.is_some() {
+            objects::register_volume(&site.engine, context.service(), 1).await.unwrap();
+        }
         objects::create(&site, context.service(), spec).await.unwrap();
         site
     }

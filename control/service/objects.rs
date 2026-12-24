@@ -10,7 +10,8 @@
 //! since the engine may still make it; what is not ours is never touched.
 use super::{
     clock,
-    engine::{Answer, Container, Engine, Fault, Network},
+    data_owner,
+    engine::{Answer, Container, Engine, Fault, Network, Reach},
     policy::{
         addresses::{Subnet, link_local, service_range},
         identity::{LABEL_VOLUME, Number, Object},
@@ -18,13 +19,13 @@ use super::{
     },
     probe::{self, Site},
     spec::Spec,
-    store::{Made, Record, Replacement, Service},
+    store::{self, Made, Record, Replacement, Service},
     wake,
 };
 use crate::model::{Failure, Result};
 use bollard::models::{
-    ContainerCreateBody, EndpointIpamConfig, EndpointSettings, HostConfig, HostConfigLogConfig, Ipam, IpamConfig,
-    NetworkCreateRequest, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, EndpointIpamConfig, EndpointSettings, HostConfig, HostConfigLogConfig, Ipam, IpamConfig, Mount,
+    MountType, MountVolumeOptions, NetworkCreateRequest, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use futures_util::future::join_all;
 use std::{
@@ -47,25 +48,128 @@ pub enum Volume {
     Same,
 }
 /// The volume of the data disk, for a registration: looks by name, creates,
-/// compares the label, then records value and size. `conflict`: a volume of
-/// this name without our labels, with the name, and the `docker volume rm` for
-/// it when it has no label at all (the engine makes such a one for a container
-/// whose volume is missing).
-pub async fn register_volume(_engine: &Engine, _service: Service<'_>, _size_gib: u32) -> Result<Volume> {
-    todo!()
+/// compares the label, then records value and size. One that is recorded and
+/// there keeps its record; whether its size may be another is the caller's
+/// question. Registration lock held, and there are holdings.
+///
+/// `conflict`: a volume of this name that is not ours, with the name, and the
+/// `docker volume rm` for it when it has no label at all (the engine makes such
+/// a one for a container whose volume is missing). `operationFailed`: the
+/// recorded one of a service that is registered is gone; only after a
+/// `vm delete` may an empty one take its place (requirement 13.16).
+pub async fn register_volume(engine: &Engine, service: Service<'_>, size_gib: u32) -> Result<Volume> {
+    let recorded = service.holdings()?.and_then(|holdings| holdings.volume);
+    let name = service.names().name(&Object::Volume);
+    let new: String = wake::random::<16>()?.iter().map(|byte| format!("{byte:02x}")).collect();
+    let found = match data_labels(engine, service).await? {
+        Some(found) => found,
+        None if recorded.is_some() && service.is_registered()? => return Err(no_data(service)?),
+        None => {
+            let mut labels = labels(service, &Object::Volume);
+            labels.insert(LABEL_VOLUME.into(), new.clone());
+            match engine.create_volume(&name, labels).await {
+                Ok(there) => there.into_iter().collect(),
+                // It can be there all the same.
+                Err(fault) => {
+                    data_labels(engine, service).await?.ok_or_else(|| fault.failure("make the data volume"))?
+                }
+            }
+        }
+    };
+    let Some(value) = found.get(LABEL_VOLUME).filter(|_| is(service, &Object::Volume, &name, &found, false)) else {
+        return Err(other_data(service, &found)?);
+    };
+    if recorded.is_some_and(|recorded| recorded.value == *value) {
+        return Ok(Volume::Same);
+    }
+    let volume = store::Volume { value: value.clone(), size_gib };
+    service.update_holdings(|holdings| holdings.volume = Some(volume))?;
+    Ok(if *value == new { Volume::New } else { Volume::Adopted })
+}
+async fn data_labels(engine: &Engine, service: Service<'_>) -> Result<Option<BTreeMap<String, String>>> {
+    let labels = engine.volume(&service.names().name(&Object::Volume)).await;
+    let labels = labels.map_err(|fault| fault.failure("find the data volume"))?;
+    Ok(labels.map(|labels| labels.into_iter().collect()))
+}
+/// `Ok(())` for a definition without data. A service never runs with other data
+/// than its own, nor with none (requirement 13.16). Look before the engine makes
+/// a container, since it makes a volume that is missing, and once more after:
+/// from then on the container keeps it.
+async fn has_data(engine: &Engine, service: Service<'_>, spec: &Spec) -> Result<()> {
+    if spec.data_mount.is_none() {
+        return Ok(());
+    }
+    let recorded = service.holdings()?.and_then(|holdings| holdings.volume);
+    let Some(found) = data_labels(engine, service).await? else { return Err(no_data(service)?) };
+    if recorded.is_some_and(|recorded| found.get(LABEL_VOLUME) == Some(&recorded.value)) {
+        return Ok(());
+    }
+    Err(other_data(service, &found)?)
+}
+/// Its name and the address of its engine.
+fn data_place(service: Service<'_>) -> Result<String> {
+    let place = service.holdings()?.map(|holdings| Reach::Place(holdings.place).to_string()).unwrap_or_default();
+    Ok(format!("{} in {place}", service.names().name(&Object::Volume)))
+}
+fn no_data(service: Service<'_>) -> Result<Failure> {
+    let text = format!(
+        "the data volume of service {0} is gone: {1}; {0} is not started with an empty one; to begin with an empty one, use vm delete and then vm apply",
+        service.name,
+        data_place(service)?
+    );
+    Ok(Failure::new("operationFailed", text))
+}
+fn other_data(service: Service<'_>, labels: &BTreeMap<String, String>) -> Result<Failure> {
+    let mut text = format!("volume {} is not the data of service {}", data_place(service)?, service.name);
+    if labels.is_empty() {
+        let name = service.names().name(&Object::Volume);
+        text += &format!("; Docker makes such a one when the volume of a container is missing; to remove it: docker volume rm {name}");
+    }
+    Ok(Failure::new("conflict", text))
+}
+/// What the user runs from an image that `docker commit` made of the service is
+/// not ours to stop, and two would write into the same files.
+async fn has_one_writer(engine: &Engine, service: Service<'_>, spec: &Spec) -> Result<()> {
+    if spec.data_mount.is_none() {
+        return Ok(());
+    }
+    let volume = service.names().name(&Object::Volume);
+    let recorded = service.holdings()?.map(|holdings| holdings.containers).unwrap_or_default();
+    let listed = engine.containers(&service.store.home.label()).await;
+    for container in listed.map_err(|fault| fault.failure("find who uses the data volume"))? {
+        let is_recorded = recorded.values().any(|made| made.id == container.id);
+        if container.running
+            && container.volumes.iter().any(|(name, _)| *name == volume)
+            && service.store.home.owned(&container.name, &container.labels, is_recorded).is_none()
+        {
+            let text = format!(
+                "container {}, which Hamn did not make, runs with the data volume of service {}: {volume}; stop it first",
+                container.name, service.name
+            );
+            return Err(Failure::new("conflict", text));
+        }
+    }
+    Ok(())
 }
 /// Everything `spec` needs, in the order volume, network, container; makes
 /// what may be made again and records it (requirement 13.10). A definition's
 /// container that is missing is recorded as lost before it is made. The only
-/// place that changes the limits of a container. Refuses while a container
-/// that is not ours runs with the data volume of this service, and names it.
-/// Lifecycle lock held. `notFound`, and nothing else has that code: something
-/// vanished between two calls, so once more from the start may do.
+/// place that changes the limits of a container. Refuses while a copy of a
+/// service of this home, which has our labels and is not ours, runs with the
+/// data volume of this service, and names it. Lifecycle lock held. `notFound`,
+/// and nothing else has that code: something vanished between two calls, so once
+/// more from the start may do.
 pub async fn ensure(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Container> {
     let engine = &site.engine;
+    has_data(engine, service, spec).await?;
+    has_one_writer(engine, service, spec).await?;
     let network = network(site, service).await?;
     let container = match find(engine, service, &spec.number).await? {
-        Some(container) => container,
+        Some((container, true)) => container,
+        Some((container, false)) => {
+            finish(site, service, spec, &container).await?;
+            container
+        }
         None => again(site, service, spec).await?,
     };
     let abilities = &site.described.info.abilities;
@@ -111,14 +215,12 @@ async fn again(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Contain
 /// volume afterwards; records its ID. On failure removes it again.
 /// Registration lock held, or the lifecycle lock (from `ensure`).
 pub async fn create(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Container> {
+    has_data(&site.engine, service, spec).await?;
     network(site, service).await?;
     make(site, service, spec).await
 }
-/// Its network exists: the container has the name of it.
+/// Its network and its data volume exist: the container has their names.
 async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Container> {
-    if spec.data_mount.is_some() {
-        return Err(Failure::new("unsupportedOperation", "a service with data is not supported on this system yet"));
-    }
     let engine = &site.engine;
     let (limits, not_applied) = limits(&spec.wanted, &site.described.info.abilities).map_err(no_limit)?;
     let name = service.names().name(&Object::Service(spec.number.clone()));
@@ -126,7 +228,7 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
         Ok((id, _)) => id,
         // It can be there all the same.
         Err(fault @ Fault::Unknown(_)) => match find(engine, service, &spec.number).await? {
-            Some(container) => container.id,
+            Some((container, _)) => container.id,
             None => return Err(fault.failure("make the container")),
         },
         Err(fault) => return Err(fault.failure("make the container")),
@@ -134,7 +236,7 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
     let checked = async {
         let container = present(engine, &id).await?;
         kept(&limits, &container)?;
-        remember(service, &spec.number, &container)?;
+        finish(site, service, spec, &container).await?;
         tell(service, &not_applied)?;
         Ok(container)
     }
@@ -145,6 +247,15 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
         let _ = engine.remove(&id).await;
     }
     checked
+}
+/// What a new container needs before its first start. It is recorded last, so
+/// that one without a record gets this again.
+async fn finish(site: &Site, service: Service<'_>, spec: &Spec, container: &Container) -> Result<()> {
+    has_data(&site.engine, service, spec).await?;
+    if let Some(mount) = &spec.data_mount {
+        data_owner::settle(&site.engine, &container.id, mount, &container.user, site.described.info.root_owner).await?;
+    }
+    remember(service, &spec.number, container)
 }
 fn body(service: Service<'_>, spec: &Spec, limits: &Limits) -> ContainerCreateBody {
     let object = Object::Service(spec.number.clone());
@@ -173,6 +284,16 @@ fn body(service: Service<'_>, spec: &Spec, limits: &Limits) -> ContainerCreateBo
             cap_drop: Some(vec!["NET_RAW".into()]),
             network_mode: Some(network),
             extra_hosts: hosts,
+            mounts: spec.data_mount.as_ref().map(|target| {
+                vec![Mount {
+                    typ: Some(MountType::VOLUME),
+                    source: Some(service.names().name(&Object::Volume)),
+                    target: Some(target.clone()),
+                    // Empty at first, as the disk of macOS.
+                    volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
+                    ..Mount::default()
+                }]
+            }),
             ..HostConfig::default()
         }),
         ..ContainerCreateBody::default()
@@ -233,9 +354,9 @@ fn remember(service: Service<'_>, number: &Number, container: &Container) -> Res
     let made = Made { id: container.id.clone(), anonymous_volumes: volumes.cloned().collect() };
     service.update_holdings(|holdings| drop(holdings.containers.insert(number.to_string(), made))).map(drop)
 }
-/// By its recorded ID, then by its name; one that was made and not recorded is
-/// recorded now.
-async fn find(engine: &Engine, service: Service<'_>, number: &Number) -> Result<Option<Container>> {
+/// By its recorded ID, then by its name; and whether it is recorded, which one
+/// is not that an interrupted command made.
+async fn find(engine: &Engine, service: Service<'_>, number: &Number) -> Result<Option<(Container, bool)>> {
     let object = Object::Service(number.clone());
     let name = service.names().name(&object);
     let made = service.holdings()?.and_then(|mut holdings| holdings.containers.remove(&number.to_string()));
@@ -247,10 +368,7 @@ async fn find(engine: &Engine, service: Service<'_>, number: &Number) -> Result<
         if !is(service, &object, &container.name, &container.labels, recorded) {
             return Err(foreign(&container.name).failure("find the container"));
         }
-        if !recorded {
-            remember(service, number, &container)?;
-        }
-        return Ok(Some(container));
+        return Ok(Some((container, recorded)));
     }
     Ok(None)
 }
@@ -566,6 +684,9 @@ async fn forget(engine: &Engine, service: Service<'_>, number: &str) -> Result<(
     service.update_holdings(|holdings| drop(holdings.containers.remove(number))).map(drop)
 }
 
+#[cfg(test)]
+#[path = "objects_live.rs"]
+mod live;
 #[cfg(test)]
 #[path = "objects_tests.rs"]
 mod tests;
