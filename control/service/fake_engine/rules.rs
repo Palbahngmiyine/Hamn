@@ -418,7 +418,7 @@ impl Attachment {
         }
         true
     }
-    async fn to_the_end(&mut self) {
+    async fn rest(&mut self) {
         let read = async { while self.piece().await {} };
         tokio::time::timeout(LONG, read).await.expect("the attachment ends");
     }
@@ -653,7 +653,7 @@ async fn an_attachment_gets_all_from_the_first_byte(on: On) {
     for start in 1..=2 {
         let (mut one, mut other) = (on.attach(&name).await, on.attach(&name).await);
         on.start(&name).await;
-        tokio::join!(one.to_the_end(), other.to_the_end());
+        tokio::join!(one.rest(), other.rest());
         assert!(one.out == prints && other.out == prints, "start {start}: {} {}", one.out.len(), other.out.len());
     }
     // What was said before is not said again.
@@ -663,7 +663,7 @@ async fn an_attachment_gets_all_from_the_first_byte(on: On) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut attachment = on.attach(&late).await;
     assert_eq!(on.post(&format!("/containers/{late}/stop?t=10")).await.0, 204);
-    attachment.to_the_end().await;
+    attachment.rest().await;
     assert_eq!(attachment.out, b"");
 }
 
@@ -1170,7 +1170,7 @@ async fn the_inner_helper_reaches_the_service(on: On) {
     // It lives on in what was the service's network, until its input ends.
     state(&on.inspect(&on.name("inner")).await, "running", 0);
     helper.end_input().await;
-    helper.to_the_end().await;
+    helper.rest().await;
     assert_eq!(on.post(&format!("/containers/{}/wait", on.name("inner"))).await.1["StatusCode"], 0);
 }
 
@@ -1193,7 +1193,7 @@ async fn the_inner_helper_ends_at_a_breach(on: On) {
     }
     helper.out.clear();
     helper.send(&frame(5, 2, b"")).await;
-    helper.to_the_end().await;
+    helper.rest().await;
     assert_eq!(helper.out, b"");
     let said = String::from_utf8(helper.err).unwrap();
     assert!(said.starts_with("hamn-helper: ") && said.ends_with('\n') && said.lines().count() == 1, "{said:?}");
@@ -1236,7 +1236,7 @@ async fn helpers_that_answer_once(on: On) {
     on.network(&near, &on.range(0)).await;
     on.network(&far, &on.range(1)).await;
     let ends = async |name: &str, mut helper: Attachment| {
-        helper.to_the_end().await;
+        helper.rest().await;
         assert_eq!(on.post(&format!("/containers/{name}/wait")).await.1["StatusCode"], 0, "{name}");
         String::from_utf8(helper.out).unwrap()
     };
@@ -1275,7 +1275,7 @@ async fn helpers_that_answer_once(on: On) {
 
     let name = on.name("usage");
     let mut helper = on.role(&name, &image, &["send", &address, "3999"], json!({"NetworkMode": near})).await;
-    helper.to_the_end().await;
+    helper.rest().await;
     assert_eq!(
         (on.post(&format!("/containers/{name}/wait")).await.1["StatusCode"].as_i64(), helper.out.len()),
         (Some(2), 0)

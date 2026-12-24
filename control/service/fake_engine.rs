@@ -501,7 +501,8 @@ impl Core {
         let versioned = target.strip_prefix("/v1.").and_then(|rest| rest.split_once('/'));
         let (version, target) = match versioned {
             Some((version, rest)) => (version.parse().unwrap_or(0), format!("/{rest}")),
-            None => (44, target),
+            // The newest, as in the answer of `/version`.
+            None => (52, target),
         };
         let (path, query) = http::target(&target);
         let path = path.split('/').skip(1).map(str::to_owned).collect();
