@@ -230,8 +230,7 @@ fn opened(result: io::Result<File>) -> io::Result<File> {
     })
 }
 #[cfg(unix)]
-fn verify(file: &File, max_len: u64) -> io::Result<()> {
-    let metadata = file.metadata()?;
+fn verify(metadata: &fs::Metadata, max_len: u64) -> io::Result<()> {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.nlink() != 1
@@ -277,7 +276,7 @@ pub fn try_lock(path: &Path) -> io::Result<Option<Lock>> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path),
     )?;
-    verify(&file, 0)?;
+    verify(&file.metadata()?, 0)?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(Some(Lock(file)));
@@ -297,17 +296,24 @@ fn open(path: &Path, max_len: u64) -> io::Result<Option<File>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     }
-    let file = match opened(
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path),
-    ) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        result => result?,
-    };
-    verify(&file, max_len)?;
-    Ok(Some(file))
+    loop {
+        let file = match opened(
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(path),
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        // Without a name: `replace` or `remove` came in between, and what is
+        // at `path` now is the answer.
+        let metadata = file.metadata()?;
+        if metadata.nlink() > 0 {
+            verify(&metadata, max_len)?;
+            return Ok(Some(file));
+        }
+    }
 }
 /// After a crash the file has its old or its new content as a whole. Creates
 /// its folder when that is not there. What was at `path` is not looked at: a
@@ -1016,6 +1022,38 @@ mod tests {
         replace(&path, b"1234").unwrap();
         assert_eq!(read(&path, 3).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(folder.names(), ["one.json"], "no temporary file is left");
+    }
+
+    /// `vm status` and `vm start` read records that a run replaces meanwhile.
+    /// Between opening a file and looking at it, that may have lost its name.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_replaced_while_it_is_read_has_its_old_or_its_new_content() {
+        let folder = Folder::new("race");
+        let path = folder.0.join("records/one.json");
+        replace(&path, b"0").unwrap();
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // As `replace` does it, without the waits for the disk.
+                let temp = path.with_file_name("temp");
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    for bytes in [b"1", b"2"] {
+                        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).unwrap().write_all(bytes).unwrap();
+                        fs::rename(&temp, &path).unwrap();
+                    }
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let mut refused = None;
+            while refused.is_none() && std::time::Instant::now() < until {
+                refused = read(&path, 1).map(|bytes| assert_eq!(bytes.map(|bytes| bytes.len()), Some(1))).err();
+            }
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(refused.is_none(), "{refused:?}");
+        });
+        fs::hard_link(&path, folder.0.join("another")).unwrap();
+        assert_eq!(read(&path, 1).unwrap_err().kind(), io::ErrorKind::InvalidData, "a second name is still refused");
     }
 
     #[test]
