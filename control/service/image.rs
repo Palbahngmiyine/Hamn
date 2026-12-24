@@ -196,3 +196,6 @@ impl Drop for Folder {
 #[cfg(all(test, unix))]
 #[path = "image_tests.rs"]
 mod tests;
+#[cfg(all(test, unix))]
+#[path = "image_live.rs"]
+mod live;

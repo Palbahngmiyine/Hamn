@@ -149,7 +149,10 @@ impl Engines {
         {
             return Ok(Engine { program: self.program.clone(), ..Engine::new(Reach::Tcp(address))? });
         }
-        Engine::new(Reach::Place(place.clone()))
+        let engine = Engine::new(Reach::Place(place.clone()))?;
+        #[cfg(test)]
+        let engine = Engine { program: self.program.clone(), ..engine };
+        Ok(engine)
     }
     /// Whether nothing can run there, because the distribution is off or gone.
     /// `wsl.exe --list --running` tells it without starting one. Every other
