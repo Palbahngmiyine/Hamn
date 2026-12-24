@@ -135,6 +135,18 @@ jobs:
           set -euo pipefail
           make -s --no-print-directory -C guest helper test-helper
           file guest/build/hamn-helper | grep -F "statically linked"
+      # Both ends of the helper's protocol together, with the helper of the step
+      # before as a process: 200 connections, some of which stand still. Its
+      # measurement of the speed says nothing on a shared runner.
+      - name: Test the relay of services with the connection helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/relay-helper-tests.log"
+          HAMN_HELPER_TEST_PROGRAM="$PWD/guest/build/hamn-helper" \
+            nix develop .#ci --command cargo test --locked -p hamn -- \
+            --ignored service::relay::tests::real_helper:: --skip throughput 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
 
   # Windows has no Nix, so the runner's preinstalled rustup installs the
   # toolchain rust-toolchain.toml pins (rustup checks its digests). build.rs
