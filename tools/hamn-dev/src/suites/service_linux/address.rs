@@ -27,6 +27,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("stop_from_su/manager_is_reached", When::Shared, stop_without_variables),
         scenario("stop_from_su/manager_is_not_reached", When::Shared, stop_without_a_manager),
         scenario("address_in_use", When::Shared, address_in_use),
+        scenario("orphan_units", When::Shared, orphan_units),
         scenario("address_change/listen", When::Shared, listen_changes),
         scenario("address_change/at_login", When::Shared, at_login_changes),
     ];
@@ -227,6 +228,21 @@ fn stays_closed_after_a_stop(lab: &Lab) {
     }
     home.done("start");
     assert_eq!(home.get("/").start(), 2);
+}
+
+/// The next `vm list` closes the address of a service whose folder is gone.
+fn orphan_units(lab: &Lab) {
+    let home = Home::new(lab, "orphan", "serve 80", true).started();
+    home.sleep_now();
+    let away = home.path.join("away");
+    fs::rename(home.folder(), &away).unwrap();
+    assert!(home.listens());
+    let list = home.begin(&["vm", "list"]).end();
+    assert_eq!(list["data"], serde_json::json!([]), "{list}");
+    home.refused("after vm list");
+    // The name of its units is in the folder.
+    fs::rename(&away, home.folder()).unwrap();
+    assert!(home.units().is_empty(), "{:?}", home.units());
 }
 
 /// `vm stop` with nothing in the environment but what `command` gives it.

@@ -3,7 +3,8 @@
 //! same second engine, and disturbs nobody.
 use super::app;
 use super::engine::Engine;
-use super::home::{Got, Home, Lab, clean_up, sudo, user, user_units};
+use super::home::{Got, Home, Lab, clean_up, error, sudo, user, user_units};
+use super::together::takes;
 use super::{Scenario, When, scenario};
 use serde_json::{Value, json};
 use std::net::TcpStream;
@@ -16,6 +17,7 @@ use std::{fs, thread};
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("second_engine", When::Shared, second_engine),
+        scenario("second_engine_off", When::Alone, second_engine_off),
         scenario("never_sleeps/engine_restarts", When::Disposable, |lab| engine_restarts(lab, false)),
         scenario("never_sleeps/engine_restarts_with_live_restore", When::Disposable, |lab| engine_restarts(lab, true)),
         scenario("never_sleeps/engine_off_for_long", When::Disposable, engine_off_for_long),
@@ -136,6 +138,37 @@ fn second_engine(lab: &Lab) {
     assert_eq!(home.get("/").start(), 2);
     let of_first = lab.engine.containers(&home.hash().expect("a registered service"));
     assert!(of_first.is_empty(), "{of_first:?}");
+    home.stopped("after vm stop");
+}
+
+/// What was started in another engine on this kernel counts while that engine is
+/// off. An engine where nothing is on refuses nobody.
+fn second_engine_off(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let mut home = Home::new(lab, "far", "serve 80", true);
+    takes(&home, "web", 0.58);
+    home.define("far", "serve 80", false, "");
+    takes(&home, "far", 0.58);
+    let home_engine = std::mem::replace(&mut home.engine, second.engine.clone());
+    home.done_of("far", "apply");
+    home.done_of("far", "start");
+    home.engine = home_engine;
+    home.done("apply");
+    let refused = |when: &str| {
+        let error = error(home.vm("start"));
+        assert_eq!(error["code"], "admissionRefused", "{when}: {error}");
+        assert_eq!(error["details"]["runningProfiles"][0]["name"], "far", "{when}: {error}");
+    };
+    refused("while far runs");
+    second.stop();
+    refused("while its engine is off");
+    second.start();
+    home.done_of("far", "stop");
+    home.done("start");
+    home.get("/").start();
+    home.sleep_now();
+    second.stop();
+    assert_eq!(home.get("/").start(), 2);
     home.stopped("after vm stop");
 }
 

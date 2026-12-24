@@ -20,8 +20,9 @@ pub const LINE: usize = 64;
 const FAREWELL: usize = 2 << 20;
 
 /// `spec.command`. The modes, each with a port but `exit` and `never`:
-/// `serve`; `once`, which ends with 4 from its second start on; `stubborn`,
-/// which ignores SIGTERM; `chatty`, which prints much after one; `exit CODE`;
+/// `serve`; `once`, which ends with 4 from its second start on; `front`, which
+/// needs the service `db` before it opens its port and writes `bye` to it after
+/// SIGTERM; `stubborn`, which ignores SIGTERM; `chatty`, which prints much after one; `exit CODE`;
 /// `never`, which opens no port.
 pub fn command(mode: &[&str]) -> Vec<String> {
     [PROGRAM].iter().chain(mode).map(|word| word.to_string()).collect()
@@ -62,7 +63,8 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// Every request is a GET of its own connection:
 /// `/` says at which start of the container it is answered, `/wait/S` the same
 /// after S seconds; `/big/N` has N bytes; `/print/N` writes N bytes to standard
-/// output first; `/keep/WORD` writes to the root disk and `/kept` reads it.
+/// output first; `/keep/WORD` writes to the root disk and `/kept` reads it;
+/// `/ask/PATH` has what `db` answers to `/PATH`.
 pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     let mode = arguments.first().map_or("", String::as_str);
     let number = || arguments.get(1).and_then(|text| text.parse::<u16>().ok()).expect("a number");
@@ -85,6 +87,9 @@ pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     if mode == "once" && start > 1 {
         println!("ends at start {start}");
         return ExitCode::from(4);
+    }
+    if mode == "front" {
+        println!("db answers {}", of_db("").expect("an answer of db"));
     }
     on_term(mode.to_owned());
     let listener = TcpListener::bind(("0.0.0.0", number())).expect("open the port");
@@ -120,6 +125,9 @@ fn on_term(mode: String) {
                 println!("ignores SIGTERM");
                 continue;
             }
+            if mode == "front" {
+                println!("db answers {:?} to the last request", of_db("keep/bye"));
+            }
             if mode == "chatty" {
                 print(FAREWELL).expect("print");
             }
@@ -129,6 +137,15 @@ fn on_term(mode: String) {
             std::process::exit(0);
         }
     });
+}
+
+fn of_db(path: &str) -> io::Result<String> {
+    let mut stream = TcpStream::connect(("db", 80))?;
+    write!(stream, "GET /{path} HTTP/1.1\r\nHost: db\r\n\r\n")?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    let body = answer.strip_prefix("HTTP/1.1 200 ").and_then(|answer| answer.split_once("\r\n\r\n"));
+    body.map(|(_, body)| body.to_owned()).ok_or_else(|| io::Error::other(answer))
 }
 
 fn answer(mut client: TcpStream, start: u64) -> io::Result<()> {
@@ -147,6 +164,7 @@ fn answer(mut client: TcpStream, start: u64) -> io::Result<()> {
         "wait" => std::thread::sleep(Duration::from_secs(count() as u64)),
         "print" => print(count())?,
         "keep" => OpenOptions::new().append(true).create(true).open("/kept")?.write_all(value.as_bytes())?,
+        "ask" => body = of_db(value)?,
         "kept" => {
             body.clear();
             File::open("/kept")?.read_to_string(&mut body)?;

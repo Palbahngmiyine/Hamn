@@ -16,6 +16,7 @@ mod kills;
 mod output;
 mod paths;
 mod proxy;
+mod together;
 
 use engine::Engine;
 use home::{Home, Lab};
@@ -47,8 +48,14 @@ fn scenario(name: impl Into<String>, when: When, run: impl Fn(&Lab) + Send + Syn
 }
 
 pub fn main(filters: &[String]) -> ExitCode {
-    let all =
-        [paths::scenarios(), kills::scenarios(), address::scenarios(), output::scenarios(), disposable::scenarios()];
+    let all = [
+        paths::scenarios(),
+        together::scenarios(),
+        kills::scenarios(),
+        address::scenarios(),
+        output::scenarios(),
+        disposable::scenarios(),
+    ];
     let mut chosen: Vec<Scenario> = all.into_iter().flatten().collect();
     if filters == ["--list"] {
         chosen.iter().for_each(|scenario| println!("{} ({:?})", scenario.name, scenario.when));

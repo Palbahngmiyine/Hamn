@@ -27,12 +27,13 @@ pub fn scenarios() -> Vec<Scenario> {
     type Step<'a> = (&'a str, RangeInclusive<usize>, usize, &'a [At], fn(&Lab, &mut Lane));
     const ALL: usize = 99;
     let both = [At::Request, At::Answer];
-    let steps: [Step; 9] = [
+    let steps: [Step; 10] = [
         ("wake", 15..=ALL, 2, &both, wake_is_killed),
         ("wake_then_stop", 15..=ALL, 2, &both, wake_is_killed_then_stop),
         ("sleep", 5..=40, 4, &both, sleep_is_killed),
         ("apply", 15..=ALL, 2, &both, apply_is_killed),
         ("start", 15..=ALL, 2, &both[..1], start_is_killed),
+        ("first_start", 25..=ALL, 4, &both, first_start_is_killed),
         ("stop", 5..=ALL, 2, &both, stop_is_killed),
         ("stop_in_the_wake", 15..=ALL, 2, &both[..1], stop_in_the_wake),
         ("stop_in_the_start", 15..=ALL, 2, &both[..1], stop_in_the_start),
@@ -186,6 +187,30 @@ fn start_is_killed(lab: &Lab, lane: &mut Lane) {
         }
         home.get("/").start();
         home.sleep_now();
+        home.get("/").start();
+        home.stopped(&line);
+        Some(line)
+    });
+}
+
+/// The run is killed, and not the command that waits for it. Only the first start
+/// of a service tries whether other containers are kept out of its network, with
+/// containers that no other lane sees.
+fn first_start_is_killed(lab: &Lab, lane: &mut Lane) {
+    lane.go(|nth, at| {
+        let home = Home::behind_proxy(lab, "first", "serve 80", true);
+        home.done("apply");
+        let hold = home.proxy().hold(nth, at, "");
+        let mut start = home.begin_vm("start");
+        let line = hold.reached(|| start.is_over())?;
+        home.kill_the_run();
+        thread::sleep(LATE);
+        drop(hold);
+        // It fails, unless the run had answered before.
+        start.end();
+        home.done("start");
+        let checks: Vec<_> = home.containers().into_iter().filter(|container| container.name.contains(".probe-")).collect();
+        assert!(checks.is_empty(), "{line}: {checks:?}");
         home.get("/").start();
         home.stopped(&line);
         Some(line)

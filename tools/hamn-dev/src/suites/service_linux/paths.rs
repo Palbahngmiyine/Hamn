@@ -124,9 +124,13 @@ fn exits_in_a_wake(lab: &Lab) {
 fn is_never_ready(lab: &Lab, mode: &str, listening: &[u16]) {
     let home = Home::new(lab, "never", mode, true);
     home.done("apply");
+    let start = home.begin_vm("start");
+    // The time for an answer begins with the service, after all that is
+    // prepared for it.
+    home.until("on", 60, || home.container().state == "running");
     let began = Instant::now();
-    let error = error(home.vm("start"));
-    assert!((60..75).contains(&began.elapsed().as_secs()), "after {:?}", began.elapsed());
+    let error = error(start.end());
+    assert!((59..75).contains(&began.elapsed().as_secs()), "after {:?}", began.elapsed());
     assert_eq!(error["details"]["waitedForPort"], 80, "{error}");
     assert_eq!(error["details"]["listening"], json!(listening), "{error}");
     home.refused("after a start that failed");

@@ -146,7 +146,7 @@ impl<'a> Home<'a> {
     pub fn begin_vm(&self, operation: &str) -> Begun {
         self.begin_vm_of("web", operation)
     }
-    fn begin_vm_of(&self, name: &str, operation: &str) -> Begun {
+    pub fn begin_vm_of(&self, name: &str, operation: &str) -> Begun {
         let file = self.path.join(format!("{name}.yaml"));
         let mut words = vec!["vm", operation, "--profile", name];
         if operation == "apply" {
@@ -305,6 +305,13 @@ impl<'a> Home<'a> {
     /// `vm stop`, and that it is one.
     pub fn stopped(&self, when: &str) {
         self.done("stop");
+        self.refused(when);
+        self.nothing_is_on(when);
+    }
+    /// The same for `web` and another service.
+    pub fn stopped_with(&self, other: &str, when: &str) {
+        self.done("stop");
+        self.done_of(other, "stop");
         self.refused(when);
         self.nothing_is_on(when);
     }
@@ -473,7 +480,7 @@ pub fn error(mut answer: Value) -> Value {
     answer["error"].take()
 }
 
-fn get(port: u16, path: &str) -> Got {
+pub fn get(port: u16, path: &str) -> Got {
     match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(10)) {
         Ok(stream) => stream.set_read_timeout(Some(CLIENT)).map_or_else(|error| failed(&error), |()| ask(stream, path)),
         Err(error) => failed(&error),
