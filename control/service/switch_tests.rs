@@ -134,6 +134,29 @@ async fn a_run_that_prepares_is_no_run_that_ended() {
     assert!(bench.report("web").await.is_none() && bench.busy().is_empty());
 }
 
+/// `vm stop` closes the address first and takes the record of the start away
+/// last, after the run has ended.
+#[tokio::test]
+async fn an_address_that_a_stop_closes_is_not_lost() {
+    let home = TestHome::new("s-lost");
+    home.add("web", TestHome::CONFIG);
+    let service = home.store.service("web").unwrap();
+    let spec = service.spec().unwrap().unwrap();
+    service.write(Record::Start, &Start { schema_version: 1, token: "own".into() }).unwrap();
+    // In the open list, and the process that holds the address does not run.
+    let opener = Opener::Resident(crate::service::resident::Client::new(home.store.clone()));
+    let held = home.store.try_lock(LockName::OpenList).unwrap().unwrap();
+    let mut list = home.store.open_list().unwrap();
+    list.open.insert("web".into(), Default::default());
+    home.store.set_open_list(&list, &held).unwrap();
+    for (operation, code) in [("vm start", "operationFailed"), ("vm stop", "stopped")] {
+        note(service, operation, "running").unwrap();
+        let cancel = CancellationToken::new();
+        let failure = answered(service, &opener, &spec, ("own", "vm start"), 0, &cancel).await.err().unwrap();
+        assert_eq!(failure.code, code, "{}", failure.message);
+    }
+}
+
 /// Whatever cannot be read, the address is closed and the run ends its
 /// container. Without the record of the engine nothing confirms it.
 #[tokio::test]

@@ -111,7 +111,7 @@ pub async fn bring_up(
         }
         opener.wake(service).await?;
         started.launched = true;
-        let outcome = answered(service, &opener, &spec, &token, started.targets.len(), cancel).await?;
+        let outcome = answered(service, &opener, &spec, (&token, operation), started.targets.len(), cancel).await?;
         if outcome.result == "ready" { Ok(()) } else { Err(refused(service, &spec, &outcome)) }
     }
     .await;
@@ -208,7 +208,7 @@ async fn open_target(
 }
 /// The outcome with `token`, looked for every 100 ms. Ends as well when none
 /// will come: service-start.json is gone (a stop) or has another token, the
-/// address is closed or lost, or, from 5 s after `wake` and twice seen 1 s
+/// address is closed or lost, another command than `operation` is noted, or, from 5 s after `wake` and twice seen 1 s
 /// apart, `Run::Asleep`. `Changing` is waited for: an engine that is gone makes
 /// the end of the run before this one take 23 s. At most `MARGIN`, and `WAKE`
 /// for this service and each target; `cancelled` at once.
@@ -216,7 +216,7 @@ async fn answered(
     service: Service<'_>,
     opener: &Opener,
     spec: &Spec,
-    token: &str,
+    (token, operation): (&str, &str),
     targets: usize,
     cancel: &CancellationToken,
 ) -> Result<Outcome> {
@@ -247,6 +247,9 @@ async fn answered(
                         format!("the address of service {name} was closed while it started"),
                     ));
                 }
+                // `vm stop` closes it before it can take the record away: the run
+                // that it ends has the lock.
+                Seen::Lost(_) if service.operation().operation != operation => return Err(stopped()),
                 Seen::Lost(reason) => {
                     return Err(Failure::new(
                         "operationFailed",
