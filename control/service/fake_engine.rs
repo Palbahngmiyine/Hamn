@@ -193,6 +193,19 @@ impl FakeEngine {
     pub fn says(&self, role: &str, text: &str, status: Option<i64>) {
         self.core.state().says.insert(role.into(), (text.into(), status));
     }
+    /// Whether containers of different networks are kept from each other.
+    pub fn apart(&self, are: bool) {
+        self.core.state().apart = are;
+    }
+    /// As with `"bridge": "none"`: the engine has no default bridge.
+    pub fn no_bridge(&self) {
+        self.core.state().networks.retain(|network| network.name != "bridge");
+    }
+    /// As a rootless one: its computer is in the network 10.0.2.0/24, whose
+    /// gateway is the loopback of the real computer when `reached`.
+    pub fn rootless(&self, reached: bool) {
+        self.core.state().rootless = Some(reached);
+    }
     /// A member of `/info`. `NCPU` and `MemoryLimit` also change what the engine
     /// takes.
     pub fn info(&self, member: &str, value: Value) {
@@ -259,7 +272,9 @@ impl FakeEngine {
         state.door = Some(listener);
         state.epoch = CancellationToken::new();
         let id = state.id("network");
-        state.networks.iter_mut().find(|network| network.name == "bridge").unwrap().id = id;
+        if let Some(bridge) = state.networks.iter_mut().find(|network| network.name == "bridge") {
+            bridge.id = id;
+        }
         let (core, epoch) = (self.core.clone(), state.epoch.clone());
         tokio::spawn(async move {
             let accept = async {
@@ -280,6 +295,10 @@ impl FakeEngine {
     /// path and with the query as it was sent.
     pub fn requests(&self) -> Vec<String> {
         self.core.state().requests.clone()
+    }
+    /// What each `POST /containers/create` asked for.
+    pub fn create_bodies(&self) -> Vec<Value> {
+        self.core.state().create_bodies.clone()
     }
     pub fn snapshot(&self) -> Snapshot {
         let state = self.core.state();
@@ -421,8 +440,11 @@ struct State {
     /// one that is gone.
     ends: BTreeMap<String, (usize, i64)>,
     says: BTreeMap<String, (String, Option<i64>)>,
+    apart: bool,
+    rootless: Option<bool>,
     faults: Vec<Fault>,
     requests: Vec<String>,
+    create_bodies: Vec<Value>,
 }
 struct Core {
     address: SocketAddr,
@@ -939,7 +961,14 @@ impl Core {
                 }
                 ["send", target, wait] if wait.parse().is_ok_and(|wait: u32| (4000..=60_000).contains(&wait)) => {
                     self.write(id, 1, format!("ready {}:40000\n", endpoint.address).as_bytes()).await;
-                    let result = self.state().reached(&endpoint, target);
+                    let gateway = target.strip_prefix("10.0.2.2:").filter(|_| self.state().rootless == Some(true));
+                    let result = match gateway {
+                        Some(port) => match TcpStream::connect(format!("127.0.0.1:{port}")).await {
+                            Ok(_) => "connected",
+                            Err(_) => "failed",
+                        },
+                        None => self.state().reached(&endpoint, target),
+                    };
                     self.write(id, 1, format!("result {result}\n").as_bytes()).await;
                     (0, "")
                 }
@@ -1287,8 +1316,11 @@ impl State {
             first_id: 0,
             ends: BTreeMap::new(),
             says: BTreeMap::new(),
+            apart: true,
+            rootless: None,
             faults: Vec::new(),
             requests: Vec::new(),
+            create_bodies: Vec::new(),
         }
     }
     /// 64 hex digits that nothing else has.
@@ -1360,6 +1392,7 @@ impl State {
 
     fn create(&mut self, request: &Request) -> Answer {
         let mut config = request.json()?;
+        self.create_bodies.push(config.clone());
         let wanted = config["Image"].as_str().unwrap_or_default().to_owned();
         let image = self.image(&wanted).map_err(|_| no(404, format!("No such image: {}", with_tag(&wanted))))?;
         let image = &self.images[image];
@@ -1727,6 +1760,7 @@ impl State {
         let mut routes = vec!["127.0.0.0/8".to_owned(), "127.0.0.1/32".into()];
         if here {
             routes.extend(["0.0.0.0/0".to_owned(), "192.168.64.0/24".into(), "192.168.64.9/32".into()]);
+            routes.extend(self.rootless.map(|_| "10.0.2.0/24".to_owned()));
             for network in self.networks.iter().filter(|one| !one.subnet.is_empty()) {
                 let first = range(&network.subnet).unwrap().0 as u32;
                 routes.extend([network.subnet.clone(), format!("{}/32", Ipv4Addr::from_bits(first + 1))]);
@@ -1741,7 +1775,7 @@ impl State {
         let holder = self.containers.iter().find(|one| one.running && one.networks.values().any(there));
         let same = |one: &Container| one.networks.values().any(|other| there(other) && other.network == own.network);
         match holder {
-            Some(one) if !same(one) => "timeout",
+            Some(one) if self.apart && !same(one) => "timeout",
             Some(one) if one.command[1..] == ["receive", port] => "connected",
             Some(_) => "failed",
             None => match self.networks.iter().find(|one| one.id == own.network).and_then(|one| range(&one.subnet)) {

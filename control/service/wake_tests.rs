@@ -83,6 +83,30 @@ async fn a_helper_that_is_being_made_does_not_stay() {
     assert!(waiting.await.unwrap().is_err());
 }
 
+/// `service-clean` without the lock: a registration may run a probe right now.
+#[tokio::test]
+async fn clean_leaves_probes() {
+    let bench = Bench::new("w-probes").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let context = bench.context("web");
+    let service = context.service();
+    let engine = bench.docker("web").await;
+    let probes = [Object::ProbeReader, Object::ProbeReceiver, Object::ProbeSender];
+    for probe in &probes {
+        let body = ContainerCreateBody {
+            image: Some(bench.engine.helper()),
+            cmd: Some(vec!["receive".into(), "9000".into()]),
+            labels: Some(objects::labels(service, probe)),
+            ..Default::default()
+        };
+        engine.create(&service.names().name(probe), body).await.unwrap();
+    }
+    clean(&context, GRACE, Duration::from_secs(5), Probes::Leave).await.unwrap();
+    assert_eq!(bench.busy().len(), probes.len());
+    clean(&context, GRACE, Duration::from_secs(5), Probes::Remove).await.unwrap();
+    assert_eq!(bench.busy(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn clean_gives_up() {
     let (bench, _web) = Bench::on("w-gives-up").await;
@@ -97,8 +121,13 @@ async fn clean_gives_up() {
 /// `vm stop` leaves nothing that runs, and the service answers afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_request_may_fail() {
+    // A new network is the longest wake: isolation is tried again.
+    let forget = |bench: &Bench| {
+        bench.store.service("web").unwrap().update_holdings(|holdings| holdings.isolation = None).unwrap();
+    };
     let (bench, _web) = Bench::on("w-count").await;
     bench.stop("web").await.unwrap();
+    forget(&bench);
     let before = bench.engine.requests().len();
     bench.start("web").await.unwrap();
     let requests = bench.engine.requests().len() - before;
@@ -112,6 +141,7 @@ async fn every_request_may_fail() {
             let shown = format!("request {nth}, {when:?} {how:?}");
             let (bench, web) = Bench::on(&format!("w-{nth}-{way}")).await;
             bench.stop("web").await.unwrap();
+            forget(&bench);
             let networks = bench.engine.snapshot().networks;
             bench.engine.fail("", nth, when, how);
             // It may succeed: some answers are asked for again.

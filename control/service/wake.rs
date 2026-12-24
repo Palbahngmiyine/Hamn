@@ -2,9 +2,8 @@
 //! promise, start, connect the inner helper, stop, clean. Each step is one
 //! function that may be dropped at any await: what it left is found by name,
 //! and `clean` puts it right. Only a helper that is being made has no name yet,
-//! so the end of a run waits for those of `start` and `connect` first. A probe
-//! of `prepare` that was being made stays, not started, until the next wake,
-//! `vm start` or `vm stop`. When a step runs is `driver`'s decision.
+//! so the end of a run waits for it first, see `made`. When a step runs is
+//! `driver`'s decision.
 use super::{
     admission::{self, Promise},
     engine::{Attached, Described, Engine, Engines, Fault, Reach},
@@ -23,7 +22,7 @@ use super::{
     probe::{self, Site},
     relay::Relay,
     spec::{self, Spec},
-    store::{LockName, Record, Replacement, Service, Store},
+    store::{LockName, Passed, Record, Replacement, Service, Store},
 };
 use crate::{
     docker_context,
@@ -41,8 +40,9 @@ pub struct Context {
     pub engines: Engines,
     pub mesh: Mesh,
     pub name: String,
-    /// Helpers that an engine was asked to make. It goes on when the step that
-    /// asked is dropped, and finds no name for them before it is done.
+    /// Helpers that an engine was asked to make, and probes to their removal. It
+    /// goes on when the step that asked is dropped, and finds no name for them
+    /// before it is done.
     pub making: TaskTracker,
 }
 impl Context {
@@ -57,6 +57,8 @@ pub struct Prepared {
     pub site: Site,
     /// Its ID.
     pub container: String,
+    /// Under what other containers were seen to be kept out of its network.
+    pub isolation: Passed,
 }
 
 /// How the service ended by itself.
@@ -80,7 +82,8 @@ pub enum Watched {
 pub async fn reach(context: &Context) -> Result<(Engine, Described)> {
     let holdings =
         context.service().holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
-    let engine = context.engines.engine(&holdings.place)?;
+    let mut engine = context.engines.engine(&holdings.place)?;
+    engine.making = context.making.clone();
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
     if described.id != holdings.engine_id {
         return Err(Failure::new(
@@ -141,7 +144,8 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
         let made = async {
             let site = site(context).await?;
             let container = objects::ensure(&site, service, &spec).await?.id;
-            Ok(Prepared { spec: spec.clone(), site, container })
+            let isolation = isolated(service, &site).await?;
+            Ok(Prepared { spec: spec.clone(), site, container, isolation })
         }
         .await;
         match made {
@@ -150,10 +154,12 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
         }
     }
 }
-/// Compares the conditions of the last pass and asks only when they differ.
-/// Lifecycle lock held. For `prepare`, after `ensure`; it is called from there
-/// as soon as `probe::isolation` exists, and nothing is released before.
-pub async fn isolated(service: Service<'_>, site: &Site) -> Result<()> {
+/// The present conditions, under which other containers are kept out of the
+/// network of the service (requirement 13.27). Compares them with those of the
+/// last pass and tries it only when they differ. Lifecycle lock held; after
+/// `objects::ensure` or `objects::create`, which make the network. Everything
+/// but `Ok` refuses the service: nothing of it may be started then.
+pub async fn isolated(service: Service<'_>, site: &Site) -> Result<Passed> {
     let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
     let id = holdings.network_id.clone().unwrap_or_default();
     let network = site
@@ -162,12 +168,18 @@ pub async fn isolated(service: Service<'_>, site: &Site) -> Result<()> {
         .await
         .map_err(|fault| fault.failure("find the network"))?
         .ok_or_else(|| Failure::new("notFound", "the network"))?;
-    let now = probe::conditions(&site.engine, &site.described, &network, &site.kernel.boot_id).await?;
-    if holdings.isolation.as_ref() == Some(&now) {
-        return Ok(());
+    let now = probe::conditions(&site.engine, &site.described, &network, &site.kernel.boot_id).await;
+    if let Some(passed) = holdings.isolation {
+        if now.as_ref().ok() == Some(&passed) {
+            return Ok(passed);
+        }
+        // Before it is tried: the old conditions can come back after a refusal.
+        service.update_holdings(|holdings| holdings.isolation = None)?;
     }
+    let now = now?;
     probe::isolation(&site.engine, service, &site.helper, &network).await?;
-    service.update_holdings(|holdings| holdings.isolation = Some(now)).map(drop)
+    service.update_holdings(|holdings| holdings.isolation = Some(now.clone()))?;
+    Ok(now)
 }
 
 /// `Ok(Err(refusal))`: does not fit. The on-record exists after `Ok(Ok(_))`.
@@ -203,6 +215,8 @@ pub async fn start(
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
     *output.lock().await = Some(Output::follow(attached, context.service().dir().join("logs")));
+    // The memory of others and the outer helper can have taken a minute.
+    probe::still(engine, &prepared.isolation).await?;
     engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
     let (engine, id) = (engine.clone(), prepared.container.clone());
@@ -349,9 +363,14 @@ pub async fn force(context: &Context, relay: &Relay, output: &output::Shared, st
     }
     is_off
 }
-async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -> bool {
+/// Until the engine has made each helper that a dropped step asked for, so that
+/// it can be found; a probe is removed as well.
+pub async fn made(context: &Context) {
     context.making.close();
     context.making.wait().await;
+}
+async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -> bool {
+    made(context).await;
     loop {
         match off(context, grace, Duration::from_secs(15), Probes::Leave).await {
             Ok(_) => return true,
