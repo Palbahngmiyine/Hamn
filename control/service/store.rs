@@ -34,6 +34,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const CONFIG: &str = "config.yaml";
@@ -762,7 +764,7 @@ fn version(config: &[u8]) -> String {
 #[cfg(test)]
 pub struct TestHome {
     pub path: PathBuf,
-    pub store: std::sync::Arc<Store>,
+    pub store: Arc<Store>,
 }
 #[cfg(test)]
 impl TestHome {
@@ -775,8 +777,8 @@ impl TestHome {
     pub fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!("h-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
-        let store = Store::at(Some(path.clone().into()), "1000", None).unwrap();
-        Self { path: fs::canonicalize(path).unwrap(), store: store.into() }
+        let store = Arc::new(Store::at(Some(path.clone().into()), "1000", None).unwrap());
+        Self { path: fs::canonicalize(path).unwrap(), store }
     }
     /// A registered service with holdings.
     pub fn add(&self, name: &str, config: &str) {
