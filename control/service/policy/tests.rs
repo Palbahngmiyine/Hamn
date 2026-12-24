@@ -568,6 +568,13 @@ fn the_texts_name_what_this_system_has() {
     let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
     let example = schema["example"]["definition"].as_str().unwrap();
     Definition::parse(Host::Posix, example.as_bytes()).unwrap();
+    // Design 17.8: these make a new container.
+    if !cfg!(target_os = "macos") {
+        let text = schema["schema"]["properties"]["spec"]["properties"]["rootGiB"]["description"].as_str().unwrap();
+        for setting in ["image", "rootGiB", "env", "secretEnv", "command", "args", "connects", "data"] {
+            assert!(text.contains(setting), "{setting}: {text}");
+        }
+    }
 }
 
 /// The comparison is only worth something if it sees a single change.
