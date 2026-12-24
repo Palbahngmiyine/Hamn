@@ -26,8 +26,8 @@ type Owner = (u64, u64);
 /// owner is not what `user` says afterwards, more than 40 links, or a user that
 /// the image does not know. `notFound`: the container has gone.
 pub async fn settle(engine: &Engine, container: &str, mount: &str, user: &str, root: Option<Owner>) -> Result<()> {
-    // Root, as the folder is. The engine would take the numbers of the tar.
-    if user.is_empty() {
+    // Root, as a new folder is, and nobody can have left another halfway.
+    if user.is_empty() && matches!(root, None | Some((0, 0))) {
         return Ok(());
     }
     let root = root.ok_or_else(|| {
@@ -43,13 +43,14 @@ pub async fn settle(engine: &Engine, container: &str, mount: &str, user: &str, r
     if !found.is_empty || (found.owner != root && found.changed != HALF) {
         return Ok(());
     }
-    let is_mapped = root != (0, 0);
-    let first = if is_mapped { HALF } else { DONE };
-    volume.give((0, 0), true, first).await?;
+    // The numbers of a tar are mapped at once, those of a user are not.
+    let is_mapped_later = root != (0, 0) && !user.is_empty();
+    let first = if is_mapped_later { HALF } else { DONE };
+    volume.give((0, 0), !user.is_empty(), first).await?;
     let mut now = volume.look().await?;
-    let is_there = now.changed == first;
-    let wanted = (root.0.saturating_add(now.owner.0), root.1.saturating_add(now.owner.1));
-    if is_there && is_mapped {
+    let mut wanted = if user.is_empty() { root } else { now.owner };
+    if is_mapped_later && now.changed == first {
+        wanted = (root.0.saturating_add(now.owner.0), root.1.saturating_add(now.owner.1));
         volume.give(now.owner, false, DONE).await?;
         now = volume.look().await?;
     }

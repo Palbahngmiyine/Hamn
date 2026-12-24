@@ -224,6 +224,25 @@ async fn an_engine_that_maps_users_gets_numbers() {
     settle(&bench.engine, "web", "/data", "", None).await.unwrap();
 }
 
+/// An owner that no container can be shuts out its root too. The image that
+/// comes after it may have no user, and then nothing else would be done.
+#[tokio::test]
+async fn a_root_after_a_refused_user_can_write() {
+    for user in ["70000", "150000:150000"] {
+        let fake = FakeEngine::start().await;
+        fake.remap(100_000);
+        let mut bench = Bench::on(fake, "/data", user, &[]).await;
+        let root = Some((100_000, 100_000));
+        settle(&bench.engine, "web", "/data", user, root).await.unwrap_err();
+        bench.engine.remove("web").await.unwrap();
+        bench.fake.image("app", Image::default());
+        bench.user = "";
+        bench.make().await;
+        settle(&bench.engine, "web", "/data", bench.user, root).await.unwrap();
+        assert_eq!(bench.owner("/data").await, (100_000, 100_000), "{user}");
+    }
+}
+
 #[tokio::test]
 async fn links_have_an_end() {
     let looks = Arc::new(AtomicUsize::new(0));

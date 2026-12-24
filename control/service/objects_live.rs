@@ -71,8 +71,16 @@ impl Live {
     fn service<'a>(&'a self, name: &'a str) -> Service<'a> {
         self.home.store.service(name).unwrap()
     }
-    /// An image of the base with these files, and nothing of it runs before.
-    async fn image(&self, name: &str, user: &str, files: &[(&str, There)], entrypoint: &[&str]) -> String {
+    /// An image of the base with these files that declares a volume, and nothing
+    /// of it runs before.
+    async fn image(
+        &self,
+        name: &str,
+        user: &str,
+        files: &[(&str, There)],
+        declared: &str,
+        entrypoint: &[&str],
+    ) -> String {
         let engine = &self.site.engine;
         let body = ContainerCreateBody {
             image: Some(self.base.clone()),
@@ -113,7 +121,7 @@ impl Live {
         let config = ContainerConfig {
             user: Some(user.into()),
             entrypoint: Some(entrypoint.iter().map(|word| (*word).to_owned()).collect()),
-            volumes: Some(vec!["/cache".into()]),
+            volumes: Some(vec![declared.into()]),
             labels: Some(HashMap::new()),
             ..ContainerConfig::default()
         };
@@ -166,7 +174,7 @@ async fn life(live: &Live) {
     let (site, engine) = (&live.site, &live.site.engine);
     // It ends with the number of its starts, as the data has it.
     let script = "echo x >>/data/file; exit $(wc -l </data/file)";
-    let image = live.image("life", "", &[], &["/bin/sh", "-c", script]).await;
+    let image = live.image("life", "", &[], "/cache", &["/bin/sh", "-c", script]).await;
     let mut spec = live.register("web", &image, DATA).await;
     let web = live.service("web");
     let (network, volume) = (web.names().name(&Object::Network), web.names().name(&Object::Volume));
@@ -272,8 +280,9 @@ type Case = (&'static str, &'static str, &'static str, &'static [(&'static str, 
 async fn owners(live: &Live) {
     use There::{File, Folder, Link};
     let engine = &live.site.engine;
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         ("usual", "app", "/data", &[("data", Folder(5, 6)), ("data/file", File("of the image"))]),
+        ("declared", "app", "/data", &[("data", Folder(5, 6)), ("data/file", File("of the image"))]),
         ("number", "4444", "/data", &[("data", Folder(0, 0))]),
         ("unknown-number", "5555", "/data", &[]),
         ("both", "4444:78", "/data", &[]),
@@ -287,7 +296,15 @@ async fn owners(live: &Live) {
     ];
     let script = "[ \"$(stat -c %u:%g:%a \"$1/\")\" = \"$(id -u):$(id -g):755\" ] && [ ! -e \"$1/file\" ] && echo x >\"$1/written\"";
     for (name, user, mount, files) in &cases {
-        let image = live.image(name, user, files, &["/bin/sh", "-c", script, "sh", mount]).await;
+        let image = live
+            .image(
+                name,
+                user,
+                files,
+                if *name == "declared" { mount } else { "/cache" },
+                &["/bin/sh", "-c", script, "sh", mount],
+            )
+            .await;
         let links = async |id: &str| {
             let mut links = Vec::new();
             for (path, _) in files.iter().filter(|(_, there)| matches!(there, Link(_))) {
@@ -319,6 +336,8 @@ async fn owners(live: &Live) {
                 assert_eq!(settled.id, id);
                 settled
             };
+            let volumes = if *name == "declared" { 1 } else { 2 };
+            assert_eq!(container.volumes.len(), volumes, "{name}: {:?}", container.volumes);
             let before = links(&container.id).await;
             assert_eq!(live.ends(&container.id).await, 0, "{name}, {ended}");
             // The second run finds what the first has written, and its owner.
@@ -329,8 +348,48 @@ async fn owners(live: &Live) {
         }
     }
 
+    // Somebody's data, and more of it than is read, stays as it is.
+    let (image, service) = (live.image("kept", "app", &[], "/cache", &["/bin/true"]).await, live.service("kept"));
+    let spec = live.register("kept", &image, DATA).await;
+    register_volume(engine, service, 1).await.unwrap();
+    network(&live.site, service).await.unwrap();
+    let limits = Limits { memory: 128 << 20, memory_swap: 128 << 20, nano_cpus: None };
+    let name = service.names().name(&Object::Service(spec.number.clone()));
+    let (id, _) = engine.create(&name, body(service, &spec, &limits)).await.unwrap();
+    let mut head = tar::Header::new_gnu();
+    head.set_mode(0o600);
+    head.set_size(300_000);
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_data(&mut head, "table", &[7; 300_000][..]).unwrap();
+    engine.put_archive(&id, "/data", tar.into_inner().unwrap(), false).await.unwrap();
+    let all = async || engine.archive(&id, "/data", 1 << 20).await.unwrap();
+    let before = all().await;
+    assert!(before.len() > 300_000);
+    ensure(&live.site, service, &spec).await.unwrap();
+    assert!(before == all().await, "the data is not as it was");
+
+    // With `userns-remap` the first is refused, and its owner would shut out
+    // the second, although it is root.
+    let write = ["/bin/sh", "-c", "echo x >/data/written"];
+    let service = live.service("next");
+    for user in ["70000", ""] {
+        let image = live.image(&format!("next-{user}"), user, &[], "/cache", &write).await;
+        let spec = live.register("next", &image, DATA).await;
+        register_volume(engine, service, 1).await.unwrap();
+        match create(&live.site, service, &spec).await {
+            Ok(made) => {
+                assert_eq!(live.ends(&made.id).await, 0, "user {user:?}");
+                engine.remove(&made.id).await.unwrap();
+            }
+            Err(failure) => {
+                println!("{}", failure.message);
+                assert!(user == "70000" && failure.message.contains("cannot be mapped"), "{}", failure.message);
+            }
+        }
+    }
+
     // Nobody can say whom this is, so it does not become anybody's.
-    let image = live.image("nobody", "nobody-here", &[], &["/bin/sh"]).await;
+    let image = live.image("nobody", "nobody-here", &[], "/cache", &["/bin/sh"]).await;
     let spec = live.register("nobody", &image, DATA).await;
     let service = live.service("nobody");
     register_volume(engine, service, 1).await.unwrap();
