@@ -7,7 +7,7 @@ use super::*;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const LABEL: &str = "hamn-engine-test";
+const LABEL: &str = "hamn-live-test";
 const MIB: i64 = 1 << 20;
 
 struct Live {
