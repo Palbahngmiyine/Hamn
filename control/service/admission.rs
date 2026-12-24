@@ -5,7 +5,8 @@
 //! Every engine that a service of this home is recorded in is asked, since
 //! those on one kernel share its memory. The engine of the service itself has
 //! to answer. Another one has `OTHER` for it, because a wake holds the lock
-//! meanwhile; without an answer its services count as their on-records say.
+//! meanwhile; without an answer its services count as their on-records say. One
+//! that is off and that a question would start is not asked.
 use super::{
     clock,
     engine::{Answer, Engine, Engines},
@@ -262,13 +263,13 @@ async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&st
             for place in &places {
                 match engines.is_off(place).await {
                     Ok(true) => off += 1,
-                    Ok(false) => {
+                    Ok(false) if engines.would_start(place).await.is_ok_and(|would| !would) => {
                         if let Some(answer) = answer(engines, place, id, store, known).await {
                             return answer;
                         }
                     }
-                    // Asking a distribution that may be off could start it.
-                    Err(_) => {}
+                    // Asking it could start it.
+                    Ok(false) | Err(_) => {}
                 }
             }
             if off == places.len() { Look::Off } else { Look::Silent }

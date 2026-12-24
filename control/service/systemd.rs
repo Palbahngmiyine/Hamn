@@ -209,6 +209,31 @@ fn address(listen: Listen) -> SocketAddr {
     }
 }
 
+/// Whether a connection to this socket would start what is behind it: systemd
+/// listens there, and the service has not run since.
+pub async fn holds(socket: &Path) -> Result<bool> {
+    let manager = Manager::here();
+    // Without the file nothing is reached, and so nothing starts.
+    let Some(socket) = fs::canonicalize(socket).ok().filter(|_| manager.booted) else { return Ok(false) };
+    // The runtime folder of a user is `/run/user/<number>`.
+    let scope = if socket.starts_with("/run/user") { "--user" } else { "--system" };
+    let asked = [scope, "show", "--property=Listen,SubState", "*.socket"].map(str::to_owned).to_vec();
+    let doing = "ask systemd for its sockets";
+    let output = (manager.call)("systemctl", asked).await.map_err(|error| failed(doing, error))?;
+    if !output.status.success() {
+        return Err(failed(doing, complaint(&output)));
+    }
+    Ok(waits_at(&String::from_utf8_lossy(&output.stdout), &socket))
+}
+/// `shown`: one unit after the other, with an empty line between them.
+fn waits_at(shown: &str, socket: &Path) -> bool {
+    shown.split("\n\n").any(|unit| {
+        let mut listens = unit.lines().filter_map(|line| line.strip_prefix("Listen=")?.strip_suffix(" (Stream)"));
+        let is_here = |path: &str| path == socket.as_os_str() || fs::canonicalize(path).is_ok_and(|path| path == socket);
+        unit.lines().any(|line| line == "SubState=listening") && listens.any(is_here)
+    })
+}
+
 /// What `show` says of a unit; one that is not loaded is inactive.
 #[derive(Default)]
 struct Shown {
@@ -1388,6 +1413,28 @@ Unit=hamn-0a1b-web.socket
         fake.manager.close(fake.web()).await.unwrap();
         assert!(fake.files().is_empty() && fake.state.lock().unwrap().calls.is_empty());
         assert!(matches!(fake.manager.seen(fake.web(), &fake.spec()).await.unwrap(), Seen::Closed));
+    }
+
+    /// As systemd 255 of Ubuntu 24.04 wrote it, but for the names.
+    #[test]
+    fn a_socket_waits_until_its_service_runs() {
+        let shown = |state: &str| {
+            format!(
+                "Listen=/run/systemd/journal/socket (Datagram)\nListen=/run/systemd/journal/stdout (Stream)\nSubState=running\n\n\
+                 Listen=/no/such/docker.sock (Stream)\nSubState={state}\n\n\
+                 Listen=/no/such/other.sock (Stream)\nSubState=listening\n"
+            )
+        };
+        for (state, socket, waits) in [
+            ("listening", "/no/such/docker.sock", true),
+            ("running", "/no/such/docker.sock", false),
+            ("dead", "/no/such/docker.sock", false),
+            ("listening", "/run/systemd/journal/stdout", false),
+            ("listening", "/no/such/docker", false),
+        ] {
+            assert_eq!(waits_at(&shown(state), Path::new(socket)), waits, "{state} {socket}");
+        }
+        assert!(!waits_at("", Path::new("/no/such/docker.sock")));
     }
 
     #[tokio::test]

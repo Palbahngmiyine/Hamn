@@ -85,7 +85,8 @@ async fn applied(
             format!("the file defines service {}, not {}", next.name(), context.name),
         ));
     }
-    folders::resolve(&mut next, &request.folder, store.system)?;
+    let home = platform::config_home(cfg!(windows), |name| std::env::var_os(name));
+    folders::resolve(&mut next, &request.folder, home.as_deref().map(Path::new), store.system)?;
     fits_sockets(service)?;
     let source = spec::source(&next);
     if let Some(build) = &source.build {

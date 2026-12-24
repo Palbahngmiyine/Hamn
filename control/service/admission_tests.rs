@@ -398,6 +398,18 @@ async fn silent_other_engine() {
         second.release();
     }
 
+    // A question would start it, so it gets none, and what is recorded counts.
+    let place = far.holdings().unwrap().unwrap().place;
+    let asked_before = second.requests().len();
+    total(&bench.engine, 255);
+    let engines = Engines { waiting: vec![place], ..bench.context("db").engines };
+    let db = bench.store.service("db").unwrap();
+    let site = wake::site(&bench.context("db")).await.unwrap();
+    let (spec, limits) = (db.spec().unwrap().unwrap(), recorded(db).unwrap().limits);
+    let refusal = look(&engines, db, &site, &spec, &limits).await.unwrap().unwrap_err();
+    assert_eq!(refusal["runningProfiles"], json!([row("far", 128, false)]));
+    assert_eq!(second.requests().len(), asked_before);
+
     // Another engine answers there, which knows nothing of far.
     let id = far.holdings().unwrap().unwrap().engine_id;
     second.info("ID", "another".into());

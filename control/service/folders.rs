@@ -9,10 +9,7 @@ use super::{
     },
     wake,
 };
-use crate::{
-    model::{Failure, Result},
-    platform,
-};
+use crate::model::{Failure, Result};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -21,13 +18,13 @@ use std::{
 /// Writes the resolved paths of the context and of the Dockerfile into the
 /// definition, or refuses them (requirement 12.3). Nothing without
 /// `image.build`. `folder`: the one that holds the name of the definition file.
-/// Later changes of the files are not seen: this is against mistakes.
-pub fn resolve(definition: &mut Definition, folder: &Path, system: System) -> Result<()> {
+/// `home`: of the user. Later changes of the files are not seen: this is against
+/// mistakes.
+pub fn resolve(definition: &mut Definition, folder: &Path, home: Option<&Path>, system: System) -> Result<()> {
     let [context, dockerfile] = ["image.build.context", "image.build.dockerfile"].map(|key| {
         Field::named(key).expect("a key of the definition")
     });
     let Some(given) = definition.string(context).map(str::to_owned) else { return Ok(()) };
-    let home = platform::config_home(cfg!(windows), |name| std::env::var_os(name)).map(PathBuf::from);
     let home = home.and_then(|home| fs::canonicalize(home).ok());
     let folder = fs::canonicalize(folder)
         .map_err(|error| invalid(format!("cannot resolve the folder of the definition: {error}")))?;
@@ -84,52 +81,52 @@ mod tests {
     use super::*;
     use crate::service::{policy::Host, store::TestHome};
 
-    fn definition(build: &str) -> Definition {
+    fn definition(image: &str) -> Definition {
         let text = format!(
-            "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: web}}\nspec:\n  image: {{profile: default, build: {build}}}\n  \
+            "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: web}}\nspec:\n  image: {{profile: default, {image}}}\n  \
              port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n"
         );
         Definition::parse(Host::Posix, text.as_bytes()).unwrap()
     }
-    fn resolved(build: &str, folder: &Path) -> Result<(PathBuf, PathBuf)> {
-        let mut definition = definition(build);
-        resolve(&mut definition, folder, System::Linux)?;
-        let source = crate::service::spec::source(&definition).build.unwrap();
-        Ok((source.context, source.dockerfile))
-    }
 
-    /// The table of the rule is tested in `policy::folders`; this is the way to it.
+    /// The cases that the C test reads too, on files of this computer.
     #[test]
-    fn both_paths_are_stored_with_links_followed() {
-        let home = TestHome::new("folders");
-        let (app, link) = (home.path.join("app"), home.path.join("link"));
-        fs::create_dir_all(app.join("web")).unwrap();
-        fs::write(app.join("web/Dockerfile"), "FROM scratch\n").unwrap();
-        fs::write(app.join("Other"), "FROM scratch\n").unwrap();
-        std::os::unix::fs::symlink(&app, &link).unwrap();
-        let app = fs::canonicalize(&app).unwrap();
-        let web = app.join("web");
-        assert_eq!(resolved("{context: web}", &link).unwrap(), (web.clone(), web.join("Dockerfile")));
-        assert_eq!(resolved("{context: ./web, dockerfile: ../Other}", &app).unwrap(), (web, app.join("Other")));
-        for (build, why) in [
-            ("{context: ..}", "must be in the folder"),
-            ("{context: web/Dockerfile}", "is not a folder"),
-            ("{context: web, dockerfile: .}", "is not a file"),
-            ("{context: none}", "spec.image.build.context: none: "),
-            ("{context: .}", "spec.image.build.dockerfile: Dockerfile: "),
-            ("{context: /}", "home folder"),
-        ] {
-            let failure = resolved(build, &app).unwrap_err();
-            assert_eq!(failure.code, "configurationInvalid");
-            assert!(failure.message.contains(why), "{build}: {}", failure.message);
+    fn judges_the_shared_cases_like_the_c_core() {
+        let made = TestHome::new("folders");
+        let home = fs::canonicalize(&made.path).unwrap();
+        let resolved = |file: &str, context: &str, dockerfile: &str| -> Result<(PathBuf, PathBuf)> {
+            let dockerfile = if dockerfile == "-" { String::new() } else { format!(", dockerfile: {dockerfile:?}") };
+            let mut definition = definition(&format!("build: {{context: {context:?}{dockerfile}}}"));
+            resolve(&mut definition, home.join(file).parent().unwrap(), Some(&home), System::Linux)?;
+            let build = crate::service::spec::source(&definition).build.unwrap();
+            Ok((build.context, build.dockerfile))
+        };
+        let mut cases = 0;
+        for line in include_str!("../../tests/host/service_folders.txt").lines() {
+            let words: Vec<_> = line.split(' ').collect();
+            match words[..] {
+                [""] | ["#", ..] => {}
+                ["folder", path] => fs::create_dir(home.join(path)).unwrap(),
+                ["file", path] => fs::write(home.join(path), "FROM scratch\n").unwrap(),
+                ["link", path, target] => std::os::unix::fs::symlink(target, home.join(path)).unwrap(),
+                ["takes", file, context, dockerfile, stored_context, stored_dockerfile] => {
+                    let expected = (home.join(stored_context), home.join(stored_dockerfile));
+                    assert_eq!(resolved(file, context, dockerfile).unwrap(), expected, "{line}");
+                    cases += 1;
+                }
+                ["refuses", file, context, dockerfile, ..] => {
+                    let why = words[4..].join(" ");
+                    let refused = resolved(file, context, dockerfile).expect_err(line);
+                    assert_eq!(refused.code, "configurationInvalid", "{line}");
+                    assert!(!why.is_empty() && refused.message.contains(&why), "{line}: {}", refused.message);
+                    cases += 1;
+                }
+                _ => panic!("{line}"),
+            }
         }
-        let mut plain = Definition::parse(
-            Host::Posix,
-            b"apiVersion: hamn/v1\nkind: Service\nmetadata: {name: web}\nspec:\n  image: {profile: default, reference: a}\n  \
-              port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n",
-        )
-        .unwrap();
-        resolve(&mut plain, Path::new("/no/such/folder"), System::Linux).unwrap();
+        assert!(cases > 20, "{cases}");
+        // Without a build there is no folder to look at.
+        resolve(&mut definition("reference: a"), Path::new("/no/such/folder"), None, System::Linux).unwrap();
     }
 
     /// As through a bind mount: the paths differ and the folder is the same.

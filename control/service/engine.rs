@@ -125,6 +125,9 @@ pub struct Engines {
     /// Places that have a fake engine of their own.
     #[cfg(test)]
     pub besides: Vec<(Place, std::net::SocketAddr)>,
+    /// Places whose engine a first connection would start. No systemd is asked.
+    #[cfg(test)]
+    pub waiting: Vec<Place>,
     /// In place of the Docker CLI. "" is none.
     #[cfg(test)]
     pub program: std::ffi::OsString,
@@ -160,6 +163,19 @@ impl Engines {
                 "unsupportedOnPlatform",
                 "Hamn cannot run services on the Docker Engine of a WSL distribution yet",
             )),
+        }
+    }
+    /// Whether a mere question would start it: systemd holds its socket, as
+    /// `docker.socket` does, and dockerd is off. Asked without that socket. It is
+    /// not `is_off`: with live-restore its containers can run all the same.
+    pub async fn would_start(&self, place: &Place) -> crate::model::Result<bool> {
+        #[cfg(test)]
+        if self.instead.is_some() {
+            return Ok(self.waiting.contains(place));
+        }
+        match place {
+            Place::Unix(path) => super::systemd::holds(std::path::Path::new(path)).await,
+            Place::Pipe(_) | Place::Wsl { .. } => Ok(false),
         }
     }
 }

@@ -355,11 +355,11 @@ async fn a_dry_run_of_a_build_says_what_only_the_build_tells() {
     assert!(!context.service().dir().exists());
 
     // As if it had been built once.
+    applied(&bench, &file("")).await.unwrap();
     let mut stored = Definition::parse(Host::Posix, text.as_bytes()).unwrap();
-    folders::resolve(&mut stored, folder.parent().unwrap(), System::Linux).unwrap();
+    folders::resolve(&mut stored, folder.parent().unwrap(), Some(&bench.store.root), System::Linux).unwrap();
     stored.set(field("stored.imageId"), &bench.app).unwrap();
     stored.set(field("stored.rootDisk"), "root-7.img").unwrap();
-    applied(&bench, &file("")).await.unwrap();
     context.service().set_config(&replace::text(&stored).unwrap()).unwrap();
     let told = ask(true).await.unwrap();
     assert_eq!((&told["action"], &told["rootDisk"]), (&json!("unknown"), &json!("unknown")));
