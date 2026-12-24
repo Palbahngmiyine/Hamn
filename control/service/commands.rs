@@ -73,14 +73,17 @@ pub async fn stop(context: &Context, openers: &Openers, cancel: &CancellationTok
     off?;
     super::view::status(context, openers, None).await
 }
-/// In this order: registration lock, the image is there, the wish,
-/// `switch::end`, a new number, `objects::sweep`, a new container. The number
-/// changes first, so that no crash brings the old contents back. Stays stopped.
+/// In this order: registration lock, `Service::settle` (a record that it leaves
+/// is a `conflict`), the image is there, the wish, `switch::end`, a new number,
+/// `objects::sweep`, a new container. The number changes before anything is
+/// removed, so that no crash brings the old contents back. Stays stopped.
 pub async fn reset(_context: &Context, _openers: &Openers, _cancel: &CancellationToken) -> Result<Value> {
     todo!()
 }
-/// In this order: registration lock, the wish, `switch::end`, the marker of a
-/// deleted service, what is in the engine, the records. Repeatable.
+/// Refused while another service names this one in `connects`. In this order:
+/// registration lock, the wish, `switch::end`, the marker of a deleted service,
+/// containers, network and tags, the records. The volume and
+/// service-engine.json stay; `purge` removes them last. Repeatable.
 pub async fn delete(
     _context: &Context,
     _openers: &Openers,

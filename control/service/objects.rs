@@ -33,12 +33,13 @@ pub enum Volume {
 /// The volume of the data disk, for a registration: looks by name, creates,
 /// compares the label, then records value and size. `conflict`: a volume of
 /// this name without our labels, with the name, and the `docker volume rm` for
-/// it when it has no label at all (the engine makes such a one for a container whose volume is missing).
+/// it when it has no label at all (the engine makes such a one for a container
+/// whose volume is missing).
 pub async fn register_volume(_engine: &Engine, _service: Service<'_>, _size_gib: u32) -> Result<Volume> {
     todo!()
 }
 /// Everything `spec` needs, in the order volume, network, container; makes
-/// what may be made again and records it (design 17.8). A definition's
+/// what may be made again and records it (requirement 13.10). A definition's
 /// container that is missing is recorded as lost before it is made. The only
 /// place that changes the limits of a container. Refuses while a container
 /// that is not ours runs with the data volume of this service, and names it.

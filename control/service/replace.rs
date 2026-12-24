@@ -140,8 +140,8 @@ fn remember(service: Service<'_>, was_stopped: bool) -> Result<()> {
     };
     service.write(Record::Replacement, &Replacement { schema_version: 1, previous_config, was_stopped })
 }
-/// The checks of design 5.6 for the version that `remember` would record: other services can have
-/// changed since it was registered.
+/// The checks of design 5.6 for the version that `remember` would record: other
+/// services can have changed since it was registered.
 fn can_come_back(_service: Service<'_>) -> Result<()> {
     todo!()
 }

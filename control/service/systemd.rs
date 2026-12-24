@@ -64,9 +64,10 @@ impl Manager {
     pub async fn close(&self, _service: Service<'_>) -> Result<()> {
         todo!()
     }
-    /// For `vm list` (requirement 5.6): lists the units of this home first; closes each whose service is
-    /// not there, under its lifecycle lock, which is only tried, and after its
-    /// definition was looked for again. One that cannot be read is there.
+    /// For `vm list` (requirement 5.6): lists the units of this home first;
+    /// closes each whose service is not there, under its lifecycle lock, which
+    /// is only tried, and after its definition was looked for again. One that
+    /// cannot be read is there.
     pub async fn sweep(&self, _store: &Store) -> Result<()> {
         todo!()
     }

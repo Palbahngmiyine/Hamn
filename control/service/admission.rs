@@ -46,8 +46,7 @@ pub async fn promise(
     todo!()
 }
 /// The same question before a replacement: `spec` with `limits`, while what
-/// the service has now counts as gone (requirements 3.6, 12.21). Promises
-/// nothing.
+/// the service has now counts as gone (requirement 12.21). Promises nothing.
 pub async fn look(
     _engines: &Engines,
     _service: Service<'_>,

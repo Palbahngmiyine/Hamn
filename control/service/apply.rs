@@ -42,8 +42,8 @@ struct Next {
     change: Change,
     warnings: Vec<String>,
 }
-/// The checks among services (requirement 1.3, design 5.6): without the lock first, then again
-/// under it.
+/// The checks among services (requirement 1.3, design 5.6): without the lock
+/// first, then again under it.
 fn fits_beside(_store: &Store, _next: &Definition) -> Result<()> {
     todo!()
 }
@@ -53,8 +53,9 @@ fn fits_beside(_store: &Store, _next: &Definition) -> Result<()> {
 async fn make(_context: &Context, _site: &Site, _next: &mut Next, _registration: &Lock) -> Result<()> {
     todo!()
 }
-/// Refuses a definition for another engine than the one that the service is on
-/// (requirement 13.17). `Ok(())` also for a service that is new or deleted.
+/// Requirement 13.17: a service that is recorded on another engine is refused,
+/// with both addresses, unless that engine is reached and has neither a
+/// container nor the volume of it. `Ok(())` also for one that is new or deleted.
 async fn same_engine(_context: &Context, _wanted: &super::store::Place, _engine_id: &str) -> Result<()> {
     todo!()
 }
