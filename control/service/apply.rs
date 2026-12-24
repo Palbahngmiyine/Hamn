@@ -40,8 +40,8 @@ pub struct Request {
 /// not a new data volume, which the failure names.
 ///
 /// Not yet: `--dry-run`, `image.build`, an image that the engine has to pull,
-/// `data`, and a change of a service that is registered. Each is refused before
-/// anything is made.
+/// `data`, a change of a service that is registered, and its move to another
+/// engine. Each is refused before anything is made.
 pub async fn apply(
     context: &Context,
     openers: &Openers,
@@ -93,6 +93,15 @@ pub async fn apply(
         return Err(Failure::new("conflict", "a replacement was interrupted; use vm start or vm delete first"));
     }
     let next = stored(service, definition, &image.id)?;
+    if !next.is_new && service.holdings()?.is_some_and(|holdings| holdings.engine_id != described.id) {
+        return Err(Failure::new(
+            "unsupportedOperation",
+            format!(
+                "service {} is registered on another engine, and moving one is not supported on this system yet; use vm delete first",
+                context.name
+            ),
+        ));
+    }
     let action = if next.is_new {
         let first = Holdings {
             schema_version: 1,

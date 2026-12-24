@@ -74,6 +74,36 @@ async fn registers_once() {
     assert_eq!(bench.engine.snapshot(), made);
 }
 
+/// The old engine is reached and has nothing of the service any more: its
+/// definition does not say that the new one has.
+#[tokio::test]
+async fn a_service_does_not_move_to_another_engine_yet() {
+    let bench = Bench::new("a-moves").await;
+    let context = bench.context("web");
+    let apply = async || {
+        let mut request = request(FILE);
+        request.start = true;
+        apply(&context, &bench.openers, request, &CancellationToken::new(), None).await
+    };
+    apply().await.unwrap();
+    bench.stop("web").await.unwrap();
+    let engine = bench.docker("web").await;
+    for container in engine.containers(&bench.store.home.label()).await.unwrap() {
+        engine.remove(&container.id).await.unwrap();
+    }
+    let service = context.service();
+    service.update_holdings(|holdings| holdings.engine_id = "old".into()).unwrap();
+    let info = crate::service::transport::raw(&Reach::Tcp(bench.engine.address()), "/v1.44/info").await.unwrap();
+    let mut info: Value = serde_json::from_slice(&info).unwrap();
+    info["ID"] = "old".into();
+    // The first question is to the engine of now, the second to the old one.
+    bench.engine.fail("GET /info", 2, When::Before, How::Answer(info.to_string().into()));
+    let failure = apply().await.unwrap_err();
+    assert_eq!(failure.code, "unsupportedOperation", "{}", failure.message);
+    assert_eq!(service.holdings().unwrap().unwrap().engine_id, "old");
+    assert!(bench.engine.snapshot().containers.is_empty());
+}
+
 /// Whatever fails, the engine has what it had, and nothing is registered.
 #[tokio::test]
 async fn a_failure_leaves_nothing() {
