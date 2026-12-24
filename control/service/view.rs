@@ -1,24 +1,73 @@
-//! What `vm status` and `vm list` say, in the members of macOS. Reads records,
-//! the opener and, only when something is on, the engine. Changes nothing but
-//! what requirement 5.6 has `vm list` remove. Safe to drop at every await.
+//! What `vm status` and `vm list` say, in the members of macOS
+//! (host/service/observe.h) and with those that only an engine has. Reads
+//! records, the opener and, for the outlook on a wake, the engine. Changes
+//! nothing but what requirement 5.6 has `vm list` remove. Safe to drop at
+//! every await.
 use super::{
     address::{Openers, Run, Seen},
+    admission, clock,
+    driver::Report,
     engine::Engines,
-    policy::Listen,
-    store::{Outcome, Record, Service, Store},
+    policy::{Definition, Limits, Listen, identity::Object},
+    spec::Spec,
+    store::{Answered, Kind, Outcome, Record, Replacement, Service, Store},
     switch::{self, Started},
-    wake::Context,
+    wake::{self, Context},
 };
-use crate::model::{Failure, Result};
+use crate::{
+    model::{Failure, Result},
+    query_process,
+};
+use futures_util::future::{join, join_all};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, timeout, timeout_at};
 
-/// Within 3 s; what did not answer is `unknown` with a reason. Also of a
+/// For all that one answer asks of systemd, the runs and the engine.
+const LOOK: Duration = Duration::from_secs(3);
+
+/// Within `LOOK`; what did not answer is `unknown` with a reason. Also of a
 /// service whose records are damaged or of another home (`Service::recorded`).
-/// `started`: adds `startedTargets` and `warnings` of a `vm start`.
+/// `started`: adds `startedTargets` and the `warnings` of a `vm start`.
 pub async fn status(context: &Context, openers: &Openers, started: Option<&Started>) -> Result<Value> {
-    let service = context.service();
-    let mut row = row(service, &context.store, openers).await?.ok_or_else(|| switch::missing(&context.name))?;
+    let (service, store) = (context.service(), &context.store);
+    let until = Instant::now() + LOOK;
+    // Unreadable: the row says so.
+    let connects = service.spec().ok().flatten().map(|spec| spec.connects).unwrap_or_default();
+    let targets = join_all(connects.iter().map(|name| target(store, openers, name, until)));
+    let (drawn, targets) = join(draw(store, &context.engines, openers, &[&context.name], true, until), targets).await;
+    let Drawn { mut row, spec, report } =
+        drawn.into_iter().next().ok_or_else(|| switch::missing(&context.name))?;
+    let counts = report.and_then(|report| report.counts);
+    if spec.is_some() {
+        let counted = |name: &str| counts.as_ref()?.targets.iter().find(|target| target.name == name);
+        row["targets"] = targets
+            .into_iter()
+            .zip(&connects)
+            .map(|((state, address), name)| {
+                let told = counted(name);
+                json!({
+                    "name": name,
+                    "state": state,
+                    "address": address,
+                    "openConnections": told.map(|told| told.open),
+                    "waitingConnections": told.map(|told| told.waiting),
+                    "totalConnections": told.map(|told| told.total),
+                    "failedConnections": told.map(|told| told.failed),
+                    "lastActivityMs": told.and_then(|told| told.last_activity_ms),
+                    "lastFailure": told.and_then(|told| told.last_failure.as_deref()),
+                })
+            })
+            .collect();
+        row["from"] = counts.as_ref().map_or(Value::Null, |counts| {
+            counts.from.iter().map(|(name, open)| json!({"name": name, "openConnections": open})).collect()
+        });
+        // `null`: one that cannot be read might be one.
+        row["usedBy"] = json!(store.set().ok().and_then(|set| set.users(&context.name).ok()));
+        row["replacement"] = replacement(service);
+    }
+    // Where the engine keeps the contents is not told to who only uses it.
+    row["hostFreeMiB"] = Value::Null;
     let operation = service.operation();
     row["lastOperation"] = match operation.time_ms {
         0 => Value::Null,
@@ -29,124 +78,326 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
             "timeMs": time,
         }),
     };
+    let mut warnings = Vec::new();
+    // Requirement 14.2.
+    if row["openedBy"] == json!(Kind::Resident) {
+        warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start");
+    }
     if let Some(started) = started {
         let targets = started.targets.iter();
         let targets = targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message}));
         row["startedTargets"] = targets.collect();
-        row["warnings"] = json!(started.warnings);
+        warnings.extend(started.warnings.iter().map(String::as_str));
     }
+    row["warnings"] = json!(warnings);
     Ok(row)
 }
 /// One look at the engines for all rows. No service: an empty array, and no
 /// file or directory is made.
-pub async fn list(store: &Arc<Store>, _engines: &Engines, openers: &Openers) -> Result<Value> {
-    // What it cannot remove now it finds again the next time.
-    if let Err(failure) = openers.sweep(store).await {
-        eprintln!("hamn: {}", failure.message);
+pub async fn list(store: &Arc<Store>, engines: &Engines, openers: &Openers) -> Result<Value> {
+    // What it cannot close now it finds again the next time. systemd goes on
+    // with a stop that nobody waits for.
+    match timeout(LOOK, openers.sweep(store)).await {
+        Ok(Err(failure)) => query_process::report(failure.message),
+        Err(_) => query_process::report("the address of a service that is gone is still being closed".into()),
+        Ok(Ok(())) => {}
     }
     let names = store.services()?;
-    let rows = names.iter().map(async |name| row(store.service(name)?, store, openers).await);
-    let rows: Vec<Option<Value>> = futures_util::future::try_join_all(rows).await?;
-    Ok(rows.into_iter().flatten().collect())
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let rows = draw(store, engines, openers, &names, false, Instant::now() + LOOK).await;
+    Ok(rows.into_iter().map(|drawn| drawn.row).collect())
 }
 
-/// `None`: it is not registered.
-async fn row(service: Service<'_>, store: &Arc<Store>, openers: &Openers) -> Result<Option<Value>> {
-    if !service.is_registered()? {
-        return Ok(None);
-    }
-    let mut row = json!({
-        "kind": "Service",
-        "name": service.name,
-        "state": "unknown",
-        "directory": service.dir(),
+struct Drawn {
+    row: Value,
+    /// `None`: it cannot be read, and the row says why.
+    spec: Option<Spec>,
+    report: Option<Report>,
+}
+/// A row for each that is registered. `detailed`: with what only `vm status`
+/// has of the records.
+async fn draw(
+    store: &Arc<Store>,
+    engines: &Engines,
+    openers: &Openers,
+    names: &[&str],
+    detailed: bool,
+    until: Instant,
+) -> Vec<Drawn> {
+    let rows = names.iter().map(async |name| {
+        let service = Service { store, name };
+        let definition = match (service.is_registered(), service.definition(), service.spec()) {
+            (Ok(false), ..) | (_, Ok(None), _) | (_, _, Ok(None)) => return None,
+            (Ok(true), Ok(Some(definition)), Ok(Some(spec))) => Ok((definition, spec)),
+            (Err(failure), ..) | (_, Err(failure), _) | (_, _, Err(failure)) => Err(failure),
+        };
+        let drawn = match definition {
+            Ok((definition, spec)) => settings(service, &definition, &spec, detailed).map(|row| (row, spec)),
+            Err(failure) => Err(failure),
+        };
+        let (mut row, spec) = match drawn {
+            Ok(drawn) => drawn,
+            Err(failure) => {
+                let row = json!({
+                    "kind": "Service",
+                    "name": name,
+                    "state": "unknown",
+                    "directory": service.dir(),
+                    "configurationError": failure.message,
+                });
+                return Some(Drawn { row, spec: None, report: None });
+            }
+        };
+        let Look { state, reason, report } = look(service, &spec, store, openers, until).await;
+        let counts = report.as_ref().and_then(|report| report.counts.as_ref());
+        row["openConnections"] = json!(counts.map(|counts| counts.open));
+        row["lastActivityMs"] = json!(counts.map(|counts| counts.last_activity_ms).filter(|time| *time > 0));
+        row["readySinceMs"] = json!(report.as_ref().and_then(|report| report.ready_since_ms));
+        (row["state"], row["reason"]) = (state.into(), reason.into());
+        Some(Drawn { row, spec: Some(spec), report })
     });
-    let settings = service.definition().and_then(|definition| Ok((definition, service.spec()?)));
-    let (definition, spec) = match settings {
-        Ok((Some(definition), Some(spec))) => (definition, spec),
-        // Deleted since.
-        Ok(_) => return Ok(None),
-        Err(failure) => {
-            row["configurationError"] = failure.message.into();
-            return Ok(Some(row));
-        }
-    };
-    let shown = definition.json().map_err(|_| Failure::new("operationFailed", "out of memory"))?;
-    let mut shown: Value = serde_json::from_slice(shown.as_bytes())
-        .map_err(|error| Failure::new("operationFailed", format!("the settings are no JSON: {error}")))?;
-    // The values are for the build only.
-    if let Some(build) = shown["image"]["build"].as_object_mut() {
-        build.retain(|member, _| matches!(member.as_str(), "context" | "dockerfile"));
-    }
-    for member in ["protocol", "port", "image", "cpus", "memoryMiB", "rootGiB", "idleSeconds", "data", "connects"] {
-        row[member] = shown[member].take();
-    }
-    row["image"]["id"] = spec.image_id.as_str().into();
-    row["address"] = spec.listen.map(address).into();
-    row["atLogin"] = spec.at_login.into();
-    if row["connects"].is_null() {
-        row["connects"] = json!([]);
-    }
-    row["definitionVersion"] = spec.version.as_str().into();
-    if let Err(failure) = service.holdings() {
-        row["recordError"] = failure.message.into();
-    }
-    row["lastResult"] = last_result(service);
+    let mut rows: Vec<Drawn> = join_all(rows).await.into_iter().flatten().collect();
+    wakes(store, engines, &mut rows, until).await;
+    rows
+}
 
-    let look = async {
+/// `wake`: whether one would be admitted now, `null` for a service that is on
+/// or may be. One look at the memory for all, and none when all are on.
+async fn wakes(store: &Arc<Store>, engines: &Engines, rows: &mut [Drawn], until: Instant) {
+    let (mut asked, mut names) = (Vec::new(), Vec::new());
+    for Drawn { row, spec, .. } in rows {
+        row["wake"] = Value::Null;
+        let Some(spec) = spec else { continue };
+        if !matches!(row["state"].as_str(), Some("asleep" | "stopped" | "closed")) {
+            continue;
+        }
+        match admission::recorded(Service { store, name: &spec.name }) {
+            Err(failure) => row["wake"] = json!({"error": failure.message}),
+            Ok(_) => {
+                names.push(spec.name.clone());
+                asked.push(row);
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let told = timeout_at(until, admission::outlook(engines, store, &names)).await.unwrap_or_default();
+    for (row, name) in asked.into_iter().zip(&names) {
+        row["wake"] = wake(told.get(name));
+    }
+}
+/// The numbers are known only of a refusal.
+fn wake(outlook: Option<&std::result::Result<(), Value>>) -> Value {
+    let nothing = json!({});
+    let refusal = outlook.and_then(|outlook| outlook.as_ref().err()).unwrap_or(&nothing);
+    let mut wake = json!({
+        "admitted": outlook.map(std::result::Result::is_ok),
+        "reasons": refusal.get("reasons").unwrap_or(&json!([])),
+        "runningMemoryMiB": refusal["measured"]["runningMemoryMiB"],
+        "totalMemoryMiB": refusal["measured"]["totalMemoryMiB"],
+    });
+    if outlook.is_none() {
+        wake["error"] = "notChecked".into();
+    }
+    wake
+}
+
+struct Look {
+    state: String,
+    reason: Option<String>,
+    report: Option<Report>,
+}
+async fn look(service: Service<'_>, spec: &Spec, store: &Arc<Store>, openers: &Openers, until: Instant) -> Look {
+    let asked = async {
         // After a damaged record two can be asked, and one has it.
         for opener in openers.of(service, store) {
-            match opener.seen(service, &spec).await? {
+            match opener.seen(service, spec).await? {
                 Seen::Closed => {}
                 seen => return Ok(seen),
             }
         }
         Result::Ok(Seen::Closed)
     };
-    let seen = tokio::time::timeout(Duration::from_secs(3), look).await;
-    let (state, reason) = match seen {
-        Ok(Ok(Seen::Closed)) => ("stopped".into(), None),
-        Ok(Ok(Seen::Lost(reason))) => ("closed".into(), Some(format!("{reason}; vm start opens it again"))),
-        Ok(Ok(Seen::Open(Run::Asleep))) => ("asleep".into(), None),
+    let is = |state: &str, reason: Option<String>| Look { state: state.into(), reason, report: None };
+    match timeout_at(until, asked).await {
+        Ok(Ok(Seen::Closed)) => is("stopped", None),
+        Ok(Ok(Seen::Lost(reason))) => is("closed", Some(format!("{reason}; vm start opens it again"))),
+        Ok(Ok(Seen::Open(Run::Asleep))) => is("asleep", None),
         Ok(Ok(Seen::Open(Run::Changing | Run::Silent))) => {
-            ("unknown".into(), Some("a run begins or ends and does not answer yet".into()))
+            is("unknown", Some("a run begins or ends and does not answer yet".into()))
         }
         Ok(Ok(Seen::Open(Run::On(report)))) => {
-            row["readySinceMs"] = report.ready_since_ms.into();
-            if let Some(counts) = report.counts {
-                row["openConnections"] = counts.open.into();
-                row["lastActivityMs"] = counts.last_activity_ms.into();
-            }
-            (report.state, None)
+            Look { state: report.state.clone(), reason: None, report: Some(report) }
         }
-        Ok(Err(failure)) => ("unknown".into(), Some(failure.message)),
-        Err(_) => ("unknown".into(), Some("no answer within 3 s".into())),
+        Ok(Err(failure)) => is("unknown", Some(failure.message)),
+        Err(_) => is("unknown", Some(format!("no answer within {} s", LOOK.as_secs()))),
+    }
+}
+/// The state and the address of a service that another one connects to.
+async fn target(store: &Arc<Store>, openers: &Openers, name: &str, until: Instant) -> (String, Option<String>) {
+    let service = Service { store, name };
+    match service.spec() {
+        Ok(None) => ("missing".into(), None),
+        Err(_) => ("unknown".into(), None),
+        Ok(Some(spec)) => (look(service, &spec, store, openers, until).await.state, spec.listen.map(address)),
+    }
+}
+
+/// What the records say.
+fn settings(service: Service<'_>, definition: &Definition, spec: &Spec, detailed: bool) -> Result<Value> {
+    let text = definition.json().map_err(|_| Failure::new("operationFailed", "out of memory"))?;
+    let mut shown: Value = serde_json::from_slice(text.as_bytes())
+        .map_err(|error| Failure::new("operationFailed", format!("the settings are no JSON: {error}")))?;
+    // A value can hold a credential, and is for the build only.
+    if let Some(args) = shown["image"]["build"].get_mut("args") {
+        *args = args.as_object().into_iter().flatten().map(|(name, _)| name.as_str()).collect();
+    }
+    if let Some(members) = shown.as_object_mut() {
+        members.remove("name");
+    }
+    let mut row = json!({
+        "kind": "Service",
+        "name": service.name,
+        "directory": service.dir(),
+        "address": spec.listen.map(address),
+        "atLogin": spec.at_login,
+    });
+    for member in ["protocol", "port", "image", "cpus", "memoryMiB", "rootGiB", "idleSeconds", "data", "connects"] {
+        row[member] = shown[member].clone();
+    }
+    if let Some(build) = row["image"]["build"].as_object_mut() {
+        build.retain(|member, _| matches!(member.as_str(), "context" | "dockerfile"));
+    }
+    row["image"]["id"] = spec.image_id.as_str().into();
+    if row["connects"].is_null() {
+        row["connects"] = json!([]);
+    }
+    if row["data"].is_object() {
+        row["data"]["path"] = service.names().name(&Object::Volume).into();
+    }
+    row["lastResult"] = last_result(service, spec.port, detailed);
+    held(service, &mut row);
+    if detailed {
+        row["definitionVersion"] = spec.version.as_str().into();
+        row["definition"] = shown;
+        row["limits"] = admission::recorded(service).map_or(Value::Null, |settings| limits(&settings.limits));
+    }
+    Ok(row)
+}
+/// Of service-engine.json: what macOS has no word for.
+fn held(service: Service<'_>, row: &mut Value) {
+    let holdings = match service.holdings() {
+        Ok(holdings) => holdings,
+        Err(failure) => {
+            row["recordError"] = failure.message.into();
+            None
+        }
     };
-    (row["state"], row["reason"]) = (state.into(), reason.into());
-    Ok(Some(row))
+    let holdings = holdings.as_ref();
+    row["engine"] = holdings.map_or(Value::Null, |holdings| {
+        // Whether another kernel was seen is not recorded.
+        let same = holdings.shared_kernel.is_some() && holdings.shared_kernel == clock::boot().ok();
+        json!({"place": holdings.place.to_string(), "sameKernel": same.then_some(true)})
+    });
+    row["openedBy"] = json!(holdings.and_then(|holdings| holdings.opener));
+    row["notApplied"] = holdings
+        .into_iter()
+        .flat_map(|holdings| &holdings.not_applied)
+        .map(|(setting, instead)| json!({"setting": setting, "applied": instead}))
+        .collect();
+    row["rootDiskLostMs"] = json!(holdings.and_then(|holdings| holdings.root_disk_lost_ms));
+}
+/// As in a refusal.
+fn limits(limits: &Limits) -> Value {
+    let bounds = limits.measured();
+    json!({
+        "memoryReserveMiB": limits.memory_reserve_mib(),
+        "memoryPressure": if bounds.refuses_at_warn { "warn" } else { "critical" },
+        "maxLoadPerCpu": bounds.max_load_per_cpu.is_finite().then_some(bounds.max_load_per_cpu),
+        "minBatteryPercent": bounds.min_battery_percent,
+    })
 }
 fn address(listen: Listen) -> String {
     format!("{}:{}", if listen.ipv6 { "[::1]" } else { "127.0.0.1" }, listen.port)
 }
-/// The members of macOS; `null` when it was never tried.
-fn last_result(service: Service<'_>) -> Value {
-    match service.read::<Outcome>(Record::Outcome) {
-        Ok(None) => Value::Null,
-        Ok(Some(outcome)) => json!({
-            "result": outcome.result,
-            "reason": outcome.reason.as_deref().unwrap_or("none"),
-            "timeMs": outcome.time_ms,
-            "message": outcome.message,
-            "exitCode": outcome.exit_code,
-            "signal": outcome.signal,
-            "outOfMemory": outcome.out_of_memory.unwrap_or(false),
-            "listeningPorts": outcome.listening_ports.unwrap_or_default(),
-            "refusal": outcome.refusal,
-            "failures": outcome.failures,
-            "lastFailureMs": outcome.last_failure_ms,
-        }),
-        Err(failure) => json!({"error": failure.message}),
+/// A `vm apply --start` that is not finished, or `null`. One whose version has
+/// answered is over; the next command removes its record.
+fn replacement(service: Service<'_>) -> Value {
+    let told = || {
+        let Some(record) = service.read::<Replacement>(Record::Replacement)? else { return Ok(Value::Null) };
+        let active = service.is_being_replaced()?;
+        let answered = service.read::<Answered>(Record::Answered)?.map(|answered| answered.version);
+        if !active && answered.is_some() && answered == service.version()? {
+            return Ok(Value::Null);
+        }
+        let previous = wake::previous(service, &record)?;
+        Result::Ok(json!({"active": active, "wasStopped": record.was_stopped, "previousImageId": previous.image_id}))
+    };
+    told().unwrap_or_else(|failure| json!({"error": failure.message}))
+}
+/// How the last wake ended; `null` when it was never tried.
+fn last_result(service: Service<'_>, port: u16, detailed: bool) -> Value {
+    let outcome = match service.read::<Outcome>(Record::Outcome) {
+        Ok(None) => return Value::Null,
+        Ok(Some(outcome)) => outcome,
+        Err(failure) => return json!({"error": failure.message}),
+    };
+    let mut last = json!({
+        "result": outcome.result,
+        "reason": outcome.reason.as_deref().unwrap_or("none"),
+        "timeMs": outcome.time_ms,
+        "message": sentence(&outcome, port),
+        "exitCode": outcome.exit_code.filter(|_| outcome.signal.is_none()),
+        "signal": outcome.signal,
+        "outOfMemory": outcome.out_of_memory.unwrap_or(false),
+        "listeningPorts": outcome.listening_ports.as_deref().unwrap_or_default(),
+        "failures": outcome.failures,
+        "lastFailureMs": outcome.last_failure_ms.filter(|_| outcome.failures > 0),
+    });
+    if detailed {
+        last["detail"] = outcome.message.unwrap_or_default().into();
+        last["refusal"] = outcome.refusal.unwrap_or_default();
     }
+    last
+}
+/// `say_result` of host/service/observe.c for a container.
+fn sentence(outcome: &Outcome, port: u16) -> String {
+    let ready = outcome.result == "ready";
+    let mut text = match outcome.reason.as_deref() {
+        None if ready => format!("answered on port {port}"),
+        Some("lock") => "another command held the service for too long".into(),
+        Some("prepare") => "what it needs could not be prepared".into(),
+        Some("admission") if outcome.result == "refused" => "this computer had no room for it".into(),
+        Some("admission") => "it could not be decided whether this computer has room for it".into(),
+        Some("backoff") => format!("not tried again yet after {} failures in a row", outcome.failures),
+        Some("vm") => "its container did not start or went off by itself".into(),
+        Some("guest") => "the connection to its container failed".into(),
+        // A wrong port is the most common mistake, so the open ones are named.
+        Some("notReady") => {
+            let ports: Vec<_> = outcome.listening_ports.iter().flatten().map(u16::to_string).collect();
+            let found = match ports.len() {
+                0 => "nothing answered there".into(),
+                1 => format!("{} is open", ports[0]),
+                _ => format!("{} are open", ports.join(", ")),
+            };
+            format!("waited for port {port}, but {found}")
+        }
+        Some("exited") => "the service ended by itself".into(),
+        _ => "ended without a reason".into(),
+    };
+    match (outcome.signal, outcome.exit_code) {
+        (Some(signal), _) => text += &format!(", by signal {signal}"),
+        (None, Some(code)) => text += &format!(", with exit code {code}"),
+        (None, None) => {}
+    }
+    if outcome.out_of_memory == Some(true) {
+        text += ", after it ran out of memory";
+    }
+    if let Some(detail) = outcome.message.as_deref().filter(|detail| !ready && !detail.is_empty()) {
+        text += &format!(": {detail}");
+    }
+    text
 }
 
 #[cfg(all(test, unix))]
@@ -154,11 +405,14 @@ mod tests {
     use super::{
         super::{
             address::Opener,
-            store::{Kind, TestHome},
+            fake_engine::FakeEngine,
+            relay::{Counts, Target},
+            store::TestHome,
             systemd::tests::Fake,
         },
         *,
     };
+    use std::collections::BTreeSet;
 
     fn of(fake: &Fake) -> (Context, Openers) {
         let store = fake.home.store.clone();
@@ -196,7 +450,8 @@ mod tests {
         let config = TestHome::CONFIG
             .replace("reference: nginx", "build: {context: /srv, dockerfile: /srv/D, args: {MODE: hunter2}}")
             .replace("  rootDisk", "  secrets: {KEY: hunter3}\n  rootDisk")
-            .replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]\nenv: {LEVEL: hunter4}\natLogin: true");
+            .replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]\nenv: {LEVEL: hunter4}\natLogin: true\n\
+                command: [hunter5]\nargs: [hunter6]");
         let fake = Fake::new("row", &config);
         let (context, openers) = of(&fake);
         let web = fake.web();
@@ -223,16 +478,34 @@ mod tests {
         }
         assert_eq!(row["image"]["build"], json!({"context": "/srv", "dockerfile": "/srv/D"}));
         assert_eq!(row["image"]["id"].as_str().map(str::len), Some(71));
-        assert!(!row.to_string().contains("hunter"), "{row}");
+        let definition = &row["definition"];
+        assert_eq!(definition["image"]["build"]["args"], json!(["MODE"]));
+        assert_eq!((&definition["env"], &definition["secretEnv"]), (&json!(["LEVEL"]), &json!(["KEY"])));
+        assert_eq!(row["usedBy"], json!([]));
+
+        // The record of a replacement has a whole config.yaml.
+        let previous = Replacement { schema_version: 1, previous_config: config.clone(), was_stopped: true };
+        web.write(Record::Replacement, &previous).unwrap();
+        let replaced = status(&context, &openers, None).await.unwrap();
+        assert_eq!(replaced["replacement"], json!({
+            "active": false, "wasStopped": true, "previousImageId": row["image"]["id"],
+        }));
+        let rows = list(&context.store, &context.engines, &openers).await.unwrap();
+        for told in [&row, &replaced, &rows] {
+            assert!(!told.to_string().contains("hunter"), "{told}");
+        }
+        web.forget_replacement().unwrap();
 
         let failed = Outcome {
             schema_version: 1,
             result: "failed".into(),
             reason: Some("exited".into()),
             time_ms: 5,
-            message: Some("it ended".into()),
+            message: Some("why".into()),
             exit_code: Some(3),
-            token: Some("secret token".into()),
+            failures: 1,
+            last_failure_ms: Some(5),
+            token: Some("hunter9".into()),
             ..Outcome::default()
         };
         web.write(Record::Outcome, &failed).unwrap();
@@ -245,13 +518,313 @@ mod tests {
         };
         let row = status(&context, &openers, Some(&started)).await.unwrap();
         let last = json!({
-            "result": "failed", "reason": "exited", "timeMs": 5, "message": "it ended", "exitCode": 3, "signal": null,
-            "outOfMemory": false, "listeningPorts": [], "refusal": null, "failures": 0, "lastFailureMs": null,
+            "result": "failed", "reason": "exited", "timeMs": 5, "exitCode": 3, "signal": null,
+            "message": "the service ended by itself, with exit code 3: why", "detail": "why",
+            "outOfMemory": false, "listeningPorts": [], "refusal": null, "failures": 1, "lastFailureMs": 5,
         });
         assert_eq!(row["lastResult"], last);
         assert_eq!(row["lastOperation"]["operation"], "vm stop");
         assert_eq!(row["startedTargets"], json!([{"name": "db", "result": "failed", "message": "why"}]));
         assert_eq!(row["warnings"], json!(["w"]));
+    }
+
+    /// Row 16-03. The services are those of `service-views` in hamn-dev, which
+    /// compares the same file with macOS.
+    #[tokio::test]
+    async fn same_members_as_macos() {
+        let web = TestHome::CONFIG.replace("cpus: 1", "cpus: 1\nconnects: [db]\ndata: {mountPoint: /data, sizeGiB: 1}");
+        let secrets = "secrets: {KEY: a}\n  rootDisk";
+        let web = web.replace("cpus: 1", "cpus: 1\nenv: {MODE: a}\nargs: [a]\nsecretEnv: [KEY]").replace("rootDisk", secrets);
+        let build = "build: {context: /srv, dockerfile: /srv/D, args: {MODE: a}}";
+        let fake = Fake::new("members", &web.replace("reference: nginx", build));
+        let (context, openers) = of(&fake);
+        fake.home.add("db", TestHome::CONFIG);
+        let (service, db) = (fake.web(), fake.home.store.service("db").unwrap());
+        service.write(Record::Replacement, &Replacement {
+            schema_version: 1,
+            previous_config: web,
+            was_stopped: false,
+        }).unwrap();
+        let refused = Outcome {
+            result: "refused".into(),
+            reason: Some("admission".into()),
+            refusal: Some(json!({"admission": "refused"})),
+            ..Outcome::default()
+        };
+        service.write(Record::Outcome, &refused).unwrap();
+        db.write(Record::Outcome, &Outcome { result: "failed".into(), ..Outcome::default() }).unwrap();
+        switch::note(service, "vm start", "launching").unwrap();
+        service
+            .update_holdings(|holdings| {
+                holdings.opener = Some(Kind::Systemd);
+                holdings.not_applied = vec![("rootGiB".into(), None)];
+            })
+            .unwrap();
+        fake.open().await.unwrap();
+        fake.set(|state| state.run = "active");
+        let target = Target { name: "db".into(), ..Target::default() };
+        let counts = Counts { open: 1, from: vec![("db".into(), 1)], targets: vec![target], last_activity_ms: 5 };
+        let _run = fake.reports(Report { state: "running".into(), counts: Some(counts), ..Report::default() });
+
+        let mut told: Vec<(&str, BTreeSet<String>)> = vec![("list", BTreeSet::new()), ("status", BTreeSet::new())];
+        for row in list(&context.store, &context.engines, &openers).await.unwrap().as_array().unwrap() {
+            members(row, "", &mut told[0].1);
+        }
+        for name in ["db", "web"] {
+            let context = Context { name: name.into(), ..context.clone() };
+            members(&status(&context, &openers, None).await.unwrap(), "", &mut told[1].1);
+        }
+        let reference = include_str!("../../tests/host/service_view_members.txt");
+        let (list, status) = reference.split_once("[vm status]\n").unwrap();
+        let lines = |text: &str| -> BTreeSet<String> {
+            text.lines().filter(|line| !line.starts_with(['#', '['])).map(str::to_owned).collect()
+        };
+        let more = ["engine", "engine.place", "engine.sameKernel", "notApplied", "notApplied[].applied",
+            "notApplied[].setting", "openedBy", "reason", "rootDiskLostMs", "wake.error"];
+        // The record of a command names its process on macOS.
+        let fewer = ["error", "executableUuid", "exitCode", "operationId", "pid", "schemaVersion", "startSec", "startUsec"];
+        let mut expected = [("list", lines(list)), ("status", lines(status))];
+        for (_, members) in &mut expected {
+            members.extend(more.map(str::to_owned));
+        }
+        for member in fewer {
+            assert!(expected[1].1.remove(&format!("lastOperation.{member}")), "{member}");
+        }
+        expected[1].1.extend(["lastOperation.timeMs", "targets[].waitingConnections", "warnings"].map(str::to_owned));
+        assert_eq!(told, expected);
+    }
+    fn members(value: &Value, path: &str, found: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(object) => {
+                for (name, value) in object {
+                    let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
+                    members(value, &path, found);
+                    found.insert(path);
+                }
+            }
+            Value::Array(entries) => entries.iter().for_each(|entry| members(entry, &format!("{path}[]"), found)),
+            _ => {}
+        }
+    }
+
+    /// Row 16-04, and what else only an engine has.
+    #[tokio::test]
+    async fn not_applied() {
+        let config = TestHome::CONFIG.replace("cpus: 1", "cpus: 8\ndata: {mountPoint: /data, sizeGiB: 2}");
+        let fake = Fake::new("limits", &config);
+        let (context, openers) = of(&fake);
+        let boot = clock::boot().unwrap();
+        fake.web()
+            .update_holdings(|holdings| {
+                holdings.not_applied = vec![("rootGiB".into(), None), ("cpus".into(), Some("4".into()))];
+                holdings.root_disk_lost_ms = Some(7);
+                holdings.shared_kernel = Some(boot);
+            })
+            .unwrap();
+        let row = status(&context, &openers, None).await.unwrap();
+        let rows = list(&context.store, &context.engines, &openers).await.unwrap();
+        for row in [&row, &rows[0]] {
+            let settings = json!([{"setting": "rootGiB", "applied": null}, {"setting": "cpus", "applied": "4"}]);
+            assert_eq!((&row["notApplied"], &row["cpus"]), (&settings, &json!(8)));
+            assert_eq!(row["rootDiskLostMs"], 7);
+            assert_eq!(row["engine"], json!({"place": "unix:///no/such/docker.sock", "sameKernel": true}));
+            // What a person gives to docker volume.
+            assert_eq!(row["data"]["path"], format!("hamn.{}.web.data", context.store.home));
+        }
+        // Seen before this computer was started again.
+        fake.web().update_holdings(|holdings| holdings.shared_kernel = Some("another".into())).unwrap();
+        assert!(status(&context, &openers, None).await.unwrap()["engine"]["sameKernel"].is_null());
+    }
+
+    /// Rows 18-11 and 5.7: nothing begins, and nothing is written.
+    #[tokio::test]
+    async fn asks_nothing_when_asleep() {
+        let fake = Fake::new("quiet", TestHome::CONFIG);
+        let engine = FakeEngine::start().await;
+        let (context, openers) = of(&fake);
+        let context = Context { engines: engine.engines(), ..context };
+        fake.home.add("db", TestHome::CONFIG);
+        fake.web().update_holdings(|holdings| holdings.opener = Some(Kind::Systemd)).unwrap();
+        fake.open().await.unwrap();
+        fake.done();
+        let files = || {
+            let (mut files, mut folders) = (Vec::new(), vec![fake.home.path.clone()]);
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(folder).unwrap() {
+                    let entry = entry.unwrap();
+                    let known = entry.metadata().unwrap();
+                    if known.is_dir() {
+                        folders.push(entry.path());
+                    }
+                    files.push((entry.path(), known.len(), known.modified().unwrap()));
+                }
+            }
+            files.sort();
+            files
+        };
+        let before = files();
+        let rows = list(&context.store, &context.engines, &openers).await.unwrap();
+        assert_eq!((&rows[0]["state"], &rows[1]["state"]), (&json!("stopped"), &json!("asleep")));
+        assert_eq!(status(&context, &openers, None).await.unwrap()["state"], "asleep");
+        assert_eq!(files(), before);
+        assert_eq!(fake.done(), Vec::<String>::new());
+        let changes: Vec<_> = engine.requests().into_iter().filter(|request| !request.starts_with("GET ")).collect();
+        assert_eq!(changes, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn wake_says_what_a_connection_would_meet_now() {
+        let refusal = json!({"reasons": ["memory"], "measured": {"runningMemoryMiB": 5, "totalMemoryMiB": 9}});
+        for (outlook, expected) in [
+            (Some(Ok(())), json!({"admitted": true, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null})),
+            (
+                Some(Err(refusal)),
+                json!({"admitted": false, "reasons": ["memory"], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
+            ),
+            (
+                None,
+                json!({
+                    "admitted": null, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null,
+                    "error": "notChecked",
+                }),
+            ),
+        ] {
+            assert_eq!(wake(outlook.as_ref()), expected);
+        }
+
+        let fake = Fake::new("wake", TestHome::CONFIG);
+        let (context, openers) = of(&fake);
+        let web = fake.web();
+        let row = async || status(&context, &openers, None).await.unwrap();
+        let limits = json!({
+            "memoryReserveMiB": 0, "memoryPressure": "critical", "maxLoadPerCpu": null, "minBatteryPercent": 0,
+        });
+        assert_eq!(row().await["limits"], limits);
+        let wrong = std::collections::BTreeMap::from([("HAMN_ADMISSION_MEMORY_RESERVE_MIB", "much")]);
+        web.write(Record::Admission, &wrong).unwrap();
+        let told = row().await;
+        assert!(told["wake"]["error"].is_string() && told["wake"]["admitted"].is_null(), "{told}");
+        assert!(told["limits"].is_null());
+        // One that is on is asked for nothing.
+        web.update_holdings(|holdings| holdings.opener = Some(Kind::Systemd)).unwrap();
+        fake.open().await.unwrap();
+        fake.set(|state| state.run = "active");
+        let _run = fake.answers("running", String::new());
+        assert!(row().await["wake"].is_null());
+    }
+
+    #[tokio::test]
+    async fn the_connections_are_told_by_name() {
+        let fake = Fake::new("counts", &TestHome::CONFIG.replace("cpus: 1", "cpus: 1\nconnects: [db, gone, torn]"));
+        let (context, openers) = of(&fake);
+        fake.home.add("db", TestHome::CONFIG);
+        fake.home.add("torn", "x");
+        let web = fake.web();
+        let targets = async || status(&context, &openers, None).await.unwrap()["targets"].clone();
+        let of = |name: &str, state: &str, address: Option<&str>| {
+            json!({
+                "name": name, "state": state, "address": address, "openConnections": null, "waitingConnections": null,
+                "totalConnections": null, "failedConnections": null, "lastActivityMs": null, "lastFailure": null,
+            })
+        };
+        let db = of("db", "stopped", Some("127.0.0.1:18080"));
+        assert_eq!(targets().await, json!([db, of("gone", "missing", None), of("torn", "unknown", None)]));
+
+        web.update_holdings(|holdings| holdings.opener = Some(Kind::Systemd)).unwrap();
+        fake.open().await.unwrap();
+        fake.set(|state| state.run = "active");
+        let target = Target {
+            name: "db".into(),
+            open: 1,
+            waiting: 2,
+            total: 5,
+            failed: 3,
+            last_activity_ms: Some(6),
+            last_failure: Some("refused".into()),
+        };
+        let counts = Counts { open: 4, from: vec![("api".into(), 2)], targets: vec![target], last_activity_ms: 0 };
+        let report = Report { state: "running".into(), ready_since_ms: Some(8), counts: Some(counts), ..Report::default() };
+        let _run = fake.reports(report);
+        let row = status(&context, &openers, None).await.unwrap();
+        assert_eq!((&row["state"], &row["openConnections"], &row["readySinceMs"]), (&json!("running"), &json!(4), &json!(8)));
+        // 0 is no time.
+        assert!(row["lastActivityMs"].is_null() && row["reason"].is_null());
+        assert_eq!(row["from"], json!([{"name": "api", "openConnections": 2}]));
+        assert_eq!(row["targets"][0], json!({
+            "name": "db", "state": "stopped", "address": "127.0.0.1:18080", "openConnections": 1, "waitingConnections": 2,
+            "totalConnections": 5, "failedConnections": 3, "lastActivityMs": 6, "lastFailure": "refused",
+        }));
+        // The one that cannot be read may use it.
+        assert!(row["usedBy"].is_null());
+        fake.home.store.service("torn").unwrap().set_deleted(true).unwrap();
+        let db = Context { name: "db".into(), ..context.clone() };
+        assert_eq!(status(&db, &openers, None).await.unwrap()["usedBy"], json!(["web"]));
+    }
+
+    /// Requirement 12.19. A damaged record is no reason to say nothing else.
+    #[tokio::test]
+    async fn a_replacement_is_told_until_its_version_has_answered() {
+        let fake = Fake::new("replacing", TestHome::CONFIG);
+        let (context, openers) = of(&fake);
+        let web = fake.web();
+        let told = async || status(&context, &openers, None).await.unwrap()["replacement"].clone();
+        assert!(told().await.is_null());
+        let previous = TestHome::CONFIG.replace("00112233", "aabbccdd");
+        let record = Replacement { schema_version: 1, previous_config: previous, was_stopped: false };
+        web.write(Record::Replacement, &record).unwrap();
+        let running = web.store.try_lock(super::super::store::LockName::Replacing("web".into())).unwrap().unwrap();
+        let now = told().await;
+        assert_eq!((&now["active"], &now["wasStopped"]), (&json!(true), &json!(false)));
+        assert!(now["previousImageId"].as_str().unwrap().starts_with("sha256:aabbccdd"));
+        web.note_answer(&web.version().unwrap().unwrap()).unwrap();
+        assert_eq!(told().await["active"], true, "it still works");
+        drop(running);
+        assert!(told().await.is_null());
+        web.note_answer("another version").unwrap();
+        assert_eq!(told().await["active"], false);
+        web.write(Record::Replacement, &json!({"hunter2": 1})).unwrap();
+        let damaged = told().await;
+        assert!(damaged["error"].is_string() && !damaged.to_string().contains("hunter2"), "{damaged}");
+    }
+
+    /// The sentences of `say_result`, with a container in place of the VM.
+    #[test]
+    fn the_last_result_is_a_sentence() {
+        let outcome = |result: &str, reason: Option<&str>| Outcome {
+            result: result.into(),
+            reason: reason.map(str::to_owned),
+            failures: 3,
+            message: Some("why".into()),
+            ..Outcome::default()
+        };
+        for (result, reason, expected) in [
+            ("ready", None, "answered on port 80"),
+            ("failed", None, "ended without a reason: why"),
+            ("failed", Some("lock"), "another command held the service for too long: why"),
+            ("failed", Some("prepare"), "what it needs could not be prepared: why"),
+            ("refused", Some("admission"), "this computer had no room for it: why"),
+            ("failed", Some("admission"), "it could not be decided whether this computer has room for it: why"),
+            ("failed", Some("backoff"), "not tried again yet after 3 failures in a row: why"),
+            ("failed", Some("vm"), "its container did not start or went off by itself: why"),
+            ("failed", Some("guest"), "the connection to its container failed: why"),
+            ("failed", Some("notReady"), "waited for port 80, but nothing answered there: why"),
+            ("failed", Some("exited"), "the service ended by itself: why"),
+        ] {
+            assert_eq!(sentence(&outcome(result, reason), 80), expected);
+        }
+        let ports = |ports: &[u16]| Outcome { listening_ports: Some(ports.into()), ..outcome("failed", Some("notReady")) };
+        assert_eq!(sentence(&ports(&[3000]), 80), "waited for port 80, but 3000 is open: why");
+        assert_eq!(sentence(&ports(&[3000, 9000]), 80), "waited for port 80, but 3000, 9000 are open: why");
+        let exited = |code, signal, out_of_memory| Outcome {
+            exit_code: Some(code),
+            signal,
+            out_of_memory: Some(out_of_memory),
+            message: None,
+            ..outcome("failed", Some("exited"))
+        };
+        assert_eq!(sentence(&exited(3, None, false), 80), "the service ended by itself, with exit code 3");
+        let killed = "the service ended by itself, by signal 9, after it ran out of memory";
+        assert_eq!(sentence(&exited(137, Some(9), true), 80), killed);
     }
 
     /// `vm stop` answers with the status, so damage is told in it.

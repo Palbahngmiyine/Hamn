@@ -95,15 +95,20 @@ pub enum Reach {
     #[cfg(test)]
     Tcp(std::net::SocketAddr),
 }
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unix(path) => write!(f, "unix://{path}"),
+            Self::Pipe(name) => write!(f, "npipe:////./pipe/{name}"),
+            Self::Wsl { distribution, socket } => write!(f, "unix://{socket} in the distribution {distribution}"),
+        }
+    }
+}
 impl fmt::Display for Reach {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the Docker Engine at ")?;
         match self {
-            Self::Place(Place::Unix(path)) => write!(f, "unix://{path}"),
-            Self::Place(Place::Pipe(name)) => write!(f, "npipe:////./pipe/{name}"),
-            Self::Place(Place::Wsl { distribution, socket }) => {
-                write!(f, "unix://{socket} in the distribution {distribution}")
-            }
+            Self::Place(place) => write!(f, "{place}"),
             #[cfg(test)]
             Self::Tcp(address) => write!(f, "{address}"),
         }

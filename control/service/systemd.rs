@@ -953,7 +953,9 @@ Unit=hamn-0a1b-web.socket
         }
         /// The run answers on its socket until this is dropped.
         pub fn answers(&self, state: &str, version: String) -> tokio::task::JoinSet<()> {
-            let report = driver::Report { state: state.into(), version: Some(version), ..driver::Report::default() };
+            self.reports(driver::Report { state: state.into(), version: Some(version), ..driver::Report::default() })
+        }
+        pub fn reports(&self, report: driver::Report) -> tokio::task::JoinSet<()> {
             answers(&self.web().dir().join("run.sock"), "web".into(), move || std::future::ready(report.clone())).unwrap()
         }
     }
