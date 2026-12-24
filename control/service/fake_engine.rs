@@ -198,6 +198,13 @@ impl FakeEngine {
     pub fn info(&self, member: &str, value: Value) {
         self.core.state().info[member] = value;
     }
+    /// Like an engine with `userns-remap` whose first user and group are `first`.
+    /// Before anything is made in it.
+    pub fn remap(&self, first: u64) {
+        self.info("SecurityOptions", json!(["name=seccomp,profile=builtin", "name=userns", "name=cgroupns"]));
+        self.info("DockerRootDir", json!(format!("/var/lib/docker/{first}.{first}")));
+        self.core.state().first_id = first;
+    }
     /// A member of `/version`.
     pub fn version(&self, member: &str, value: Value) {
         self.core.state().version[member] = value;
@@ -207,6 +214,10 @@ impl FakeEngine {
     pub fn fail(&self, request: &str, nth: usize, when: When, how: How) {
         assert!(nth > 0, "requests count from 1");
         self.core.state().faults.push(Fault { request: request.into(), left: nth, when, how });
+    }
+    /// What was to fail and has not yet does not.
+    pub fn mend(&self) {
+        self.core.state().faults.clear();
     }
     /// Lets all go on that are held now.
     pub fn release(&self) {
@@ -336,7 +347,10 @@ struct Volume {
     labels: Value,
     writes: Vec<String>,
     owner: (u64, u64),
+    /// When its folder was changed, in seconds since 1970.
+    changed: u64,
 }
+const LONG_AGO: u64 = 1_767_225_600;
 #[derive(Clone, Default)]
 struct Endpoint {
     /// Empty until the container starts.
@@ -400,6 +414,9 @@ struct State {
     containers: Vec<Container>,
     networks: Vec<Network>,
     volumes: BTreeMap<String, Volume>,
+    /// Who root of a container is on the computer. All owners here are those
+    /// that the computer sees, as in the answers of the engine.
+    first_id: u64,
     /// ID to how often a container has ended, and how the last time; also of
     /// one that is gone.
     ends: BTreeMap<String, (usize, i64)>,
@@ -1267,6 +1284,7 @@ impl State {
             containers: Vec::new(),
             networks: vec![network("bridge", "172.17.0.0/16"), network("host", ""), network("none", "")],
             volumes: BTreeMap::new(),
+            first_id: 0,
             ends: BTreeMap::new(),
             says: BTreeMap::new(),
             faults: Vec::new(),
@@ -1418,10 +1436,14 @@ impl State {
             }
         }
 
+        let first = self.first_id;
         let mut files = BTreeMap::new();
         for (path, node) in contents.files {
-            folders_above(&mut files, &path);
-            files.insert(path, node);
+            folders_above(&mut files, &path, first);
+            files.insert(path, match node {
+                Node::Folder(user, group) => Node::Folder(first + user, first + group),
+                node => node,
+            });
         }
         let mounts = config["HostConfig"]["Mounts"].as_array().cloned().unwrap_or_default();
         let mut wanted: Vec<(String, String, bool)> = Vec::new();
@@ -1443,12 +1465,12 @@ impl State {
             let anonymous = source.is_empty();
             let volume = if anonymous { self.id("volume") } else { source };
             let place = resolved(&files, &target, true)?;
-            folders_above(&mut files, &place);
-            let folder = files.entry(place).or_insert(Node::Folder(0, 0)).clone();
+            folders_above(&mut files, &place, first);
+            let folder = files.entry(place).or_insert(Node::Folder(first, first)).clone();
             let is_new = !self.volumes.contains_key(&volume);
             let labels = if anonymous { json!({"com.docker.volume.anonymous": ""}) } else { Value::Null };
             let there =
-                self.volumes.entry(volume.clone()).or_insert(Volume { labels, writes: Vec::new(), owner: (0, 0) });
+                self.volumes.entry(volume.clone()).or_insert(Volume { labels, writes: Vec::new(), owner: (first, first), changed: LONG_AGO });
             if let (true, true, Node::Folder(user, group)) = (copies, is_new || there.writes.is_empty(), folder) {
                 there.owner = (user, group);
             }
@@ -1742,7 +1764,8 @@ impl State {
             "" => self.id("volume"),
             name => name.to_owned(),
         };
-        let new = Volume { labels: body["Labels"].clone(), writes: Vec::new(), owner: (0, 0) };
+        let owner = (self.first_id, self.first_id);
+        let new = Volume { labels: body["Labels"].clone(), writes: Vec::new(), owner, changed: LONG_AGO };
         // One that is there stays as it is, and the answer does not say so.
         let volume = self.volumes.entry(name.clone()).or_insert(new);
         Ok(told(201, volume.json(&name)))
@@ -1845,7 +1868,7 @@ impl State {
                 let (user, group) = self.volumes[volume].owner;
                 Some(Node::Folder(user, group))
             }
-            None if path == "/" => Some(Node::Folder(0, 0)),
+            None if path == "/" => Some(Node::Folder(self.first_id, self.first_id)),
             None => one.files.get(path).cloned(),
         };
         // With a slash at its end a link is followed.
@@ -1861,9 +1884,9 @@ impl State {
                 Node::File(text) => (0o644, text.len(), String::new()),
             };
             let stat = json!({"name": last, "size": size, "mode": mode, "mtime": "2026-01-01T00:00:00Z", "linkTarget": target});
-            let mut entries = vec![(last.clone(), found)];
-            for (root, volume) in roots.iter().filter(|(root, _)| *root == path) {
-                let _ = root;
+            let (mut entries, mut changed) = (vec![(last.clone(), found)], LONG_AGO);
+            for (_, volume) in roots.iter().filter(|(root, _)| *root == path) {
+                changed = self.volumes[volume].changed;
                 entries.extend(
                     self.volumes[volume].writes.iter().map(|line| (format!("{last}/{line}"), Node::File(line.clone()))),
                 );
@@ -1884,19 +1907,36 @@ impl State {
                     ("Content-Type", "application/x-tar".into()),
                     ("X-Docker-Container-Path-Stat", BASE64_STANDARD.encode(stat.to_string())),
                 ],
-                body: packed(&entries),
+                body: packed(&entries, changed),
             });
         }
         if !matches!(found, Node::Folder(..)) {
             return Err(no(400, "extraction point is not a directory"));
         }
+        let user = one.config["User"].as_str().unwrap_or_default();
+        let to_user = request.text("copyUIDGID") == "true" && !user.is_empty();
+        let user = if to_user { Some(ids_of(user, &one.files)?) } else { None };
+        // The numbers of the user are not mapped, although they should be.
+        let owner_of = |head: &tar::Header| match user {
+            Some(user) => Ok(user),
+            None => {
+                let ids = (head.uid().unwrap(), head.gid().unwrap());
+                match [ids.0, ids.1].into_iter().find(|id| self.first_id > 0 && *id >= 1 << 16) {
+                    Some(id) => Err(no(500, format!("container ID {id} cannot be mapped to a host ID"))),
+                    None => Ok((self.first_id + ids.0, self.first_id + ids.1)),
+                }
+            }
+        };
         let mut changes = Vec::new();
         let mut archive = tar::Archive::new(request.body.as_slice());
         for entry in archive.entries().map_err(|error| no(500, error))? {
             let mut entry = entry.map_err(|_| no(500, "unexpected EOF"))?;
             let path = entry.path().unwrap().to_string_lossy().into_owned();
             let node = match entry.header().entry_type() {
-                tar::EntryType::Directory => Node::Folder(entry.header().uid().unwrap(), entry.header().gid().unwrap()),
+                tar::EntryType::Directory => {
+                    let (user, group) = owner_of(entry.header())?;
+                    Node::Folder(user, group)
+                }
                 tar::EntryType::Symlink => {
                     Node::Link(entry.link_name().unwrap().unwrap().to_string_lossy().into_owned())
                 }
@@ -1906,9 +1946,10 @@ impl State {
                     Node::File(text)
                 }
             };
-            changes.push((path.trim_start_matches("./").trim_end_matches('/').to_owned(), node));
+            let changed = entry.header().mtime().unwrap();
+            changes.push((path.trim_start_matches("./").trim_end_matches('/').to_owned(), node, changed));
         }
-        for (below, node) in changes {
+        for (below, node, changed) in changes {
             // The folder that is unpacked into stays as it is.
             if below.is_empty() || below == "." {
                 continue;
@@ -1916,7 +1957,8 @@ impl State {
             let place = format!("{}/{below}", path.trim_end_matches('/'));
             match (roots.iter().find(|(root, _)| *root == place), node) {
                 (Some((_, volume)), Node::Folder(user, group)) => {
-                    self.volumes.get_mut(volume).unwrap().owner = (user, group)
+                    let volume = self.volumes.get_mut(volume).unwrap();
+                    (volume.owner, volume.changed) = ((user, group), changed);
                 }
                 (Some(_), _) => return Err(no(500, "the fake engine puts nothing over a volume")),
                 // A folder takes the place of a link, which is why the owner of a
@@ -1930,10 +1972,43 @@ impl State {
     }
 }
 
-fn folders_above(files: &mut BTreeMap<String, Node>, path: &str) {
+fn folders_above(files: &mut BTreeMap<String, Node>, path: &str, owner: u64) {
     for (end, _) in path.match_indices('/').skip(1) {
-        files.entry(path[..end].to_owned()).or_insert(Node::Folder(0, 0));
+        files.entry(path[..end].to_owned()).or_insert(Node::Folder(owner, owner));
     }
+}
+/// User and group of `USER`, by the passwd and group files of the image. A
+/// number needs no line there; without one its group is 0.
+fn ids_of(user: &str, files: &BTreeMap<String, Node>) -> Result<(u64, u64), Reply> {
+    let lines = |path: &str| match files.get(path) {
+        Some(Node::File(text)) => {
+            text.lines().map(|line| line.split(':').map(str::to_owned).collect::<Vec<_>>()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let number = |line: &[String], at: usize| line[at].parse::<u64>().unwrap();
+    let (name, group) = user.split_once(':').unwrap_or((user, ""));
+    let users = lines("/etc/passwd");
+    let known = match name.parse::<u64>() {
+        Ok(id) => users.iter().find(|line| number(line, 2) == id).map_or((id, 0), |line| (id, number(line, 3))),
+        Err(_) => {
+            let line = users.iter().find(|line| line[0] == name).ok_or_else(|| {
+                let why = "no matching entries in passwd file";
+                no(400, format!("failed to look up user \"{name}\" in container: {why}"))
+            })?;
+            (number(line, 2), number(line, 3))
+        }
+    };
+    if group.is_empty() {
+        return Ok(known);
+    }
+    let id = group.parse::<u64>().ok();
+    let id = id.or_else(|| lines("/etc/group").iter().find(|line| line[0] == group).map(|line| number(line, 2)));
+    let id = id.ok_or_else(|| {
+        let why = "no matching entries in group file";
+        no(400, format!("failed to look up group \"{group}\" in container: {why}"))
+    })?;
+    Ok((known.0, id))
 }
 /// The path without links, the last part only with `follow`. What is not there
 /// stays as it is.
@@ -1962,12 +2037,12 @@ fn resolved(files: &BTreeMap<String, Node>, path: &str, follow: bool) -> Result<
     }
     Ok(if done.is_empty() { "/".into() } else { done })
 }
-fn packed(entries: &[(String, Node)]) -> Vec<u8> {
+fn packed(entries: &[(String, Node)], changed: u64) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for (name, node) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o755);
-        header.set_mtime(0);
+        header.set_mtime(changed);
         header.set_size(0);
         header.set_uid(0);
         header.set_gid(0);

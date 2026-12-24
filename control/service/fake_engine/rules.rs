@@ -52,6 +52,7 @@ rules! {
     volumes_stay_as_they_were_made
     archives_follow_links
     archives_change_owners
+    archives_give_to_the_user
     a_user_has_to_exist
     images_have_names
     the_inner_helper_reaches_the_service
@@ -278,7 +279,7 @@ impl On {
         }
         let files: Vec<_> =
             files.into_iter().map(|(path, node)| (path.trim_start_matches('/').to_owned(), node)).collect();
-        let (status, message) = self.raw("POST", &path, "application/x-tar", &packed(&files)).await;
+        let (status, message) = self.raw("POST", &path, "application/x-tar", &packed(&files, 0)).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&message.body));
     }
     /// Waits for a line that the service has written into its root disk.
@@ -1044,7 +1045,7 @@ async fn archives_change_owners(on: On) {
     };
     let at = |path: &str| format!("/containers/{name}/archive?path={}", escaped(path));
     let put = async |path: &str, entry: &str| {
-        let tar = packed(&[(entry.trim_end_matches('/').to_owned(), Node::Folder(70, 71))]);
+        let tar = packed(&[(entry.trim_end_matches('/').to_owned(), Node::Folder(70, 71))], 0);
         on.raw("PUT", &at(path), "application/x-tar", &tar).await
     };
     let owner = async |path: &str| unpacked(&on.raw("GET", &at(path), "", b"").await.1.body).remove(0).1;
@@ -1079,6 +1080,55 @@ async fn archives_change_owners(on: On) {
     assert_eq!(put("/", "link").await.0, 200);
     assert_eq!(owner("/link").await, Node::Folder(0, 0));
     assert_eq!(owner("/srv/real").await, Node::Folder(70, 71));
+}
+
+/// Found with `copyUIDGID`: the numbers that the image has for the user, in
+/// place of those of the tar.
+async fn archives_give_to_the_user(on: On) {
+    let (image, name) = (on.name("image"), on.name("a"));
+    let files = [
+        ("/etc", Node::Folder(0, 0)),
+        ("/etc/passwd", Node::File("root:x:0:0::/:\napp:x:70:71::/:\n12:x:34:56::/:\n".into())),
+        ("/etc/group", Node::File("root:x:0:\nother:x:77:\n".into())),
+        ("/data", Node::Folder(0, 0)),
+    ];
+    on.files(&image, "", &[], &files).await;
+    let at = |path: &str| format!("/containers/{name}/archive?path={path}");
+    let volume = json!([{"Type": "volume", "Source": on.name("v"), "Target": "/data", "VolumeOptions": {"NoCopy": true}}]);
+    for (user, expected) in [
+        ("app", Ok((70, 71))),
+        ("70", Ok((70, 71))),
+        ("app:other", Ok((70, 77))),
+        ("app:78", Ok((70, 78))),
+        ("5555", Ok((5555, 0))),
+        // A number is one, whatever users are called.
+        ("12", Ok((12, 0))),
+        ("", Ok((5, 6))),
+        ("nobody-here", Err("failed to look up user")),
+        ("app:nobody-here", Err("failed to look up group")),
+    ] {
+        on.service(&name, &App::default(), json!({"Image": image, "User": user, "HostConfig": {"Mounts": volume}})).await;
+        let read = async || {
+            let (_, message) = on.raw("GET", &at("/data"), "", b"").await;
+            let head = tar::Header::from_byte_slice(&message.body[..512]);
+            (head.uid().unwrap(), head.gid().unwrap(), head.mtime().unwrap())
+        };
+        let before = read().await;
+        assert_eq!((before.0, before.1), (0, 0), "{user}");
+        let tar = packed(&[("data".into(), Node::Folder(5, 6))], 1);
+        let (status, message) = on.raw("PUT", &(at("/") + "&copyUIDGID=true"), "application/x-tar", &tar).await;
+        match expected {
+            Ok((owner, group)) => {
+                assert_eq!((status, read().await), (200, (owner, group, 1)), "{user}");
+            }
+            Err(why) => {
+                assert!(String::from_utf8_lossy(&message.body).contains(why), "{user}");
+                assert_eq!((status, read().await), (400, before), "{user}");
+            }
+        }
+        on.delete(&format!("/containers/{name}")).await;
+        on.delete(&format!("/volumes/{}", on.name("v"))).await;
+    }
 }
 
 async fn a_user_has_to_exist(on: On) {
