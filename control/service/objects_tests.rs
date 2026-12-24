@@ -586,6 +586,32 @@ fn every_request_may_fail() {
     });
 }
 
+/// A replacement makes its container while the old version runs with the same
+/// data, which can give the empty folder to somebody at any moment. So the owner
+/// waits for the first `ensure` of the new version, when nothing runs.
+#[tokio::test]
+async fn a_running_version_keeps_the_owner_of_its_data() {
+    let web = Web::new("o-owner", DATA).await;
+    let old = web.holdings().containers["7"].id.clone();
+    let owner = async || seen(web.engine(), &old, "/data").await.0;
+    let give = async |owner| {
+        let (parent, tar) = data_owner::entry("/data", owner, 1000).unwrap();
+        web.engine().put_archive(&old, &parent, tar, false).await.unwrap();
+    };
+    for (number, by_the_old_one, expected) in [("8", None, (4444, 4445)), ("9", Some((70, 71)), (70, 71))] {
+        give((0, 0)).await;
+        let next = Spec { number: Number::new(number).unwrap(), ..web.spec.clone() };
+        let made = create(&web.site, web.service(), &next).await.unwrap();
+        assert_eq!(owner().await, (0, 0), "version {number} changed it beside the old one");
+        if let Some(changed) = by_the_old_one {
+            give(changed).await;
+        }
+        let ready = ensure(&web.site, web.service(), &next).await.unwrap();
+        assert_eq!((ready.id == made.id, owner().await), (true, expected), "version {number}");
+        assert_eq!(web.holdings().containers[number].id, ready.id);
+    }
+}
+
 /// The name decides nothing: it has no label of Hamn.
 #[tokio::test]
 async fn a_container_of_somebody_else_is_not_touched() {

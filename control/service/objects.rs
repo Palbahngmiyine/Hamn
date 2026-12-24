@@ -214,6 +214,11 @@ async fn again(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Contain
 /// link-local addresses, volume, owner of the data folder; checks memory and
 /// volume afterwards; records its ID. On failure removes it again.
 /// Registration lock held, or the lifecycle lock (from `ensure`).
+///
+/// While the version that is registered may use the same data, the owner has to
+/// wait: that version could change it between the look and the change. The
+/// container is not recorded then, and the first `ensure` of the new version
+/// ends the work, when nothing runs.
 pub async fn create(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Container> {
     has_data(&site.engine, service, spec).await?;
     network(site, service).await?;
@@ -236,7 +241,9 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
     let checked = async {
         let container = present(engine, &id).await?;
         kept(&limits, &container)?;
-        finish(site, service, spec, &container).await?;
+        if !shares_data(service, spec)? {
+            finish(site, service, spec, &container).await?;
+        }
         tell(service, &not_applied)?;
         Ok(container)
     }
@@ -247,6 +254,11 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
         let _ = engine.remove(&id).await;
     }
     checked
+}
+/// Whether another version than `spec` is registered, with data as well.
+fn shares_data(service: Service<'_>, spec: &Spec) -> Result<bool> {
+    let present = if spec.data_mount.is_some() { service.spec()? } else { None };
+    Ok(present.is_some_and(|present| present.data_mount.is_some() && present.number != spec.number))
 }
 /// What a new container needs before its first start. It is recorded last, so
 /// that one without a record gets this again.
