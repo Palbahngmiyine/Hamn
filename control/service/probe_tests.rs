@@ -233,6 +233,18 @@ async fn a_shared_kernel_is_asked_once_for_each_boot() {
     assert_eq!((kernel.here, kernel.boot_id, asked(&bench)), (true, boot, before));
 }
 
+/// dockerd refuses the name while it makes a container for a call that was
+/// dropped, and does not find that container yet.
+#[tokio::test]
+async fn a_probe_that_is_still_being_made_is_waited_for() {
+    let bench = Bench::new("making").await;
+    for nth in 1..=5 {
+        bench.fake.fail("POST /containers/create", nth, When::Before, How::Status(409, "the name is in use"));
+    }
+    bench.routes().await.unwrap_or_else(|failure| panic!("{}", failure.message));
+    assert!(bench.is_empty());
+}
+
 /// Whatever is lost, no helper runs on, and the next question is answered and
 /// leaves nothing.
 #[tokio::test]

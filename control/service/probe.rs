@@ -11,7 +11,7 @@ use super::{
 use crate::model::{Failure, Result};
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use std::{collections::HashMap, time::Duration};
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, time::Instant};
 
 /// Which kernel the engine runs on: this computer's while `shared_kernel` holds,
 /// else asked with `machine` and recorded, where holdings are.
@@ -134,16 +134,20 @@ fn body(service: Service<'_>, helper: &str, role: &str, network: &str) -> Contai
     }
 }
 
+/// A call that was dropped can have left a container of this name, or the engine
+/// still makes one for it: that has taken the name already, and nothing can be
+/// found to remove before it is there.
 async fn create(engine: &Engine, name: &str, body: &ContainerCreateBody) -> Answer<String> {
-    let made = match engine.create(name, body.clone()).await {
-        // Left by a call that was dropped.
-        Err(Fault::Refused { status: 409, .. }) => {
-            remove(engine, name, body).await?;
-            engine.create(name, body.clone()).await
+    let begun = Instant::now();
+    loop {
+        match engine.create(name, body.clone()).await {
+            Err(Fault::Refused { status: 409, .. }) if begun.elapsed() < WITHIN => {
+                remove(engine, name, body).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            made => return made.map(|(id, _)| id),
         }
-        made => made,
-    };
-    made.map(|(id, _)| id)
+    }
 }
 
 /// The exit status, standard output and standard error of a new container.
