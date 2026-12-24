@@ -46,7 +46,8 @@ impl Drop for Promise {
 }
 /// Takes the admission lock (60 s), then measures: the engine of `site`, the
 /// other recorded ones through `engines`, the kernels under them. An engine of
-/// its own that does not answer, or a value that cannot be read, is an `Err`.
+/// its own that does not answer, or a value that cannot be read, is an `Err`;
+/// so is a damaged on-record of a service that this engine does not have.
 /// The limits are those of service-admission.json. Writes the on-record before
 /// it returns `Ok(Ok(_))`.
 pub async fn promise(
@@ -112,13 +113,21 @@ async fn judge(
     let here = boot()?;
     for name in store.services()? {
         let other = store.service(&name)?;
-        // One that cannot be read counts all the same, by the labels of what
-        // runs, as nobody's that a start would replace.
+        // Without its holdings one of this engine counts all the same, by the
+        // labels of what runs, as nobody's that a start would replace.
+        let mut is_here = name == service.name;
         if let Ok(Some(holdings)) = other.recorded() {
+            is_here |= holdings.engine_id == site.described.id;
             ids.extend(holdings.containers.into_values().map(|made| made.id));
         }
-        if name != service.name
-            && let Some(on) = other.read::<On>(Record::On)?
+        if !is_here
+            && let Some(on) = other.read::<On>(Record::On).map_err(|failure| Failure {
+                message: format!(
+                    "whether service {name} is on cannot be told: {}; vm stop --profile {name} ends it",
+                    failure.message
+                ),
+                ..failure
+            })?
             && on.host_boot == here
             && on.engine_id != site.described.id
         {

@@ -119,6 +119,15 @@ async fn a_service_that_does_not_fit_beside_another_is_refused() {
         assert!(!bench.promised("db"));
     }
 
+    // What this engine says of its own counts, and no record of one.
+    let web = bench.store.service("web").unwrap();
+    let recorded = web.read::<On>(Record::On).unwrap().unwrap();
+    std::fs::write(web.dir().join("service-on.json"), "{").unwrap();
+    let site = crate::service::wake::site(&context).await.unwrap();
+    let refusal = promise(&context.engines, service, &site, &spec).await.unwrap().err().unwrap();
+    assert_eq!(refusal["runningProfiles"], json!([{"name": "web", "memoryMiB": 128, "verified": true}]));
+    web.write(Record::On, &recorded).unwrap();
+
     // One on in another engine counts, also when the record of its holdings
     // cannot be read.
     bench.add("far", &bench.app, "idleSeconds: 60").await;
@@ -149,4 +158,8 @@ async fn a_service_that_does_not_fit_beside_another_is_refused() {
             ])
         );
     }
+    // Nobody else can tell whether it is on.
+    std::fs::write(far.dir().join("service-on.json"), "{").unwrap();
+    let failure = promise(&context.engines, service, &site, &spec).await.err().unwrap();
+    assert!(failure.message.contains("vm stop --profile far"), "{}", failure.message);
 }
