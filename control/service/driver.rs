@@ -213,25 +213,21 @@ pub async fn run(
             driver.show(output.state);
             (listen, deadline, open) = (output.listen, output.deadline, output.open_connections);
         }
-        if driver.given_up {
-            output::finish(&driver.output).await;
-            return End::Unconfirmed;
-        }
-        if driver.exit && open == 0 {
-            // The process can end with this run, and an answer with it. After
-            // a hold all have gone long ago; a `vm stop` waits for them a second.
-            driver.refusals.close();
-            let _ = tokio::time::timeout(Duration::from_secs(1), driver.refusals.wait()).await;
-            return if !released {
-                // It would go on to end what the next run starts.
-                driver.give_up().await;
+        if driver.given_up || driver.exit && open == 0 {
+            if driver.exit {
+                // The process can end with this run, and an answer with it. After
+                // a hold all have gone long ago; a `vm stop` waits for them a second.
+                driver.refusals.close();
+                let _ = tokio::time::timeout(Duration::from_secs(1), driver.refusals.wait()).await;
+            }
+            // In a process that lives on, a step would go on to end what the next
+            // run starts.
+            driver.give_up().await;
+            if driver.given_up || !released {
                 output::finish(&driver.output).await;
-                End::Unconfirmed
-            } else if stopping {
-                End::Stopped
-            } else {
-                End::Over
-            };
+                return End::Unconfirmed;
+            }
+            return if stopping { End::Stopped } else { End::Over };
         }
         tokio::select! {
             biased;

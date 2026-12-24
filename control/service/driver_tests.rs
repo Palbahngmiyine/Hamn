@@ -117,6 +117,23 @@ async fn hanging_stop_ends() {
     }
 }
 
+/// Row 17-14.
+#[tokio::test]
+async fn never_sleeps() {
+    let bench = Bench::new("d-never").await;
+    let web = bench.add("web", &bench.app, "").await;
+    bench.open("web").await;
+    until("on without a connection", async || bench.outcome("web").is_some_and(|last| last.result == "ready")).await;
+    assert_eq!(bench.container("web").1.len(), 1);
+    // It is stopped from outside.
+    let made = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers;
+    bench.docker("web").await.stop(&made["7"].id, Duration::ZERO).await.unwrap();
+    until("on again", async || bench.container("web").1.len() == 2 && bench.container("web").0).await;
+    drop(client(web).await.unwrap());
+    bench.stop("web").await.unwrap();
+    assert!(bench.busy().is_empty());
+}
+
 /// How often a service that never sleeps and always ends is started in 4 s.
 async fn starts(label: &str, token: Option<&str>) -> usize {
     let bench = Bench::new(label).await;
