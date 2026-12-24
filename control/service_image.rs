@@ -29,7 +29,7 @@
 //!   changes nothing in the VM and gets [`CHECK_GRACE`].
 //! - The image has a tag of Hamn's own while it is needed. The tag is removed
 //!   at every end but a killed hamn, and the image with it, which a label
-//!   ([`LABEL`]) keeps apart from one that the user built of the same files.
+//!   (`docker_build`) keeps apart from one that the user built of the same files.
 //!   Tags and images of the user, and the build cache, stay.
 //! - No name of the definition becomes a variable of the Docker CLI, which
 //!   runs on this Mac: a definition can come from elsewhere.
@@ -43,20 +43,20 @@
 //! - A failure of a service has `details` with its `stage`: "build" for what is
 //!   refused or fails here, "definition" when the time ends before that.
 use crate::{
-    build_text::{GRACE, Limit, Log, findings, not_checked, patterns, run},
+    build_text::{GRACE, Limit, Log, patterns, run},
     core,
+    docker_build::{self, Cli},
     model::{BuiltImage, Failure, Request, Result, is_service, no_docker},
     stream::Events,
 };
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    ffi::OsString,
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
     time::Duration,
 };
-use tokio::{process::Command, time::Instant};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// How long the check of a dry run may take: it can ask a registry.
@@ -80,12 +80,6 @@ const UNCHANGED: &str = "the definition is unchanged; whether the service is rep
 /// How long the removal of the temporary tag may take, also after the end of
 /// the command's own time limit.
 const UNTAG: Duration = Duration::from_secs(30);
-/// Is on every image that is built here. Docker deletes an image with its last
-/// tag, and knows images by their content: without a label one that the user
-/// built of the same files, and gave no name, would be the same image and go
-/// with the temporary tag. It is always the same, so that an unchanged build
-/// has an unchanged ID.
-const LABEL: &str = "dev.hamn.build=1";
 
 /// `vm apply` that changes something. For a service `request.timeout` bounds
 /// all of it but the C core's way back to the previous version. For the other
@@ -227,7 +221,7 @@ pub async fn plan(request: &Request) -> Result<Value> {
             // vm apply refuses the same at once, whatever the Docker VM does.
             Err(failure) if failure.code == "invalidRequest" => return Err(failed("build", failure, &log.tail)),
             Err(failure) => limit.not_checked(failure),
-            Ok(build) => build.check(&limit, &mut log).await,
+            Ok(build) => build.docker.check(&limit, &mut log).await,
         };
     }
     Ok(service_plan(plan, state.as_deref()))
@@ -293,25 +287,11 @@ fn names(list: &Value) -> impl Iterator<Item = &str> {
     list.as_array().into_iter().flatten().filter_map(Value::as_str)
 }
 
-/// Variables that decide where the Docker CLI works, or how. They are left
-/// out of its environment.
-const DOCKER_SETTINGS: [&str; 11] = [
-    "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION",
-    "DOCKER_DEFAULT_PLATFORM", "DOCKER_CUSTOM_HEADERS", "DOCKER_BUILDKIT", "BUILDX_BUILDER", "BUILDKIT_PROGRESS",
-];
-/// Folders of the user's Docker configuration. Docker takes a relative one from
-/// where it works, which is not where the user is.
-const DOCKER_FOLDERS: [&str; 2] = ["DOCKER_CONFIG", "BUILDX_CONFIG"];
-
 /// A build that can run: the definition is accepted, every secret has a value,
 /// the Docker VM runs and the CLI has buildx.
 struct Build {
     profile: String,
-    endpoint: String,
-    context: String,
-    dockerfile: String,
-    args: Vec<(String, String)>,
-    secrets: Vec<(String, OsString)>,
+    docker: docker_build::Build,
 }
 
 impl Build {
@@ -321,17 +301,7 @@ impl Build {
             .ok_or_else(|| Failure::new("coreProtocol", "the plan has no image.build"));
         let args: Vec<_> = settings["args"].as_object().into_iter().flatten()
             .map(|(name, value)| Ok((name.clone(), text(value)?))).collect::<Result<_>>()?;
-        let mut secrets = Vec::new();
-        let mut missing = Vec::new();
-        for name in names(&settings["secrets"]) {
-            match std::env::var_os(name) {
-                Some(value) => secrets.push((name.to_owned(), value)),
-                None => missing.push(name),
-            }
-        }
-        if !missing.is_empty() {
-            return Err(Failure::new("invalidRequest", format!("spec.image.build.secrets: the environment of vm apply has no {}", missing.join(", "))));
-        }
+        let secrets = docker_build::secrets(names(&settings["secrets"]))?;
         let profile = text(&definition["image"]["profile"])?;
         let endpoint = tokio::select! {
             endpoint = endpoint(&profile) => endpoint?,
@@ -341,69 +311,26 @@ impl Build {
         // folder of the definition. They could be swapped before Docker reads
         // them, but only by this user, who can build anything anyway: the
         // check is against mistakes and no security border.
-        let build = Self { profile, endpoint, context: text(&settings["context"])?,
-            dockerfile: text(&settings["dockerfile"])?, args, secrets };
-        let (status, _) = run(build.docker(&["buildx", "version"]), log, limit).await?;
-        if !status.success() {
-            return Err(Failure::new("cliUnavailable", format!("docker buildx: building an image needs the buildx plugin of the Docker CLI: {}", log.reason(status))));
-        }
-        Ok(build)
-    }
-
-    /// The Docker CLI, bound to the Docker VM.
-    fn docker(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new("docker");
-        for name in DOCKER_SETTINGS {
-            command.env_remove(name);
-        }
-        for name in DOCKER_FOLDERS {
-            // An empty one counts as none.
-            if let Some(folder) = std::env::var_os(name).filter(|folder| !folder.is_empty())
-                && let Ok(folder) = std::path::absolute(folder)
-            {
-                command.env(name, folder);
-            }
-        }
-        // buildx looks for git unless both say no.
-        command.env("BUILDX_GIT_INFO", "0").env("BUILDX_GIT_LABELS", "0");
-        command.current_dir(EMPTY).env("DOCKER_HOST", &self.endpoint).args(arguments);
-        command
-    }
-
-    /// `docker buildx build`, but for the context. "default" is the builder of
-    /// the daemon itself; no other can have that name.
-    fn buildx(&self) -> Command {
-        let mut command = self.docker(&["buildx", "build", "--builder", "default", "--platform", "linux/arm64",
-            "--progress", "plain", "--file", &self.dockerfile]);
-        // On the command line and not in the environment, where a name of the
-        // definition such as DYLD_INSERT_LIBRARIES would act on this Mac.
-        for (name, value) in &self.args {
-            command.args(["--build-arg", &format!("{name}={value}")]);
-        }
-        command
+        let docker = docker_build::Build {
+            cli: Cli { program: "docker".into(), endpoint, folder: EMPTY.into() },
+            platform: Some("linux/arm64"),
+            context: text(&settings["context"])?,
+            dockerfile: text(&settings["dockerfile"])?,
+            args,
+            secrets,
+        };
+        docker.cli.has_buildx(log, limit).await?;
+        Ok(Self { profile, docker })
     }
 
     /// Builds the image, tags it, and returns the ID by which the daemon knows
     /// it. What a store takes for the ID of an image differs (the digest of
-    /// its configuration or of its manifest), so the daemon is asked. Without
-    /// attestations, which hold times, an unchanged build has an unchanged ID.
+    /// its configuration or of its manifest), so the daemon is asked.
     async fn run(&self, tag: &str, limit: &Limit<'_>, log: &mut Log) -> Result<String> {
         log.show(&format!("Building the image in the Docker VM {}", self.profile)).await;
-        let mut command = self.buildx();
-        command.args(["--load", "--provenance=false", "--sbom=false", "--label", LABEL, "--tag", tag]);
-        // Other users of this Mac can see a command line, but not the
-        // environment. The variable has a name of Hamn's own, as above.
-        for (index, (name, value)) in self.secrets.iter().enumerate() {
-            let variable = format!("HAMN_BUILD_SECRET_{index}");
-            command.args(["--secret", &format!("id={name},env={variable}")]).env(variable, value);
-        }
-        command.args(["--", &self.context]);
-        let (status, _) = run(command, log, limit).await?;
-        if !status.success() {
-            return Err(Failure::new("operationFailed", format!("the image was not built: {}", log.reason(status))));
-        }
+        self.docker.run(tag, limit, log).await?;
         let mut said = Log::new(Vec::new());
-        let (status, answer) = run(self.docker(&["image", "inspect", "--format", "{{.Id}}", tag]), &mut said, limit).await?;
+        let (status, answer) = run(self.docker.cli.command(&["image", "inspect", "--format", "{{.Id}}", tag]), &mut said, limit).await?;
         let id = String::from_utf8_lossy(&answer).trim().to_owned();
         let digits = id.strip_prefix("sha256:").unwrap_or_default();
         if !status.success() || digits.len() != 64 || !digits.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
@@ -413,13 +340,13 @@ impl Build {
     }
 
     /// Removes the tag, and with it the image if nothing else names it: it is
-    /// never the user's, see [`LABEL`]. A build that did not get to its tag has
+    /// never the user's, see `docker_build`. A build that did not get to its tag has
     /// none.
     async fn untag(&self, tag: &str) -> std::result::Result<(), String> {
         let never = CancellationToken::new();
         let limit = Limit { cancel: &never, end: Instant::now() + UNTAG, seconds: UNTAG.as_secs(), grace: GRACE };
         let mut log = Log::new(Vec::new());
-        match run(self.docker(&["image", "rm", tag]), &mut log, &limit).await {
+        match run(self.docker.cli.command(&["image", "rm", tag]), &mut log, &limit).await {
             Ok((status, _)) if status.success() => Ok(()),
             Ok((status, _)) => match log.reason(status) {
                 reason if reason.contains("No such image") => Ok(()),
@@ -427,20 +354,6 @@ impl Build {
             },
             Err(failure) if failure.code == "timeout" => Err(format!("docker did not answer for {} s", limit.seconds)),
             Err(failure) => Err(failure.message),
-        }
-    }
-
-    /// Docker's own check of the Dockerfile, which builds nothing.
-    async fn check(&self, limit: &Limit<'_>, log: &mut Log) -> Value {
-        let mut command = self.buildx();
-        command.args(["--call", "check,format=json", "--", &self.context]);
-        match run(command, log, limit).await {
-            // It ends with 1 for warnings as well as for an error.
-            Ok((status, answer)) => match serde_json::from_slice::<Value>(&answer) {
-                Ok(answer) if answer.is_object() => findings(&answer, &log.secrets),
-                _ => not_checked(log.reason(status)),
-            },
-            Err(failure) => limit.not_checked(failure),
         }
     }
 }
@@ -462,13 +375,10 @@ async fn endpoint(profile: &str) -> Result<String> {
     Ok(format!("unix://{socket}"))
 }
 
-/// A tag that nobody else uses. The domain cannot exist, so no image is
-/// pushed to it or pulled from it by mistake.
 fn temporary_tag() -> std::io::Result<String> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("hamn.invalid/build:{token}"))
+    Ok(docker_build::temporary_tag(random))
 }
 
 #[cfg(test)]

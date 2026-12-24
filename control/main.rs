@@ -11,6 +11,7 @@ mod conpty;
 #[cfg(target_os = "macos")]
 mod core;
 mod docker;
+mod docker_build;
 mod docker_context;
 mod environments;
 mod exec_auth;
