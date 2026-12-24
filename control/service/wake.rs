@@ -404,3 +404,10 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
         .map_err(|error| Failure::new("operationFailed", format!("no random numbers: {error}")))?;
     Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "bench.rs"]
+pub mod bench;
+#[cfg(test)]
+#[path = "wake_tests.rs"]
+mod tests;

@@ -213,3 +213,7 @@ async fn back(
         },
     }
 }
+
+#[cfg(test)]
+#[path = "replace_tests.rs"]
+mod tests;

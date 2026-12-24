@@ -295,3 +295,7 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "apply_tests.rs"]
+mod tests;

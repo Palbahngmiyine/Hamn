@@ -551,3 +551,7 @@ pub fn word(reason: FailureReason) -> Option<&'static str> {
         FailureReason::Exited => "exited",
     })
 }
+
+#[cfg(test)]
+#[path = "driver_tests.rs"]
+mod tests;

@@ -565,3 +565,7 @@ async fn forget(engine: &Engine, service: Service<'_>, number: &str) -> Result<(
     }
     service.update_holdings(|holdings| drop(holdings.containers.remove(number))).map(drop)
 }
+
+#[cfg(test)]
+#[path = "objects_tests.rs"]
+mod tests;

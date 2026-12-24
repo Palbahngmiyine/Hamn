@@ -320,3 +320,7 @@ pub struct Settings {
     /// Name to value, as given; what is unset is absent.
     pub texts: BTreeMap<String, String>,
 }
+
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod tests;

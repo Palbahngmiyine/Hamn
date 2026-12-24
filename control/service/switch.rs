@@ -461,3 +461,7 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome) -> Failure {
 fn token() -> Result<String> {
     Ok(wake::random::<16>()?.iter().map(|byte| format!("{byte:02x}")).collect())
 }
+
+#[cfg(test)]
+#[path = "switch_tests.rs"]
+mod tests;
