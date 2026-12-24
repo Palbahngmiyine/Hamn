@@ -50,6 +50,39 @@ async fn stop_wins() {
     assert_eq!(told, ("vm stop", "stopped", "completed"));
 }
 
+/// Row 17-30: the process of the service was killed. Its container still runs,
+/// `service-clean` holds the lock and stops it, and a `vm start` comes.
+#[tokio::test]
+async fn waits_for_the_cleaning() {
+    let bench = Bench::new("s-cleaning").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let context = bench.context("web");
+    let id = context.service().holdings().unwrap().unwrap().containers["7"].id.clone();
+    bench.docker("web").await.start(&id).await.unwrap();
+    let ends = format!("POST /containers/{id}/stop");
+    bench.engine.fail(&ends, 1, When::Before, How::Hold);
+    let cleaning = async {
+        let _lifecycle = bench.store.try_lock(LockName::Lifecycle("web".into())).unwrap().unwrap();
+        wake::clean(&context, GRACE, Duration::from_secs(15), Probes::Remove).await
+    };
+    let start = async {
+        until("the container is being stopped", async || {
+            bench.engine.requests().iter().any(|request| request.starts_with(&ends))
+        })
+        .await;
+        let mut start = std::pin::pin!(bench.start("web"));
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut start).await.is_err(), "it did not wait");
+        assert_eq!(bench.container("web").1.len(), 1, "started while it is cleaned");
+        bench.engine.release();
+        start.await
+    };
+    let (cleaned, started) = tokio::join!(cleaning, start);
+    cleaned.unwrap();
+    assert!(started.unwrap().launched);
+    client(web).await.unwrap();
+    assert_eq!(bench.container("web").1.len(), 2);
+}
+
 #[tokio::test]
 async fn older_start_closes_nothing() {
     let bench = Bench::new("s-older").await;

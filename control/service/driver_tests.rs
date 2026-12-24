@@ -206,6 +206,29 @@ async fn engine_goes_and_returns() {
     assert_eq!(bench.container("web").1.len(), 2);
 }
 
+/// Row 17-17, in real time, since the machine reads the clocks of the computer:
+/// longer than the longest pause between two attempts.
+#[tokio::test]
+async fn engine_off_long() {
+    let bench = Bench::new("d-off").await;
+    let web = bench.add("web", &bench.app, "").await;
+    bench.start("web").await.unwrap();
+    bench.engine.off(true);
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert!(bench.report("web").await.is_some(), "its address is closed");
+    assert_eq!(bench.container("web"), (false, vec![bench.container("web").1[0].clone()]));
+    bench.engine.on();
+    // By itself, after that pause and an attempt.
+    let again = async {
+        while !(bench.container("web").0 && bench.report("web").await.is_some_and(|report| report.state == "running")) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(80), again).await.expect("on again");
+    client(web).await.unwrap();
+    assert_eq!(bench.container("web").1.len(), 2);
+}
+
 /// The engine answers a run again that has given up on it, and another run is on
 /// meanwhile.
 #[tokio::test]
