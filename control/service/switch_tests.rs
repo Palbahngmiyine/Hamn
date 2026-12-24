@@ -303,6 +303,19 @@ async fn a_target_that_does_not_answer_is_told_and_stays_open() {
     assert!(bench.report("db").await.is_some());
 }
 
+/// As on macOS, where every start removes the last result.
+#[tokio::test]
+async fn a_target_that_is_opened_to_sleep_has_no_earlier_failures() {
+    let bench = Bench::new("s-history").await;
+    let db = bench.add("db", &bench.app, "idleSeconds: 60").await;
+    bench.add("web", &bench.app, "idleSeconds: 60\nconnects: [db]").await;
+    let now = super::super::clock::wall_ms();
+    let failed = Outcome { result: "failed".into(), failures: 6, last_failure_ms: Some(now), time_ms: now, ..Outcome::default() };
+    bench.store.service("db").unwrap().write(Record::Outcome, &failed).unwrap();
+    assert_eq!(told(&bench.start("web").await.unwrap().targets), [("db", "registered", "")]);
+    client(db).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_cancel_while_a_target_starts_is_the_end() {
     let bench = web_beside_db("s-target-end", App { ready_after: None, ..App::default() }).await;

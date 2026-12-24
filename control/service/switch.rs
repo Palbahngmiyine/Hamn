@@ -128,6 +128,7 @@ pub async fn bring_up(
     let launch = Launch {
         operation: if purpose == Purpose::Start { "vm start" } else { "vm apply" },
         wakes: spec.idle_ms == 0 || !matches!(purpose, Purpose::Restore { .. }),
+        waits: !matches!(purpose, Purpose::Restore { .. }),
         stays: was_open && !is_unanswered(service),
         others: started.targets.len(),
     };
@@ -197,8 +198,10 @@ async fn seen_clearly(opener: &Opener, service: Service<'_>, spec: &Spec, cancel
 struct Launch {
     /// For operation.json.
     operation: &'static str,
-    /// One run now, whose outcome is waited for; otherwise a connection wakes it.
+    /// One run now; otherwise a connection wakes it.
     wakes: bool,
+    /// For the outcome of that run.
+    waits: bool,
     /// The address, also after a failure.
     stays: bool,
     /// Services that may have to wake before it.
@@ -221,7 +224,12 @@ impl Launch {
         let begin = output::mark(&service.dir().join("logs"));
         let result = async {
             note(service, operation, "launching")?;
-            service.write(Record::Start, &Start { schema_version: 1, token: token.clone(), opens: !self.stays })?;
+            service.write(Record::Start, &Start { schema_version: 1, token: token.clone(), opens: self.waits && !self.stays })?;
+            if !(self.wakes && self.waits) {
+                // No run has this token to say that it begins without a history:
+                // the first connection would wait for earlier failures.
+                service.remove(Record::Outcome)?;
+            }
             open_address(context, openers, opener, spec, settings).await?;
             note(service, operation, if self.wakes { "launched" } else { "registered" })?;
             drop(lifecycle);
@@ -229,6 +237,9 @@ impl Launch {
                 return Ok(());
             }
             opener.wake(service).await?;
+            if !self.waits {
+                return Ok(());
+            }
             let outcome = answered(service, opener, spec, (&token, operation), self.others, cancel).await?;
             if outcome.result == "ready" { Ok(()) } else { Err(refused(service, spec, &outcome, &begin)) }
         }
@@ -325,7 +336,7 @@ async fn open_target(
         }
     }
     allowed(service, Purpose::Start)?;
-    let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, stays: true, others };
+    let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, waits: true, stays: true, others };
     launch.run(context, openers, opener, &spec, settings, lifecycle, cancel).await?;
     Ok(if launch.wakes { "ready" } else { "registered" })
 }
