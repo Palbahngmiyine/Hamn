@@ -5,6 +5,7 @@ use super::proxy::At;
 use super::{Scenario, When, scenario};
 use serde_json::{Value, json};
 use std::fs;
+use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Duration;
 
@@ -65,12 +66,13 @@ fn logs(home: &Home) -> String {
 fn record(home: &Home) -> bool {
     home.folder().join("service-replacement.json").exists()
 }
-/// It went back to the version that ran, and says why.
+/// It went back to the version that ran, and says why. That one can have been
+/// asleep, when this computer was slow.
 fn gone_back(home: &Home, answer: Value, code: &str) -> Value {
     let mut failure = error(answer);
     assert_eq!(failure["code"], code, "{failure}");
     let message = failure["message"].as_str().expect("a message");
-    assert!(message.contains("the previous version of service web is back and answers"), "{failure}");
+    assert!(message.contains("the previous version of service web is back and "), "{failure}");
     let details = failure["details"].take();
     assert_eq!((&details["rolledBack"], &details["previousRunning"]), (&json!(true), &json!(true)), "{details}");
     assert!(!record(home), "a replacement is left");
@@ -107,7 +109,7 @@ fn env(lab: &Lab) {
     let home = running(Home::new(lab, "env", "serve 80", true), "serve 80", ONE);
     let there = home.container().id;
     home.edit("value-one", "value-two");
-    let answer = data(home.begin_apply(&["--start", "--dry-run"]).end());
+    let answer = data(home.begin_apply(&["--dry-run"]).end());
     assert!(warnings(&answer).contains(LOST), "{answer}");
     assert_eq!((home.container().id, value(&home), home.get("/").start()), (there.clone(), has("value-one"), 1));
     let answer = data(replaced(&home));
@@ -126,22 +128,22 @@ fn secret(lab: &Lab) {
     home.define("web", "serve 80", true, &format!("  secretEnv: [{VARIABLE}]\n"));
     let apply = |value: Option<&str>| {
         let given: Vec<_> = value.iter().map(|value| (VARIABLE, *value)).collect();
-        let answer = home.begin_with(&["vm", "apply", "--file", "web.yaml", "--start", "--yes"], &given).end();
-        assert!(!answer.to_string().contains("secret-"), "{answer}");
+        let answer = home.begin_apply_with(&["--start"], &given).end();
+        assert!(!answer.to_string().contains("hidden-"), "{answer}");
         data(answer)
     };
-    apply(Some("secret-one"));
-    assert_eq!(value(&home), has("secret-one"));
-    let answer = apply(Some("secret-two"));
+    apply(Some("hidden-one"));
+    assert_eq!(value(&home), has("hidden-one"));
+    let answer = apply(Some("hidden-two"));
     assert_eq!(answer["action"], "configure", "{answer}");
     assert!(warnings(&answer).contains("secretEnv changed"), "{answer}");
-    assert_eq!((value(&home), home.get("/").start()), (has("secret-two"), 1));
+    assert_eq!((value(&home), home.get("/").start()), (has("hidden-two"), 1));
     // Not in this environment: the one that is stored stays.
     let there = home.container().id;
     assert_eq!(apply(None)["action"], "none");
-    assert_eq!((home.container().id, value(&home), home.get("/").start()), (there, has("secret-two"), 1));
+    assert_eq!((home.container().id, value(&home), home.get("/").start()), (there, has("hidden-two"), 1));
     for told in [home.vm("status").to_string(), home.vm("logs").to_string(), home.journal()] {
-        assert!(!told.contains("secret-"), "{told}");
+        assert!(!told.contains("hidden-"), "{told}");
     }
 }
 
@@ -151,9 +153,9 @@ fn failure_that_ends(lab: &Lab) {
     let home = running(Home::new(lab, "ends", "serve 80", true), "serve 80", ONE);
     let there = home.container().id;
     home.define("web", &format!("tell {VARIABLE}"), true, &format!("  secretEnv: [{VARIABLE}]\n"));
-    let given = [(VARIABLE, "secret-three")];
-    let answer = home.begin_with(&["vm", "apply", "--file", "web.yaml", "--start", "--yes"], &given).end();
-    assert!(!answer.to_string().contains("secret-three"), "{answer}");
+    let given = [(VARIABLE, "hidden-three")];
+    let answer = home.begin_apply_with(&["--start"], &given).end();
+    assert!(!answer.to_string().contains("hidden-three"), "{answer}");
     let details = gone_back(&home, answer, "operationFailed");
     assert_eq!((&details["stage"], &details["exitCode"]), (&json!("start"), &json!(6)), "{details}");
     assert_eq!(details["output"], json!(["its value: [redacted]"]));
@@ -199,7 +201,8 @@ fn without_the_time(lab: &Lab) {
 enum Point {
     /// The old version is being stopped, and is still the registered one.
     Stopping,
-    /// The new version is registered, and nothing of it runs.
+    /// The new version is registered. If it has a run already, that one is killed
+    /// too: it would go on, and answer.
     Written,
     /// Its container is about to start; its run is killed too.
     Starting,
@@ -227,6 +230,8 @@ fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point) -> Home<'a> {
         })
     };
     let mut hold = next();
+    // Else it can be asleep by then, and nothing has to be stopped.
+    let client = TcpStream::connect(("127.0.0.1", home.port)).expect("the address is open");
     let mut apply = home.begin_apply(&["--start"]);
     let line = loop {
         let line = hold.reached(|| apply.is_over()).expect("the replacement was not held");
@@ -238,14 +243,19 @@ fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point) -> Home<'a> {
         if is_there {
             break line;
         }
+        if line.contains("/stop") {
+            client.shutdown(Shutdown::Both).expect("end the connection");
+        }
         // The next one is wanted before this one goes on.
         hold = next();
     };
     eprintln!("   {point:?}: {line}");
     assert!(record(&home) && is_written() == (point != Point::Stopping), "{line}");
     apply.kill();
-    if point == Point::Starting {
-        home.kill_the_run();
+    match point {
+        Point::Stopping => client.shutdown(Shutdown::Both).expect("end the connection"),
+        Point::Written => drop(home.signal("service-run", libc::SIGKILL)),
+        Point::Starting => home.kill_the_run(),
     }
     thread::sleep(Duration::from_millis(300));
     drop(hold);

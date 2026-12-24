@@ -123,8 +123,7 @@ impl<'a> Home<'a> {
     pub fn begin(&self, words: &[&str]) -> Begun {
         self.begin_with(words, &[])
     }
-    /// With these variables as well.
-    pub fn begin_with(&self, words: &[&str], more: &[(&str, &str)]) -> Begun {
+    fn begin_with(&self, words: &[&str], more: &[(&str, &str)]) -> Begun {
         let mut command = self.command(words);
         command.envs(more.iter().copied());
         let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
@@ -150,7 +149,12 @@ impl<'a> Home<'a> {
     }
     /// `vm apply` of `web.yaml` with these options.
     pub fn begin_apply(&self, options: &[&str]) -> Begun {
-        self.begin(&[&["vm", "apply", "--file", "web.yaml", "--yes"], options].concat())
+        self.begin_apply_with(options, &[])
+    }
+    /// With these variables as well.
+    pub fn begin_apply_with(&self, options: &[&str], more: &[(&str, &str)]) -> Begun {
+        let words = ["vm", "apply", "--profile", "web", "--file", "web.yaml", "--yes"];
+        self.begin_with(&[&words, options].concat(), more)
     }
     /// Changes the definition of `web`.
     pub fn edit(&self, from: &str, to: &str) {
