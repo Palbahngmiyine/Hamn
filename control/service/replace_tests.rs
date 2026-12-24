@@ -5,11 +5,14 @@ use crate::service::{
     policy::identity::Number,
     store::{Record, TestHome},
     switch::note,
-    wake::bench::{Bench, HURRY, client, until},
+    wake::bench::{Bench, client, until},
 };
 use futures_util::StreamExt;
 use std::net::SocketAddr;
 
+/// The limit for an answer, in ms. The version that has to answer does so in
+/// a second, also on a computer that is busy.
+const READY: u64 = 10_000;
 const LONG: Duration = Duration::from_secs(600);
 const SLEEPS: &str = "idleSeconds: 60";
 
@@ -25,7 +28,7 @@ impl Two {
         Self::with(label, before, SLEEPS).await
     }
     async fn with(label: &str, before: Before, lines: &'static str) -> Self {
-        Self::of(Bench::within(label, HURRY).await, before, lines).await
+        Self::of(Bench::within(label, READY).await, before, lines).await
     }
     async fn of(bench: Bench, before: Before, lines: &'static str) -> Self {
         let web = bench.register("web", &bench.app, lines).await;
@@ -583,7 +586,6 @@ async fn interrupted() {
     futures_util::stream::iter(cases).buffer_unordered(9).collect::<Vec<_>>().await;
 }
 #[tokio::test]
-#[ignore = "vm delete comes with the registration"]
 async fn interrupted_and_deleted() {
     for point in [Point::Recorded, Point::Written, Point::Starting] {
         after_a_kill(point, "delete").await;
@@ -815,7 +817,7 @@ enum Flow {
 impl Flow {
     /// The new version is registered and its container is there.
     async fn prepare(self, label: &str) -> (Two, Site, String) {
-        let two = Two::of(Bench::within(label, 10_000).await, Before::Awake, SLEEPS).await;
+        let two = Two::of(Bench::within(label, READY).await, Before::Awake, SLEEPS).await;
         let next = match self {
             Self::NewContainer => two.version(8, App::default()),
             Self::BackToTheOldContainer => {

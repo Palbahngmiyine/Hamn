@@ -429,6 +429,9 @@ impl Work<'_> {
         moves: bool,
     ) -> Result<(Value, Vec<String>)> {
         let (store, service) = (&self.context.store, self.service());
+        if service.is_being_replaced()? {
+            return Err(Failure::new("conflict", "another vm apply --start replaces this service"));
+        }
         let registration = store.lock(LockName::Registration, Duration::from_secs(60), self.cancel).await?;
         let present = Present::read(service)?;
         if (&present.version, present.is_deleted) != (&seen.version, seen.is_deleted) {
@@ -438,7 +441,7 @@ impl Work<'_> {
             ));
         }
         fits_beside(store, &definition)?;
-        let left = service.settle()?.is_some();
+        let is_left = self.settings.is_some() && replace::is_left(service)?;
         definition.set(field("stored.imageId"), &image.id).map_err(wake::not_valid)?;
         let is_new = present.definition.is_none();
         let (action, changes, change, keys) = match &present.definition {
@@ -449,7 +452,12 @@ impl Work<'_> {
                 (action, changes(present, &definition)?, change, keys)
             }
         };
-        let change = if moves { Change::NewContainer } else { change };
+        let change = match change {
+            _ if moves => Change::NewContainer,
+            // The container is there: only its limits can differ.
+            Change::NewContainer if replace::takes_the_number(service, &mut definition)? => Change::Resources,
+            change => change,
+        };
         if change == Change::NewContainer {
             let number = Number::random(wake::random()?).root_disk();
             definition.set(field("stored.rootDisk"), &number).map_err(wake::not_valid)?;
@@ -464,7 +472,7 @@ impl Work<'_> {
 
         let mut warnings = Vec::new();
         let lost_ms = was.as_ref().and_then(|holdings| holdings.root_disk_lost_ms);
-        let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || left);
+        let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || is_left);
         let mut started = None;
         let changed = if is_new || moves {
             self.register(first, was.as_ref(), &next, &mut warnings).await.map(|()| None)
@@ -475,10 +483,7 @@ impl Work<'_> {
         match changed.map_err(|failure| at("convert", failure))? {
             None => {}
             Some(Went::Forward(done)) => started = Some(done),
-            Some(Went::Back { rolled_back, previous_running, failure }) => {
-                let failure = gone_back(service.name, rolled_back, previous_running, failure, next.size_gib.is_some());
-                return Err(self.with_volume(failure, was.as_ref()));
-            }
+            Some(Went::Back { failure, .. }) => return Err(self.with_volume(failure, was.as_ref())),
         }
         if change == Change::NewContainer && !is_new && !moves {
             warnings.push(format!("{} changed, so the container is a new one: {LOST}", keys.join(", ")));
@@ -492,12 +497,6 @@ impl Work<'_> {
             })?);
         } else {
             self.settled().await;
-        }
-        if replaces && next.size_gib.is_some() {
-            warnings.push(format!(
-                "the data volume is not part of a replacement: what the new version wrote to {} stays there, also when an earlier version is applied again",
-                service.names().name(&Object::Volume)
-            ));
         }
         self.tell_lost(lost_ms, &mut warnings)?;
         let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
@@ -788,21 +787,6 @@ impl Work<'_> {
 }
 pub const LOST: &str = "every file written outside the data volume is lost";
 
-/// The version that was tried did not answer.
-fn gone_back(name: &str, rolled_back: bool, previous_running: Option<bool>, failure: Failure, has_data: bool) -> Failure {
-    let mut failure = at("start", failure);
-    let how = match (rolled_back, previous_running) {
-        (false, _) => "is not confirmed; vm status shows the unfinished replacement",
-        (true, Some(false)) => "is back and stopped",
-        (true, _) => "is back",
-    };
-    failure.message += &format!("; the previous version of service {name} {how}");
-    let details = failure.details.as_mut().expect("`at` makes them");
-    details["rolledBack"] = rolled_back.into();
-    details["previousRunning"] = json!(previous_running);
-    details["dataDiskNotRolledBack"] = has_data.into();
-    failure
-}
 /// A first start failed: there is nothing to go back to.
 fn stays(name: &str, mut failure: Failure, has_data: bool) -> Failure {
     failure.message += &format!("; service {name} stays registered and stopped");

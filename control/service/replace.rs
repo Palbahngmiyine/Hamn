@@ -5,8 +5,9 @@
 use super::{
     address::{Openers, Run, Seen},
     admission::{self, Settings},
+    apply,
     objects, output,
-    policy::{Definition, identity::Object},
+    policy::{Definition, change::Change, identity::Object},
     probe::Site,
     spec::{self, Spec},
     store::{LockName, Operation, Record, Replacement, Service},
@@ -127,6 +128,20 @@ pub fn is_left(service: Service<'_>) -> Result<bool> {
         return Ok(true);
     }
     service.forget_replacement().map(|()| false)
+}
+
+/// Whether `next` is the version that a replacement record leads back to, but
+/// for what no container has. It gets the number of that one then, whose
+/// container is still there with its contents. Registration lock held.
+pub fn takes_the_number(service: Service<'_>, next: &mut Definition) -> Result<bool> {
+    let Some(left) = service.settle()? else { return Ok(false) };
+    let previous = stored(service, &left.previous_config)?;
+    if matches!(apply::compare(&previous, next)?.0, Change::NewContainer | Change::Refused) {
+        return Ok(false);
+    }
+    let field = apply::field("stored.rootDisk");
+    let Some(number) = previous.string(field) else { return Ok(false) };
+    next.set(field, number).map_err(wake::not_valid).map(|()| true)
 }
 
 struct Next {

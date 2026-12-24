@@ -873,6 +873,69 @@ async fn started_meanwhile() {
     assert_eq!(bench.container("web").1.len(), 1);
 }
 
+/// A `vm apply --start` of `change` that is held when it has made config.yaml
+/// that of the new version, and another task meanwhile.
+async fn while_replacing<T>(bench: &Bench, change: &str, meanwhile: impl Future<Output = T>) -> (Option<Result<Value>>, T) {
+    let service = bench.store.service("web").unwrap();
+    let before = service.config().unwrap();
+    let mut change = Box::pin(started(bench, change));
+    let begun = until("the new version is registered", async || service.config().unwrap() != before);
+    tokio::select! {
+        biased;
+        () = begun => {}
+        ended = &mut change => return (Some(ended), meanwhile.await),
+    }
+    // Not polled any more: as slow as it can be.
+    let done = meanwhile.await;
+    drop(change);
+    (None, done)
+}
+
+/// Requirement 12.22: the second one does not wait for the first.
+#[tokio::test]
+async fn a_second_replacement_answers_at_once() {
+    let bench = Bench::new("a-second").await;
+    let address = free_address();
+    started(&bench, &open_file(address, "")).await.unwrap();
+    let (change, other) = (open_file(address, "  env: {A: b}\n"), open_file(address, "  env: {A: c}\n"));
+    let second = tokio::time::timeout(Duration::from_secs(20), started(&bench, &other));
+    let (ended, second) = while_replacing(&bench, &change, second).await;
+    assert!(ended.is_none());
+    let failure = second.expect("it waited").unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    says(&failure.message, &["another vm apply --start replaces this service"]);
+}
+
+/// Row 15-34: with the contents that it had, whether it is started again or not.
+#[tokio::test]
+async fn the_original_definition_again_has_its_container() {
+    for start in [true, false] {
+        let bench = Bench::new(if start { "a-original" } else { "a-original-off" }).await;
+        let address = free_address();
+        let (text, change) = (open_file(address, ""), open_file(address, "  env: {A: b}\n"));
+        started(&bench, &text).await.unwrap();
+        let service = bench.store.service("web").unwrap();
+        let (config, first) = (service.config().unwrap(), bench.container("web").1);
+        assert!(while_replacing(&bench, &change, async {}).await.0.is_none(), "it was not interrupted");
+        // Another limit, which that container can have too.
+        let text = text.replace("memoryMiB: 128", if start { "memoryMiB: 129" } else { "memoryMiB: 128" });
+        let answer = if start {
+            started(&bench, &text).await.unwrap()
+        } else {
+            bench.stop("web").await.unwrap();
+            applied(&bench, &text).await.unwrap()
+        };
+        assert!(!warnings(&answer).contains(LOST), "{answer}");
+        assert_eq!(service.config().unwrap() == config, !start);
+        assert_eq!(containers(&bench).iter().filter(|name| name.contains(".service.")).count(), 1);
+        bench.start("web").await.unwrap();
+        client(address).await.unwrap();
+        let now = bench.container("web").1;
+        assert!(now.starts_with(&first) && now.len() > first.len(), "{now:?} after {first:?}");
+        assert!(service.settle().unwrap().is_none());
+    }
+}
+
 /// Requirement 12.12: what a version that does not answer leaves behind.
 #[tokio::test]
 async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
@@ -880,18 +943,34 @@ async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
     let address = free_address();
     started(&bench, &open_file(address, "")).await.unwrap();
     let service = bench.store.service("web").unwrap();
-    let (config, tags) = (service.config().unwrap(), bench.engine.snapshot().tags);
+    let config = service.config().unwrap();
     let path = std::env::var("PATH").unwrap();
     let app = App { ready_after: None, prints: format!("PATH is {path}\n").into_bytes(), ..App::default() };
-    bench.engine.app(app);
-    let change = open_file(address, &format!("{DATA}  secretEnv: [PATH]\n"));
+    bench.engine.image("next", FakeImage { app, ..Default::default() });
+    let tags = bench.engine.snapshot().tags;
+    let change = open_file(address, &format!("{DATA}  secretEnv: [PATH]\n")).replace("reference: app", "reference: next");
     let failure = started(&bench, &change).await.unwrap_err();
     let details = failure.details.unwrap();
     assert_eq!((&details["stage"], &details["dataDiskNotRolledBack"]), (&json!("start"), &json!(true)), "{details}");
     assert!(!details.to_string().contains(&path) && details["output"].to_string().contains("PATH is"), "{details}");
-    says(&failure.message, &["the previous version of service web", "the data volume", "stays in"]);
+    says(&failure.message, &["the previous version of service web is back and answers", "the data volume", "stays in"]);
+    assert_eq!(failure.message.matches("the previous version").count(), 1, "{}", failure.message);
+    says(&warnings(&details), &["its size is fixed until vm delete --purge"]);
     assert_eq!((service.config().unwrap(), bench.engine.snapshot().tags), (config, tags));
     assert!(data(&bench.engine, &bench).is_some());
+}
+
+/// Once, and only when there is something that an earlier version can miss.
+#[tokio::test]
+async fn a_replacement_says_that_the_data_stay() {
+    let bench = Bench::new("a-notice").await;
+    let address = free_address();
+    let mut told = Vec::new();
+    for lines in ["", DATA, "  data: {mountPoint: /data, sizeGiB: 1}\n  env: {A: b}\n"] {
+        let answer = started(&bench, &open_file(address, lines)).await.unwrap();
+        told.push(warnings(&answer).matches("the data volume is not part of a replacement").count());
+    }
+    assert_eq!(told, [0, 0, 1]);
 }
 
 /// Requirement 12.9: a first start that fails.
