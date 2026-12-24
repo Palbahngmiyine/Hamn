@@ -124,6 +124,8 @@ fn the_helper_may_only_read() {
         (host.network_mode.as_deref(), host.readonly_rootfs, host.pids_limit),
         (Some("host"), Some(true), Some(16))
     );
+    // An engine that maps the users of its containers refuses its network else.
+    assert_eq!(host.userns_mode.as_deref(), Some("host"));
     assert_eq!((host.cap_drop.unwrap(), host.cap_add), (vec!["ALL".to_owned()], None));
     assert_eq!(host.security_opt.unwrap(), ["no-new-privileges"]);
     assert_eq!((host.privileged, host.binds, host.mounts, body.user), (None, None, None, None));

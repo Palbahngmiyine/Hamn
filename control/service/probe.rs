@@ -123,6 +123,10 @@ fn body(service: Service<'_>, helper: &str, role: &str, network: &str) -> Contai
         stdin_once: Some(true),
         host_config: Some(HostConfig {
             network_mode: Some(network.into()),
+            // An engine that maps the users of its containers to others gives its
+            // own network only to one that is not mapped. The image runs as
+            // nobody all the same.
+            userns_mode: (network == "host").then(|| "host".into()),
             cap_drop: Some(vec!["ALL".into()]),
             security_opt: Some(vec!["no-new-privileges".into()]),
             readonly_rootfs: Some(true),
