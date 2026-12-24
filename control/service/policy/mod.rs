@@ -600,6 +600,20 @@ impl Limits {
         reason.result(status).map(|()| limits)
     }
 
+    /// For the answer of a refusal.
+    pub fn memory_reserve_mib(&self) -> u64 {
+        self.memory_reserve_mib
+    }
+
+    /// The others, for [`limits::unmeasured`] and for the answer of a refusal.
+    pub fn measured(&self) -> limits::Limits {
+        limits::Limits {
+            refuses_at_warn: self.refused_pressure == Pressure::Warn as u32,
+            max_load_per_cpu: self.max_load_per_cpu,
+            min_battery_percent: self.min_battery_percent,
+        }
+    }
+
     /// Every reason against starting a service of `memory_mib` on `host`, as
     /// the words of a result (`memory`); empty when it may start.
     pub fn refusals(&self, host: &Snapshot, memory_mib: u32) -> Vec<&'static str> {

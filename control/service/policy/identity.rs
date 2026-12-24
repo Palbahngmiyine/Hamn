@@ -55,6 +55,12 @@ impl Home {
         made_of(name, SERVICE_MAX, "-_").then_some(Names { home: self, service: name })
     }
 
+    /// `name=value` of the label that everything of this home has: the filter
+    /// for a list, whose entries [`Home::owned`] still has to know.
+    pub fn label(&self) -> String {
+        format!("{LABEL_HOME}={self}")
+    }
+
     /// What something in the engine is. `None` when it is not ours, and then it
     /// must not be touched. `recorded`: its ID is the one that Hamn wrote down
     /// when it made this container; always false for what is no container.
@@ -282,6 +288,16 @@ mod tests {
             Home::new("1000", format!("/home/me/.hamn{id}").as_bytes(), None),
         ];
         assert!(others.iter().all(|other| *other != home() && other.to_string().len() == 16));
+    }
+
+    #[test]
+    fn the_filter_of_a_list_finds_every_object() {
+        let home = home();
+        let label = home.label();
+        let (name, value) = label.split_once('=').unwrap();
+        for object in all_objects() {
+            assert_eq!(home.service("web").unwrap().labels(&object)[name], value, "{object:?}");
+        }
     }
 
     #[test]
