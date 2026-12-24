@@ -4,6 +4,7 @@ use super::home::{Got, Home, Lab, error, free_port, get};
 use super::{Scenario, When, scenario};
 use std::fs;
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -111,6 +112,8 @@ fn two_at_once(lab: &Lab) {
         home.sleep_now();
     }
     for _ in 0..5 {
+        // systemd closes the address of a service at its sixth start within 10 s.
+        let next = Instant::now() + Duration::from_millis(2500);
         let clients = [home.port, other].map(|port| thread::spawn(move || get(port, "/")));
         let mut got = clients.map(|client| match client.join().unwrap() {
             Got::Answer(status, _) => status,
@@ -119,5 +122,6 @@ fn two_at_once(lab: &Lab) {
         got.sort_unstable();
         assert_eq!(got, [200, 503]);
         home.sleep_now();
+        thread::sleep(next.saturating_duration_since(Instant::now()));
     }
 }
