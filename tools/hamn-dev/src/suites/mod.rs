@@ -204,6 +204,7 @@ const FIXTURES: &[(&str, Fixture)] = &[
     ("exec-auth", exec_auth::fixture),
     ("native-regressions", tui_native_regressions::fixture),
     (service_linux::app::FIXTURE, service_linux::app::main),
+    (service_linux::dockerfile::FIXTURE, service_linux::dockerfile::buildx),
     ("tui-command-completion-kinds", tui_command_completion::kinds_peer),
     (ssh_deadline::UNRESPONSIVE_SSH, ssh_deadline::unresponsive_ssh),
     (ssh_deadline::SLOW_START_SSH, ssh_deadline::slow_start_ssh),

@@ -10,6 +10,7 @@
 mod address;
 pub mod app;
 mod disposable;
+pub mod dockerfile;
 mod engine;
 mod home;
 mod kills;
@@ -59,6 +60,7 @@ pub fn main(filters: &[String]) -> ExitCode {
         output::scenarios(),
         replace::scenarios(),
         registration::scenarios(),
+        dockerfile::scenarios(),
         disposable::scenarios(),
     ];
     let mut chosen: Vec<Scenario> = all.into_iter().flatten().collect();
