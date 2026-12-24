@@ -12,15 +12,16 @@ use super::{
     objects::{GRACE, Probes},
     output,
     policy::Listen,
-    spec::Spec,
+    spec::{self, Spec},
     store::{LockName, Outcome, Record, Service, Start},
     wake::{self, Context},
 };
 use crate::{
+    build_text::patterns,
     model::{Failure, Result},
     private_files::Lock,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -40,7 +41,7 @@ pub enum Purpose {
     Replace {
         since_ms: i64,
     },
-    /// As `Replace`, without waiting for an answer: the service was asleep.
+    /// As `Replace`, without waiting for an answer: the service was not up.
     Restore {
         since_ms: i64,
     },
@@ -52,6 +53,22 @@ pub struct Started {
     /// `ready`, `refused`, `failed`.
     pub targets: Vec<(String, &'static str, Option<String>)>,
     pub warnings: Vec<String>,
+}
+
+impl Started {
+    /// A failure as macOS has it: beside its own details what became of the
+    /// targets, and the warnings.
+    fn beside(self, mut failure: Failure) -> Failure {
+        let targets = self.targets.into_iter();
+        let targets: Vec<_> =
+            targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message})).collect();
+        for (member, told) in [("startedTargets", targets), ("warnings", self.warnings.into_iter().map(Value::from).collect())] {
+            if !told.is_empty() {
+                failure.details.get_or_insert_with(|| json!({}))[member] = told.into();
+            }
+        }
+        failure
+    }
 }
 
 /// Targets first, whose failures are only told; then the address, then one run
@@ -115,7 +132,9 @@ pub async fn bring_up(
         others: started.targets.len(),
     };
     started.launched = launch.wakes;
-    launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await?;
+    if let Err(failure) = launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await {
+        return Err(started.beside(failure));
+    }
     started.warnings.extend(opener.remarks(service).await);
     Ok(started)
 }
@@ -199,6 +218,7 @@ impl Launch {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let (service, operation, token) = (context.service(), self.operation, token()?);
+        let begin = output::mark(&service.dir().join("logs"));
         let result = async {
             note(service, operation, "launching")?;
             service.write(Record::Start, &Start { schema_version: 1, token: token.clone(), opens: !self.stays })?;
@@ -210,7 +230,7 @@ impl Launch {
             }
             opener.wake(service).await?;
             let outcome = answered(service, opener, spec, (&token, operation), self.others, cancel).await?;
-            if outcome.result == "ready" { Ok(()) } else { Err(refused(service, spec, &outcome)) }
+            if outcome.result == "ready" { Ok(()) } else { Err(refused(service, spec, &outcome, &begin)) }
         }
         .await;
         let released = release(context, opener, spec, &token, result.is_ok() || self.stays).await;
@@ -527,7 +547,7 @@ pub async fn after_a_logout(opener: &Opener, spec: &Spec) -> Option<String> {
 /// `admissionRefused` with the refusal, else `operationFailed` with the details
 /// of macOS and what the service printed last, read here because a way back
 /// would add its own.
-fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome) -> Failure {
+fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome, begin: &std::io::Result<output::Mark>) -> Failure {
     let reason = outcome.reason.as_deref();
     let why = match reason {
         Some("lock") => "another command held it for too long",
@@ -562,23 +582,42 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome) -> Failure {
     // Only these come after the start of its program; what the file has
     // otherwise was printed by an earlier run.
     let output = if matches!(reason, Some("guest" | "notReady" | "exited")) {
-        output::tail(&service.dir().join("logs"), 50).unwrap_or_default().0
+        // Without its definition nobody can tell what has to be hidden.
+        let definition = service.definition().ok().flatten();
+        definition.map(|definition| printed(service, begin, spec::secrets(&definition))).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let details = json!({
-        "stage": "start",
+    let mut details = details("start");
+    details["output"] = output.into();
+    details["waitedForPort"] = (reason == Some("notReady")).then_some(spec.port).into();
+    details["listening"] = listening.into();
+    details["exitCode"] = outcome.exit_code.filter(|_| outcome.signal.is_none()).into();
+    details["exitSignal"] = outcome.signal.into();
+    details["oom"] = (outcome.out_of_memory == Some(true)).into();
+    Failure { details: Some(details), ..Failure::new("operationFailed", message) }
+}
+/// Since `begin`, for a result; nothing when it cannot be read.
+pub fn printed(service: Service<'_>, begin: &std::io::Result<output::Mark>, secrets: Vec<Vec<u8>>) -> Vec<String> {
+    let Ok(begin) = begin else { return Vec::new() };
+    output::since(&service.dir().join("logs"), begin, &patterns(secrets)).unwrap_or_default()
+}
+/// What a failed `vm apply` says beside its message, with the members of macOS
+/// (`service_failure_text`) and nothing known yet. `stage`: `definition`,
+/// `build`, `convert`, `stop` or `start`.
+pub fn details(stage: &str) -> Value {
+    json!({
+        "stage": stage,
         "rolledBack": null,
         "previousRunning": null,
-        "output": output,
-        "waitedForPort": (reason == Some("notReady")).then_some(spec.port),
-        "listening": listening,
-        "exitCode": outcome.exit_code.filter(|_| outcome.signal.is_none()),
-        "exitSignal": outcome.signal,
-        "oom": outcome.out_of_memory == Some(true),
+        "output": [],
+        "waitedForPort": null,
+        "listening": [],
+        "exitCode": null,
+        "exitSignal": null,
+        "oom": false,
         "dataDiskNotRolledBack": false,
-    });
-    Failure { details: Some(details), ..Failure::new("operationFailed", message) }
+    })
 }
 fn token() -> Result<String> {
     Ok(wake::random::<16>()?.iter().map(|byte| format!("{byte:02x}")).collect())

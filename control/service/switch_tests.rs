@@ -460,7 +460,7 @@ fn failure(label: &str, outcome: Outcome) -> Failure {
     let home = TestHome::new(label);
     home.add("web", TestHome::CONFIG);
     let service = home.store.service("web").unwrap();
-    refused(service, &service.spec().unwrap().unwrap(), &outcome)
+    refused(service, &service.spec().unwrap().unwrap(), &outcome, &output::mark(&service.dir().join("logs")))
 }
 
 /// A client of macOS reads the refusal itself in the details.

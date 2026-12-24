@@ -1,13 +1,14 @@
 //! logs/service.log: what the service prints, at most 10 MiB and one previous
 //! file of that size, and the last lines of it for `vm logs`.
 use super::engine::Attached;
+use crate::build_text::redacted;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{io::AsyncReadExt, sync::Mutex};
 
@@ -15,6 +16,10 @@ use tokio::{io::AsyncReadExt, sync::Mutex};
 const CAP: u64 = 10 << 20;
 /// Of an answer of `tail`, as JSON writes the lines.
 const TAIL_MAX: usize = 512 << 10;
+/// Of what one run printed: read at most, and shown at most, as on macOS.
+const PRINTED_MAX: usize = 128 << 10;
+const SHOWN_LINES: usize = 50;
+const SHOWN_MAX: usize = 16 << 10;
 const FINISH: Duration = Duration::from_secs(2);
 
 /// Reads the output until it ends, whatever happens to the file: a write that
@@ -192,22 +197,88 @@ pub fn tail(logs: &Path, lines: usize) -> io::Result<(Vec<String>, bool)> {
     let (bytes, cut) = end_of(logs, TAIL_MAX)?;
     Ok(last_lines(&bytes, cut, lines, TAIL_MAX))
 }
+/// How far the files have come. Taken while the service does not run, it
+/// separates what the next run prints from what earlier ones did.
+pub struct Mark {
+    size: u64,
+    previous: Previous,
+}
+/// The previous file changes only when another one takes its place. `None`:
+/// there is none.
+type Previous = Option<(SystemTime, u64)>;
+pub fn mark(logs: &Path) -> io::Result<Mark> {
+    let log = Log::new(logs, CAP);
+    let size = stamp(&log.path)?.map_or(0, |(_, size)| size);
+    Ok(Mark { size, previous: stamp(&log.previous)? })
+}
+fn stamp(path: &Path) -> io::Result<Previous> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        found => found.and_then(|found| Ok(Some((found.modified()?, found.len())))),
+    }
+}
+/// The last lines since `begin` that can be shown in a result: at most 50 and
+/// 16 KiB, without control characters. What belongs to one of `secrets`
+/// (`build_text::patterns`, so none is empty) is hidden before anything is cut. After an end of the
+/// run: a line that is printed meanwhile can be missing, an older one is never
+/// there.
+pub fn since(logs: &Path, begin: &Mark, secrets: &[Vec<u8>]) -> io::Result<Vec<String>> {
+    // Before the text is read, which can only get more.
+    let now = mark(logs)?;
+    let before = now.previous.filter(|_| now.previous != begin.previous).map_or(0, |(_, size)| size);
+    let whole = before + now.size;
+    // Shorter than it was: somebody emptied it.
+    let printed = whole.checked_sub(begin.size).unwrap_or(now.size);
+    let (bytes, _) = end_of(logs, PRINTED_MAX)?;
+    let taken = bytes.len().min(usize::try_from(printed).unwrap_or(usize::MAX));
+    let mut text = &bytes[bytes.len() - taken..];
+    if (taken as u64) < printed {
+        // The end of a secret that began before the text looks like other text.
+        text = after(text, secrets, secrets.iter().map(Vec::len).max().unwrap_or(0));
+    }
+    let mut lines = VecDeque::new();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut left = SHOWN_MAX;
+    for line in text.strip_suffix(b"\n").unwrap_or(text).rsplit(|byte| *byte == b'\n').take(SHOWN_LINES) {
+        let mut line = redacted(line, secrets, line.len());
+        if line.len() > left {
+            if !lines.is_empty() {
+                break;
+            }
+            line.drain(..line.ceil_char_boundary(line.len() - left));
+        }
+        left -= line.len();
+        lines.push_front(line);
+    }
+    Ok(lines.into())
+}
+/// Without its first `from` bytes and what is left of a secret there.
+fn after<'a>(text: &'a [u8], secrets: &[Vec<u8>], mut from: usize) -> &'a [u8] {
+    let over = |from: usize| {
+        let ends = secrets.iter().filter_map(|secret| {
+            let mut begins = from.saturating_sub(secret.len() - 1)..from.min(text.len());
+            begins.rfind(|at| text[*at..].starts_with(secret)).map(|begin| begin + secret.len())
+        });
+        ends.max()
+    };
+    while let Some(end) = over(from) {
+        from = end;
+    }
+    &text[from.min(text.len())..]
+}
 /// The last `most` bytes, and whether there are more before them.
 fn end_of(logs: &Path, most: usize) -> io::Result<(Vec<u8>, bool)> {
     let log = Log::new(logs, CAP);
-    // The previous file changes only when another one takes its place.
-    let stamp = || match fs::symlink_metadata(&log.previous) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        found => found.and_then(|found| Ok(Some((found.modified()?, found.len())))),
-    };
     let open = |path: &Path| match plain(path, OpenOptions::new().read(true)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         file => file.map(Some),
     };
     for _ in 0..5 {
-        let before = stamp()?;
+        let before = stamp(&log.previous)?;
         let files = [open(&log.previous)?, open(&log.path)?];
-        if stamp()? != before {
+        if stamp(&log.previous)? != before {
             continue;
         }
         let (mut bytes, mut cut) = (Vec::new(), false);

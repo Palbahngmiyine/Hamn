@@ -110,6 +110,14 @@ pub fn spec(definition: &Definition) -> Result<Spec> {
     })
 }
 
+/// The values that no output may show: those of `secretEnv`, and those of
+/// `image.build.secrets`, which only the environment of this process has.
+pub fn secrets(definition: &Definition) -> Vec<Vec<u8>> {
+    let stored = list(definition, "secretEnv").into_iter().filter_map(|name| Some(definition.secret(&name)?.expose().into()));
+    let given = list(definition, "image.build.secrets").into_iter().filter_map(std::env::var_os);
+    stored.chain(given.map(|value| value.into_encoded_bytes())).collect()
+}
+
 /// `image.build.context` and `dockerfile` as they are in the definition: in a
 /// file relative to its folder, in config.yaml absolute.
 pub fn source(definition: &Definition) -> Source {

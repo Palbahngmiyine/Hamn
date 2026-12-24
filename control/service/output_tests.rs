@@ -131,6 +131,70 @@ fn a_link_is_neither_written_nor_read() {
     assert_eq!(fs::read(&other).unwrap(), b"other\n");
 }
 
+/// What one run printed, whichever file it went to, and nothing older.
+#[test]
+fn since_a_mark() {
+    let (_home, logs) = logs("o-since");
+    let since = |begin: &Mark| super::since(&logs, begin, &[]).unwrap();
+    let nothing = mark(&logs).unwrap();
+    assert!(since(&nothing).is_empty(), "no files");
+    let mut log = Log::new(&logs, 16);
+    log.write(b"old 1\nold 2\n");
+    let begin = mark(&logs).unwrap();
+    assert!(since(&begin).is_empty());
+    log.write(b"new\n");
+    assert_eq!(since(&begin), ["new"]);
+    assert_eq!(since(&nothing), ["old 1", "old 2", "new"]);
+    // The file is full: it is the previous one now, and goes on in a new one.
+    log.write(b"1\n2\n");
+    assert_eq!(both(&logs), (b"old 1\nold 2\nnew\n".to_vec(), b"1\n2\n".to_vec()));
+    assert_eq!(since(&begin), ["new", "1", "2"]);
+    // More than two files: only the last of it is there.
+    log.write(b"0123456789abcdef\n0123456789abcdef\n");
+    assert!(since(&begin).iter().all(|line| !line.contains("old")));
+    // Somebody emptied it.
+    fs::write(logs.join("service.log"), b"").unwrap();
+    let begin = Mark { size: 1000, ..mark(&logs).unwrap() };
+    Log::new(&logs, 16).write(b"x\n");
+    assert_eq!(since(&begin), ["x"]);
+}
+
+/// At most 50 lines and 16 KiB, and never a part of a secret, which is hidden
+/// before anything is cut.
+#[test]
+fn what_is_shown_is_bounded_and_has_no_secret() {
+    let (_home, logs) = logs("o-shown");
+    let begin = mark(&logs).unwrap();
+    let mut log = Log::new(&logs, CAP);
+    for line in 0..60 {
+        log.write(format!("line {line} KEY=s3cret\u{1b}[31m\n").as_bytes());
+    }
+    let secrets = crate::build_text::patterns(vec![b"s3cret".to_vec(), b"first\nsecond part".to_vec()]);
+    let since = |begin: &Mark| super::since(&logs, begin, &secrets).unwrap();
+    let shown = since(&begin);
+    assert_eq!((shown.len(), shown[0].as_str()), (50, "line 10 KEY=[redacted][31m"));
+    log.write(b"[app] first\n[app] second part\n");
+    assert_eq!(since(&begin)[48..], ["[app] [redacted]", "[app] [redacted]"]);
+
+    // One line that is too long, whose secret would be cut in the middle.
+    let begin = mark(&logs).unwrap();
+    let long = [vec![b'x'; 1000], b"s3cret".to_vec(), vec![b'y'; SHOWN_MAX - 3]].concat();
+    log.write(&long);
+    let shown = since(&begin);
+    assert_eq!((shown.len(), shown[0].len()), (1, SHOWN_MAX));
+    assert!(!shown[0].contains("ret") && shown[0].starts_with("ed]y"), "{}", &shown[0][..10]);
+
+    // What is read begins in the middle of one, which nobody can tell then. The
+    // next one is whole, and neither may be shown.
+    let secret = vec![vec![b'k'; 5000]];
+    let begin = mark(&logs).unwrap();
+    for _ in 0..30 {
+        log.write(&[&secret[0][..], b"\n"].concat());
+    }
+    let shown = super::since(&logs, &begin, &secret).unwrap();
+    assert!(shown.len() > 20 && shown.concat().replace("[redacted]", "").is_empty(), "{shown:?}");
+}
+
 #[test]
 fn the_last_lines_of_both_files() {
     let (_home, logs) = logs("o-tail");
