@@ -90,6 +90,24 @@ async fn a_held_request_goes_on_or_is_given_up() {
     assert_eq!(names(&engine), ["after", "before", "last"]);
 }
 
+/// The container has its turn before the connection when a timer of its own is
+/// due as well, as on a computer that is busy.
+#[tokio::test]
+async fn a_connection_that_is_cut_tells_no_end() {
+    let engine = FakeEngine::start().await;
+    engine.app(App { ready_after: Some(Duration::from_millis(50)), ..App::default() });
+    create(&engine, "killed").await.unwrap();
+    post(&engine, "/containers/killed/start").await.unwrap();
+    let mut waiting = BufReader::new(TcpStream::connect(engine.address()).await.unwrap());
+    http::send(&mut waiting, "POST /containers/killed/wait HTTP/1.1", &[], b"").await.unwrap();
+    http::head(&mut waiting).await.unwrap().unwrap();
+    // Both timers are due when this has ended, that of the test first.
+    tokio::spawn(async { std::thread::sleep(Duration::from_millis(100)) });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    engine.off(true);
+    assert!(waiting.read_u8().await.is_err());
+}
+
 #[tokio::test]
 async fn an_engine_that_is_off_refuses_and_comes_back_at_its_address() {
     let engine = FakeEngine::start().await;

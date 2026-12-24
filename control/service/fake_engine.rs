@@ -285,7 +285,11 @@ impl FakeEngine {
                 .await
                 {
                     let (core, epoch) = (core.clone(), epoch.clone());
-                    tokio::spawn(async move { epoch.run_until_cancelled(core.serve(stream.0)).await });
+                    // `run_until_cancelled` would still give an answer that is
+                    // there at the same time.
+                    tokio::spawn(async move {
+                        tokio::select! { biased; _ = epoch.cancelled() => {}, _ = core.serve(stream.0) => {} }
+                    });
                 }
             };
             epoch.run_until_cancelled(accept).await
