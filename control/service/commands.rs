@@ -291,6 +291,16 @@ pub async fn delete(
             format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
         ));
     }
+    // It is written before anything is made and removed last, so it was lost.
+    if service.is_registered()? && service.recorded()?.is_none() {
+        return Err(Failure::new(
+            "recordInvalid",
+            format!(
+                "service-engine.json of service {0} is gone, which tells the Docker Engine with its container and data, and nothing was removed; vm delete --forget --profile {0} removes the rest and tells how to find them",
+                context.name
+            ),
+        ));
+    }
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
         crate::query_process::report(failure.message);
     }

@@ -257,6 +257,69 @@ async fn a_container_that_a_killed_apply_asked_for_goes_when_it_comes_late() {
     assert_eq!(bench.engine.snapshot().containers.into_keys().collect::<Vec<_>>(), [own]);
 }
 
+/// A cancel while the engine makes a container, each of them in turn: what comes
+/// late is gone when the command ends, and nothing is registered.
+#[tokio::test]
+async fn a_cancel_leaves_nothing_that_comes_late() {
+    let mut cancelled = 0;
+    for nth in 1.. {
+        let bench = Bench::new(&format!("a-cancel{nth}")).await;
+        let context = bench.context("web");
+        const CREATE: &str = "POST /containers/create";
+        bench.engine.fail(CREATE, nth, When::Before, How::Hold);
+        let cancel = CancellationToken::new();
+        let is_over = CancellationToken::new();
+        let applied = async {
+            let answer = apply(&context, &bench.openers, request(&file("")), &cancel, None).await;
+            is_over.cancel();
+            answer
+        };
+        let cancels = async {
+            let count = || bench.engine.requests().iter().filter(|text| text.starts_with(CREATE)).count();
+            until("held or over", async || count() == nth || is_over.is_cancelled()).await;
+            cancel.cancel();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            bench.engine.release();
+            count() == nth
+        };
+        let (answer, was_held) = tokio::join!(applied, cancels);
+        if !was_held {
+            answer.unwrap();
+            break;
+        }
+        assert_eq!(answer.unwrap_err().code, "cancelled", "container {nth}");
+        let left = bench.engine.snapshot();
+        assert!(left.containers.is_empty() && left.networks.is_empty(), "container {nth}: {left:?}");
+        assert!(!context.service().dir().exists(), "container {nth}");
+        cancelled = nth;
+    }
+    assert!(cancelled >= 5, "only {cancelled} containers");
+}
+
+/// Without service-engine.json nobody knows where the container and the data
+/// are, so nothing says that they were deleted.
+#[tokio::test]
+async fn a_delete_without_its_engine_record_claims_nothing() {
+    let bench = with_data("a-noengine").await;
+    let record = bench.store.service("web").unwrap().dir().join("service-engine.json");
+    std::fs::remove_file(&record).unwrap();
+    for purge in [true, false] {
+        let answer = deleted(&bench, purge).await;
+        assert!(answer.is_err(), "purge {purge}: {answer:?}");
+        assert!(data(&bench.engine, &bench).is_some());
+        assert!(bench.store.service("web").unwrap().definition().unwrap().is_some());
+    }
+    let told = forgotten(&bench).await.unwrap();
+    says(&warnings(&told), &["whose address is not known", "docker volume ls"]);
+    let answer = applied(&bench, &file(DATA)).await.unwrap();
+    says(&warnings(&answer), &["was there from an earlier registration"]);
+
+    std::fs::remove_file(&record).unwrap();
+    let before = bench.engine.snapshot();
+    assert_eq!(applied(&bench, &file(DATA)).await.unwrap_err().code, "recordInvalid");
+    assert_eq!(bench.engine.snapshot(), before);
+}
+
 /// Requirements 12.18 and 13.16: the dry run and the change say the same, and
 /// neither the volume nor what is in it is touched.
 #[tokio::test]
