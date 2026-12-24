@@ -168,9 +168,12 @@ pub fn units(
          {install}",
         socket = names.socket,
     );
+    // Not OnActiveSec=, which every daemon-reload begins anew: other services
+    // could put the opening off for ever, and a stop after them would open the
+    // address. This counts from when the socket closed.
     let timer = format!(
         "[Timer]\n\
-         OnActiveSec=10\n\
+         OnUnitInactiveSec=10\n\
          AccuracySec=1s\n\
          RemainAfterElapse=no\n\
          Unit={}\n",
@@ -801,7 +804,7 @@ Restart=no
         assert_eq!(
             timer,
             "[Timer]
-OnActiveSec=10
+OnUnitInactiveSec=10
 AccuracySec=1s
 RemainAfterElapse=no
 Unit=hamn-0a1b-web.socket
@@ -1737,6 +1740,35 @@ while :; do sleep 0.05; done
         assert!(seen.starts_with("lost: ") && !seen.contains("again within"), "{seen}");
         let shown = live.manager.show(&live.names()).await.unwrap();
         assert!(shown.iter().all(Shown::is_off) && live.connect().is_err());
+    }
+
+    /// Each command that opens or closes the address of any service reloads the
+    /// units. With several, since OnActiveSec= would begin anew for some only.
+    #[tokio::test]
+    #[ignore = "needs a systemd user manager"]
+    async fn reloads_do_not_put_the_opening_off() {
+        let mut all = Vec::new();
+        for number in 0..8 {
+            all.push(Live::new(&format!("reloads{number}"), str::to_owned).await);
+            all[number].open().await.unwrap();
+        }
+        // Twice, since the timer goes on after it has opened the address.
+        for _ in 0..2 {
+            for live in &all {
+                live.mark("quick", true);
+                let _waits = live.connect().unwrap();
+                live.until("closed by systemd", 10, async |live| live.seen().await.ends_with("again within 10 s")).await;
+                live.mark("quick", false);
+            }
+            let closed = Instant::now();
+            while closed.elapsed().as_secs() < 13 {
+                all[0].manager.systemctl("reload", &["daemon-reload"]).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            for live in &all {
+                assert_eq!(live.seen().await, "asleep");
+            }
+        }
     }
 
     /// Requirement 14.3: a program that fails at once does not use up the starts.

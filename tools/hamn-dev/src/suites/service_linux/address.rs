@@ -22,7 +22,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("e2_address_stays_open/start_each_second", When::Shared, start_each_second),
         // Each daemon-reload, which every vm start and vm stop does, begins the
         // 10 s of the timer again.
-        scenario("reopen/by_the_timer", When::Alone, reopens_by_the_timer),
+        scenario("reopen/by_the_timer", When::Shared, reopens_by_the_timer),
         scenario("reopen/not_after_a_stop", When::Shared, stays_closed_after_a_stop),
         scenario("stop_from_su/manager_is_reached", When::Shared, stop_without_variables),
         scenario("stop_from_su/manager_is_not_reached", When::Shared, stop_without_a_manager),
