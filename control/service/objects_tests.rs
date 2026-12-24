@@ -53,7 +53,6 @@ fn a_target_has_a_name_and_an_address_of_its_own() {
     });
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_container_that_is_gone_is_made_again() {
     let bench = Bench::new("o-again").await;
@@ -73,7 +72,6 @@ async fn a_container_that_is_gone_is_made_again() {
 }
 
 /// The name decides nothing: it has no label of Hamn.
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_container_of_somebody_else_is_not_touched() {
     let bench = Bench::new("o-foreign").await;

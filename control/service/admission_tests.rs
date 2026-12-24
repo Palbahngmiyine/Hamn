@@ -95,7 +95,6 @@ fn what_cannot_be_measured_refuses() {
     assert_eq!(sentence(&refusal), "its memory cannot be measured; running services: db");
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_service_that_does_not_fit_beside_another_is_refused() {
     let (bench, _web) = Bench::on("m-beside").await;

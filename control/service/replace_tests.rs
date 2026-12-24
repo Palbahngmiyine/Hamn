@@ -62,7 +62,6 @@ impl Two {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn forward_and_back() {
     for (index, before) in [Before::Awake, Before::Asleep, Before::Stopped].into_iter().enumerate() {
@@ -84,7 +83,6 @@ async fn forward_and_back() {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn one_that_does_not_fit_or_has_no_time_stops_nothing() {
     let two = Two::new("r-fits", Before::Awake).await;
@@ -101,7 +99,6 @@ async fn one_that_does_not_fit_or_has_no_time_stops_nothing() {
     assert_eq!(two.bench.container("web"), (true, two.bench.container("web").1[..1].to_vec()));
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn what_comes_during_a_replacement() {
     // `vm stop` wins, a cancel leads back, and `vm start` is told to wait.
@@ -141,7 +138,6 @@ async fn what_comes_during_a_replacement() {
 
 /// Killed after config.yaml was written. The version to go back to is the last
 /// one that answered.
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn left_replacement() {
     for (label, answered) in [("r-left", false), ("r-left-on", true)] {

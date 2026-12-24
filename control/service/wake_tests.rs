@@ -5,7 +5,6 @@ use super::{
 use crate::service::fake_engine::{How, When};
 use futures_util::StreamExt;
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn helper_is_loaded_again() {
     let (bench, web) = Bench::on("w-pruned").await;
@@ -18,7 +17,6 @@ async fn helper_is_loaded_again() {
     assert_eq!(bench.engine.snapshot().tags, there);
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn other_engine_confirms_nothing() {
     let (bench, _web) = Bench::on("w-other").await;
@@ -30,7 +28,6 @@ async fn other_engine_confirms_nothing() {
 }
 
 /// Its run was killed: the container went on with nobody to read its output.
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn gap_is_noted() {
     let bench = Bench::new("w-gap").await;
@@ -44,7 +41,6 @@ async fn gap_is_noted() {
     assert_eq!(lines.iter().filter(|line| line.contains("output was not received")).count(), 1, "{lines:?}");
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn clean_gives_up() {
     let (bench, _web) = Bench::on("w-gives-up").await;
@@ -57,8 +53,7 @@ async fn clean_gives_up() {
 
 /// Each request of a wake fails in turn, before and after its effect. Then
 /// `vm stop` leaves nothing that runs, and the service answers afterwards.
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn every_request_may_fail() {
     let (bench, _web) = Bench::on("w-count").await;
     bench.stop("web").await.unwrap();
@@ -68,14 +63,15 @@ async fn every_request_may_fail() {
     assert!(requests > 5);
     let ways = [(When::Before, How::Drop), (When::After, How::Drop), (When::Before, How::Status(500, "no"))];
     let cases =
-        (1..=requests).flat_map(|nth| ways.iter().enumerate().map(move |(way, (when, how))| (nth, way, when, how)));
+        (1..=requests).flat_map(|nth| ways.clone().into_iter().enumerate().map(move |(way, (when, how))| (nth, way, when, how)));
+    let cases = cases.collect::<Vec<_>>();
     futures_util::stream::iter(cases)
-        .for_each_concurrent(16, |(nth, way, when, how)| async move {
+        .map(|(nth, way, when, how)| tokio::spawn(async move {
             let shown = format!("request {nth}, {when:?} {how:?}");
             let (bench, web) = Bench::on(&format!("w-{nth}-{way}")).await;
             bench.stop("web").await.unwrap();
             let networks = bench.engine.snapshot().networks;
-            bench.engine.fail("", nth, *when, how.clone());
+            bench.engine.fail("", nth, when, how);
             // It may succeed: some answers are asked for again.
             let _ = bench.start("web").await;
             bench.stop("web").await.unwrap_or_else(|failure| panic!("{shown}: {failure:?}"));
@@ -84,7 +80,9 @@ async fn every_request_may_fail() {
             assert!(!bench.container("web").1.is_empty(), "{shown}: the root disk is another one");
             bench.start("web").await.unwrap_or_else(|failure| panic!("{shown}: {failure:?}"));
             client(web).await.unwrap();
-        })
+        }))
+        .buffer_unordered(16)
+        .for_each(async |case| case.unwrap())
         .await;
 }
 

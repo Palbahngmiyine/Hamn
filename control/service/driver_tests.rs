@@ -11,7 +11,6 @@ use std::time::Duration;
 /// The least that a definition can have.
 const SHORT: &str = "idleSeconds: 10";
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_connection_wakes() {
     let bench = Bench::new("d-wakes").await;
@@ -24,7 +23,6 @@ async fn a_connection_wakes() {
     assert_eq!((outcome.result.as_str(), outcome.failures), ("ready", 0));
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn unused_goes_to_sleep() {
     let bench = Bench::new("d-sleeps").await;
@@ -38,7 +36,6 @@ async fn unused_goes_to_sleep() {
     assert_eq!(bench.container("web").1.len(), 2);
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn a_hundred_wait_for_one_wake() {
     let bench = Bench::new("d-hundred").await;
@@ -63,7 +60,6 @@ async fn web_and_db(label: &str, web_after: u64, db_after: u64) -> Bench {
     bench
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn target_is_reached_while_starting() {
     let bench = web_and_db("d-target", 0, 300).await;
@@ -72,14 +68,12 @@ async fn target_is_reached_while_starting() {
 }
 
 /// The wait for db is longer than what is left of the deadline of web.
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn target_wait_stops_the_deadline() {
     let bench = web_and_db("d-deadline", 2800, 1600).await;
     bench.start("web").await.unwrap();
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn end_before_started_is_an_end() {
     let bench = Bench::new("d-ends").await;
@@ -91,7 +85,6 @@ async fn end_before_started_is_an_end() {
     assert_eq!((bench.busy(), bench.promised("web")), (Vec::new(), false));
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn helper_end_turns_off() {
     for (label, hangs) in [("d-helper", false), ("d-helper-hang", true)] {
@@ -109,7 +102,6 @@ async fn helper_end_turns_off() {
     }
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn hanging_stop_ends() {
     for (label, lines) in [("d-hangs", "idleSeconds: 60"), ("d-hangs-0", "")] {
@@ -140,14 +132,12 @@ async fn starts(label: &str, token: Option<&str>) -> usize {
 }
 
 /// A token means one start without the back-off, not one at every run.
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn left_token() {
     let (without, with) = tokio::join!(starts("d-none", None), starts("d-left", Some("dead")));
     assert!(without > 0 && with <= without + 1, "{without} starts, and {with} with a token that was left");
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn backoff_is_reset() {
     let bench = Bench::new("d-reset").await;
@@ -168,7 +158,6 @@ async fn backoff_is_reset() {
     assert_eq!(bench.outcome("web").unwrap().failures, 0);
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn status_while_starting() {
     let bench = Bench::new("d-status").await;
@@ -189,7 +178,6 @@ async fn status_while_starting() {
     assert!(report.ready_since_ms.is_some());
 }
 
-#[ignore = "P5: needs the bodies of probe, address and the client of resident"]
 #[tokio::test]
 async fn engine_goes_and_returns() {
     let (bench, web) = Bench::on("d-engine").await;
