@@ -282,7 +282,7 @@ $(SERVICE_DEFINITION_FAULTS_TEST): tests/host/test_service_definition_faults.c \
 		$(filter-out $(SERVICE_FAULTS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
-# Its cases are those of control/service/policy/folders.rs.
+# Its cases are those of control/service/folders.rs.
 $(SERVICE_FOLDERS_TEST): tests/host/test_service_folders.c \
 		tests/host/service_folders.txt $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
