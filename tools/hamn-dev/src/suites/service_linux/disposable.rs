@@ -1,6 +1,6 @@
 //! What needs a computer that nobody uses: engines that stop, users that log
-//! out, no process left, a reboot. `second_engine` is here because it uses the
-//! same second engine, and disturbs nobody.
+//! out, no process left, a reboot. Beside it what uses the second engine, and
+//! disturbs nobody but itself.
 use super::app;
 use super::engine::Engine;
 use super::home::{Got, Home, Lab, clean_up, error, sudo, user, user_units};
@@ -18,6 +18,8 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("second_engine", When::Shared, second_engine),
         scenario("second_engine_off", When::Alone, second_engine_off),
+        scenario("prunes", When::Alone, prunes),
+        scenario("engine_off", When::Alone, engine_off),
         scenario("never_sleeps/engine_restarts", When::Disposable, |lab| engine_restarts(lab, false)),
         scenario("never_sleeps/engine_restarts_with_live_restore", When::Disposable, |lab| engine_restarts(lab, true)),
         scenario("never_sleeps/engine_off_for_long", When::Disposable, engine_off_for_long),
@@ -82,32 +84,13 @@ impl SecondEngine {
     fn start(&self) {
         let [engine, holder] = engine_units(&self.folder);
         let pid = sudo(&["systemctl", "show", "--property=MainPID", "--value", &holder]);
-        let path = |name: &str| self.folder.join(name).display().to_string();
         // Shims and containers outlive it, as with the docker.service of Docker.
-        sudo(&[
-            "systemd-run",
-            "--quiet",
-            "--collect",
-            &format!("--unit={engine}"),
-            "--property=KillMode=process",
-            "--property=Delegate=yes",
-            "nsenter",
-            "--target",
-            &pid,
-            "--mount",
-            "--net",
-            "dockerd",
-            "--config-file",
-            &path("daemon.json"),
-            "--data-root",
-            &path("data"),
-            "--exec-root",
-            &path("exec"),
-            "--pidfile",
-            &path("pid"),
-            "--host",
-            &format!("unix://{}", path("docker.sock")),
-        ]);
+        // Where they do, the unit is still loaded and cannot be made again.
+        let script = "systemctl start \"$1\" 2>/dev/null || exec systemd-run --quiet --collect --unit=\"$1\" \
+                      --property=KillMode=process --property=Delegate=yes nsenter --target \"$2\" --mount --net \
+                      dockerd --config-file \"$3/daemon.json\" --data-root \"$3/data\" --exec-root \"$3/exec\" \
+                      --pidfile \"$3/pid\" --host \"unix://$3/docker.sock\"";
+        sudo(&["sh", "-c", script, "sh", &engine, &pid, &self.folder.display().to_string()]);
         let began = Instant::now();
         while !self.engine.answers() {
             assert!(began.elapsed().as_secs() < 60, "the second engine does not answer; see journalctl -u {engine}");
@@ -170,6 +153,50 @@ fn second_engine_off(lab: &Lab) {
     second.stop();
     assert_eq!(home.get("/").start(), 2);
     home.stopped("after vm stop");
+}
+
+/// The prune commands of Docker while the service sleeps, on an engine where
+/// nobody else has anything.
+fn prunes(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let home = second.home(lab, true).started();
+    home.get("/keep/a").start();
+    let prune = |what: &str, filters: &str| {
+        home.sleep_now();
+        let (status, said) = second.engine.send("POST", &format!("/{what}/prune{filters}"), "application/json", b"");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&said));
+        serde_json::from_slice::<Value>(&said).unwrap()
+    };
+    let gone = prune("networks", "");
+    assert_eq!(gone["NetworksDeleted"].as_array().map(Vec::len), Some(1), "{gone}");
+    assert_eq!(home.get("/").start(), 2);
+    let gone = prune("images", "?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D");
+    assert!(gone.to_string().contains("hamn/helper:"), "{gone}");
+    assert_eq!(home.get("/").start(), 3);
+    assert_eq!(home.get("/kept"), Got::Answer(200, "a".into()));
+    assert_eq!(home.done("status")["rootDiskLostMs"], Value::Null);
+
+    let gone = prune("containers", "");
+    assert_eq!(gone["ContainersDeleted"].as_array().map(Vec::len), Some(1), "{gone}");
+    assert_eq!(home.get("/").start(), 1);
+    assert!(home.done("status")["rootDiskLostMs"].is_u64());
+    home.stopped("after vm stop");
+}
+
+/// A stop that the engine cannot confirm closes the address, ends all of Hamn
+/// in time, and says that it failed.
+fn engine_off(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let home = second.home(lab, true).started();
+    second.stop();
+    let began = Instant::now();
+    let error = error(home.vm("stop"));
+    assert!(began.elapsed().as_secs() < 60, "vm stop took {:?}", began.elapsed());
+    assert!(error["message"].as_str().unwrap().contains("its address is closed"), "{error}");
+    home.refused("after vm stop");
+    home.until("without a process of Hamn", 5, || home.processes().is_empty());
+    second.start();
+    home.stopped("with the engine");
 }
 
 /// The state is asked of files and of the run, so this wakes nobody.
