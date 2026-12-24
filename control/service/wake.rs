@@ -1,0 +1,287 @@
+//! One run of a service in the engine, step by step (design 17.3): prepare,
+//! promise, start, connect the inner helper, stop, clean. Each step is one
+//! function that may be dropped at any await: what it left is found by name,
+//! and `clean` puts it right. When a step runs is `driver`'s decision.
+use super::{
+    admission::{self, Promise},
+    engine::{Attached, Described, Engine, Engines, Fault},
+    mesh::Mesh,
+    objects::{self, Found, GRACE, Probes},
+    output::{self, Output},
+    policy::identity::{Number, Object},
+    probe::{self, Site},
+    relay::Relay,
+    spec::Spec,
+    store::{Record, Replacement, Service, Store},
+};
+use crate::model::{Failure, Result};
+use bollard::models::ContainerCreateBody;
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+/// What every step needs. Cheap to clone.
+#[derive(Clone)]
+pub struct Context {
+    pub store: Arc<Store>,
+    pub engines: Engines,
+    pub mesh: Mesh,
+    pub name: String,
+}
+impl Context {
+    pub fn service(&self) -> Service<'_> {
+        Service { store: &self.store, name: &self.name }
+    }
+}
+
+/// Ready to be judged: everything exists, nothing runs.
+pub struct Prepared {
+    pub spec: Spec,
+    pub site: Site,
+    /// Its ID.
+    pub container: String,
+}
+
+/// How the service ended by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub code: i64,
+    pub signal: Option<i32>,
+    pub out_of_memory: bool,
+}
+#[derive(Debug)]
+pub enum Watched {
+    Ended(Ended),
+    /// The engine does not say any more.
+    Lost(String),
+}
+
+/// The recorded engine of the service, once it has said that it is that one.
+/// The only way from a record to an engine: another one at the same address
+/// would call everything stopped that still runs in the first (requirement
+/// 13.23).
+pub async fn reach(context: &Context) -> Result<(Engine, Described)> {
+    let holdings =
+        context.service().holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
+    let engine = context.engines.engine(&holdings.place)?;
+    let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
+    if described.id != holdings.engine_id {
+        return Err(Failure::new(
+            "conflict",
+            format!(
+                "another engine answers at {:?} than the one that service {} was registered on; its container may still run there",
+                holdings.place, context.name
+            ),
+        ));
+    }
+    Ok((engine, described))
+}
+/// `reach`, the helper image and the kernel. Lifecycle lock held: the kernel
+/// may need a probe.
+pub async fn site(context: &Context) -> Result<Site> {
+    let (engine, described) = reach(context).await?;
+    let helper = helper(context, &engine, &described).await?;
+    let kernel = probe::kernel(&engine, context.service(), &helper).await?;
+    Ok(Site { engine, described, helper, kernel })
+}
+/// The ID of the helper image, loaded when absent, under `LockName::Helper`.
+async fn helper(_context: &Context, _engine: &Engine, _described: &Described) -> Result<String> {
+    todo!()
+}
+
+/// Everything up to the judgement (design 17.8, each wake). Lifecycle lock
+/// held. No limit of its own but those of the calls: the image of the helper
+/// may have to be loaded.
+pub async fn prepare(context: &Context) -> Result<Prepared> {
+    let service = context.service();
+    let spec = service.spec()?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
+    let found = clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+    if found.service_ran {
+        output::note(&service.dir().join("logs"), "output was not received while Hamn was not running");
+    }
+    // `site` starts a distribution on Windows, so the first look at the memory
+    // there belongs before it.
+    let mut again = true;
+    loop {
+        let made = async {
+            let site = site(context).await?;
+            let container = objects::ensure(&site.engine, service, &site.helper, &spec).await?.id;
+            isolated(service, &site).await?;
+            Ok(Prepared { spec: spec.clone(), site, container })
+        }
+        .await;
+        match made {
+            Err(Failure { code, .. }) if code == "notFound" && std::mem::take(&mut again) => {}
+            made => return made,
+        }
+    }
+}
+/// Compares the conditions of the last pass and asks only when they differ.
+/// Lifecycle lock held.
+pub async fn isolated(service: Service<'_>, site: &Site) -> Result<()> {
+    let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
+    let id = holdings.network_id.clone().unwrap_or_default();
+    let network = site
+        .engine
+        .network(&id)
+        .await
+        .map_err(|fault| fault.failure("find the network"))?
+        .ok_or_else(|| Failure::new("notFound", "the network"))?;
+    let now = probe::conditions(&site.engine, &site.described, &network, &site.kernel.boot_id).await?;
+    if holdings.isolation.as_ref() == Some(&now) {
+        return Ok(());
+    }
+    probe::isolation(&site.engine, service, &site.helper, &network).await?;
+    service.update_holdings(|holdings| holdings.isolation = Some(now)).map(drop)
+}
+
+/// `Ok(Err(refusal))`: does not fit. The on-record exists after `Ok(Ok(_))`.
+pub async fn admit(context: &Context, prepared: &Prepared) -> Result<std::result::Result<Promise, Value>> {
+    admission::promise(&context.engines, context.service(), &prepared.site, &prepared.spec).await
+}
+
+/// Outer helper, then the service; returns when the engine says that it runs,
+/// and only then lets go of the promise. `watched` hears of its end once.
+pub async fn start(
+    context: &Context,
+    prepared: &Prepared,
+    mut promise: Promise,
+    relay: &Relay,
+    watched: impl FnOnce(Watched) + Send + 'static,
+) -> Result<Output> {
+    let engine = &prepared.site.engine;
+    promise.keep();
+    if !prepared.spec.connects.is_empty() {
+        let (id, attached) = run_helper(context, prepared, Object::OuterHelper).await?;
+        let ready = relay.outer(attached);
+        engine.start(&id).await.map_err(|fault| fault.failure("start the outer helper"))?;
+        tokio::time::timeout(Duration::from_secs(20), ready)
+            .await
+            .map_err(|_| "it did not open its addresses in 20 s".to_owned())
+            .and_then(|answer| answer.unwrap_or_else(|_| Err("it ended".into())))
+            .map_err(|reason| Failure::new("operationFailed", format!("the outer helper: {reason}")))?;
+    }
+    let attached = engine
+        .attach(&prepared.container, false)
+        .await
+        .map_err(|fault| fault.failure("read the output of the service"))?;
+    let output = Output::follow(attached, context.service().dir().join("logs"));
+    engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
+    drop(promise);
+    let (engine, id) = (engine.clone(), prepared.container.clone());
+    tokio::spawn(async move { watched(watch(&engine, &id).await) });
+    Ok(output)
+}
+/// Created, attached, not started.
+async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> Result<(String, Attached)> {
+    let service = context.service();
+    let (id, _) = prepared
+        .site
+        .engine
+        .create(&service.names().name(&object), helper_body(prepared, &object))
+        .await
+        .map_err(|fault| fault.failure("make a helper"))?;
+    let attached = prepared.site.engine.attach(&id, true).await.map_err(|fault| fault.failure("attach to a helper"))?;
+    Ok((id, attached))
+}
+fn helper_body(_prepared: &Prepared, _object: &Object) -> ContainerCreateBody {
+    todo!()
+}
+/// Until it does not run, then why. A service that ended before the question
+/// is answered the same way.
+async fn watch(engine: &Engine, id: &str) -> Watched {
+    let lost = |fault: Fault| Watched::Lost(format!("{fault:?}"));
+    if let Err(fault) = engine.wait(id).await {
+        return lost(fault);
+    }
+    match engine.container(id).await {
+        Ok(Some(end)) => Watched::Ended(Ended {
+            code: end.exit_code,
+            signal: (end.exit_code > 128).then(|| (end.exit_code - 128) as i32),
+            out_of_memory: end.out_of_memory,
+        }),
+        Ok(None) => Watched::Lost("someone removed the container".into()),
+        Err(fault) => lost(fault),
+    }
+}
+/// The inner helper; its READY comes from the relay. A service that has ended
+/// meanwhile is not an error here: `watched` reports it.
+pub async fn connect(context: &Context, prepared: &Prepared, relay: &Relay) -> Result<()> {
+    let connected = async {
+        let (id, attached) = run_helper(context, prepared, Object::InnerHelper).await?;
+        relay.inner(attached);
+        prepared.site.engine.start(&id).await.map_err(|fault| fault.failure("start the inner helper"))
+    }
+    .await;
+    match (&connected, prepared.site.engine.container(&prepared.container).await) {
+        (Err(_), Ok(Some(service))) if !service.running => Ok(()),
+        _ => connected,
+    }
+}
+/// Off in good order: SIGTERM to the service while its connections and output
+/// still flow, 3 s for what clients have to read, then the helpers; and then
+/// `clean` until the engine confirms it. Also right after a `start` that failed
+/// (`output` is `None` then) or a service that has ended by itself: what is off
+/// already is confirmed at once. Ends only with success; the driver's deadline
+/// drops it, or `None`: the engine cannot be reached and `stop` fired (design 17.3: a
+/// logout does not wait for it). `ask`: the service never answered; the result
+/// is the ports that it has open instead.
+pub async fn stop(
+    context: &Context,
+    prepared: &Prepared,
+    relay: &Relay,
+    output: Option<Output>,
+    ask: bool,
+    stop: &CancellationToken,
+) -> Option<Vec<u16>> {
+    let ports = if ask { relay.ports().await } else { Vec::new() };
+    let _ = prepared.site.engine.stop(&prepared.container, GRACE).await;
+    relay.finish(Duration::from_secs(3)).await;
+    if let Some(output) = output {
+        output.finish().await;
+    }
+    confirm(context, GRACE, stop).await.then_some(ports)
+}
+/// Off now: resets every connection first, since unread bytes keep the engine
+/// from ending a container.
+pub async fn force(context: &Context, relay: &Relay, stop: &CancellationToken) -> bool {
+    relay.cancel().await;
+    confirm(context, Duration::ZERO, stop).await
+}
+async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -> bool {
+    loop {
+        match clean(context, grace, Duration::from_secs(15), Probes::Leave).await {
+            Ok(_) => return true,
+            Err(failure) if failure.code == "dockerUnreachable" && stop.is_cancelled() => return false,
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+}
+/// The same for a wake, `vm start`, `vm stop`, ExecStopPost and the resident
+/// process: nothing of this service runs afterwards, and the on-record is gone.
+/// An engine whose place is off runs nothing and is not started for this. A
+/// definition or a record that cannot be read costs only its number: the
+/// labels find the containers that exist.
+pub async fn clean(context: &Context, grace: Duration, within: Duration, probes: Probes) -> Result<Found> {
+    let service = context.service();
+    let Some(holdings) = service.holdings()? else { return Ok(Found::default()) };
+    let mut found = Found::default();
+    if !context.engines.is_off(&holdings.place).await? {
+        let known: Vec<Number> = [
+            service.spec().ok().flatten().map(|spec| spec.number),
+            service.read::<Replacement>(Record::Replacement).ok().flatten().and_then(|record| number_of(&record)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let (engine, _) = reach(context).await?;
+        found = objects::quiet(&engine, service, &known, probes, grace, within)
+            .await
+            .map_err(|fault| fault.failure("stop what an earlier run left"))?;
+    }
+    service.remove(Record::On)?;
+    Ok(found)
+}
+pub fn number_of(_record: &Replacement) -> Option<Number> {
+    todo!()
+}

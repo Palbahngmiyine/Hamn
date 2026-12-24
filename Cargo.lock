@@ -855,6 +855,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "hamn-policy-sys",
+ "hyper",
+ "hyper-util",
  "jiff",
  "k8s-openapi",
  "kube",

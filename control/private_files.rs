@@ -43,16 +43,23 @@ pub fn read(path: &Path, cap: usize) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// A name beside `path` for its new content, for this call alone.
-fn temporary(path: &Path) -> io::Result<PathBuf> {
+/// A new file beside `path` for its new content, for this call alone. `create`
+/// fails when the file exists: a process with this number may have left it at a
+/// crash, or someone else may have planted it, so another name is tried.
+fn temporary(path: &Path, create: impl Fn(&Path) -> io::Result<File>) -> io::Result<(PathBuf, File)> {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stem = path.file_stem().ok_or_else(invalid)?;
-    Ok(path.with_file_name(format!(
-        ".{}-{}-{}.tmp",
-        stem.to_string_lossy(),
-        std::process::id(),
-        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )))
+    let stem = path.file_stem().ok_or_else(invalid)?.to_string_lossy();
+    loop {
+        let temp = path.with_file_name(format!(
+            ".{stem}-{}-{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match create(&temp) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result.map(|file| (temp, file)),
+        }
+    }
 }
 
 /// The lock of a file that stays: removing it would let two hold the lock, one
@@ -84,6 +91,10 @@ fn open(_: &Path, _: u64) -> io::Result<Option<File>> {
 }
 #[cfg(not(any(unix, windows)))]
 pub fn replace(_: &Path, _: &[u8]) -> io::Result<()> {
+    Err(unsupported())
+}
+#[cfg(not(any(unix, windows)))]
+pub fn remove(_: &Path) -> io::Result<()> {
     Err(unsupported())
 }
 
@@ -192,6 +203,13 @@ fn directory(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
+fn open_directory(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
 /// Creates the folder of `path`, but not one above it, and checks it.
 #[cfg(unix)]
 fn private_parent(path: &Path) -> io::Result<&Path> {
@@ -296,18 +314,15 @@ fn open(path: &Path, max_len: u64) -> io::Result<Option<File>> {
 /// link there is replaced, not followed.
 #[cfg(unix)]
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = private_parent(path)?;
     // Opening the directory first keeps the durability check tied to this directory.
-    let dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(parent)?;
-    let temp = temporary(path)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let dir = open_directory(private_parent(path)?)?;
+    let (temp, mut output) = temporary(path, |temp| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temp)
+    })?;
     let result = (|| {
         output.write_all(bytes)?;
         output.sync_all()?;
@@ -318,6 +333,25 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+/// Absent is success, also without a folder; the file is gone after a crash
+/// too. What it was is not looked at: a link is removed, not what it names.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "only services on the other systems remove a record"))]
+pub fn remove(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(invalid)?;
+    match directory(parent) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    }
+    let dir = open_directory(parent)?;
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    // Also for an absent one: an earlier call may have ended before this.
+    dir.sync_all()
 }
 
 /// Windows file access. Every handle is opened without
@@ -908,14 +942,15 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(invalid)?;
     let user = windows_files::current_user()?;
     windows_files::private_directory(parent, &user)?;
-    let temp = temporary(path)?;
-    // CREATE_NEW fails rather than reuse a name someone else planted.
-    let mut output = windows_files::open(
-        &temp,
-        windows_files::WRITE_DELETE,
-        windows_files::NEW,
-        Some(&user),
-    )?;
+    // CREATE_NEW fails rather than reuse a name that is there.
+    let (temp, mut output) = temporary(path, |temp| {
+        windows_files::open(
+            temp,
+            windows_files::WRITE_DELETE,
+            windows_files::NEW,
+            Some(&user),
+        )
+    })?;
     let result = (|| {
         output.write_all(bytes)?;
         output.sync_all()?;
@@ -926,6 +961,19 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+/// Absent is success, also without a folder. Windows has no call that brings
+/// the change of a folder to the disk, so a crash can bring the file back.
+#[cfg(windows)]
+pub fn remove(path: &Path) -> io::Result<()> {
+    let user = windows_files::current_user()?;
+    let removed = windows_files::existing_directory(path.parent().ok_or_else(invalid)?, &user)
+        .and_then(|_folder| fs::remove_file(path));
+    match removed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -968,6 +1016,58 @@ mod tests {
         replace(&path, b"1234").unwrap();
         assert_eq!(read(&path, 3).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(folder.names(), ["one.json"], "no temporary file is left");
+    }
+
+    #[test]
+    fn a_name_that_a_crash_left_is_passed_over_and_not_touched() {
+        let folder = Folder::new("left");
+        let path = folder.0.join("records/one.json");
+        replace(&path, b"1").unwrap();
+        // More than all tests of this process use up.
+        let left: Vec<_> =
+            (0..1000).map(|n| path.with_file_name(format!(".one-{}-{n}.tmp", std::process::id()))).collect();
+        for name in &left {
+            fs::write(name, "left").unwrap();
+        }
+        replace(&path, b"2").unwrap();
+        assert_eq!(read(&path, 9).unwrap().unwrap(), b"2");
+        assert!(left.iter().all(|name| fs::read(name).unwrap() == b"left"));
+        assert_eq!(folder.names().len(), left.len() + 1);
+    }
+
+    #[test]
+    fn an_absent_file_is_removed_already_and_a_folder_never() {
+        let folder = Folder::new("remove");
+        let path = folder.0.join("records/one.json");
+        remove(&path).unwrap();
+        replace(&path, b"1").unwrap();
+        replace(&path.with_file_name("two.json"), b"2").unwrap();
+        for _ in 0..2 {
+            remove(&path).unwrap();
+            assert_eq!(folder.names(), ["two.json"]);
+        }
+        fs::create_dir(&path).unwrap();
+        remove(&path).unwrap_err();
+        assert!(path.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_link_keeps_its_target_and_a_shared_folder_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let folder = Folder::new("remove-link");
+        let (path, outside) = (folder.0.join("records/one.json"), folder.0.join("outside"));
+        replace(&path, b"1").unwrap();
+        fs::write(&outside, "kept").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(remove(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(path.is_symlink());
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        remove(&path).unwrap();
+        assert!(!path.is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"kept");
     }
 
     #[test]

@@ -7,6 +7,28 @@ mod helper_image;
 #[cfg_attr(not(test), allow(dead_code, reason = "tools/hamn-dev and build.rs use the rest"))]
 mod helper_kit;
 
+/// Services as containers of a Docker Engine, on Linux and Windows: a request
+/// comes in at `commands`, a process that systemd or Hamn starts at `modes`.
+/// macOS has service VMs instead, and only runs the tests.
+macro_rules! containers {
+    ($($module:ident)*) => {$(
+        #[cfg(any(not(target_os = "macos"), test))]
+        #[allow(dead_code, reason = "bodies that are still `todo!()` use nothing; goes with the last of them")]
+        pub mod $module;
+    )*};
+}
+containers! {
+    commands view apply replace switch
+    address modes systemd resident driver listener wake
+    objects data_owner image admission probe relay mesh conn mux output
+    engine transport store spec clock
+}
+#[cfg(test)]
+#[allow(dead_code, reason = "the tests that use it come with those bodies")]
+mod fake_engine;
+#[cfg(test)]
+mod send_check;
+
 use crate::{
     model::{Failure, Request, Result},
     platform,
