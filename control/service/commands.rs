@@ -3,7 +3,7 @@
 //! CLI or TUI. The order of locks inside a start or an end is `switch`'s.
 use super::{
     address::Openers,
-    admission, apply,
+    admission, apply, distributions,
     engine::{Engine, Engines},
     mesh::Mesh,
     objects, output,
@@ -16,6 +16,7 @@ use super::{
     store::{LockName, Record, Replacement, Service, Store},
     switch::{self, Purpose},
     wake::{self, Context},
+    wsl,
 };
 use crate::{
     build_text::patterns,
@@ -97,6 +98,8 @@ async fn obey(
     };
     if operation == "vm apply" {
         let (request, name) = registration(request, until).map_err(|failure| apply::at("definition", failure))?;
+        let admitted = distributions::admits(&engines.windows, &store, &name, &request.definition).await;
+        admitted.map_err(|failure| apply::at("definition", failure))?;
         return apply::apply(&context(&name)?, openers, request, cancel, events.as_ref()).await;
     }
     let name = request.profile.as_deref().ok_or_else(|| Failure::new("invalidRequest", "--profile is required"))?;
@@ -166,6 +169,8 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
         return Err(invalid(format!("{file} is the definition of service {name}, and --profile names another one")));
     }
     let folder = path.parent().unwrap_or(&path).to_owned();
+    // The form of a resolved path there takes no `/` and no `..` after it.
+    let folder = if cfg!(windows) { wsl::plain(&folder).map_or(folder, Into::into) } else { folder };
     Ok((apply::Request { definition, folder, dry_run: request.dry_run, start: request.start, until }, name))
 }
 

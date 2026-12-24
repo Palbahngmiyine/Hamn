@@ -1,21 +1,26 @@
-//! Windows backend: WSL 2 distributions the user installed (Requirement 5).
+//! Windows backend: services, which are containers, and the WSL 2 distributions
+//! the user installed (Requirement 5). `service::distributions` tells whose a
+//! name is, and a command for a service goes to `service::commands`.
 //!
-//! Hamn owns no state here: WSL owns each distribution, and Hamn reads and
+//! Hamn owns no state of a distribution: WSL does, and Hamn reads and
 //! changes it only by running `wsl.exe`. Every decision about its output is
 //! a pure function in `wsl_parse`, tested on every OS; this file only runs
-//! the processes. The policy table admits `vm list|status|start|stop`; any
+//! the processes. A distribution has `vm list|status|start|stop`; any
 //! other operation is refused here too rather than trusting the caller.
 //!
-//! Deadlines: `vm list` and `vm status` stop at the request's timeout.
-//! `vm start` and `vm stop` arrive through `call_control`, which `service`
-//! does not wrap in a timeout, so they also stop at the request's timeout
-//! or when `cancel` fires, with `outcomeUnknown`.
+//! Deadlines of a distribution: `vm list` and `vm status` stop at the
+//! request's timeout. `vm start` and `vm stop` arrive through `call_control`,
+//! which `service` does not wrap in a timeout, so they also stop at the
+//! request's timeout or when `cancel` fires, with `outcomeUnknown`.
 
 use super::wsl_parse::{self, unavailable};
 use super::{CURRENT, policy};
-use crate::model::{Failure, Request, Result};
+use crate::{
+    model::{Failure, Request, Result},
+    service::{address::Openers, commands::dispatch, distributions, engine::Engines, store::Store},
+};
 use serde_json::Value;
-use std::process::Stdio;
+use std::{process::Stdio, sync::Arc};
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::time::Instant;
@@ -25,31 +30,69 @@ use tokio_util::sync::CancellationToken;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How often `vm start` reads the list while it waits for `Running`.
 const START_POLL: Duration = Duration::from_millis(250);
+/// How long `vm list` waits for the distributions when it has services to show.
+const SOON: Duration = Duration::from_secs(10);
 
 pub(super) async fn call(request: &Request) -> Result<Value> {
     let operation = request.operation();
-    let deadline = deadline(request);
+    let cancel = CancellationToken::new();
+    if operation == "vm list" {
+        return everything(request).await;
+    }
+    if is_for_a_service(request)? {
+        return services(request, &cancel, None).await;
+    }
     match operation.as_str() {
-        "vm list" => {
-            let distros = list(deadline, None).await?;
-            Ok(Value::Array(distros.iter().map(wsl_parse::Distro::row).collect()))
-        }
         "vm status" => {
-            let distros = list(deadline, None).await?;
+            let distros = list(deadline(request), None).await?;
             Ok(wsl_parse::find(&distros, profile(request)?)?.row())
         }
+        "vm logs" => Err(distributions::no_service(&operation, profile(request)?)),
         _ => Err(not_on_windows(&operation)),
     }
+}
+
+/// The rows of `vm list`.
+async fn everything(request: &Request) -> Result<Value> {
+    let services = if has_home() { services(request, &CancellationToken::new(), None).await? } else { Value::Null };
+    let services = services.as_array().cloned().unwrap_or_default();
+    let mut until = deadline(request);
+    if !services.is_empty() {
+        // They are not kept back by a WSL that hangs.
+        until = until.min(Instant::now() + SOON);
+    }
+    distributions::rows(services, list(until, None).await)
+}
+async fn services(
+    request: &Request,
+    cancel: &CancellationToken,
+    events: Option<&crate::stream::Events>,
+) -> Result<Value> {
+    dispatch(&Engines::default(), &Openers::default(), request, cancel, events.cloned()).await
+}
+fn is_for_a_service(request: &Request) -> Result<bool> {
+    match request.operation().as_str() {
+        "vm apply" | "vm schema" => Ok(true),
+        // Then there is none, and a distribution needs no folder.
+        operation => Ok(has_home() && distributions::is_service(&Store::open()?, operation, profile(request)?)?),
+    }
+}
+fn has_home() -> bool {
+    super::has_home(super::config_home(true, |name| std::env::var_os(name)).as_deref())
 }
 
 pub(super) async fn call_control(
     request: &Request,
     cancel: &CancellationToken,
-    _events: Option<&crate::stream::Events>,
+    events: Option<&crate::stream::Events>,
 ) -> Result<Value> {
     let operation = request.operation();
     let deadline = deadline(request);
+    if is_for_a_service(request)? {
+        return services(request, cancel, events).await;
+    }
     match operation.as_str() {
+        "vm delete" | "vm reset" => Err(distributions::no_service(&operation, profile(request)?)),
         "vm start" => start(request, deadline, cancel).await,
         "vm stop" => stop(request, deadline, cancel).await,
         _ => Err(not_on_windows(&operation)),
@@ -146,18 +189,36 @@ fn hold(name: &str) -> Result<Child> {
 
 /// Stops only this distribution (`wsl.exe --terminate`), never `--shutdown`.
 /// Only `Stopped` skips `--terminate`; a transitional state such as
-/// `Exporting` is terminated like `Running`.
+/// `Exporting` is terminated like `Running`. The services that run in it are told
+/// first; `stoppedServices` names those that were on.
 async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) -> Result<Value> {
     let distros = list(deadline, Some(cancel)).await?;
     let distro = wsl_parse::find(&distros, profile(request)?)?;
     wsl_parse::check_targetable(distro)?;
     let name = distro.name.as_str();
-    if distro.stopped() {
-        return Ok(distro.row());
+    // Also of one that is off: a service that failed there is started again
+    // after some time.
+    let services = async {
+        if !has_home() {
+            return Ok(Vec::new());
+        }
+        distributions::rest(&Arc::new(Store::open()?), &Openers::default(), name).await
+    };
+    let services = tokio::select! {
+        services = services => services?,
+        _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
+        _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
+    };
+    let mut row = distro.row();
+    if !distro.stopped() {
+        run(&["--terminate", name], deadline, Some(cancel)).await?;
+        let distros = list(deadline, Some(cancel)).await?;
+        row = wsl_parse::find(&distros, name)?.row();
     }
-    run(&["--terminate", name], deadline, Some(cancel)).await?;
-    let distros = list(deadline, Some(cancel)).await?;
-    Ok(wsl_parse::find(&distros, name)?.row())
+    if !services.is_empty() {
+        row["stoppedServices"] = services.into();
+    }
+    Ok(row)
 }
 
 /// The registered distributions. With none, `--list --verbose` fails with
@@ -253,7 +314,7 @@ fn not_on_windows(operation: &str) -> Failure {
     policy::unsupported(
         CURRENT,
         operation,
-        "on Windows Hamn only lists, starts and stops existing WSL 2 distributions",
+        "on Windows Hamn runs services in containers, and lists, starts and stops existing WSL 2 distributions",
     )
 }
 

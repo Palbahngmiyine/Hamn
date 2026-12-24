@@ -404,6 +404,9 @@ async fn keep(
             }
         };
         left |= end == End::Unconfirmed;
+        // Written while it ran, by a `vm stop <distribution>` that did not reach
+        // this process.
+        again = again && !rests(&host.store, &context.name);
     }
 }
 /// What systemd has `service-clean` do between two runs, whether the service is

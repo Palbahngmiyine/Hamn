@@ -18,7 +18,7 @@ macro_rules! containers {
     )*};
 }
 containers! {
-    commands view apply replace switch
+    commands view apply replace switch distributions
     address modes systemd resident driver listener wake
     objects data_owner image admission probe relay mesh conn mux output
     engine transport wsl login store spec folders plan clock

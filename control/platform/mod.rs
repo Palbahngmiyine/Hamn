@@ -99,6 +99,15 @@ pub fn is_service_profile(profile: &str) -> bool {
     }
 }
 
+/// Without a home folder, as in some containers, there can be no service, and
+/// a list of them is empty rather than a failure.
+#[cfg(not(target_os = "macos"))]
+pub fn has_home(home: Option<&std::ffi::OsStr>) -> bool {
+    home.map(std::path::Path::new).is_some_and(|home| {
+        home.is_absolute() && !matches!(home.metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Resolve the home for preferences and kubeconfig. Keep Unix HOME semantics.
 /// On Windows an empty setting must never select the working directory.
 pub fn config_home(

@@ -50,7 +50,7 @@ pub struct Bench {
     pub engines: Engines,
     home: TestHome,
     /// Of what is registered; `None`: that of `TestHome::add`.
-    place: Option<Place>,
+    pub place: Option<Place>,
 }
 fn second_place() -> Place {
     Place::Unix("/second/docker.sock".into())

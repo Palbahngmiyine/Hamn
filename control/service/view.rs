@@ -9,17 +9,18 @@ use super::{
     clock,
     driver::Report,
     engine::Engines,
-    policy::{Definition, Limits, Listen, identity::Object},
+    policy::{Definition, Limits, Listen, identity::Object, system::System},
     spec::Spec,
     store::{Holdings, Kind, Outcome, Record, Replacement, Service, Store},
     switch::{self, Started},
     wake::{self, Context},
+    wsl,
 };
 use crate::{
     model::{Failure, Result},
     query_process,
 };
-use futures_util::future::{join, join_all};
+use futures_util::future::{join_all, join3};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -36,7 +37,16 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     // Unreadable: the row says so.
     let connects = service.spec().ok().flatten().map(|spec| spec.connects).unwrap_or_default();
     let targets = join_all(connects.iter().map(|name| target(store, openers, name, until)));
-    let (drawn, targets) = join(draw(store, &context.engines, openers, &[&context.name], true, until), targets).await;
+    // Requirement 15.4. No answer of WSL is nobody's failure here.
+    let beside = async {
+        if store.system != System::Windows {
+            return None;
+        }
+        let distributions = timeout_at(until, context.engines.windows.distributions()).await.ok()?.ok()?;
+        wsl::namesake(&context.name, &distributions).map(wsl::beside)
+    };
+    let (drawn, targets, beside) =
+        join3(draw(store, &context.engines, openers, &[&context.name], true, until), targets, beside).await;
     let Drawn { mut row, spec, report } =
         drawn.into_iter().next().ok_or_else(|| switch::missing(&context.name))?;
     let counts = report.and_then(|report| report.counts);
@@ -86,6 +96,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     if is_open && row["openedBy"] == json!(Kind::Resident) {
         warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start".into());
     }
+    warnings.extend(beside.as_deref());
     if let Some(started) = started {
         let targets = started.targets.iter();
         let targets = targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message}));

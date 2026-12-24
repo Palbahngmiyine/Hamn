@@ -11,6 +11,7 @@ use crate::{
     model::{Failure, Result},
     platform,
 };
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{future::Future, io, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -108,6 +109,47 @@ impl Openers {
             return kinds.into_iter().map(given).collect();
         }
         kinds.into_iter().map(opener).collect()
+    }
+    /// Of these services, ends the runs of those that this opener holds and has
+    /// none begin again by itself. Gives the names of those that were on, once
+    /// they are off or `within` has passed. A failure is one to write it down;
+    /// what a process that does not answer keeps on stays on.
+    pub async fn rest(&self, store: &Arc<Store>, mut names: Vec<String>, within: Duration) -> Result<Vec<String>> {
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        #[cfg(test)]
+        let opener = self.instead.clone().unwrap_or(opener);
+        let listed = resident::listed(store)?.open;
+        names.retain(|name| listed.contains_key(name));
+        if names.is_empty() {
+            return Ok(names);
+        }
+        let is_on = async |name: &String| {
+            let status = opener.ask(false, Command::Status { service: name.clone() });
+            let answer = tokio::time::timeout(Duration::from_secs(2), status).await;
+            matches!(answer, Ok(Ok(Some(answer))) if answer["state"].as_str().is_some_and(|state| !state.is_empty()))
+        };
+        let on = join_all(names.iter().map(&is_on)).await;
+        resident::change_list(store, |open| {
+            for name in &names {
+                // One that was closed since stays closed.
+                if let Some(entry) = open.get_mut(name) {
+                    entry.do_not_wake = true;
+                }
+            }
+        })
+        .await?;
+        let ended = async {
+            for told in join_all(names.iter().map(|name| opener.ask(false, Command::Sync { service: name.clone() }))).await {
+                if let Err(failure) = told {
+                    crate::query_process::report(failure.message);
+                }
+            }
+            while join_all(names.iter().map(&is_on)).await.contains(&true) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let _ = tokio::time::timeout(within, ended).await;
+        Ok(names.into_iter().zip(on).filter_map(|(name, on)| on.then_some(name)).collect())
     }
     /// For `vm list` (requirement 5.6): closes what is open for a service that
     /// is not there. Files only, when there is none.
