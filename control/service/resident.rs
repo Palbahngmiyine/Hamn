@@ -6,8 +6,8 @@ use super::{
     engine::Engines,
     mesh::Mesh,
     objects::{GRACE, Probes},
-    policy::Listening,
-    store::Store,
+    policy::{Listen, Listening},
+    store::{LockName, Store},
     wake::{self, Context},
 };
 use crate::model::{Failure, Result};
@@ -60,14 +60,80 @@ struct Open {
     stop: CancellationToken,
     poke: tokio::sync::mpsc::Sender<Poke>,
     status: watch::Receiver<Status>,
+    listen: Option<Listen>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Host {
-    pub fn new(_store: Arc<Store>, _engines: Engines, _limits: super::policy::MachineLimits) -> Arc<Self> {
-        todo!()
+    pub fn new(store: Arc<Store>, engines: Engines, limits: super::policy::MachineLimits) -> Arc<Self> {
+        let mesh = Mesh::Channels(store.clone(), Arc::default());
+        Arc::new(Self { store, engines, mesh, open: Mutex::default(), limits })
     }
-    pub async fn command(self: &Arc<Self>, _command: Command) -> Result<Value> {
-        todo!()
+    pub async fn command(self: &Arc<Self>, command: Command) -> Result<Value> {
+        match command {
+            Command::Status { service } => {
+                let status = self.open.lock().unwrap().get(&service).map(|open| open.status.borrow().clone());
+                let status = status.ok_or_else(|| Failure::new("notFound", "its address is not open"))?;
+                Ok(serde_json::to_value(driver::report(&status).await).expect("a report is JSON"))
+            }
+            Command::Sync { service } => self.sync(service).await.map(|()| Value::Null),
+            Command::Halt { service } => {
+                self.halt(&service).await;
+                Ok(Value::Null)
+            }
+            Command::Wake { service } => {
+                let pokes = self.open.lock().unwrap().get(&service).map(|open| open.poke.clone());
+                let sent = match pokes {
+                    Some(pokes) => pokes.send(Poke::Wake).await.is_ok(),
+                    None => false,
+                };
+                if !sent {
+                    return Err(Failure::new("operationFailed", "its address is not open"));
+                }
+                Ok(Value::Null)
+            }
+        }
+    }
+    async fn halt(&self, name: &str) {
+        let open = self.open.lock().unwrap().remove(name);
+        if let Mesh::Channels(_, queues) = &self.mesh {
+            queues.lock().unwrap().remove(name);
+        }
+        if let Some(open) = open {
+            open.stop.cancel();
+            let _ = open.task.await;
+        }
+    }
+    async fn sync(self: &Arc<Self>, name: String) -> Result<()> {
+        let Some(entry) = self.store.open_list()?.open.remove(&name) else {
+            self.halt(&name).await;
+            return Ok(());
+        };
+        let spec = self.store.service(&name)?.spec()?.ok_or_else(|| super::switch::missing(&name))?;
+        let poke = {
+            let open = self.open.lock().unwrap();
+            open.get(&name).filter(|open| open.listen == spec.listen).map(|open| open.poke.clone())
+        };
+        if let Some(poke) = poke {
+            if entry.do_not_wake {
+                let _ = poke.send(Poke::Rest).await;
+            }
+            return Ok(());
+        }
+        self.halt(&name).await;
+        let (queue, calls) = tokio::sync::mpsc::channel(64);
+        let listener = super::listener::Listener::bind(spec.listen, calls)
+            .map_err(|error| Failure::new("operationFailed", format!("cannot open the address of {name}: {error}")))?;
+        if let Mesh::Channels(_, queues) = &self.mesh {
+            queues.lock().unwrap().insert(name.clone(), queue);
+        }
+        let (poke, pokes) = tokio::sync::mpsc::channel(1);
+        let (sender, status) = watch::channel(Status::default());
+        let stop = CancellationToken::new();
+        let life =
+            keep(self.clone(), name.clone(), listener, pokes, sender, stop.clone(), spec.idle_ms == 0, false);
+        let open = Open { stop, poke, status, listen: spec.listen, task: tokio::spawn(life) };
+        self.open.lock().unwrap().insert(name, open);
+        Ok(())
     }
     /// Opens every entry of the open list that counts after this boot; `login`:
     /// only those with atLogin. Answers commands at once. Ends when none is
@@ -111,12 +177,27 @@ async fn keep(
     }
 }
 /// `do_not_wake` of the open list.
-fn rests(_store: &Store, _name: &str) -> bool {
-    todo!()
+fn rests(store: &Store, name: &str) -> bool {
+    store.open_list().is_ok_and(|list| list.open.get(name).is_some_and(|entry| entry.do_not_wake))
 }
 /// Clears it, when it is set: a connection or a `vm start` came.
-fn wakes(_store: &Store, _name: &str) {
-    todo!()
+fn wakes(store: &Store, name: &str) {
+    let clear = || {
+        if !rests(store, name) {
+            return Ok(());
+        }
+        let held = store
+            .try_lock(LockName::OpenList)?
+            .ok_or_else(|| Failure::new("conflict", "the list of open services is in use"))?;
+        let mut list = store.open_list()?;
+        if let Some(entry) = list.open.get_mut(name) {
+            entry.do_not_wake = false;
+        }
+        store.set_open_list(&list, &held)
+    };
+    if let Err(failure) = clear() {
+        eprintln!("hamn: {}", failure.message);
+    }
 }
 /// The commands' side of the channel.
 #[derive(Clone)]
