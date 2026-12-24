@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 mod helper;
 mod http;
+mod rules;
 mod tests;
 
 /// `Before`: the change is not made. `After`: it is made. `attach` changes
