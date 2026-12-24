@@ -52,7 +52,9 @@ Build from source with `cargo build --locked -p hamn`. Use the binary in
 `target/debug` (`hamn.exe` on Windows). The installer above is for macOS.
 For TUI browsing, install the Docker CLI or kubectl for the view you use.
 
-- Linux uses the host kernel. `hamn --headless vm list` returns an empty list.
+- Linux uses the host kernel and has no Hamn VM. An image can run there as a
+  [service](#run-one-image-as-a-service-on-linux) in a container, and
+  `hamn --headless vm list` lists the services.
 - Windows lists existing WSL distributions. Use `vm status`, `vm start` or
   `vm stop` with `--profile <distribution>`. Start and stop require WSL 2
   and `--yes`. Each start leaves a `sleep` process in the distribution.
@@ -199,6 +201,63 @@ What to know:
 
 In the VM panel (**v**), **s** starts a service, **t** stops it and **l**
 shows its logs.
+
+## Run one image as a service on Linux
+
+The definition file and the commands are those of
+[macOS](#run-one-image-as-a-service-on-macos). A service is a container of the
+Docker Engine that this computer already has, and not a VM. You need Docker 25
+or later and the right to use it; Hamn itself needs no root.
+
+```sh
+hamn --headless vm schema
+hamn --headless vm apply --profile web --file web.yaml --dry-run
+hamn --headless vm apply --profile web --file web.yaml --start --yes
+hamn --headless vm status --profile web
+```
+
+What is different from macOS:
+
+- Every `image.profile` means the same engine: that of `DOCKER_HOST`, or
+  `/var/run/docker.sock`. An engine on another computer (`tcp://`, `ssh://`) is
+  refused. The service stays with the engine that it was registered on.
+- A service shares the kernel with every other container; on macOS it has one
+  of its own. It gets the default rights of a Docker container without
+  `CAP_NET_RAW`, a network of its own and no published port. Hamn checks that
+  other containers cannot connect to it, at the first start and after a change
+  of the engine, its default network or a reboot; such a start takes about
+  5 seconds longer. If the check fails, the service does not start. Programs on
+  this computer can reach the container by its IP address, also without
+  `listen`.
+- The files outside the data volume are in the container. They are lost when the
+  image, `rootGiB`, `env`, `secretEnv`, `command`, `args`, `connects` or the
+  place of `data` changes, and with `vm reset`, `vm delete`,
+  `docker container prune` and `docker system prune`.
+- The values of `env` and `secretEnv` can be read with `docker inspect` by
+  everyone who can use the engine.
+- `rootGiB` and `data.sizeGiB` are not applied: Docker sets no limit there.
+  `cpus` cannot be more than the engine has. `vm status` lists what does not
+  apply in `notApplied`.
+- `vm delete` keeps the data volume, and `vm delete --purge` removes it. If the
+  volume is missing, for example after `docker volume prune --all`, the service
+  does not start with an empty one but fails.
+
+The address of a sleeping service stays open in one of two ways. `openedBy` of
+`vm status` tells which:
+
+- `systemd`: a socket of your systemd user manager. No Hamn process runs while
+  the service sleeps. The user manager ends some seconds after your last logout,
+  and the addresses with it. To keep them open, run `loginctl enable-linger`,
+  which can need administrator rights; Hamn does not change this setting.
+- `resident`: without a systemd user manager, one process, `hamn service-host`,
+  opens the addresses of all services. When it ends, no service wakes until the
+  next `vm start`. `atLogin: true` is refused there.
+
+The state `closed` means that the address was lost. `reason` tells why, and
+`vm start` opens it again.
+
+In the Containers workspace, **v** lists the services. **s** starts the selected
+one, **t** stops it, **l** shows its logs and **Enter** its details.
 
 ## Development
 

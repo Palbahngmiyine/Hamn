@@ -52,7 +52,9 @@ docker compose up -d
 `hamn`(Windows에서는 `hamn.exe`)을 실행합니다. 위 설치기는 macOS 전용입니다.
 TUI에서 사용할 화면에 따라 Docker CLI나 kubectl을 설치합니다.
 
-- Linux에서는 호스트 커널을 사용합니다. `hamn --headless vm list`는 빈 목록을 반환합니다.
+- Linux에서는 호스트 커널을 사용하며 Hamn VM이 없습니다. 이미지를 컨테이너
+  [서비스](#linux에서-이미지-하나를-서비스로-실행하기)로 실행할 수 있고,
+  `hamn --headless vm list`는 서비스를 나열합니다.
 - Windows에서는 설치된 WSL 배포판을 나열합니다. `vm status`, `vm start`,
   `vm stop`에 `--profile <배포판 이름>`을 지정합니다. 시작과 중지에는 WSL 2와
   `--yes`가 필요합니다. 시작할 때마다 배포판에 `sleep` 프로세스가 하나씩 남습니다.
@@ -182,6 +184,61 @@ hamn --headless vm apply --profile web --file web.yaml --start --yes
 
 VM 패널(**v**)에서 **s**는 서비스를 시작하고, **t**는 멈추고, **l**은 로그를
 보여 줍니다.
+
+## Linux에서 이미지 하나를 서비스로 실행하기
+
+정의 파일과 명령은 [macOS](#macos에서-이미지-하나를-서비스로-실행하기)와 같습니다.
+서비스는 VM이 아니라 이 컴퓨터에 이미 있는 Docker Engine의 컨테이너입니다.
+Docker 25 이상과 그 엔진을 쓸 권한이 필요합니다. Hamn 자체에는 root 권한이
+필요하지 않습니다.
+
+```sh
+hamn --headless vm schema
+hamn --headless vm apply --profile web --file web.yaml --dry-run
+hamn --headless vm apply --profile web --file web.yaml --start --yes
+hamn --headless vm status --profile web
+```
+
+macOS와 다른 점:
+
+- `image.profile`에 어떤 이름을 적어도 같은 엔진을 씁니다. `DOCKER_HOST`의 엔진이며,
+  없으면 `/var/run/docker.sock`입니다. 다른 컴퓨터의 엔진(`tcp://`, `ssh://`)은
+  거부합니다. 서비스는 등록할 때의 엔진을 계속 씁니다.
+- 서비스는 다른 컨테이너와 커널을 공유합니다. macOS에서는 서비스마다 커널이
+  따로 있습니다. 컨테이너는 Docker의 기본 권한에서 `CAP_NET_RAW`를 뺀 권한과 전용
+  네트워크를 받고, 공개하는 포트는 없습니다. Hamn은 다른 컨테이너가 서비스에 연결할 수
+  없는지 확인합니다. 처음 시작할 때와, 엔진이나 엔진의 기본 네트워크가 바뀌거나 재부팅한
+  뒤에 확인하며, 이때는 시작이 약 5초 더 걸립니다. 확인에 실패하면 서비스를 시작하지
+  않습니다. 이 컴퓨터의 프로그램은 `listen`이 없어도 컨테이너의 IP 주소로 연결할 수
+  있습니다.
+- 데이터 볼륨 밖의 파일은 컨테이너에 있습니다. 이미지, `rootGiB`, `env`, `secretEnv`,
+  `command`, `args`, `connects`, `data`의 위치가 바뀌면 사라집니다. `vm reset`,
+  `vm delete`, `docker container prune`, `docker system prune`을 실행해도 사라집니다.
+- `env`와 `secretEnv`의 값은 엔진을 쓸 수 있는 사람이면 누구나 `docker inspect`로 볼 수
+  있습니다.
+- `rootGiB`와 `data.sizeGiB`는 적용되지 않습니다. Docker가 그 크기를 제한하지 않습니다.
+  `cpus`는 엔진의 CPU 수를 넘을 수 없습니다. 적용되지 않는 설정은 `vm status`의
+  `notApplied`에 나옵니다.
+- `vm delete`는 데이터 볼륨을 남기고, `vm delete --purge`는 지웁니다.
+  `docker volume prune --all` 등으로 볼륨이 없어지면 빈 볼륨으로 시작하지 않고
+  실패합니다.
+
+잠든 서비스의 주소를 열어 두는 방법은 두 가지이며, `vm status`의 `openedBy`로 알 수
+있습니다.
+
+- `systemd`: systemd 사용자 관리자의 소켓이 엽니다. 서비스가 잠든 동안 실행 중인 Hamn
+  프로세스가 없습니다. 마지막으로 로그아웃하고 몇 초 뒤에 사용자 관리자가 끝나며, 주소도
+  함께 닫힙니다. 계속 열어 두려면 `loginctl enable-linger`를 실행하세요. 관리자 권한이
+  필요할 수 있으며, Hamn은 이 설정을 바꾸지 않습니다.
+- `resident`: systemd 사용자 관리자가 없으면 `hamn service-host` 프로세스 하나가 모든
+  서비스의 주소를 엽니다. 이 프로세스가 끝나면 다음 `vm start`까지 어떤 서비스도 깨어나지
+  않습니다. 이 경우 `atLogin: true`는 거부합니다.
+
+상태 `closed`는 주소가 닫혔다는 뜻입니다. `reason`이 이유를 알려 주고, `vm start`로
+다시 엽니다.
+
+Containers 화면에서 **v**를 누르면 서비스 목록이 나옵니다. **s**는 선택한 서비스를
+시작하고, **t**는 멈추고, **l**은 로그를, **Enter**는 자세한 상태를 보여 줍니다.
 
 ## 개발
 
