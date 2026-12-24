@@ -47,9 +47,11 @@ pub struct Windows {
 #[cfg(test)]
 pub struct Fake {
     pub available_bytes: std::sync::Mutex<Option<u64>>,
-    /// `Err`: what `wsl.exe` prints when it ends with 1.
-    pub wsl: Box<dyn Fn(&[&str]) -> std::result::Result<String, String> + Send + Sync>,
+    pub wsl: Box<Wsl>,
 }
+/// What `wsl.exe` prints; `Err`: when it ends with 1.
+#[cfg(test)]
+type Wsl = dyn Fn(&[&str]) -> std::result::Result<String, String> + Send + Sync;
 
 /// An engine for `image.profile`, and what the user has to hear of the choice.
 #[derive(Debug, PartialEq, Eq)]

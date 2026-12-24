@@ -163,7 +163,7 @@ fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
 
 /// What came of `prepare`.
 pub enum Ready {
-    Prepared(Prepared),
+    Prepared(Arc<Prepared>),
     /// Windows has no memory for it, and nothing was started to find that out.
     Refused { idle_ms: u64, refusal: Value },
 }
@@ -207,7 +207,7 @@ pub async fn prepare(context: &Context) -> Result<Ready> {
             let site = site(context).await?;
             let container = objects::ensure(&site, service, &spec).await?.id;
             let isolation = isolated(service, &site).await?;
-            Ok(Ready::Prepared(Prepared { spec: spec.clone(), site, container, isolation }))
+            Ok(Ready::Prepared(Arc::new(Prepared { spec: spec.clone(), site, container, isolation })))
         }
         .await;
         match made {

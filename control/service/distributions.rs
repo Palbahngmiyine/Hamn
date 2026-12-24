@@ -236,6 +236,29 @@ mod tests {
         assert!(!listed(&bench.store).unwrap().open["always"].do_not_wake);
     }
 
+    /// Its definition was damaged while it runs, and it would start the
+    /// distribution again.
+    #[tokio::test]
+    async fn a_service_without_a_readable_definition_is_stopped_as_well() {
+        let (bench, wsl) = Bench::in_wsl("d-broken").await;
+        for name in ["broken", "other"] {
+            bench.add(name, &bench.app, "").await;
+            change_list(&bench.store, |open| { open.insert(name.into(), Default::default()); }).await.unwrap();
+            bench.host.command(crate::service::resident::Command::Sync { service: name.into() }).await.unwrap();
+        }
+        let state = async |name| bench.report(name).await.unwrap().state;
+        until("on", async || state("broken").await == "running" && state("other").await == "running").await;
+        bench.home.add("broken", "no definition");
+        assert_eq!(bench.openers.rest(&bench.store, vec!["broken".into()], ENDS).await.unwrap(), ["broken"]);
+        wsl.turn("Ubuntu", false);
+        bench.engine.off(true);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(state("broken").await, "");
+        assert!(listed(&bench.store).unwrap().open["broken"].do_not_wake);
+        // What it would do as well.
+        until("another try", async || state("other").await == "starting").await;
+    }
+
     /// The record comes before the end of the distribution, or there is none.
     #[tokio::test]
     async fn a_distribution_stays_on_when_its_services_cannot_be_told() {

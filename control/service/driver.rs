@@ -403,7 +403,7 @@ impl Driver<'_> {
                 }
                 Done::Prepared(Ok(Ready::Prepared(prepared))) => {
                     let idle_ms = prepared.spec.idle_ms;
-                    self.prepared = Some(Arc::new(prepared));
+                    self.prepared = Some(prepared);
                     Event { idle_ms, ..EventType::Prepared.into() }
                 }
                 Done::Admitted(Ok(Ok(promise))) => {

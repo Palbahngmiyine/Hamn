@@ -48,7 +48,7 @@ pub struct Bench {
     pub openers: Openers,
     pub host: Arc<Resident>,
     pub engines: Engines,
-    home: TestHome,
+    pub home: TestHome,
     /// Of what is registered; `None`: that of `TestHome::add`.
     pub place: Option<Place>,
 }

@@ -215,13 +215,15 @@ impl Host {
             self.close(name).await;
             return Ok(());
         };
+        // Whatever became of its definition: a run that went on would turn the
+        // distribution on again.
+        if entry.do_not_wake && let Ok(poke) = self.of(name, |open| open.poke.clone()) {
+            let _ = poke.send(Poke::Rest);
+            return Ok(());
+        }
         let spec = self.store.service(name)?.spec()?.ok_or_else(|| switch::missing(name))?;
         let is_so = |open: &Open| open.listen == spec.listen && open.never_sleeps == (spec.idle_ms == 0);
-        let poke = self.of(name, |open| is_so(open).then(|| open.poke.clone())).ok().flatten();
-        if let Some(poke) = poke {
-            if entry.do_not_wake {
-                let _ = poke.send(Poke::Rest);
-            }
+        if self.of(name, is_so).unwrap_or(false) {
             return Ok(());
         }
         self.close(name).await;
@@ -404,9 +406,6 @@ async fn keep(
             }
         };
         left |= end == End::Unconfirmed;
-        // Written while it ran, by a `vm stop <distribution>` that did not reach
-        // this process.
-        again = again && !rests(&host.store, &context.name);
     }
 }
 /// What systemd has `service-clean` do between two runs, whether the service is
