@@ -658,7 +658,7 @@ pub fn service_clean(name: &str) -> i32 {
         let probes = if lifecycle.is_some() { Probes::Remove } else { Probes::Leave };
         let cleaned = wake::clean(&context, GRACE, Duration::from_secs(15), probes);
         match tokio::time::timeout(Duration::from_secs(20), cleaned).await {
-            Ok(cleaned) => cleaned.map(|_| 0),
+            Ok(cleaned) => cleaned.map(|()| 0),
             Err(_) => Err(failed(&format!("clean up service {name}"), "the engine took more than 20 s")),
         }
     })

@@ -127,10 +127,7 @@ fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
 pub async fn prepare(context: &Context) -> Result<Prepared> {
     let service = context.service();
     let spec = service.spec()?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
-    let found = clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
-    if found.service_ran {
-        output::note(&service.dir().join("logs"), "output was not received while Hamn was not running");
-    }
+    clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
     // `site` starts a distribution on Windows, so the first look at the memory
     // there belongs before it.
     let mut again = true;
@@ -339,7 +336,7 @@ pub async fn force(context: &Context, relay: &Relay, stop: &CancellationToken) -
 }
 async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -> bool {
     loop {
-        match clean(context, grace, Duration::from_secs(15), Probes::Leave).await {
+        match off(context, grace, Duration::from_secs(15), Probes::Leave).await {
             Ok(_) => return true,
             Err(failure) if failure.code == "dockerUnreachable" && stop.is_cancelled() => return false,
             Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
@@ -350,8 +347,17 @@ async fn confirm(context: &Context, grace: Duration, stop: &CancellationToken) -
 /// process: nothing of this service runs afterwards, and the on-record is gone.
 /// An engine whose place is off runs nothing and is not started for this. A
 /// definition or a record that cannot be read costs only its number: the
-/// labels find the containers that exist.
-pub async fn clean(context: &Context, grace: Duration, within: Duration, probes: Probes) -> Result<Found> {
+/// labels find the containers that exist. For a caller whose own run is not
+/// there: a service that is on all the same had nobody to read its output, and
+/// its log says so.
+pub async fn clean(context: &Context, grace: Duration, within: Duration, probes: Probes) -> Result<()> {
+    if off(context, grace, within, probes).await?.service_ran {
+        let logs = context.service().dir().join("logs");
+        output::note(&logs, "output was not received while Hamn was not running");
+    }
+    Ok(())
+}
+async fn off(context: &Context, grace: Duration, within: Duration, probes: Probes) -> Result<Found> {
     let service = context.service();
     let Some(holdings) = service.holdings()? else { return Ok(Found::default()) };
     let mut found = Found::default();

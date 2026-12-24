@@ -28,17 +28,37 @@ async fn other_engine_confirms_nothing() {
 }
 
 /// Its run was killed: the container went on with nobody to read its output.
+/// Whoever stops it says so in the log, once: the next wake, `vm stop`, or
+/// ExecStopPost, after which the next wake finds nothing.
 #[tokio::test]
 async fn gap_is_noted() {
     let bench = Bench::new("w-gap").await;
     let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
-    let container = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
-    bench.docker("web").await.start(&container).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let container = service.holdings().unwrap().unwrap().containers["7"].id.clone();
+    let run_alone = async || bench.docker("web").await.start(&container).await.unwrap();
+    let notes = || {
+        let (lines, _) = output::tail(&service.dir().join("logs"), 50).unwrap();
+        lines.iter().filter(|line| line.contains("output was not received")).count()
+    };
+    run_alone().await;
+    clean(&bench.context("web"), GRACE, Duration::from_secs(20), Probes::Leave).await.unwrap();
+    assert_eq!((notes(), bench.busy()), (1, Vec::new()));
+
+    bench.open("web").await;
+    drop(client(web).await.unwrap());
+    assert_eq!(notes(), 1);
+    // A run that ends the service itself has read everything.
+    bench.stop("web").await.unwrap();
+    assert_eq!(notes(), 1);
+
+    run_alone().await;
+    bench.stop("web").await.unwrap();
+    assert_eq!(notes(), 2);
+    run_alone().await;
     bench.open("web").await;
     client(web).await.unwrap();
-    let logs = bench.store.service("web").unwrap().dir().join("logs");
-    let (lines, _) = output::tail(&logs, 50).unwrap();
-    assert_eq!(lines.iter().filter(|line| line.contains("output was not received")).count(), 1, "{lines:?}");
+    assert_eq!(notes(), 3);
 }
 
 #[tokio::test]
