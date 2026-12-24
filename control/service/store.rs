@@ -146,6 +146,10 @@ pub struct On {
 pub struct Start {
     pub schema_version: u32,
     pub token: String,
+    /// It has opened the address, or taken it over from a start that had and has
+    /// no answer: nobody was told that it is open.
+    #[serde(default)]
+    pub opens: bool,
 }
 
 /// service-replacement.json: how to go back. Written before the running
@@ -914,7 +918,7 @@ mod tests {
         }
         home.store.service("gone").unwrap().set_deleted(true).unwrap();
         home.store.service("broken").unwrap().set_config("kind: Service\nport: x\n").unwrap();
-        home.store.service("bare").unwrap().write(Record::Start, &Start { schema_version: 0, token: "t".into() }).unwrap();
+        home.store.service("bare").unwrap().write(Record::Start, &Start { schema_version: 0, token: "t".into(), opens: false }).unwrap();
         fs::create_dir_all(home.store.root.join("cache")).unwrap();
         fs::write(home.store.root.join("cache").join(CONFIG), "").unwrap();
         fs::write(home.store.root.join("file"), "").unwrap();
@@ -972,7 +976,7 @@ mod tests {
     fn a_written_record_has_the_version_and_reads_back() {
         let home = TestHome::new("back");
         let web = home.store.service("web").unwrap();
-        web.write(Record::Start, &Start { schema_version: 0, token: "t".into() }).unwrap();
+        web.write(Record::Start, &Start { schema_version: 0, token: "t".into(), opens: false }).unwrap();
         assert_eq!(web.read::<Start>(Record::Start).unwrap().unwrap().schema_version, 1);
         let limits = BTreeMap::from([("HAMN_MEMORY".to_owned(), "1".to_owned())]);
         web.write(Record::Admission, &limits).unwrap();

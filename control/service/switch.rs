@@ -47,7 +47,8 @@ pub enum Purpose {
 pub struct Started {
     pub launched: bool,
     pub address: Option<String>,
-    /// name, result, message: `unchanged`, `registered`, `failed`.
+    /// name, result, message: `unchanged`, `registered` (a connection wakes it),
+    /// `ready`, `refused`, `failed`.
     pub targets: Vec<(String, &'static str, Option<String>)>,
     pub warnings: Vec<String>,
 }
@@ -68,6 +69,7 @@ pub async fn bring_up(
     allowed(service, purpose)?;
     let (targets, untold) = match open_targets(context, openers, settings, cancel).await {
         Ok(targets) => (targets, None),
+        Err(failure) if failure.code == "cancelled" => return Err(failure),
         Err(failure) => (
             Vec::new(),
             Some(format!("the services that {} connects to were not opened: {}", context.name, failure.message)),
@@ -103,35 +105,21 @@ pub async fn bring_up(
     started.warnings.extend(after_a_logout(&opener, &spec).await);
     // Only one of the same kind keeps the queue of its address.
     was_open &= recorded == Some(opener.kind());
-    let (token, operation) = (token()?, if purpose == Purpose::Start { "vm start" } else { "vm apply" });
-    let result = async {
-        note(service, operation, "launching")?;
-        service.write(Record::Start, &Start { schema_version: 1, token: token.clone() })?;
-        open_address(context, openers, &opener, &spec, settings).await?;
-        note(service, operation, if matches!(purpose, Purpose::Restore { .. }) { "registered" } else { "launched" })?;
-        drop(lifecycle);
-        if matches!(purpose, Purpose::Restore { .. }) && spec.idle_ms > 0 {
-            return Ok(());
-        }
-        opener.wake(service).await?;
-        started.launched = true;
-        let outcome = answered(service, &opener, &spec, (&token, operation), started.targets.len(), cancel).await?;
-        if outcome.result == "ready" { Ok(()) } else { Err(refused(service, &spec, &outcome)) }
-    }
-    .await;
-    let released = release(context, &opener, &spec, &token, result.is_ok() || was_open).await;
-    // operation.json is about the command that stopped it then.
-    if service.operation().operation == operation {
-        ended(service, &result);
-    }
-    match (result, released) {
-        (Ok(()), _) => Ok(started),
-        (Err(failure), Ok(())) => Err(failure),
-        // The first failure says why; that the address is open has to be added.
-        (Err(failure), Err(left)) => {
-            Err(Failure { message: format!("{}; {}", failure.message, left.message), ..failure })
-        }
-    }
+    let launch = Launch {
+        operation: if purpose == Purpose::Start { "vm start" } else { "vm apply" },
+        wakes: spec.idle_ms == 0 || !matches!(purpose, Purpose::Restore { .. }),
+        stays: was_open && !is_unanswered(service),
+        others: started.targets.len(),
+    };
+    started.launched = launch.wakes;
+    launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await.map(|()| started)
+}
+/// Whether the address is open only for a start that has no answer yet. Nobody
+/// was told then that it is, and when this one fails too, nobody closes it later.
+fn is_unanswered(service: Service<'_>) -> bool {
+    let start = service.read::<Start>(Record::Start).ok().flatten().filter(|start| start.opens);
+    let outcome = service.read::<Outcome>(Record::Outcome).ok().flatten().filter(|outcome| outcome.result == "ready");
+    start.is_some_and(|start| outcome.is_none_or(|outcome| outcome.token != Some(start.token)))
 }
 /// What `opener` sees, but not of a run that does not say what it does: that may
 /// be ready, with connections that a wake would cut. It has the time of macOS
@@ -157,6 +145,61 @@ async fn seen_clearly(opener: &Opener, service: Service<'_>, spec: &Spec, cancel
                 return Err(Failure::new("cancelled", format!("the start of service {} was cancelled", service.name)));
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+}
+
+/// How one service is opened, by itself or for another one.
+struct Launch {
+    /// For operation.json.
+    operation: &'static str,
+    /// One run now, whose outcome is waited for; otherwise a connection wakes it.
+    wakes: bool,
+    /// The address, also after a failure.
+    stays: bool,
+    /// Services that may have to wake before it.
+    others: usize,
+}
+impl Launch {
+    /// The lifecycle lock is let go before the wait, since the run takes it.
+    #[expect(clippy::too_many_arguments, reason = "all of them are what a start has")]
+    async fn run(
+        &self,
+        context: &Context,
+        openers: &Openers,
+        opener: &Opener,
+        spec: &Spec,
+        settings: &Settings,
+        lifecycle: Lock,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let (service, operation, token) = (context.service(), self.operation, token()?);
+        let result = async {
+            note(service, operation, "launching")?;
+            service.write(Record::Start, &Start { schema_version: 1, token: token.clone(), opens: !self.stays })?;
+            open_address(context, openers, opener, spec, settings).await?;
+            note(service, operation, if self.wakes { "launched" } else { "registered" })?;
+            drop(lifecycle);
+            if !self.wakes {
+                return Ok(());
+            }
+            opener.wake(service).await?;
+            let outcome = answered(service, opener, spec, (&token, operation), self.others, cancel).await?;
+            if outcome.result == "ready" { Ok(()) } else { Err(refused(service, spec, &outcome)) }
+        }
+        .await;
+        let released = release(context, opener, spec, &token, result.is_ok() || self.stays).await;
+        // operation.json is about the command that stopped it then.
+        if service.operation().operation == operation {
+            ended(service, &result);
+        }
+        match (result, released) {
+            (Ok(()), _) => Ok(()),
+            (Err(failure), Ok(())) => Err(failure),
+            // The first failure says why; that the address is open has to be added.
+            (Err(failure), Err(left)) => {
+                Err(Failure { message: format!("{}; {}", failure.message, left.message), ..failure })
+            }
         }
     }
 }
@@ -194,7 +237,7 @@ async fn open_address(
     opener.open(service, spec).await
 }
 /// `Set::targets`, those that others need first. `Err`: which they are cannot
-/// be told; the failure of one of them is its own row.
+/// be told, or `cancelled`; the failure of one of them is its own row.
 async fn open_targets(
     context: &Context,
     openers: &Openers,
@@ -205,23 +248,28 @@ async fn open_targets(
     let mut targets = Vec::with_capacity(names.len());
     for name in names {
         let target = Context { name: name.clone(), making: Default::default(), ..context.clone() };
-        targets.push(match open_target(&target, openers, settings, cancel).await {
+        targets.push(match open_target(&target, openers, settings, targets.len(), cancel).await {
             Ok(result) => (name, result, None),
+            Err(failure) if failure.code == "cancelled" => return Err(failure),
+            Err(failure) if failure.code == "admissionRefused" => (name, "refused", Some(failure.message)),
             Err(failure) => (name, "failed", Some(failure.message)),
         });
     }
     Ok(targets)
 }
 /// Under its own lifecycle lock: an open one is `unchanged`, a closed one is
-/// opened. A connection wakes it then; one that never sleeps is woken now.
+/// opened. A connection wakes it then; one that never sleeps is woken now, and
+/// answers before the next one is opened. It keeps its address in any case: one
+/// that never sleeps is tried again.
 async fn open_target(
     context: &Context,
     openers: &Openers,
     settings: &Settings,
+    others: usize,
     cancel: &CancellationToken,
 ) -> Result<&'static str> {
     let service = context.service();
-    let _lifecycle = context.store.lock(LockName::Lifecycle(context.name.clone()), WAKE, cancel).await?;
+    let lifecycle = context.store.lock(LockName::Lifecycle(context.name.clone()), WAKE, cancel).await?;
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
     for opener in openers.of(service, &context.store) {
         if let Seen::Open(_) = opener.seen(service, &spec).await? {
@@ -231,11 +279,9 @@ async fn open_target(
     allowed(service, Purpose::Start)?;
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     let opener = openers.choose(&context.store, recorded).await?;
-    open_address(context, openers, &opener, &spec, settings).await?;
-    if spec.idle_ms == 0 {
-        opener.wake(service).await?;
-    }
-    Ok("registered")
+    let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, stays: true, others };
+    launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await?;
+    Ok(if launch.wakes { "ready" } else { "registered" })
 }
 /// The outcome with `token`, or with that of a later `vm start` that took over,
 /// looked for every 100 ms. Ends as well when none will come:
@@ -243,40 +289,39 @@ async fn open_target(
 /// 5 s after `wake` and twice seen 1 s apart, `Run::Asleep`. A lost address is
 /// `stopped` when operation.json no longer names `operation`. `Changing` is
 /// waited for: an engine that is gone makes the end of the run before this one
-/// take 23 s. At most `MARGIN`, and `WAKE` for this service and each target;
-/// `cancelled` at once.
+/// take 23 s. A look that fails says nothing: systemd can be slow. At most
+/// `MARGIN`, and `WAKE` for this service and each of `others`; `cancelled` at
+/// once.
 async fn answered(
     service: Service<'_>,
     opener: &Opener,
     spec: &Spec,
     (token, operation): (&str, &str),
-    targets: usize,
+    others: usize,
     cancel: &CancellationToken,
 ) -> Result<Outcome> {
     let (name, mut token) = (service.name, token.to_owned());
     let stopped = || Failure::new("stopped", format!("another command stopped service {name} while it started"));
     let woken = Instant::now();
-    let within = MARGIN + WAKE * (1 + targets as u32);
-    let (mut look, mut asleep) = (woken + Duration::from_secs(1), false);
+    let within = MARGIN + WAKE * (1 + others as u32);
+    let (mut look, mut asleep, mut unseen) = (woken + Duration::from_secs(1), false, None);
     loop {
         // In this order: the outcome is there before anyone removes the record.
-        let mut start = service.read::<Start>(Record::Start)?;
+        let start = service.read::<Start>(Record::Start)?;
         let outcome = service.read::<Outcome>(Record::Outcome)?;
         if let Some(outcome) = outcome.filter(|outcome| outcome.token.as_ref() == Some(&token)) {
-            if outcome.result != "none" {
-                return Ok(outcome);
-            }
-            // Neither an answer nor a failure: the run was told to stop, by a
-            // later `vm start` only if that has written its own record before.
-            start = service.read::<Start>(Record::Start)?.filter(|start| start.token != token);
+            return Ok(outcome);
         }
         // The result of a later start is as good as an own one, as on macOS.
         token = start.ok_or_else(stopped)?.token;
         // Not each time: it can cost a process.
         if Instant::now() >= look {
             look = Instant::now() + Duration::from_secs(1);
-            match opener.seen(service, spec).await? {
-                Seen::Closed => {
+            let seen = opener.seen(service, spec).await;
+            unseen = seen.as_ref().err().map(|failure| format!(": {}", failure.message));
+            match seen {
+                Err(_) => {}
+                Ok(Seen::Closed) => {
                     return Err(Failure::new(
                         "stopped",
                         format!("the address of service {name} was closed while it started"),
@@ -284,14 +329,14 @@ async fn answered(
                 }
                 // `vm stop` closes it before it can take the record away: the run
                 // that it ends has the lock.
-                Seen::Lost(_) if service.operation().operation != operation => return Err(stopped()),
-                Seen::Lost(reason) => {
+                Ok(Seen::Lost(_)) if service.operation().operation != operation => return Err(stopped()),
+                Ok(Seen::Lost(reason)) => {
                     return Err(Failure::new(
                         "operationFailed",
                         format!("the address of service {name} was lost while it started: {reason}"),
                     ));
                 }
-                Seen::Open(Run::Asleep) if woken.elapsed() >= Duration::from_secs(5) => {
+                Ok(Seen::Open(Run::Asleep)) if woken.elapsed() >= Duration::from_secs(5) => {
                     if std::mem::replace(&mut asleep, true) {
                         return Err(Failure::new(
                             "operationFailed",
@@ -299,13 +344,13 @@ async fn answered(
                         ));
                     }
                 }
-                Seen::Open(_) => asleep = false,
+                Ok(Seen::Open(_)) => asleep = false,
             }
         }
         if woken.elapsed() >= within {
             return Err(Failure::new(
                 "operationFailed",
-                format!("service {name} did not answer in {} s", within.as_secs()),
+                format!("service {name} did not answer in {} s{}", within.as_secs(), unseen.unwrap_or_default()),
             ));
         }
         tokio::select! {
@@ -342,7 +387,7 @@ async fn release(context: &Context, opener: &Opener, spec: &Spec, token: &str, k
             // answered one counts no more.
             Err(_) if keep => return Ok(()),
             Err(_) => {
-                if let Seen::Open(Run::On(run)) = opener.seen(service, spec).await?
+                if let Ok(Seen::Open(Run::On(run))) = opener.seen(service, spec).await
                     && run.token.as_deref() == Some(token)
                 {
                     opener.halt(service).await?;

@@ -123,7 +123,7 @@ async fn starts(label: &str, token: Option<&str>) -> usize {
     bench.engine.app(App { exits_after: Some((Duration::ZERO, 1)), ready_after: None, ..App::default() });
     bench.add("web", &bench.app, "").await;
     if let Some(token) = token {
-        let start = Start { schema_version: 1, token: token.into() };
+        let start = Start { schema_version: 1, token: token.into(), opens: false };
         bench.store.service("web").unwrap().write(Record::Start, &start).unwrap();
     }
     bench.open("web").await;

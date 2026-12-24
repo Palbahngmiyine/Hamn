@@ -1,6 +1,6 @@
 use super::*;
 use crate::service::{
-    fake_engine::{App, How, When},
+    fake_engine::{App, How, Image, When},
     policy::identity::Home,
     store::{Store, TestHome},
     wake::bench::{Bench, HURRY, client, until},
@@ -74,15 +74,15 @@ async fn older_start_closes_nothing() {
     // service running and the first is cancelled.
     let (context, opener) = (bench.context("web"), bench.openers.instead.clone().unwrap());
     let service = context.service();
-    service.write(Record::Start, &Start { schema_version: 1, token: "first".into() }).unwrap();
+    service.write(Record::Start, &Start { schema_version: 1, token: "first".into(), opens: false }).unwrap();
     assert!(!bench.start("web").await.unwrap().launched);
     release(&context, &opener, &service.spec().unwrap().unwrap(), "first", false).await.unwrap();
     client(web).await.unwrap();
 }
 
-/// The later one writes its record, ends the run of the first, which says that
-/// it was told to stop, and begins its own. `vm stop` ends that run too, but
-/// writes no record.
+/// The later one writes its record, ends the run of the first, which leaves no
+/// result, and begins its own. `vm stop` ends that run too and takes the record
+/// away.
 #[tokio::test]
 async fn a_start_follows_a_later_one_and_not_a_stop() {
     let bench = Bench::new("s-later").await;
@@ -91,7 +91,7 @@ async fn a_start_follows_a_later_one_and_not_a_stop() {
     let (context, opener) = (bench.context("web"), bench.openers.instead.clone().unwrap());
     let service = context.service();
     let spec = service.spec().unwrap().unwrap();
-    let start = |token: &str| Start { schema_version: 1, token: token.into() };
+    let start = |token: &str| Start { schema_version: 1, token: token.into(), opens: false };
     let outcome = |token: &str, result: &str| {
         let outcome = Outcome { schema_version: 1, token: Some(token.into()), result: result.into(), ..Outcome::default() };
         service.write(Record::Outcome, &outcome).unwrap()
@@ -100,7 +100,6 @@ async fn a_start_follows_a_later_one_and_not_a_stop() {
     let answer = || answered(service, &opener, &spec, ("first", "vm start"), 0, &cancel);
 
     service.write(Record::Start, &start("later")).unwrap();
-    outcome("first", "none");
     let ready = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         outcome("later", "ready");
@@ -108,12 +107,28 @@ async fn a_start_follows_a_later_one_and_not_a_stop() {
     let (followed, ()) = tokio::join!(answer(), ready);
     assert_eq!(followed.unwrap().token.as_deref(), Some("later"));
 
-    service.write(Record::Start, &start("first")).unwrap();
-    outcome("first", "none");
-    assert_eq!(answer().await.err().unwrap().code, "stopped");
     service.remove(Record::Start).unwrap();
     outcome("before", "ready");
     assert_eq!(answer().await.err().unwrap().code, "stopped");
+}
+
+/// Another start has opened the address and waits for its answer: it follows
+/// this one, and leaves the address to it.
+#[tokio::test]
+async fn the_last_of_two_starts_that_fail_closes_the_address() {
+    let bench = Bench::within("s-two", HURRY).await;
+    bench.engine.app(App { ready_after: None, ..App::default() });
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    for (result, stays) in [("failed", false), ("ready", true)] {
+        bench.open("web").await;
+        let start = br#"{"schemaVersion":1,"token":"first","opens":true}"#;
+        crate::private_files::replace(&service.dir().join("service-start.json"), start).unwrap();
+        let outcome = Outcome { token: Some("first".into()), result: result.into(), ..Outcome::default() };
+        service.write(Record::Outcome, &outcome).unwrap();
+        assert!(bench.start("web").await.is_err());
+        assert_eq!(bench.report("web").await.is_some(), stays, "the first is {result}");
+    }
 }
 
 #[tokio::test]
@@ -178,7 +193,7 @@ async fn an_address_that_a_stop_closes_is_not_lost() {
     home.add("web", TestHome::CONFIG);
     let service = home.store.service("web").unwrap();
     let spec = service.spec().unwrap().unwrap();
-    service.write(Record::Start, &Start { schema_version: 1, token: "own".into() }).unwrap();
+    service.write(Record::Start, &Start { schema_version: 1, token: "own".into(), opens: false }).unwrap();
     // In the open list, and the process that holds the address does not run.
     let opener = Opener::Resident(crate::service::resident::Client::new(home.store.clone()));
     let held = home.store.try_lock(LockName::OpenList).unwrap().unwrap();
@@ -244,6 +259,65 @@ async fn too_much_memory() {
     assert_eq!(started.targets, [("db".to_owned(), "unchanged", None)]);
 }
 
+/// `web` connects to `db`, which never sleeps and whose program does `app`.
+async fn web_beside_db(label: &str, app: App) -> Bench {
+    let bench = Bench::within(label, HURRY).await;
+    let db = bench.engine.image("db", Image { app, ..Image::default() });
+    bench.add("db", &db, "").await;
+    bench.add("web", &bench.app, "idleSeconds: 60\nconnects: [db]").await;
+    bench
+}
+/// Name, result and the beginning of the message.
+fn told<'a>(targets: &'a [(String, &'static str, Option<String>)]) -> Vec<(&'a str, &'static str, &'a str)> {
+    let begin = |message: &'a Option<String>| message.as_deref().map_or("", |text| text.split(':').next().unwrap());
+    targets.iter().map(|(name, result, message)| (name.as_str(), *result, begin(message))).collect()
+}
+
+#[tokio::test]
+async fn a_target_that_never_sleeps_answers_before_the_service_starts() {
+    let bench = web_beside_db("s-target", App { ready_after: Some(Duration::from_secs(1)), ..App::default() }).await;
+    let started = bench.start("web").await.unwrap();
+    assert_eq!(told(&started.targets), [("db", "ready", "")]);
+    let db = bench.store.service("db").unwrap();
+    let (operation, outcome) = (db.operation(), bench.outcome("db").unwrap());
+    assert_eq!((operation.operation.as_str(), operation.status.as_str()), ("vm start", "completed"));
+    assert_eq!(db.read::<Start>(Record::Start).unwrap(), None);
+    assert!(outcome.time_ms <= bench.outcome("web").unwrap().time_ms);
+    bench.stop("web").await.unwrap();
+    assert_eq!(told(&bench.start("web").await.unwrap().targets), [("db", "unchanged", "")]);
+}
+
+/// It keeps its address and is tried again, and the service starts all the same.
+#[tokio::test]
+async fn a_target_that_does_not_answer_is_told_and_stays_open() {
+    let bench = web_beside_db("s-target-no", App { ready_after: None, ..App::default() }).await;
+    let started = bench.start("web").await.unwrap();
+    assert_eq!(told(&started.targets), [("db", "failed", "service db did not answer")]);
+    assert!(started.launched && bench.report("db").await.is_some());
+
+    let bench = web_beside_db("s-target-full", App::default()).await;
+    bench.engine.info("MemTotal", (100_u64 << 20).into());
+    let (context, cancel) = (bench.context("web"), CancellationToken::new());
+    let settings = crate::service::admission::recorded(context.service()).unwrap();
+    let targets = open_targets(&context, &bench.openers, &settings, &cancel).await.unwrap();
+    assert_eq!(told(&targets), [("db", "refused", "service db did not answer")]);
+    assert!(bench.report("db").await.is_some());
+}
+
+#[tokio::test]
+async fn a_cancel_while_a_target_starts_is_the_end() {
+    let bench = web_beside_db("s-target-end", App { ready_after: None, ..App::default() }).await;
+    let cancel = CancellationToken::new();
+    let cancelled = async {
+        bench.begins("db").await;
+        cancel.cancel();
+    };
+    let failure = tokio::join!(bench.start_until("web", &cancel), cancelled).0.err().unwrap();
+    assert_eq!(failure.code, "cancelled");
+    assert!(bench.report("web").await.is_none() && bench.container("web").1.is_empty());
+    assert!(bench.report("db").await.is_some());
+}
+
 /// Services whose units a fake of systemd has.
 #[cfg(unix)]
 mod of_systemd {
@@ -305,6 +379,38 @@ mod of_systemd {
             };
             assert!(tokio::join!(start(&context, &openers), ready).0.unwrap().launched);
         }
+    }
+
+    /// systemctl takes longer than its 2 s on a busy computer.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_fails_does_not_end_a_start() {
+        let (fake, context, openers) = open("s-look").await;
+        let (service, opener) = (context.service(), openers.instead.clone().unwrap());
+        let spec = service.spec().unwrap().unwrap();
+        service.write(Record::Start, &Start { schema_version: 1, token: "own".into(), opens: false }).unwrap();
+        let cancel = CancellationToken::new();
+        let answer = || answered(service, &opener, &spec, ("own", "vm start"), 0, &cancel);
+        fake.set(|state| state.broken = (0..10_000).collect());
+        let failure = answer().await.err().unwrap();
+        assert!(failure.message.contains("did not answer in 180 s"), "{}", failure.message);
+        assert!(failure.message.contains("Failed to connect to bus"), "{}", failure.message);
+        let ready = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let outcome = Outcome { token: Some("own".into()), result: "ready".into(), ..Outcome::default() };
+            service.write(Record::Outcome, &outcome).unwrap();
+        };
+        assert_eq!(tokio::join!(answer(), ready).0.unwrap().result, "ready");
+
+        // Nor does it leave the address of a failed start open.
+        let held = context.store.try_lock(LockName::Lifecycle("web".into())).unwrap().unwrap();
+        let free = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            fake.set(|state| state.broken.clear());
+            drop(held);
+        };
+        let released = release(&context, &opener, &spec, "own", false);
+        tokio::join!(released, free).0.unwrap();
+        assert!(!fake.is_open() && service.read::<Start>(Record::Start).unwrap().is_none());
     }
 }
 
