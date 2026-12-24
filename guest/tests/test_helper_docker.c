@@ -519,7 +519,7 @@ static void hear(int fd, char *text, size_t capacity, int lines)
 /* Runs a role to its end, in a container with OPTIONS. Returns all it said. */
 static const char *answer(const char *options, const char *role)
 {
-    static char text[1024];
+    static char text[128 * 1024];
     text[0] = '\0';
     run("docker create --name " PREFIX "once %s " HELPER_OPTIONS IMAGE " %s",
         options, role);
@@ -545,6 +545,25 @@ static void test_machine(void)
         run("sed -n 's/^MemAvailable: *//p' /proc/meminfo"), NULL, 10);
     printf("  MemAvailable: told %llu kB, here %llu kB\n", told, here);
     CHECK(told > here / 2 && told < here * 2 && told > 16 * 1024);
+}
+
+/* The networks of the computer, which a container without a network of its own
+ * does not have. */
+static void test_routes(void)
+{
+    char gateway[64], expected[96];
+    scenario = "the routes of the computer";
+    snprintf(gateway, sizeof(gateway), "%s",
+             run("docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "
+                 NETWORK));
+    snprintf(expected, sizeof(expected), "\nroute %s/32\n", gateway);
+    const char *text = answer("--network host", "routes");
+    CHECK(strncmp(text, "route ", 6) == 0 && strstr(text, expected));
+    CHECK(strstr(text, "\nroute 0.0.0.0/0\n") ||
+          strncmp(text, "route 0.0.0.0/0\n", 16) == 0);
+    CHECK(strlen(text) > 5 && strcmp(text + strlen(text) - 5, "\nend\n") == 0);
+    text = answer("--network none", "routes");
+    CHECK(strstr(text, "route 127.0.0.1/32\n") && !strstr(text, gateway));
 }
 
 /* The check of design 17.4 with this engine, which has its rules in place, and
@@ -665,6 +684,7 @@ int main(int argc, char **argv)
     test_ports();
     test_outer();
     test_machine();
+    test_routes();
     test_isolation();
 
     if (failures) {

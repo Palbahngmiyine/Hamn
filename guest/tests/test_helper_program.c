@@ -242,7 +242,8 @@ static void test_arguments(void)
         { "outer", "127.0.0.1:80=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
                    "nnnnnnnnnnnnnnnnnnn", NULL },
         { "outer", "127.0.0.1:80=db", "x", NULL },
-        { "machine", "x", NULL }, { "receive", NULL },
+        { "machine", "x", NULL }, { "routes", "x", NULL },
+        { "receive", NULL },
         { "receive", "0", NULL }, { "receive", "80", "81", NULL },
         { "send", "127.0.0.1:80", NULL }, { "send", "80", "4000", NULL },
         { "send", "0.0.0.0:80", "4000", NULL },

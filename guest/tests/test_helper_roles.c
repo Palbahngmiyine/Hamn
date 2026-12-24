@@ -1,5 +1,5 @@
 /*
- * The roles of the connection helper that answer one question: machine,
+ * The roles of the connection helper that answer one question: machine, routes,
  * receive and send. Each runs as a process of its own over pipes, as in a
  * container. Portable: the addresses of the "container" are given here, and an
  * address that never answers is a pipe that nobody empties.
@@ -30,6 +30,7 @@ static int watched_connect(struct in_addr address, uint16_t port);
 int local_connect_to(struct in_addr address, uint16_t port);
 
 #include "helper/machine.h"
+#include "helper/routes.h"
 
 #define WAIT_MS 10000 /* a bound, never an expected duration */
 
@@ -103,12 +104,12 @@ static int watched_connect(struct in_addr address, uint16_t port)
 
 /* ---- a role as a process ---- */
 
-enum role { RECEIVE, SEND, MACHINE };
+enum role { RECEIVE, SEND, MACHINE, ROUTES };
 
 struct process {
     pid_t pid;
     int input, output, errors;
-    char text[512];       /* all of standard output so far */
+    char text[ROUTES_TEXT_CAP + 1]; /* all of standard output so far */
     size_t length;
 };
 
@@ -129,6 +130,8 @@ static struct process start(enum role role, uint16_t port, int wait_ms)
         close(out[1]), close(err[0]), close(err[1]);
         if (role == MACHINE)
             machine_run();
+        if (role == ROUTES)
+            routes_run();
         if (role == RECEIVE)
             isolation_receive(port);
         isolation_send(own.sin_addr, port, wait_ms);
@@ -382,6 +385,115 @@ static void test_machine(void)
 #endif
 }
 
+/* ---- routes ---- */
+
+static char routes[ROUTES_TEXT_CAP];
+
+static int routes_of(const char *table)
+{
+    FILE *file = tmpfile();
+    if (!file)
+        exit(2);
+    fputs(table, file);
+    rewind(file);
+    int length = routes_text(routes, file);
+    fclose(file);
+    return length;
+}
+
+/* COUNT addresses of the longest form with one prefix each. */
+static int many_routes(int count)
+{
+    FILE *file = tmpfile();
+    if (!file)
+        exit(2);
+    fputs("Main:\n", file);
+    for (int i = 0; i < count; i++)
+        fprintf(file, "   |-- 255.%d.%d.%d\n      /32 link UNICAST\n",
+                200 + i / 256, 200 + i / 16 % 16, 200 + i % 16);
+    rewind(file);
+    int length = routes_text(routes, file);
+    fclose(file);
+    return length;
+}
+
+static void test_routes(void)
+{
+    /* Linux 6.8, shortened: a VPN's table, two prefixes that begin at one
+     * address, a route that refuses, and one for a type of service. */
+    scenario = "the tables of a computer";
+    CHECK(routes_of("Id 100:\n"
+                    "  |-- 203.0.113.0\n"
+                    "     /24 universe UNICAST\n"
+                    "Main:\n"
+                    "  +-- 0.0.0.0/0 3 0 4\n"
+                    "     |-- 0.0.0.0\n"
+                    "        /0 universe UNICAST\n"
+                    "     +-- 10.0.0.0/8 2 0 2\n"
+                    "        |-- 10.0.0.0\n"
+                    "           /24 link UNICAST\n"
+                    "           /8 universe UNREACHABLE\n"
+                    "        |-- 10.9.0.0\n"
+                    "           /16 universe UNICAST tos=16\n"
+                    "Local:\n"
+                    "  |-- 192.168.64.9\n"
+                    "     /32 host LOCAL\n") == (int)strlen(routes));
+    CHECK(strcmp(routes, "route 203.0.113.0/24\nroute 0.0.0.0/0\n"
+                         "route 10.0.0.0/24\nroute 10.0.0.0/8\n"
+                         "route 10.9.0.0/16\nroute 192.168.64.9/32\nend\n") == 0);
+
+    static const char *const others[] = {
+        "", "\n", "Main:\n", "Main:\n  +-- 10.0.0.0/8 2 0 2\n",
+        "Main:\n  |-- 10.0.0.0\n", "text\n",
+        /* a prefix without its address */
+        "Main:\n     /24 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\nLocal:\n     /24 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\n  +-- 10.0.0.0/8 2 0 2\n     /24 link UNICAST\n",
+        /* no address, no prefix */
+        "Main:\n  |-- 10.0.0\n     /24 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.256\n     /24 link UNICAST\n",
+        "Main:\n  |-- fe80::1\n     /24 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\n     /33 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\n     /024 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\n     / link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\n     /-1 link UNICAST\n",
+        "Main:\n  |-- 10.0.0.0\n     /24\n",
+        /* one route and then something else, or a file that is cut */
+        "Main:\n  |-- 10.0.0.0\n     /24 link UNICAST\nmore\n",
+        "Main:\n  |-- 10.0.0.0\n     /24 link UNICAST",
+    };
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        scenario = others[i];
+        CHECK(routes_of(others[i]) == -1);
+    }
+    scenario = "a line that is too long";
+    char line[600];
+    snprintf(line, sizeof(line), "Main:\n  |-- 10.0.0.0\n     /24 link %500s\n",
+             "UNICAST");
+    CHECK(routes_of(line) == -1);
+
+    scenario = "the most routes, and one more";
+    int length = many_routes(ROUTES_MAX);
+    CHECK(length == (int)sizeof(routes) - 1 && length == (int)strlen(routes));
+    CHECK(strcmp(routes + length - 5, "\nend\n") == 0);
+    CHECK(many_routes(ROUTES_MAX + 1) == -1);
+
+    scenario = "the routes of this test";
+    char errors[256];
+    static struct process p;
+    p = start(ROUTES, 0, 0);
+    hear(&p, ROUTES_MAX + 2);
+    int status = ended(&p, errors);
+#ifdef __linux__
+    CHECK(status == 0 && errors[0] == '\0');
+    CHECK(strstr(p.text, "route 127.0.0.0/8\n") &&
+          strstr(p.text, "route 127.0.0.1/32\n"));
+    CHECK(p.length > 5 && strcmp(p.text + p.length - 5, "\nend\n") == 0);
+#else
+    CHECK(status == 1 && p.length == 0 && strstr(errors, "/proc/net/fib_trie"));
+#endif
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -397,6 +509,7 @@ int main(void)
     test_unreachable();
     test_no_network();
     test_machine();
+    test_routes();
     if (failures) {
         fprintf(stderr, "FAIL: %d checks of the answering roles failed\n",
                 failures);

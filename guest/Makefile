@@ -66,7 +66,7 @@ INIT_LINUX_TEST := $(TEST_BUILD)/test_init_linux
 # and Windows hosts (design 17.3). All of it also builds and is tested on macOS.
 HELPER_SRCS := helper/main.c helper/mux.c helper/local.c helper/probe.c \
                helper/end.c helper/isolation.c helper/machine.c \
-               init/netfiles.c
+               helper/routes.c init/netfiles.c
 HELPER_HDRS := $(wildcard helper/*.h) init/frame.h init/limits.h init/netfiles.h
 HELPER_BIN := build/hamn-helper
 HELPER_TEST := $(TEST_BUILD)/test_helper
@@ -265,7 +265,7 @@ $(HELPER_ROLES_TEST): tests/test_helper_roles.c $(HELPER_SRCS) $(HELPER_HDRS) \
 		Makefile
 	@mkdir -p $(TEST_BUILD)
 	$(CC) $(INIT_FLAGS) $(SANITIZE) tests/test_helper_roles.c \
-		helper/end.c helper/local.c helper/machine.c -o $@
+		helper/end.c helper/local.c helper/machine.c helper/routes.c -o $@
 
 $(HELPER_UNDER_TEST): $(HELPER_SRCS) $(HELPER_HDRS) Makefile
 	@mkdir -p $(TEST_BUILD)
