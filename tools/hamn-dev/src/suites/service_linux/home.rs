@@ -121,7 +121,13 @@ impl<'a> Home<'a> {
     // The commands of Hamn.
 
     pub fn begin(&self, words: &[&str]) -> Begun {
-        let child = self.command(words).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        self.begin_with(words, &[])
+    }
+    /// With these variables as well.
+    pub fn begin_with(&self, words: &[&str], more: &[(&str, &str)]) -> Begun {
+        let mut command = self.command(words);
+        command.envs(more.iter().copied());
+        let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         Begun { child: child.expect("start hamn"), what: words.join(" ") }
     }
     pub fn command(&self, words: &[&str]) -> Command {
@@ -141,6 +147,17 @@ impl<'a> Home<'a> {
     pub fn environment(&self) -> [(&'static str, String); 2] {
         let socket = if self.proxy.is_some() { self.path.join("engine.sock") } else { self.engine.socket.clone() };
         [("HOME", self.path.display().to_string()), ("DOCKER_HOST", format!("unix://{}", socket.display()))]
+    }
+    /// `vm apply` of `web.yaml` with these options.
+    pub fn begin_apply(&self, options: &[&str]) -> Begun {
+        self.begin(&[&["vm", "apply", "--file", "web.yaml", "--yes"], options].concat())
+    }
+    /// Changes the definition of `web`.
+    pub fn edit(&self, from: &str, to: &str) {
+        let path = self.path.join("web.yaml");
+        let text = fs::read_to_string(&path).expect("a definition");
+        assert!(text.contains(from), "no {from:?} in {text}");
+        fs::write(path, text.replace(from, to)).expect("write a definition");
     }
     /// `vm OPERATION` of `web`.
     pub fn begin_vm(&self, operation: &str) -> Begun {
@@ -462,6 +479,11 @@ impl Begun {
             panic!("hamn {} gave no answer: {text:?} {}", self.what, String::from_utf8_lossy(&captured.stderr))
         })
     }
+    /// As Ctrl-C does.
+    pub fn interrupt(&self) {
+        // SAFETY: a plain system call; the child is not reaped yet.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) }, 0);
+    }
     pub fn kill(mut self) {
         self.child.kill().expect("kill a command");
         self.child.wait().expect("reap a command");
@@ -470,7 +492,7 @@ impl Begun {
         self.child.try_wait().expect("wait for a command").is_some()
     }
 }
-fn data(mut answer: Value) -> Value {
+pub fn data(mut answer: Value) -> Value {
     assert_eq!(answer["ok"], true, "{answer}");
     answer["data"].take()
 }

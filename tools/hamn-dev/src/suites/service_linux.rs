@@ -16,6 +16,7 @@ mod kills;
 mod output;
 mod paths;
 mod proxy;
+mod replace;
 mod together;
 
 use engine::Engine;
@@ -54,6 +55,7 @@ pub fn main(filters: &[String]) -> ExitCode {
         kills::scenarios(),
         address::scenarios(),
         output::scenarios(),
+        replace::scenarios(),
         disposable::scenarios(),
     ];
     let mut chosen: Vec<Scenario> = all.into_iter().flatten().collect();

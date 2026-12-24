@@ -1,9 +1,8 @@
 //! The address: no connection is lost, and it stays as `vm start` and `vm stop`
 //! say, whatever happens to a run.
-use super::home::{Got, Home, IDLE, Lab, error, free_port, runtime_units, served, sudo, systemctl, user, user_units};
+use super::home::{Got, Home, IDLE, Lab, data, error, free_port, runtime_units, served, sudo, systemctl, user, user_units};
 use super::proxy::At;
 use super::{Scenario, When, scenario};
-use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::{Duration, Instant};
@@ -294,19 +293,9 @@ fn address_in_use(lab: &Lab) {
     home.done("start");
     assert_eq!(home.get("/").start(), 1);
 }
-
-/// In place of a `vm apply`, which does not change a service yet.
 fn change(home: &Home, from: &str, to: &str) {
-    let path = home.folder().join("config.yaml");
-    let text = fs::read_to_string(&path).unwrap();
-    assert!(text.contains(from), "no {from:?} in {text}");
-    fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .unwrap()
-        .write_all(text.replace(from, to).as_bytes())
-        .unwrap();
+    home.edit(from, to);
+    data(home.begin_apply(&["--start"]).end());
 }
 /// There and back: the units that are written are those of the definition, and
 /// nothing of the other address stays.
@@ -316,7 +305,6 @@ fn listen_changes(lab: &Lab) {
     for (round, [old, new]) in [ports, [ports[1], ports[0]]].into_iter().enumerate() {
         home.sleep_now();
         change(&home, &format!("127.0.0.1:{old}"), &format!("127.0.0.1:{new}"));
-        home.done("start");
         home.refused("the address that was changed");
         home.port = new;
         assert_eq!(home.get("/").start(), round + 2);
@@ -327,6 +315,7 @@ fn listen_changes(lab: &Lab) {
 /// The units go to the folder that a login reads, and back.
 fn at_login_changes(lab: &Lab) {
     let home = Home::new(lab, "login", "serve 80", true);
+    home.define("web", "serve 80", true, "  atLogin: false\n");
     // The manager reads the units of its own HOME, which is not that of a scenario.
     fs::create_dir_all(user_units()).unwrap();
     fs::create_dir_all(home.path.join(".config/systemd")).unwrap();
@@ -342,12 +331,10 @@ fn at_login_changes(lab: &Lab) {
     ] {
         home.sleep_now();
         change(&home, from, to);
-        home.done("start");
         assert_eq!(look(), there, "{to:?}");
         home.get("/").start();
     }
     change(&home, "atLogin: false", "atLogin: true");
-    home.done("start");
     home.stopped("after vm stop");
     assert!(home.units().is_empty(), "a login would open it: {:?}", home.units());
 }

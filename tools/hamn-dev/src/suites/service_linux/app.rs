@@ -19,10 +19,12 @@ pub const LINE: usize = 64;
 /// holds.
 const FAREWELL: usize = 2 << 20;
 
-/// `spec.command`. The modes, each with a port but `exit` and `never`:
-/// `serve`; `once`, which ends with 4 from its second start on; `front`, which
+/// `spec.command`. The modes, each with a port but `exit`, `tell` and `never`:
+/// `serve`; `once`, which ends with 4 from its second start on; `gap`, which ends
+/// with 5 at its second start only; `front`, which
 /// needs the service `db` before it opens its port and writes `bye` to it after
 /// SIGTERM; `stubborn`, which ignores SIGTERM; `chatty`, which prints much after one; `exit CODE`;
+/// `tell NAME`, which prints this variable of its environment and ends with 6;
 /// `never`, which opens no port.
 pub fn command(mode: &[&str]) -> Vec<String> {
     [PROGRAM].iter().chain(mode).map(|word| word.to_string()).collect()
@@ -64,6 +66,7 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// `/` says at which start of the container it is answered, `/wait/S` the same
 /// after S seconds; `/big/N` has N bytes; `/print/N` writes N bytes to standard
 /// output first; `/keep/WORD` writes to the root disk and `/kept` reads it;
+/// `/env/NAME` has this variable;
 /// `/ask/PATH` has what `db` answers to `/PATH`.
 pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     let mode = arguments.first().map_or("", String::as_str);
@@ -72,6 +75,10 @@ pub fn main(_: &str, arguments: &[String]) -> ExitCode {
         "exit" => {
             println!("ends with {}", number());
             return ExitCode::from(number() as u8);
+        }
+        "tell" => {
+            println!("its value: {}", arguments.get(1).and_then(|name| std::env::var(name).ok()).expect("a variable"));
+            return ExitCode::from(6);
         }
         "never" => {
             println!("opens no port");
@@ -87,6 +94,10 @@ pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     if mode == "once" && start > 1 {
         println!("ends at start {start}");
         return ExitCode::from(4);
+    }
+    if mode == "gap" && start == 2 {
+        println!("ends at start 2");
+        return ExitCode::from(5);
     }
     if mode == "front" {
         println!("db answers {}", of_db("").expect("an answer of db"));
@@ -165,6 +176,7 @@ fn answer(mut client: TcpStream, start: u64) -> io::Result<()> {
         "print" => print(count())?,
         "keep" => OpenOptions::new().append(true).create(true).open("/kept")?.write_all(value.as_bytes())?,
         "ask" => body = of_db(value)?,
+        "env" => body = std::env::var(value).unwrap_or_default(),
         "kept" => {
             body.clear();
             File::open("/kept")?.read_to_string(&mut body)?;
