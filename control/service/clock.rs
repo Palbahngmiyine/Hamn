@@ -52,15 +52,22 @@ pub async fn reached(deadline: Option<Deadline>) {
 }
 
 /// Another text after each boot of this computer: boot_id on Linux; on
-/// Windows the start time in seconds, equal within 60 s.
+/// Windows the start time in seconds, which setting the clock moves. Compare
+/// with `same_boot`.
 pub fn boot() -> io::Result<String> {
     #[cfg(target_os = "linux")]
     return Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim_end().to_owned());
     #[cfg(target_os = "macos")]
     return macos_boot();
-    // Whoever compares it allows for the 60 s: setting the clock moves it.
     #[cfg(windows)]
     return Ok(((wall_ms() - now().elapsed_ms as i64) / 1000).to_string());
+}
+/// Whether two texts of `boot` are of one boot. For times that is so within 60 s.
+pub fn same_boot(one: &str, other: &str) -> bool {
+    match (one.parse::<i64>(), other.parse::<i64>()) {
+        (Ok(one), Ok(other)) => one.abs_diff(other) <= 60,
+        _ => one == other,
+    }
 }
 #[cfg(target_os = "macos")]
 fn macos_boot() -> io::Result<String> {
@@ -150,6 +157,21 @@ mod tests {
         for never in [None, Some(Deadline::Elapsed(u64::MAX)), Some(Deadline::Awake(u64::MAX))] {
             let ended = tokio::time::timeout(Duration::from_millis(30), reached(never)).await;
             assert!(ended.is_err(), "{never:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_time_may_move_with_the_clock_and_a_boot_id_may_not() {
+        for (one, other, same) in [
+            ("1767225600", "1767225660", true),
+            ("1767225660", "1767225600", true),
+            ("1767225600", "1767225661", false),
+            ("0fa4e000-0000-4000-8000-000000000000", "0fa4e000-0000-4000-8000-000000000000", true),
+            ("0fa4e000-0000-4000-8000-000000000000", "0fa4e000-0000-4000-8000-000000000001", false),
+            ("1767225600", "", false),
+            ("-9223372036854775808", "9223372036854775807", false),
+        ] {
+            assert_eq!(same_boot(one, other), same, "{one} {other}");
         }
     }
 
