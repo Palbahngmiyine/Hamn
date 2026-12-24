@@ -83,6 +83,32 @@ async fn a_helper_that_is_being_made_does_not_stay() {
     assert!(waiting.await.unwrap().is_err());
 }
 
+/// The same for each probe of a wake: `vm stop` has the lock only when the
+/// engine is done with it.
+#[tokio::test]
+async fn a_probe_that_is_being_made_does_not_stay() {
+    for object in [Object::ProbeReader, Object::ProbeReceiver, Object::ProbeSender] {
+        let bench = Bench::new(&format!("w-{}", object.role())).await;
+        let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+        let probe = bench.store.service("web").unwrap().names().name(&object);
+        let request = format!("POST /containers/create?name={probe}&");
+        let asked = async || bench.engine.requests().iter().filter(|one| one.starts_with(&request)).count();
+        let before = asked().await;
+        bench.engine.fail(&request, 1, When::Before, How::Slow(Duration::from_millis(800)));
+        bench.open("web").await;
+        let waiting = tokio::spawn(client(web));
+        until("the probe is asked for", async || asked().await > before).await;
+        bench.stop("web").await.unwrap();
+        // The process of the run ends with it, so nothing may be left to do.
+        let requests = bench.engine.requests();
+        assert_eq!(bench.busy(), Vec::<String>::new());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(bench.engine.requests()[requests.len()..], [""; 0]);
+        assert_eq!(bench.busy(), Vec::<String>::new());
+        assert!(waiting.await.unwrap().is_err() && bench.container("web").1.is_empty());
+    }
+}
+
 /// `service-clean` without the lock: a registration may run a probe right now.
 #[tokio::test]
 async fn clean_leaves_probes() {

@@ -35,6 +35,10 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub const LIMITS: MachineLimits =
     MachineLimits { lock_wait_ms: 30_000, ready_ms: 60_000, stop_ms: 18_000, force_stop_ms: 8_000, hold_ms: 10_000 };
 
+/// For a probe that was given up. An engine that takes longer to make one leaves
+/// it to the next `clean`; TimeoutStopSec=30 is over soon after.
+const MAKING: Duration = Duration::from_secs(20);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     /// Unused, or refused or failed and nobody asked again.
@@ -279,6 +283,8 @@ impl Driver<'_> {
                 if self.relay.is_none() {
                     self.give_up().await;
                     self.promise = None;
+                    // Who has the lock next finds no probe that is still made.
+                    let _ = tokio::time::timeout(MAKING, wake::made(&context)).await;
                 }
                 self.lock = None;
             }
