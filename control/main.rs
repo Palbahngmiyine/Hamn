@@ -24,6 +24,7 @@ mod native_actions;
 mod native_flags;
 mod platform;
 mod preferences;
+mod private_files;
 mod process_job;
 mod query_process;
 mod resource_table;
