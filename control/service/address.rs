@@ -181,18 +181,6 @@ impl Opener {
             Err(_) => Seen::Open(Run::Changing),
         })
     }
-    /// What `vm start` tells about the life of the address (requirements 14.6 and
-    /// 14.9); `None` when it is not known.
-    pub async fn hint(&self) -> Option<String> {
-        let Self::Systemd(manager) = self else { return None };
-        Some(if manager.linger().await? {
-            "the address stays open after you log out, until this computer restarts".into()
-        } else {
-            "systemd closes the address after you log out; to keep it open, run: loginctl enable-linger \
-             (this can need an administrator)"
-                .into()
-        })
-    }
     /// `None`: the resident process does not run. `start`: then it is started.
     async fn ask(&self, start: bool, command: Command) -> Result<Option<Value>> {
         match self {

@@ -399,7 +399,7 @@ async fn too_much_memory(
     })
 }
 /// What becomes of the address when the user logs out (requirements 14.6, 14.9).
-async fn after_a_logout(opener: &Opener, spec: &Spec) -> Option<String> {
+pub async fn after_a_logout(opener: &Opener, spec: &Spec) -> Option<String> {
     let Opener::Systemd(manager) = opener else { return None };
     Some(if manager.linger().await? {
         format!("the address of service {} stays open after you log out, until this computer restarts", spec.name)

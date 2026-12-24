@@ -1414,7 +1414,8 @@ Unit=hamn-0a1b-web.socket
         for (text, linger) in [("Linger=yes\n", Some(true)), ("Linger=no\n", Some(false)), ("", None), ("x", None)] {
             fake.set(|state| state.linger = text);
             assert_eq!(fake.manager.linger().await, linger, "{text:?}");
-            let hint = super::super::address::Opener::Systemd(fake.manager.clone()).hint().await;
+            let opener = super::super::address::Opener::Systemd(fake.manager.clone());
+            let hint = super::super::switch::after_a_logout(&opener, &fake.spec()).await;
             assert_eq!(hint.as_ref().map(|hint| hint.contains("loginctl enable-linger")), linger.map(|on| !on), "{hint:?}");
         }
     }
