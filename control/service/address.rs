@@ -9,7 +9,7 @@ use super::{
 };
 use crate::model::{Failure, Result};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, io, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
@@ -208,43 +208,118 @@ async fn listed(service: Service<'_>, change: impl FnOnce(&mut BTreeMap<String, 
 
 /// What the run says on `run.sock` of this folder; `None`: nobody answers yet or
 /// any more.
-#[cfg(unix)]
 pub async fn status_of(dir: &Path) -> Option<Report> {
     let service = dir.file_name()?.to_str()?.to_owned();
     let look = async {
-        let stream = tokio::net::UnixStream::connect(dir.join("run.sock")).await.ok()?;
+        let stream = Door::enter(&dir.join("run.sock")).await.ok()?;
         serde_json::from_value(ask(stream, &Command::Status { service }).await.ok()?).ok()
     };
     tokio::time::timeout(LOOK, look).await.ok()?
 }
+
+/// Where a process that runs services takes its commands, and only those of this
+/// user. Dropped, its file is left.
+#[cfg(unix)]
+pub struct Door(tokio::net::UnixListener);
+#[cfg(unix)]
+impl Door {
+    /// The caller knows that the process has ended whose file is there.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let listener = tokio::net::UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        Ok(Self(listener))
+    }
+    pub async fn enter(path: &Path) -> io::Result<tokio::net::UnixStream> {
+        tokio::net::UnixStream::connect(path).await
+    }
+    /// `None`: one of another user, or no descriptor is left for the moment.
+    async fn next(&self) -> Option<tokio::net::UnixStream> {
+        let Ok((stream, _)) = self.0.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return None;
+        };
+        // SAFETY: it has no argument and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        stream.peer_cred().is_ok_and(|peer| peer.uid() == user).then_some(stream)
+    }
+}
+/// The pipe is not in this build.
 #[cfg(windows)]
-pub async fn status_of(_: &Path) -> Option<Report> {
-    None
+pub struct Door(std::convert::Infallible);
+#[cfg(windows)]
+impl Door {
+    pub fn open(_: &Path) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub async fn enter(_: &Path) -> io::Result<tokio::io::DuplexStream> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    async fn next(&self) -> Option<tokio::io::DuplexStream> {
+        match self.0 {}
+    }
+}
+/// Answers each command until `shut`, `places` at a time, and returns when the
+/// last of them has its answer. Dropped, it gives none any more.
+pub async fn answers<F>(
+    door: Door,
+    places: usize,
+    shut: CancellationToken,
+    body: impl Fn(Command) -> F + Clone + Send + 'static,
+) where
+    F: Future<Output = Result<Value>> + Send + 'static,
+{
+    let mut open = tokio::task::JoinSet::new();
+    {
+        // Closed with this block: nothing new comes in while the last ones end.
+        let door = door;
+        while !shut.is_cancelled() {
+            while open.try_join_next().is_some() {}
+            tokio::select! {
+                () = shut.cancelled() => {}
+                _ = open.join_next(), if open.len() >= places => {}
+                stream = door.next(), if open.len() < places => if let Some(stream) = stream {
+                    open.spawn(answer(stream, body.clone()));
+                },
+            }
+        }
+    }
+    while open.join_next().await.is_some() {}
 }
 
 /// One line, without its end; a failure for one that is longer than `cap` or
 /// has no end.
-async fn line(stream: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<Vec<u8>> {
+async fn line(stream: impl AsyncRead + Unpin, cap: u64) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     BufReader::new(stream.take(cap + 1)).read_until(b'\n', &mut line).await?;
     match line.pop() {
         Some(b'\n') => Ok(line),
-        _ => Err(std::io::ErrorKind::InvalidData.into()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
 /// The side of the commands of the channel that `resident::Command` describes:
 /// one command and its answer. The caller limits the time.
-pub async fn ask(mut stream: impl AsyncRead + AsyncWrite + Unpin, command: &Command) -> Result<Value> {
-    let failed = |error| Failure::new("operationFailed", format!("no answer from the process of the service: {error}"));
+pub async fn ask(stream: impl AsyncRead + AsyncWrite + Unpin, command: &Command) -> Result<Value> {
+    exchange(stream, command).await.unwrap_or_else(|error| {
+        Err(Failure::new("operationFailed", format!("no answer from the process of the service: {error}")))
+    })
+}
+/// The outer failure: no answer, so it is not known what became of the command.
+pub async fn exchange(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    command: &Command,
+) -> io::Result<Result<Value>> {
     let told = json!(command).to_string() + "\n";
-    stream.write_all(told.as_bytes()).await.map_err(failed)?;
-    let mut answer: Value = serde_json::from_slice(&line(stream, 64 << 10).await.map_err(failed)?)
-        .map_err(|_| failed(std::io::ErrorKind::InvalidData.into()))?;
+    stream.write_all(told.as_bytes()).await?;
+    let mut answer: Value = serde_json::from_slice(&line(stream, 64 << 10).await?)?;
     if answer["ok"] == true {
-        return Ok(answer["data"].take());
+        return Ok(Ok(answer["data"].take()));
     }
     let text = |name: &str| answer["error"][name].as_str().map(str::to_owned);
-    Err(Failure::new(&text("code").unwrap_or("operationFailed".into()), text("message").unwrap_or_default()))
+    Ok(Err(Failure::new(&text("code").unwrap_or("operationFailed".into()), text("message").unwrap_or_default())))
 }
 /// The other side: 2 s for the command to arrive, one answer. A command that it
 /// does not know is `unsupportedOperation`.

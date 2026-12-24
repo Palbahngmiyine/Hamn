@@ -7,6 +7,7 @@ use crate::{
     model::{Failure, Result},
     platform::{Platform, unsupported},
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode<'a> {
@@ -45,6 +46,40 @@ pub fn run(mode: Mode) -> i32 {
         Mode::Clean(name) => systemd::service_clean(name),
         Mode::Host { login } => resident::service_host(login),
     }
+}
+
+/// The exit code of a mode, 1 after a failure, which is told on standard error.
+pub(super) fn finish(mode: impl Future<Output = Result<i32>>) -> i32 {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+    let runtime = runtime.expect("async runtime");
+    let code = runtime.block_on(mode);
+    // Without a wait for a call that still blocks a thread.
+    runtime.shutdown_background();
+    code.unwrap_or_else(|failure| {
+        eprintln!("hamn: {}", failure.message);
+        1
+    })
+}
+/// Fires at the signals that ask a process to end.
+#[cfg(unix)]
+pub(super) fn told_to_stop() -> Result<CancellationToken> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let stop = CancellationToken::new();
+    for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
+        let mut asked = signal(kind)
+            .map_err(|error| Failure::new("operationFailed", format!("cannot wait for signals: {error}")))?;
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            asked.recv().await;
+            stop.cancel();
+        });
+    }
+    Ok(stop)
+}
+/// Windows has no such signals.
+#[cfg(windows)]
+pub(super) fn told_to_stop() -> Result<CancellationToken> {
+    Ok(CancellationToken::new())
 }
 
 /// For a mode without a body: refused, as before it had a name here.

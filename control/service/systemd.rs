@@ -8,6 +8,7 @@ use super::{
     driver::End,
     engine::Engines,
     mesh::Mesh,
+    modes::finish,
     objects::{GRACE, Probes},
     policy::Listen,
     spec::Spec,
@@ -16,9 +17,10 @@ use super::{
 };
 #[cfg(unix)]
 use super::{
-    address::answer,
+    address::{self, Door},
     driver::{self, Status},
     listener::Listener,
+    modes::told_to_stop,
     resident::Command,
     switch,
 };
@@ -86,6 +88,12 @@ impl Names {
     }
 }
 
+/// Whether it keeps a socket below this folder. At a reload, also one for
+/// another service, systemd 255 compares the path with an escaped copy, finds
+/// another one and drops the socket, while it still says that it listens.
+pub fn keeps(folder: &str) -> bool {
+    folder.bytes().all(|byte| matches!(byte, b' '..=b'~') && !b"\"'\\".contains(&byte))
+}
 /// Socket, service, re-open timer. Pure; the texts follow design 17.5.
 /// `Err`: a path that no unit file can hold (a control character), or that
 /// systemd does not keep.
@@ -104,11 +112,7 @@ pub fn units(
         .ok_or("the path of hamn has a `$`, a quote, a backslash or a control character or is not UTF-8")?;
     const HOME: &str = "the home folder has a control character or is not UTF-8";
     let user_home = user_home.to_str().and_then(|text| word(&format!("HOME={text}"), false)).ok_or(HOME)?;
-    // At a reload, also one for another service, systemd 255 compares this path
-    // with an escaped copy, finds another one and drops the socket, while it still
-    // says that it listens.
-    let kept = |text: &&str| text.bytes().all(|byte| matches!(byte, b' '..=b'~') && !b"\"'\\".contains(&byte));
-    let mesh = mesh.to_str().filter(kept).ok_or(
+    let mesh = mesh.to_str().filter(|text| keeps(text)).ok_or(
         "systemd loses a socket below a folder whose name has a quote, a backslash or a letter outside of ASCII",
     )?;
     // Not a quoted word: only `%` means something here.
@@ -663,17 +667,6 @@ pub fn service_clean(name: &str) -> i32 {
         }
     })
 }
-fn finish(mode: impl Future<Output = Result<i32>>) -> i32 {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
-    let runtime = runtime.expect("async runtime");
-    let code = runtime.block_on(mode);
-    // Without a wait for a call that still blocks a thread.
-    runtime.shutdown_background();
-    code.unwrap_or_else(|failure| {
-        eprintln!("hamn: {}", failure.message);
-        1
-    })
-}
 fn context(name: &str) -> Result<Context> {
     let store = Arc::new(Store::open()?);
     store.service(name)?;
@@ -685,7 +678,6 @@ async fn run(_: &str) -> Result<End> {
 }
 #[cfg(unix)]
 async fn run(name: &str) -> Result<End> {
-    use tokio::signal::unix::{SignalKind, signal};
     let doing = format!("run service {name}");
     let context = context(name)?;
     let mut listener = Listener::inherited().map_err(|error| failed(&doing, error))?;
@@ -696,15 +688,7 @@ async fn run(name: &str) -> Result<End> {
         listener.is_for(spec.listen).map_err(|error| failed(&doing, error))?;
     }
 
-    let stop = CancellationToken::new();
-    for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
-        let mut asked = signal(kind).map_err(|error| failed(&doing, error))?;
-        let stop = stop.clone();
-        tokio::spawn(async move {
-            asked.recv().await;
-            stop.cancel();
-        });
-    }
+    let stop = told_to_stop()?;
     let (status, now) = tokio::sync::watch::channel(Status::default());
     let socket = context.service().dir().join("run.sock");
     let report = move || {
@@ -718,8 +702,9 @@ async fn run(name: &str) -> Result<End> {
     let _ = fs::remove_file(&socket);
     Ok(end)
 }
-/// Answers `status` of this service on `socket` until it is dropped: 16 at a
-/// time, and only this user.
+
+/// Answers `status` of this service on `socket` until it is dropped. The file of
+/// a run that was killed can be there: systemd starts one at a time.
 #[cfg(unix)]
 fn answers<F>(
     socket: &Path,
@@ -727,36 +712,19 @@ fn answers<F>(
     report: impl Fn() -> F + Clone + Send + Sync + 'static,
 ) -> io::Result<tokio::task::JoinSet<()>>
 where
-    F: Future<Output = driver::Report> + Send,
+    F: Future<Output = driver::Report> + Send + 'static,
 {
-    // Of a run that was killed. systemd starts one at a time.
-    match fs::remove_file(socket) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let listener = tokio::net::UnixListener::bind(socket)?;
+    let door = Door::open(socket)?;
     let mut task = tokio::task::JoinSet::new();
-    task.spawn(async move {
-        let mut open = tokio::task::JoinSet::new();
-        loop {
-            while open.try_join_next().is_some() {}
-            if open.len() >= 16 {
-                open.join_next().await;
-            }
-            let Ok((stream, _)) = listener.accept().await else {
-                // No descriptor is left for the moment.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            };
-            if stream.peer_cred().is_ok_and(|peer| peer.uid().to_string() == user()) {
-                let (name, report) = (name.clone(), report.clone());
-                open.spawn(answer(stream, async move |command| match command {
-                    Command::Status { service } if service == name => Ok(json!(report().await)),
-                    _ => Err(Failure::new("unsupportedOperation", "a run answers only the status of its service")),
-                }));
+    task.spawn(address::answers(door, 16, CancellationToken::new(), move |command| {
+        let (name, report) = (name.clone(), report.clone());
+        async move {
+            match command {
+                Command::Status { service } if service == name => Ok(json!(report().await)),
+                _ => Err(Failure::new("unsupportedOperation", "a run answers only the status of its service")),
             }
         }
-    });
+    }));
     Ok(task)
 }
 
