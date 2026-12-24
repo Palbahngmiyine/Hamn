@@ -79,7 +79,8 @@ struct wake {
     int registered_here;  /* by this call, which has to undo it */
     /* The property list that this call wrote; st_ino 0: none. */
     struct stat plist;
-    int ended_early;      /* a stop removed it before this call could look */
+    int ended_early;      /* this call saw that a stop ended the registration
+                           * which it made, or found */
     /* The request of this call, "" before it was written, and its file. */
     char token[SERVICE_START_TOKEN_CAP];
     struct stat request;
@@ -406,8 +407,10 @@ static int kick(struct wake *wake)
                           &wake->process.pid) != 0) {
         wake->process.pid = 0;
         /* vm stop does not wait for the lock that this call holds. */
-        if (is_stopped(wake))
+        if (is_stopped(wake)) {
+            wake->ended_early = 1;
             logerr("service %s was stopped while it started", wake->job.name);
+        }
         return -1;
     }
     if (identify(&wake->process) == 0)

@@ -135,16 +135,22 @@ int step_profile_mutation_lock(const struct profile *profile)
     return step("profile_mutation_lock") ? -1 : profile_mutation_lock(profile);
 }
 
+/* When FAKE/<file> is there, once: what a vm stop does before it has the
+ * lifecycle lock. */
+static void stop_without_the_lock(const char *file,
+                                  const struct service_job *job)
+{
+    if (unlink(at("%s", file)) == 0)
+        REQUIRE(service_job_unregister(job) == 0);
+}
+
 int step_service_job_register(const struct service_job *job,
                               const struct service_job_settings *settings)
 {
     if (step("service_job_register") ||
         service_job_register(job, settings) != 0)
         return -1;
-    /* Once: what a vm stop does before it has the lifecycle lock, right after
-     * the registration. */
-    if (unlink(at("ended-at-once")) == 0)
-        REQUIRE(service_job_unregister(job) == 0);
+    stop_without_the_lock("ended-at-once", job);
     return 0;
 }
 
@@ -161,8 +167,10 @@ int step_service_job_registered(const struct service_job *job)
 int step_service_job_start(const struct service_job *job, int restart,
                            pid_t *pid)
 {
-    return step("service_job_start") ? -1 :
-        service_job_start(job, restart, pid);
+    if (step("service_job_start"))
+        return -1;
+    stop_without_the_lock("ended-before-start", job);
+    return service_job_start(job, restart, pid);
 }
 
 /* ---- Memory ---- */
@@ -231,6 +239,25 @@ static int run_stop_with_steps(const char *name)
 {
     steps.process = getpid();
     return hamn_control_stop(name);
+}
+
+/* The next command with steps stands still before the step only, the nth of that
+ * name after the step after, until FAKE/go is there. */
+static void stand_before(const char *only, const char *after, int nth)
+{
+    unlink(at("step"));
+    unlink(at("go"));
+    steps.fault = FAULT_WAITS;
+    steps.chosen = nth;
+    steps.only = only;
+    steps.after = after;
+}
+
+static pid_t begin_standing(int (*command)(const char *))
+{
+    pid_t pid = begin(command, "web");
+    memset(&steps, 0, sizeof(steps));
+    return pid;
 }
 
 static int run_dry(const char *name)
@@ -1165,9 +1192,11 @@ static void a_version_that_answered_once_counts_whatever_came_later(void)
     put(at("convert-waits"), "");
     pid_t command = begin(run_replace, "web");
     wait_for(at("converting"), 1);
-    /* It answers, and then waits for the lock of the other command. */
-    pid_t start = begin(run_start, "web");
-    wait_for(HAMN("web/service-result.json"), 1);
+    /* It has read that two answered, and next waits for the lock of the other
+     * command. Before that, the result of three could take the place of it. */
+    stand_before("service_registration_lock_acquire", "service_job_start", 1);
+    pid_t start = begin_standing(run_start_with_steps);
+    wait_for(at("step"), 1);
     put(at("go"), "");
     REQUIRE(finish(command) == FAILED);
     TOLD("previousRunning", "true");
@@ -1280,25 +1309,6 @@ static void a_stop_between_the_steps_is_obeyed(void)
  * under which it writes its record. The replacement can see the end of its
  * start and have the lock before it. */
 
-/* The next command with steps stands still before the step only, the nth of that
- * name after the step after, until FAKE/go is there. */
-static void stand_before(const char *only, const char *after, int nth)
-{
-    unlink(at("step"));
-    unlink(at("go"));
-    steps.fault = FAULT_WAITS;
-    steps.chosen = nth;
-    steps.only = only;
-    steps.after = after;
-}
-
-static pid_t begin_standing(int (*command)(const char *))
-{
-    pid_t pid = begin(command, "web");
-    memset(&steps, 0, sizeof(steps));
-    return pid;
-}
-
 /* vm stop has ended the registration, and stands still before the lock. */
 static pid_t a_stop_without_the_lock(void)
 {
@@ -1352,21 +1362,49 @@ static void a_stop_that_ended_the_registration_needs_no_record(void)
     REQUIRE(kill(stop, SIGCONT) == 0);
     REQUIRE(finish(stop) == OK);
     one_is_back(STATE_STOPPED);
-    remove_service();
-    /* Right after it, for the new version and for the one before. */
+}
+
+static void a_stop_right_after_the_registration_needs_no_record(void)
+{
     begin_with_one(STATE_AWAKE);
     plan("two", "ready");
     define("two", "");
     put(at("ended-at-once"), "");
     ends_as_the_stop_asked(begin(run_replace, "web"));
-    remove_service();
+}
+
+/* Regression: it counted as a version before that could not be started. */
+static void a_stop_of_the_version_before_needs_no_record(void)
+{
     begin_with_one(STATE_AWAKE);
     plan("two", "failed");
     define("two", "");
     stand_before("service_job_register", "/config.yaml", 1);
-    command = begin_standing(run_replace);
+    pid_t command = begin_standing(run_replace);
     wait_for(at("step"), 1);
     put(at("ended-at-once"), "");
+    put(at("go"), "");
+    ends_as_the_stop_asked(command);
+}
+
+/* While the replacement wakes what two connects to, the user starts two, which
+ * falls asleep again. So the replacement finds a registration, and the stop ends
+ * that one. */
+static void a_stop_of_a_registration_that_was_found_needs_no_record(void)
+{
+    begin_with_one(STATE_AWAKE);
+    write_definition("db", "  # idleSeconds\n");
+    EXPECT(run_apply, "db", OK, NULL);
+    put(at("plan-db"), "hold");
+    plan("two", "ready");
+    define("two", "  connects: [db]\n");
+    unlink(at("holds-db"));
+    unlink(at("go"));
+    pid_t command = begin(run_replace, "web");
+    wait_for(at("holds-db"), 1);
+    EXPECT(run_start, "web", OK, NULL);
+    fall_asleep();
+    put(at("ended-before-start"), "");
     put(at("go"), "");
     ends_as_the_stop_asked(command);
 }
@@ -1970,6 +2008,9 @@ static const struct world_case cases[] = {
     CASE(a_stop_between_the_steps_is_obeyed),
     CASE(a_stop_that_ended_the_start_needs_no_record),
     CASE(a_stop_that_ended_the_registration_needs_no_record),
+    CASE(a_stop_right_after_the_registration_needs_no_record),
+    CASE(a_stop_of_the_version_before_needs_no_record),
+    CASE(a_stop_of_a_registration_that_was_found_needs_no_record),
     CASE(a_stop_after_a_start_needs_no_record),
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
