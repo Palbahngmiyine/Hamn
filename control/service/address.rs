@@ -120,7 +120,8 @@ impl Opener {
     }
     /// The address of `spec`, and no other, is open and wakes the service.
     /// Closes first what differs. On failure nothing is left behind.
-    /// Lifecycle lock held. Within 15 s.
+    /// Lifecycle lock held. Within 15 s, and as long as a run takes to end that
+    /// is on at another address.
     pub async fn open(&self, service: Service<'_>, spec: &Spec) -> Result<()> {
         if let Self::Systemd(manager) = self {
             return manager.open(service, spec).await;
@@ -208,7 +209,7 @@ impl Opener {
         }
         let name = service.name;
         let mut remarks = vec![format!(
-            "the process hamn service-host opens the address of service {name}, not systemd; when it ends, no connection wakes a service until the next vm start"
+            "the process hamn service-host opens the address of service {name}; when it ends, no connection wakes a service until the next vm start"
         )];
         let status = self.ask(false, Command::Status { service: name.to_owned() });
         if let Ok(Ok(Some(answer))) = tokio::time::timeout(Duration::from_secs(2), status).await
@@ -467,6 +468,7 @@ mod tests {
         assert_eq!(of(web), if cfg!(windows) { vec![Kind::Resident] } else { vec![Kind::Systemd, Kind::Resident] });
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn what_a_login_opens_needs_systemd() {
         let home = TestHome::new("login");

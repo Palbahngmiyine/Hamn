@@ -223,8 +223,9 @@ fn a_home_that_systemd_cannot_serve_has_the_process() {
     answers(port);
     let host = live.processes("service-host");
     assert_eq!((host.len(), live.processes("service-run").len()), (1, 0));
-    let open = fs::read_dir(format!("/proc/{}/fd", host[0])).unwrap().filter_map(|entry| fs::read_link(entry.unwrap().path()).ok());
-    assert!(open.into_iter().all(|file| file != PathBuf::from("/etc/passwd")), "it keeps what the script had open");
+    let descriptors = fs::read_dir(format!("/proc/{}/fd", host[0])).unwrap();
+    let open: Vec<_> = descriptors.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok()).collect();
+    assert!(!open.contains(&PathBuf::from("/etc/passwd")), "it keeps what the script had open: {open:?}");
     live.vm(Here, "stop", &web);
     assert!(is_refused(port));
 
