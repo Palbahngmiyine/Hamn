@@ -521,7 +521,8 @@ async fn a_refusal_ends_an_earlier_pass() {
 #[tokio::test]
 async fn an_engine_that_was_started_again_starts_nothing() {
     let bench = bench::Bench::new("p-between").await;
-    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.add("db", &bench.app, "idleSeconds: 60").await;
+    bench.add("web", &bench.app, "idleSeconds: 60\nconnects: [db]").await;
     let context = bench.context("web");
     let prepared = wake::prepare(&context).await.unwrap();
     let promise = wake::admit(&context, &prepared).await.unwrap().unwrap();
@@ -538,7 +539,7 @@ async fn an_engine_that_was_started_again_starts_nothing() {
     let output = Default::default();
     let failure = wake::start(&context, &prepared, promise, &relay, &output, |_| {}).await.unwrap_err();
     assert_eq!(failure.code, "isolationUnknown", "{}", failure.message);
-    assert_eq!(bench.container("web"), (false, Vec::new()));
+    assert_eq!((bench.busy(), bench.container("web")), (Vec::new(), (false, Vec::new())));
 }
 
 #[tokio::test]

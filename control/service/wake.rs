@@ -200,6 +200,9 @@ pub async fn start(
 ) -> Result<()> {
     let engine = &prepared.site.engine;
     promise.keep();
+    // Before each thing of the service: the memory of others and the outer
+    // helper can have taken a minute.
+    probe::still(engine, &prepared.isolation).await?;
     if !prepared.spec.connects.is_empty() {
         let (id, attached) = run_helper(context, prepared, Object::OuterHelper).await?;
         let ready = relay.outer(attached);
@@ -215,7 +218,6 @@ pub async fn start(
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
     *output.lock().await = Some(Output::follow(attached, context.service().dir().join("logs")));
-    // The memory of others and the outer helper can have taken a minute.
     probe::still(engine, &prepared.isolation).await?;
     engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
