@@ -5,17 +5,28 @@
 use super::{
     admission::{self, Promise},
     engine::{Attached, Described, Engine, Engines, Fault},
+    helper_image::{self, HelperImage},
+    helper_kit,
     mesh::Mesh,
     objects::{self, Found, GRACE, Probes},
     output::{self, Output},
-    policy::identity::{Number, Object},
+    policy::{
+        self, Definition, Host,
+        addresses::link_local,
+        engine::Architecture,
+        identity::{Number, Object},
+        system::System,
+    },
     probe::{self, Site},
     relay::Relay,
-    spec::Spec,
-    store::{Record, Replacement, Service, Store},
+    spec::{self, Spec},
+    store::{LockName, Record, Replacement, Service, Store},
 };
-use crate::model::{Failure, Result};
-use bollard::models::ContainerCreateBody;
+use crate::{
+    docker_context,
+    model::{Failure, Result},
+};
+use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -85,8 +96,28 @@ pub async fn site(context: &Context) -> Result<Site> {
     Ok(Site { engine, described, helper, kernel })
 }
 /// The ID of the helper image, loaded when absent, under `LockName::Helper`.
-async fn helper(_context: &Context, _engine: &Engine, _described: &Described) -> Result<String> {
-    todo!()
+async fn helper(context: &Context, engine: &Engine, described: &Described) -> Result<String> {
+    let image = image(match described.info.architecture {
+        Architecture::Amd64 => helper_kit::Architecture::Amd64,
+        Architecture::Arm64 => helper_kit::Architecture::Arm64,
+    })?;
+    let within = Duration::from_secs(120);
+    let _one = context.store.lock(LockName::Helper, within, &CancellationToken::new()).await?;
+    tokio::time::timeout(within, image.ensure(engine.docker(), "hamn/helper")).await.unwrap_or_else(|_| {
+        Err(Failure::new(
+            "outcomeUnknown",
+            format!("the Docker Engine did not finish loading the connection helper in {} s", within.as_secs()),
+        ))
+    })
+}
+#[cfg(any(not(test), helper_kit))]
+fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
+    helper_image::embedded(architecture)
+}
+/// The fake engine takes any program, and a build of the tests has no kit.
+#[cfg(all(test, not(helper_kit)))]
+fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
+    Ok(helper_image::fixture(architecture))
 }
 
 /// Everything up to the judgement (design 17.8, each wake). Lifecycle lock
@@ -105,8 +136,7 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
     loop {
         let made = async {
             let site = site(context).await?;
-            let container = objects::ensure(&site.engine, service, &site.helper, &spec).await?.id;
-            isolated(service, &site).await?;
+            let container = objects::ensure(&site, service, &spec).await?.id;
             Ok(Prepared { spec: spec.clone(), site, container })
         }
         .await;
@@ -117,7 +147,8 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
     }
 }
 /// Compares the conditions of the last pass and asks only when they differ.
-/// Lifecycle lock held.
+/// Lifecycle lock held. For `prepare`, after `ensure`; it is called from there
+/// as soon as `probe::isolation` exists, and nothing is released before.
 pub async fn isolated(service: Service<'_>, site: &Site) -> Result<()> {
     let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
     let id = holdings.network_id.clone().unwrap_or_default();
@@ -178,14 +209,59 @@ async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> R
     let (id, _) = prepared
         .site
         .engine
-        .create(&service.names().name(&object), helper_body(prepared, &object))
+        .create(&service.names().name(&object), helper_body(service, prepared, &object)?)
         .await
         .map_err(|fault| fault.failure("make a helper"))?;
     let attached = prepared.site.engine.attach(&id, true).await.map_err(|fault| fault.failure("attach to a helper"))?;
     Ok((id, attached))
 }
-fn helper_body(_prepared: &Prepared, _object: &Object) -> ContainerCreateBody {
-    todo!()
+/// The inner helper is in the network namespace of the service, the outer one
+/// beside it, with one address for each target. Neither may do anything else
+/// (requirement 13.12).
+fn helper_body(service: Service<'_>, prepared: &Prepared, object: &Object) -> Result<ContainerCreateBody> {
+    let spec = &prepared.spec;
+    let (command, network, addresses) = if *object == Object::InnerHelper {
+        (vec!["inner".into(), spec.port.to_string()], format!("container:{}", prepared.container), Vec::new())
+    } else {
+        let addresses = link_local(spec.connects.len()).expect("the parser allows as many").targets;
+        let mut command = vec!["outer".to_owned()];
+        for (target, address) in spec.connects.iter().zip(&addresses) {
+            command.push(format!("{address}:{}={target}", port(service, target)?));
+        }
+        (command, service.names().name(&Object::Network), addresses)
+    };
+    Ok(ContainerCreateBody {
+        image: Some(prepared.site.helper.clone()),
+        cmd: Some(command),
+        labels: Some(objects::labels(service, object)),
+        open_stdin: Some(true),
+        stdin_once: Some(true),
+        attach_stdin: Some(true),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        networking_config: objects::endpoint(&network, &addresses),
+        host_config: Some(HostConfig {
+            network_mode: Some(network),
+            auto_remove: Some(true),
+            cap_drop: Some(vec!["ALL".into()]),
+            security_opt: Some(vec!["no-new-privileges".into()]),
+            readonly_rootfs: Some(true),
+            pids_limit: Some(16),
+            log_config: Some(HostConfigLogConfig { typ: Some("none".into()), config: None }),
+            ..HostConfig::default()
+        }),
+        ..ContainerCreateBody::default()
+    })
+}
+/// The one that a target has now; a later change of it reaches this service
+/// with its next start (design 5.6).
+fn port(service: Service<'_>, target: &str) -> Result<u16> {
+    let spec = service.store.service(target)?.spec()?;
+    Ok(spec
+        .ok_or_else(|| {
+            Failure::new("operationFailed", format!("{} connects to {target}, which is no service", service.name))
+        })?
+        .port)
 }
 /// Until it does not run, then why. A service that ended before the question
 /// is answered the same way.
@@ -269,7 +345,11 @@ pub async fn clean(context: &Context, grace: Duration, within: Duration, probes:
     if !context.engines.is_off(&holdings.place).await? {
         let known: Vec<Number> = [
             service.spec().ok().flatten().map(|spec| spec.number),
-            service.read::<Replacement>(Record::Replacement).ok().flatten().and_then(|record| number_of(&record)),
+            service
+                .read::<Replacement>(Record::Replacement)
+                .ok()
+                .flatten()
+                .and_then(|record| Some(previous(service, &record).ok()?.number)),
         ]
         .into_iter()
         .flatten()
@@ -282,6 +362,32 @@ pub async fn clean(context: &Context, grace: Duration, within: Duration, probes:
     service.remove(Record::On)?;
     Ok(found)
 }
-pub fn number_of(_record: &Replacement) -> Option<Number> {
-    todo!()
+/// The version that a replacement record leads back to.
+pub fn previous(service: Service<'_>, record: &Replacement) -> Result<Spec> {
+    let text = record.previous_config.as_bytes();
+    spec::spec(&Definition::parse_stored(host(service.store), service.name, text).map_err(not_valid)?)
+}
+
+/// Whose rules the definitions of this store follow.
+pub fn host(store: &Store) -> Host {
+    match store.system {
+        System::Linux => Host::Posix,
+        System::Windows => Host::Windows,
+    }
+}
+/// What the rules of the C core say of a definition or of services beside each
+/// other.
+pub fn not_valid(error: policy::Error) -> Failure {
+    match error {
+        policy::Error::Invalid(reason) => Failure::new("configurationInvalid", reason),
+        policy::Error::NotStorable(reason) => Failure::new("configurationInvalid", reason),
+        policy::Error::NoMemory => Failure::new("operationFailed", "out of memory"),
+    }
+}
+/// Of the system's generator.
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    docker_context::random(&mut bytes)
+        .map_err(|error| Failure::new("operationFailed", format!("no random numbers: {error}")))?;
+    Ok(bytes)
 }
