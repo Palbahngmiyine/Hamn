@@ -111,6 +111,7 @@ static atomic_int leak_descriptor;
 static atomic_int no_drain;
 static atomic_int reset_at_once;
 static atomic_uint shutdowns;    /* ends of output the relay passed on */
+static atomic_uint early_resets; /* with bytes for the peer still unsent */
 static atomic_int cancel_instead; /* sabotage of the test's own calls */
 static atomic_int no_promise;
 static atomic_int leave_unread;  /* 1: from the first held byte of a VM on */
@@ -235,8 +236,25 @@ static int seam_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     return pthread_create(thread, attr, start, argument);
 }
 
+/* Bytes that the kernel still has to send to a peer that is there. */
+static int unsent_bytes(int fd)
+{
+    int unsent = 0;
+    socklen_t size = sizeof(unsent);
+    struct sockaddr_storage peer;
+    socklen_t peer_size = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_NWRITE, &unsent, &size) == 0 &&
+           getpeername(fd, (struct sockaddr *)&peer, &peer_size) == 0
+               ? unsent : 0;
+}
+
 static int seam_close(int fd)
 {
+    struct linger linger = {0};
+    socklen_t size = sizeof(linger);
+    if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &size) == 0 &&
+        linger.l_onoff && linger.l_linger == 0 && unsent_bytes(fd) > 0)
+        atomic_fetch_add(&early_resets, 1);
     if (atomic_exchange(&leak_descriptor, 0))
         fcntl(fd, F_DUPFD_CLOEXEC, 0);
     return close(fd);
@@ -2066,7 +2084,8 @@ static int an_end_of_a_client_that_is_held_back_waits(void)
 
 /* The usual client reads all the time, so the reset comes while the kernel
  * still has bytes for it. It must arrive all the same: a client that is never
- * told waits for ever. */
+ * told waits for ever. The kernel loses a reset that comes too early on some
+ * Macs often and on others hardly ever, so its time is checked as well. */
 static int a_reset_reaches_a_client_that_is_reading(void)
 {
     enum { TRIES = 48 };
@@ -2077,6 +2096,7 @@ static int a_reset_reaches_a_client_that_is_reading(void)
         size_t length = framed ? 100000 + (size_t)(i - TRIES / 2) * 7001
                                : 300000 + (size_t)i * 70001;
         size_t got = 0;
+        unsigned early = atomic_load(&early_resets);
         set_up(&f);
         struct pair client = connected(TCP_SOCKETS);
         struct pair server = connected(UNIX_SOCKETS);
@@ -2090,6 +2110,11 @@ static int a_reset_reaches_a_client_that_is_reading(void)
                              : SERVICE_RELAY_SERVER, &report);
         int ok = framed ? vm_until(&vm, VM_SENT)
                         : send_stream(server.ours, base_seed, length);
+        /* More than the kernel takes for a client that has not read yet. */
+        if (length > 1 << 20)
+            for (int wait = 0; wait < patience &&
+                               unsent_bytes(client.relays) == 0; wait++)
+                poll(NULL, 0, 1);
         if (cancel)
             service_relay_cancel_all(f.relay);
         else
@@ -2103,6 +2128,7 @@ static int a_reset_reaches_a_client_that_is_reading(void)
         free(vm.vm);
         EXPECT(ok && got <= length);
         EXPECT(error == ECONNRESET);
+        EXPECT(atomic_load(&early_resets) == early);
         EXPECT(report.end.error == (cancel ? ECANCELED : ECONNRESET));
         dispatch_release(report.arrived);
     }
