@@ -555,5 +555,8 @@ pub struct Settings {
 }
 
 #[cfg(test)]
+#[path = "admission_live.rs"]
+mod live;
+#[cfg(test)]
 #[path = "admission_tests.rs"]
 mod tests;
