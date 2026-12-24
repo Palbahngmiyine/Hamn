@@ -177,6 +177,9 @@ pub fn hints(state: &State) -> Vec<Hint> {
         if state.detail.is_none() && CURRENT == Platform::Wsl {
             keys.extend([("Enter", "detail"), ("/", "filter")]);
         }
+        if state.detail.is_some() && CURRENT == Platform::LinuxHost {
+            keys.push(("j/k", "scroll"));
+        }
         keys.extend([(":", "command"), ("?", "help"), ("q", "quit")]);
         return keys;
     }

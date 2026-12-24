@@ -1471,7 +1471,8 @@ fn service_detail(row: &Value, rows: &[Value]) -> String {
     } else if row["wake"]["error"] == "notChecked" {
         add("Wake", "whether there is room for it is looked at when it starts".into());
     }
-    if let Some(holder) = text(&row["openedBy"]) {
+    // Of an address that is not open the record names who opened it last.
+    if let Some(holder) = text(&row["openedBy"]).filter(|_| row["state"] != "closed" && row["state"] != "stopped") {
         add("Address held by", if holder == "resident" {
             "hamn service-host; when it ends, no service wakes until the next vm start".into()
         } else {
@@ -1777,7 +1778,7 @@ fn info_lines(state: &State, width: u16, full_width: u16) -> (Vec<Line<'static>>
             if state.vm_panel() && CURRENT == Platform::Wsl {
                 "WSL distributions".into()
             } else if state.vm_panel() && CURRENT == Platform::LinuxHost {
-                if state.data.as_array().is_some_and(|rows| !rows.is_empty()) {
+                if state.detail.is_some() || state.data.as_array().is_some_and(|rows| !rows.is_empty()) {
                     "services, containers of this computer's Docker Engine".into()
                 } else {
                     "Hamn manages no VM on Linux".into()
@@ -2006,7 +2007,11 @@ fn title(state: &State) -> Line<'static> {
     } else if state.show_operation {
         spans.push(Span::styled("Operation log", theme::key(workspace)));
     } else if state.detail.is_some() && state.vm_panel() {
-        let profile = state.request.profile.as_deref().unwrap_or("default");
+        // Logs open for the selected row, which no Enter made the target. What
+        // a typed command reads has no rows behind it.
+        let row = state.selected();
+        let profile = row.as_ref().and_then(|row| row["name"].as_str())
+            .or(state.request.profile.as_deref()).unwrap_or("default");
         let kind = match CURRENT {
             Platform::MacVm => "Profile",
             Platform::LinuxHost => "Service",
@@ -2659,6 +2664,10 @@ mod tests {
                 assert!(detail.lines().any(|shown| shown == line), "{line}: {detail}");
             }
             assert!(!detail.contains("Mac") && !detail.contains("null") && !detail.contains("Docker of profile"), "{detail}");
+            for state in ["closed", "stopped"] {
+                let closed = service_detail(&container_row("web", json!({"state": state})), &[]);
+                assert!(!closed.contains("held by"), "{closed}");
+            }
             // Nothing is known of an engine before the first record.
             let bare = service_detail(&container_row("web", json!({"engine": null, "openedBy": null, "notApplied": []})), &[]);
             assert!(bare.contains("\nDocker Engine: -\n") && !bare.contains("Mac") && !bare.contains("held by"), "{bare}");
@@ -2699,7 +2708,7 @@ mod tests {
                 assert!(state.enter().unwrap().is_none());
                 let detail = rendered(&state, 80, 24).join("\n");
                 for shown in ["Service web", "State: closed, the address is closed; vm start opens it again",
-                    "Address: 127.0.0.1:20080", "Address held by: systemd", "<Esc> back", "<l> logs", "<s> start"] {
+                    "Address: 127.0.0.1:20080", "<Esc> back", "<l> logs", "<s> start"] {
                     assert!(detail.contains(shown), "{shown}: {detail}");
                 }
                 let lines: Vec<_> = (0..200).map(|line| format!("line {line}")).collect();
@@ -2764,6 +2773,62 @@ mod tests {
                     state.return_to_browser();
                     assert!(state.request.profile.is_none() && !state.vm_panel());
                     assert_eq!(state.native.unwrap().args, before);
+                }
+            }
+
+            #[test]
+            fn logs_of_the_selected_row_carry_its_name() {
+                let mut state = panel(json!([container_row("db", json!({})), container_row("web", json!({}))]));
+                // The one that Enter opened before is not the one selected now.
+                state.request.profile = Some("db".into());
+                state.move_by(1);
+                assert_eq!(state.action("logs").unwrap().profile.as_deref(), Some("web"));
+                state.accept(Ok(json!({"profile": "web", "lines": ["ready"], "truncated": false})));
+                let screen = rendered(&state, 80, 24).join("\n");
+                assert!(screen.contains(" Service web ") && screen.contains("ready"), "{screen}");
+            }
+
+            #[test]
+            fn typed_reads_name_their_service_and_can_be_scrolled() {
+                let mut state = State::new(Request::default());
+                state.native = Some(crate::native::parse("ps", &state).unwrap());
+                let before = state.native.clone().unwrap().args;
+                let logs: Vec<String> = (0..60).map(|line| format!("line {line}")).collect();
+                for (command, answer, shown) in [
+                    ("vm status --profile web", container_row("web", json!({})), "\"address\": \"127.0.0.1:20080\""),
+                    ("vm logs --profile web", json!({"profile": "web", "lines": logs, "truncated": false}), "line 59"),
+                ] {
+                    state.save_browser();
+                    let request = state.view(command).unwrap();
+                    assert!(request.profile.as_deref() == Some("web") && !request.mutates());
+                    state.accept(Ok(answer));
+                    let screen = rendered(&state, 80, 24).join("\n");
+                    for text in ["Environment: services", "Service web", shown, "<Esc> containers", "<j/k> scroll"] {
+                        assert!(screen.contains(text), "{text}: {screen}");
+                    }
+                    let first = state.scroll;
+                    state.move_by(1);
+                    assert_eq!(state.scroll, first + 1);
+                    state.return_to_browser();
+                    assert_eq!(state.native.as_ref().unwrap().args, before);
+                }
+            }
+
+            #[test]
+            fn a_typed_apply_says_what_it_does_to_the_service_before_it_runs() {
+                let mut state = panel(json!([]));
+                for (command, impact) in [
+                    ("vm apply --profile web --file web.yaml", "every file written outside the data volume is lost"),
+                    ("vm apply --profile web --file web.yaml --start", "Starts the service: yes"),
+                ] {
+                    let request = state.view(command).unwrap();
+                    assert!(request.mutates());
+                    let text = confirmation(&request, 400).join("\n");
+                    for shown in ["Confirm vm apply", "Service: \"web\"", "Definition file: \"web.yaml\"", impact] {
+                        assert!(text.contains(shown), "{shown}: {text}");
+                    }
+                    assert!(!text.contains("VM") && !text.contains("disk"), "{text}");
+                    assert!(confirmation_visible(&request, ratatui::layout::Rect::new(0, 0, 80, 24)), "{text}");
                 }
             }
 
