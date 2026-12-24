@@ -120,7 +120,7 @@ fn it_reads_the_golden_bytes() {
         mux.open();
         mux.next();
         assert_eq!(receive(&mut mux, &golden[bytes]), [event]);
-        assert_eq!(mux.open_count(), 0);
+        assert!(!mux.is_open(1));
     }
     mux.ask_ports();
     mux.next();
@@ -307,13 +307,32 @@ fn an_outer_helper_has_256_opens_without_an_answer() {
 }
 
 #[test]
+fn data_of_connections_goes_in_turns() {
+    let mut mux = Mux::inner();
+    let ids = [mux.open().unwrap(), mux.open().unwrap()];
+    mux.next();
+    for id in ids {
+        assert_eq!(mux.send(id, &[id as u8; 65536]), 65536);
+        receive(&mut mux, &frame(6, id, &[]));
+    }
+    let bytes: Vec<u8> = std::iter::from_fn(|| Some(mux.next()).filter(|bytes| !bytes.is_empty())).flatten().collect();
+    let (mut rest, mut order) = (&bytes[..], Vec::new());
+    while let [1, high, middle, low, 0, 0, 0, id, after @ ..] = rest {
+        order.push(u32::from(*id));
+        rest = &after[u32::from_be_bytes([0, *high, *middle, *low]) as usize..];
+    }
+    assert!(rest.is_empty() && order.len() > 2, "{order:?}");
+    assert!(order.chunks(2).all(|turn| turn == ids), "{order:?}");
+}
+
+#[test]
 fn an_answer_that_crosses_a_reset_is_left_out() {
     for refusal in [None, Some(Refusal::Failed)] {
         let mut mux = outer();
         receive(&mut mux, &frame(5, 1, b"db"));
         mux.answer(1, refusal);
         receive(&mut mux, &frame(4, 1, &[]));
-        assert_eq!((mux.next(), mux.open_count()), (vec![], 0));
+        assert_eq!((mux.next(), mux.is_open(1)), (vec![], false));
     }
     // The host gives an OPEN up: REFUSED and not RESET, also after an OPENED
     // that is not written.

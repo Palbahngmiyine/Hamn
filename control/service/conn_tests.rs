@@ -120,6 +120,50 @@ async fn arrived_waits_for_the_peers_system() {
     timeout(FIRST_BYTES, writing.arrived()).await.unwrap();
 }
 
+/// Its bytes under way will never be confirmed.
+#[tokio::test]
+async fn nothing_arrives_at_a_client_that_has_reset() {
+    let (conn, client) = tcp().await;
+    let (mut reading, mut writing) = conn.split();
+    assert!(timeout(SOON, writing.write(&vec![1; 32 << 20])).await.is_err());
+    client.set_zero_linger().unwrap();
+    drop(client);
+    timeout(FIRST_BYTES, reading.gone()).await.unwrap();
+    timeout(FIRST_BYTES, writing.arrived()).await.unwrap();
+}
+
+/// What it has sent is not read yet, which says nothing of its end.
+#[tokio::test]
+async fn a_service_that_is_gone_is_seen_without_reading() {
+    #[cfg(unix)]
+    let sockets = tokio::net::UnixStream::pair().map(|(a, b)| (Conn::Link(Box::new(a)), Conn::Link(Box::new(b))));
+    #[cfg(unix)]
+    let more = [link(), sockets.unwrap()];
+    #[cfg(not(unix))]
+    let more = [link()];
+    for (ours, theirs) in more {
+        let ((mut reading, _writing), (peer_reads, mut peer_writes)) = (ours.split(), theirs.split());
+        peer_writes.write(b"unread").await.unwrap();
+        assert!(timeout(SOON, reading.gone()).await.is_err());
+        drop((peer_reads, peer_writes));
+        timeout(FIRST_BYTES, reading.gone()).await.unwrap();
+        // What it sent is still there.
+        let mut buffer = [0; 9];
+        assert_eq!(reading.read(&mut buffer).await.unwrap(), 6);
+        is_reset(reading.read(&mut buffer).await);
+    }
+    // After our end it may go, and what it has sent can be all.
+    let (ours, theirs) = link();
+    let ((mut reading, mut writing), (mut peer_reads, mut peer_writes)) = (ours.split(), theirs.split());
+    peer_writes.write(b"all").await.unwrap();
+    peer_writes.end().await.unwrap();
+    writing.end().await.unwrap();
+    assert_eq!(all(&mut peer_reads).await.unwrap(), b"");
+    drop((peer_reads, peer_writes));
+    assert!(timeout(3 * SOON, reading.gone()).await.is_err());
+    assert_eq!(all(&mut reading).await.unwrap(), b"all");
+}
+
 #[tokio::test]
 async fn services_have_ends_and_resets_on_a_link() {
     let (a, b) = link();

@@ -7,9 +7,16 @@ use super::{
     mux::{DATA_MAX, HEADER, Refusal},
     spec::Protocol,
 };
-use std::{io, time::Duration};
+use std::{
+    future::poll_fn,
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -37,6 +44,8 @@ const FIRST_BYTES: Duration = Duration::from_secs(5);
 /// What a client may still send after a failure answer, and for how long.
 const DRAIN: Duration = Duration::from_secs(5);
 const DRAIN_BYTES: usize = 64 << 20;
+/// Where the system tells of an end only when it is asked.
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
 const DATA: u8 = 1;
 const END: u8 = 3;
@@ -56,8 +65,11 @@ impl Conn {
                 (Source::Tcp(read), Sink::Tcp(write))
             }
             Self::Link(stream) => {
-                let (read, write) = tokio::io::split(stream);
-                (Source::Link { stream: read, header: [0; HEADER], have: 0, left: 0, ended: false }, Sink::Link(write))
+                let link = Link(Arc::new(Mutex::new((stream, false))));
+                (
+                    Source::Link { stream: link.clone(), header: [0; HEADER], have: 0, left: 0, ended: false },
+                    Sink::Link(link),
+                )
             }
         };
         (Reading(source), Writing { sink: Some(sink), ended: false })
@@ -131,7 +143,7 @@ fn end_in_order(stream: &TcpStream) {
 #[cfg(windows)]
 async fn reset_of(stream: &TcpStream) {
     while stream.peek(&mut [0]).await.is_ok() {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(LOOK_AGAIN).await;
     }
 }
 #[cfg(not(windows))]
@@ -144,11 +156,58 @@ fn was_reset() -> io::Error {
     io::ErrorKind::ConnectionReset.into()
 }
 
+/// A `Conn::Link` in two halves, which one task uses: each direction has one
+/// waker. With whether our end was sent.
+#[derive(Clone)]
+struct Link(Arc<Mutex<(Box<dyn Stream>, bool)>>);
+impl Link {
+    fn lock(&self) -> MutexGuard<'_, (Box<dyn Stream>, bool)> {
+        self.0.lock().unwrap()
+    }
+    /// Ends when nobody has the other side any more, as far as that is an abort:
+    /// after our end the peer closes in good order, and what it has sent, with
+    /// its own end, may not be read yet. Reads nothing, sends nothing.
+    async fn aborted(&self) {
+        let looks = async {
+            loop {
+                let written = poll_fn(|context| {
+                    let (stream, _) = &mut *self.lock();
+                    Pin::new(stream).poll_write(context, &[])
+                });
+                if written.await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(LOOK_AGAIN).await;
+            }
+        };
+        looks.await;
+        if self.lock().1 {
+            std::future::pending().await
+        }
+    }
+}
+impl AsyncRead for Link {
+    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.lock().0).poll_read(context, buffer)
+    }
+}
+impl AsyncWrite for Link {
+    fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.lock().0).poll_write(context, bytes)
+    }
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.lock().0).poll_flush(context)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.lock().0).poll_shutdown(context)
+    }
+}
+
 pub struct Reading(Source);
 enum Source {
     Tcp(OwnedReadHalf),
     Link {
-        stream: ReadHalf<Box<dyn Stream>>,
+        stream: Link,
         /// Of a frame, the first `have` bytes; and what is `left` of its DATA.
         header: [u8; HEADER],
         have: usize,
@@ -189,12 +248,12 @@ impl Reading {
     }
     /// Ends when the peer has given the connection up, as far as that can be told
     /// without reading: a TCP client that has reset it, or another service that
-    /// closed after its end and before ours. Safe to drop.
+    /// closed before our end. Safe to drop.
     pub async fn gone(&mut self) {
         match &mut self.0 {
             Source::Tcp(stream) => reset_of(stream.as_ref()).await,
             Source::Link { stream, ended: true, .. } => drop(stream.read(&mut [0]).await),
-            Source::Link { .. } => std::future::pending().await,
+            Source::Link { stream, .. } => stream.aborted().await,
         }
     }
 }
@@ -208,7 +267,7 @@ pub struct Writing {
 }
 enum Sink {
     Tcp(OwnedWriteHalf),
-    Link(WriteHalf<Box<dyn Stream>>),
+    Link(Link),
 }
 impl Writing {
     /// All or an error. Not safe to drop: reset afterwards.
@@ -228,6 +287,8 @@ impl Writing {
         match self.sink() {
             Sink::Tcp(stream) => stream.shutdown().await?,
             Sink::Link(stream) => {
+                // Before the peer can know it, and go.
+                stream.lock().1 = true;
                 stream.write_all(&header(END, 0)).await?;
                 stream.flush().await?;
             }
@@ -236,13 +297,17 @@ impl Writing {
         Ok(())
     }
     /// Until the peer's system has everything that was written: what comes from
-    /// the peer afterwards, or a reset by us, does not take it back. Where the
-    /// system does not tell, it ends at once. Safe to drop.
+    /// the peer afterwards, or a reset by us, does not take it back. Or until the
+    /// peer has reset the connection. Where the system does not tell, it ends at
+    /// once. Safe to drop.
     pub async fn arrived(&mut self) {
         if let Some(Sink::Tcp(stream)) = &self.sink {
-            while unsent(stream.as_ref()) > 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            let arrives = async {
+                while unsent(stream.as_ref()) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! { () = arrives => {}, () = reset_of(stream.as_ref()) => {} }
         }
     }
     /// Drops what was not sent; the peer sees an error, not an end.

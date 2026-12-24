@@ -488,10 +488,6 @@ impl Mux {
     pub fn is_open(&self, id: u32) -> bool {
         self.connections.contains_key(&id)
     }
-    /// Numbers that are neither closed nor refused.
-    pub fn open_count(&self) -> usize {
-        self.connections.len()
-    }
 }
 
 #[cfg(test)]
