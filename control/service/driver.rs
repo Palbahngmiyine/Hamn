@@ -49,7 +49,8 @@ pub enum End {
 /// that waiting connections to targets are seen while the service starts.
 #[derive(Clone, Default)]
 pub struct Status {
-    /// `starting`, `running`, `stopping`; "" while nothing is on.
+    /// `starting` from the wait for the lock on, `running`, `stopping`; ""
+    /// between two runs and while a failure is held.
     pub state: &'static str,
     /// Of the `vm start` that this run read at its beginning.
     pub token: Option<String>,
@@ -460,7 +461,9 @@ impl Driver<'_> {
     fn show(&self, state: State) {
         let now = Status {
             state: match state {
-                State::Booting | State::Configured => "starting",
+                // Loading the helper can take two minutes, and whoever asks must
+                // not take that for a service that sleeps.
+                State::Locking | State::Preparing | State::Admitting | State::Booting | State::Configured => "starting",
                 State::Running | State::Checking => "running",
                 State::Stopping => "stopping",
                 _ => "",

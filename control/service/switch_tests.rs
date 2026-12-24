@@ -1,6 +1,6 @@
 use super::*;
 use crate::service::{
-    fake_engine::App,
+    fake_engine::{App, How, When},
     policy::identity::Home,
     store::{Store, TestHome},
     wake::bench::{Bench, HURRY, client, until},
@@ -96,6 +96,37 @@ async fn a_start_that_fails_closes_what_it_opened() {
     bench.open("web").await;
     bench.start("web").await.err().unwrap();
     assert!(bench.report("web").await.is_some());
+}
+
+/// An engine that is slow, or loads the helper: longer than a run that is over
+/// is waited for.
+#[ignore = "P5: needs the bodies of probe"]
+#[tokio::test]
+async fn a_run_that_prepares_is_no_run_that_ended() {
+    let bench = Bench::new("s-prepares").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.engine.fail("GET /info", 1, When::Before, How::Hold);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(7500)).await;
+        bench.engine.release();
+    };
+    let (started, ()) = tokio::join!(bench.start("web"), release);
+    assert!(started.unwrap().launched);
+    client(web).await.unwrap();
+    bench.stop("web").await.unwrap();
+
+    // Its run has the lock, and is ended for a start that is cancelled.
+    bench.engine.fail("GET /info", 1, When::Before, How::Hold);
+    let cancel = CancellationToken::new();
+    let cancelled = async {
+        until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+        cancel.cancel();
+        Instant::now()
+    };
+    let (started, since) = tokio::join!(bench.start_until("web", &cancel), cancelled);
+    assert_eq!(started.err().unwrap().code, "cancelled");
+    assert!(since.elapsed() < Duration::from_secs(10));
+    assert!(bench.report("web").await.is_none() && bench.busy().is_empty());
 }
 
 /// Whatever cannot be read, the address is closed and the run ends its
