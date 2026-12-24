@@ -1,32 +1,30 @@
 //! Linux backend: containers on the host kernel, no Hamn VM (Requirement 4).
 //!
-//! Hamn owns no state here: Docker Engine and kubeconfig belong to the user.
-//! The policy table admits only `vm list` among `vm …`/`system …`
-//! operations, so `call` answers that one and `call_control` is never
-//! reached; both still refuse anything else rather than trusting the caller.
+//! Docker Engine and kubeconfig belong to the user. The `vm` operations of the
+//! policy table are those of a service, which is a container here, and go to
+//! `service::commands`, which refuses any other.
 
-use super::{CURRENT, policy};
-use crate::model::{Failure, Request, Result};
-use serde_json::{Value, json};
+use super::CURRENT;
+use crate::{
+    model::{Request, Result},
+    service::{address::Openers, commands::dispatch, engine::Engines},
+    stream::Events,
+};
+use serde_json::Value;
 use std::ffi::OsStr;
 use tokio_util::sync::CancellationToken;
 
-/// The `vm list` answer: Hamn manages no environments on Linux. The host
-/// Docker Engine appears in the TUI through its existing Docker context row.
+/// A question. The caller drops it at the end of its time.
 pub(super) async fn call(request: &Request) -> Result<Value> {
-    let operation = request.operation();
-    match operation.as_str() {
-        "vm list" => Ok(json!([])),
-        _ => Err(not_on_linux(&operation)),
-    }
+    call_control(request, &CancellationToken::new(), None).await
 }
 
 pub(super) async fn call_control(
     request: &Request,
-    _cancel: &CancellationToken,
-    _events: Option<&crate::stream::Events>,
+    cancel: &CancellationToken,
+    events: Option<&Events>,
 ) -> Result<Value> {
-    Err(not_on_linux(&request.operation()))
+    dispatch(&Engines::default(), &Openers::default(), request, cancel, events.cloned()).await
 }
 
 /// `DOCKER_HOST` when set and non-empty, else the default socket.
@@ -39,10 +37,6 @@ pub(super) async fn docker_endpoint(_request: &Request) -> Result<String> {
 /// with `invalidRequest` rather than silently replaced by the default.
 fn endpoint(docker_host: Option<&OsStr>) -> Result<String> {
     super::host_endpoint(CURRENT, docker_host)
-}
-
-fn not_on_linux(operation: &str) -> Failure {
-    policy::unsupported(CURRENT, operation, "Hamn manages no VM on the Linux host")
 }
 
 pub(super) fn version() -> &'static str {
