@@ -113,6 +113,17 @@ async fn no_connection_is_not_an_unknown_end() {
     }
 }
 
+/// `docker()` is for `helper_image`, whose failures `crate::docker` words.
+#[tokio::test]
+async fn the_rest_of_hamn_knows_an_unreached_engine_too() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let error = Engine::new(Reach::Tcp(free)).unwrap().docker().list_networks(None).await.unwrap_err();
+    assert!(crate::docker::unreached(&error).unwrap().contains("refused"), "{error:?}");
+    let gone = Engine::new(serve(|_, stream| async move { drop(stream) }).await).unwrap();
+    let error = gone.docker().list_networks(None).await.unwrap_err();
+    assert_eq!(crate::docker::unreached(&error), None);
+}
+
 /// Before the head and in the middle of the body.
 #[tokio::test]
 async fn a_silent_engine_is_given_up() {
