@@ -52,6 +52,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
 };
+use tokio_util::task::TaskTracker;
 
 /// Why a call has no answer to use. Each text names the engine; what the engine
 /// itself said is in it, shortened.
@@ -159,6 +160,9 @@ pub struct Engine {
     docker: Docker,
     reach: Reach,
     patience: Patience,
+    /// What goes on in this engine when its caller is dropped. That of
+    /// `wake::Context` for an engine from `wake::reach`.
+    pub making: TaskTracker,
 }
 
 /// How long a call may take, from its connection to the last byte of the answer.
@@ -239,7 +243,7 @@ impl Engine {
     /// Connects to nothing yet.
     pub fn new(reach: Reach) -> crate::model::Result<Self> {
         let docker = transport::client(&reach).map_err(|error| Failure::new("operationFailed", error))?;
-        Ok(Self { docker, reach, patience: PATIENCE })
+        Ok(Self { docker, reach, patience: PATIENCE, making: TaskTracker::new() })
     }
     pub fn docker(&self) -> &Docker {
         &self.docker
