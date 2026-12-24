@@ -107,18 +107,44 @@ pub async fn site(context: &Context) -> Result<Site> {
 }
 /// The ID of the helper image, loaded when absent, under `LockName::Helper`.
 async fn helper(context: &Context, engine: &Engine, described: &Described) -> Result<String> {
-    let image = image(match described.info.architecture {
-        Architecture::Amd64 => helper_kit::Architecture::Amd64,
-        Architecture::Arm64 => helper_kit::Architecture::Arm64,
-    })?;
+    let image = image(kit(described.info.architecture))?;
     let within = Duration::from_secs(120);
     let _one = context.store.lock(LockName::Helper, within, &CancellationToken::new()).await?;
-    tokio::time::timeout(within, image.ensure(engine.docker(), "hamn/helper")).await.unwrap_or_else(|_| {
+    tokio::time::timeout(within, image.ensure(engine.docker(), HELPER)).await.unwrap_or_else(|_| {
         Err(Failure::new(
             "outcomeUnknown",
             format!("the Docker Engine did not finish loading the connection helper in {} s", within.as_secs()),
         ))
     })
+}
+const HELPER: &str = "hamn/helper";
+/// After the last service of this home: takes the name from the helper image,
+/// and the image goes with it unless something still needs it. Another home
+/// loads it again. Registration lock held. A name that stays is no failure.
+pub async fn forget_helper(context: &Context, engine: &Engine) {
+    let is_there = |name: &String| context.store.service(name).and_then(|service| service.is_registered()).unwrap_or(true);
+    if context.store.services().is_ok_and(|names| names.iter().any(is_there)) {
+        return;
+    }
+    let left = async {
+        let architecture = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
+        let image = image(kit(architecture.info.architecture))?;
+        let wait = Duration::from_secs(5);
+        let _one = context.store.lock(LockName::Helper, wait, &CancellationToken::new()).await?;
+        match engine.untag(&format!("{HELPER}:{}", image.tag())).await {
+            Ok(()) | Err(Fault::Missing(_)) => Ok(()),
+            Err(fault) => Err(fault.failure("remove the image of the helper")),
+        }
+    };
+    if let Err(failure) = left.await {
+        crate::query_process::report(failure.message);
+    }
+}
+fn kit(architecture: Architecture) -> helper_kit::Architecture {
+    match architecture {
+        Architecture::Amd64 => helper_kit::Architecture::Amd64,
+        Architecture::Arm64 => helper_kit::Architecture::Arm64,
+    }
 }
 #[cfg(any(not(test), helper_kit))]
 fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {

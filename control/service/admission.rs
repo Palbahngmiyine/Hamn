@@ -479,16 +479,37 @@ pub async fn outlook(
     let Some(available_bytes) = available() else { return BTreeMap::new() };
     let judged = |name: &String| {
         let service = store.service(name).ok()?;
-        let holdings = service.holdings().ok()??;
-        // Another kernel can only be asked from inside of its engine.
-        holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;
-        let Look::Answers { total_bytes, running } = looks.get(&holdings.engine_id)? else { return None };
-        let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
-        let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
         let (spec, limits) = (service.spec().ok()??, recorded(service).ok()?.limits);
-        weigh(service, &spec, &limits, &known, &ground, &looks).ok()
+        would(service, &spec, &limits, &known, &looks, available_bytes)
     };
     names.iter().filter_map(|name| Some((name.clone(), judged(name)?))).collect()
+}
+/// The same for a start of `spec` with `limits` in the recorded engine.
+pub async fn foretell(
+    engines: &Engines,
+    service: Service<'_>,
+    spec: &Spec,
+    limits: &policy::Limits,
+) -> Option<std::result::Result<(), Value>> {
+    let known = Known::read(service.store).ok()?;
+    let looks = ask(engines, service.store, &known, None).await;
+    would(service, spec, limits, &known, &looks, available()?)
+}
+fn would(
+    service: Service<'_>,
+    spec: &Spec,
+    limits: &policy::Limits,
+    known: &Known,
+    looks: &BTreeMap<String, Look>,
+    available_bytes: u64,
+) -> Option<std::result::Result<(), Value>> {
+    let holdings = service.holdings().ok()??;
+    // Another kernel can only be asked from inside of its engine.
+    holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;
+    let Look::Answers { total_bytes, running } = looks.get(&holdings.engine_id)? else { return None };
+    let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
+    let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
+    weigh(service, spec, limits, known, &ground, looks).ok()
 }
 /// The four `HAMN_ADMISSION_*` of this process; `invalidRequest` for one that
 /// is wrong or that this system cannot measure (requirement 13.19).

@@ -1,25 +1,28 @@
 use super::*;
 use crate::service::{
-    fake_engine::{How, When},
+    address::Opener,
+    commands,
+    fake_engine::{App, FakeEngine, How, Image as FakeImage, When},
     mesh::Mesh,
+    policy::Host,
+    resident,
     store::TestHome,
-    wake::bench::{Bench, until},
+    wake::bench::{Bench, HURRY, client, free_address, until},
 };
+use futures_util::{StreamExt, stream};
 
-const FILE: &str = "\
-apiVersion: hamn/v1
-kind: Service
-metadata: {name: web}
-spec:
-  image: {profile: default, reference: app}
-  port: 80
-  listen: 127.0.0.1:18099
-  protocol: tcp
-  idleSeconds: 60
-  cpus: 1
-  memoryMiB: 128
-  rootGiB: 1
-";
+/// The service `web` of the image `app`; `lines` are further ones of `spec`.
+fn file(lines: &str) -> String {
+    format!(
+        "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: web}}\nspec:\n  image: {{profile: default, reference: app}}\n  \
+         port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n{lines}"
+    )
+}
+/// With an address, so that a client can ask.
+fn open_file(address: std::net::SocketAddr, lines: &str) -> String {
+    file(&format!("  listen: \"{address}\"\n  protocol: tcp\n  idleSeconds: 60\n{lines}"))
+}
+const DATA: &str = "  data: {mountPoint: /data, sizeGiB: 1}\n";
 
 fn request(file: &str) -> Request {
     Request {
@@ -30,48 +33,198 @@ fn request(file: &str) -> Request {
         until: tokio::time::Instant::now() + Duration::from_secs(600),
     }
 }
+async fn asked(bench: &Bench, request: Request) -> Result<Value> {
+    apply(&bench.context("web"), &bench.openers, request, &CancellationToken::new(), None).await
+}
+async fn applied(bench: &Bench, file: &str) -> Result<Value> {
+    asked(bench, request(file)).await
+}
+async fn started(bench: &Bench, file: &str) -> Result<Value> {
+    asked(bench, Request { start: true, ..request(file) }).await
+}
+async fn looked(bench: &Bench, file: &str) -> Result<Value> {
+    asked(bench, Request { dry_run: true, ..request(file) }).await
+}
+async fn deleted(bench: &Bench, purge: bool) -> Result<Value> {
+    commands::delete(&bench.context("web"), &bench.openers, purge, &CancellationToken::new()).await
+}
+async fn reset(bench: &Bench) -> Result<Value> {
+    commands::reset(&bench.context("web"), &bench.openers, &CancellationToken::new()).await
+}
+async fn forgotten(bench: &Bench) -> Result<Value> {
+    commands::forget(&bench.context("web"), &bench.openers, &CancellationToken::new()).await
+}
+/// All of it, to search in.
+fn warnings(answer: &Value) -> String {
+    answer["warnings"].as_array().into_iter().flatten().map(|one| one.as_str().unwrap()).collect::<Vec<_>>().join("\n")
+}
+fn says(text: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+}
+/// The data volume of `web` and its lines.
+fn data(engine: &FakeEngine, bench: &Bench) -> Option<Vec<String>> {
+    engine.snapshot().volumes.get(&volume(bench)).cloned()
+}
+fn volume(bench: &Bench) -> String {
+    bench.store.service("web").unwrap().names().name(&Object::Volume)
+}
+/// With data that the service has written: one line for each start.
+async fn with_data(label: &str) -> Bench {
+    let bench = Bench::new(label).await;
+    started(&bench, &file(DATA)).await.unwrap();
+    bench.stop("web").await.unwrap();
+    assert_eq!(data(&bench.engine, &bench).unwrap().len(), 1);
+    bench
+}
+/// The request for a container of the service, not of a probe.
+fn creates(bench: &Bench) -> String {
+    let service = bench.store.service("web").unwrap();
+    let name = service.names().name(&Object::Service(Number::new("0").unwrap()));
+    format!("POST /containers/create?name={}", name.strip_suffix('0').unwrap())
+}
+fn containers(bench: &Bench) -> Vec<String> {
+    bench.engine.snapshot().containers.into_keys().collect()
+}
 
 /// None of them asks an engine: there is none.
 #[tokio::test]
-async fn what_is_not_supported_yet_is_refused_before_anything_is_made() {
-    let home = TestHome::new("a-not-yet");
+async fn what_cannot_be_is_refused_before_anything_is_made() {
+    let home = TestHome::new("a-refused");
     let store = home.store.clone();
-    let context =
-        Context { store: store.clone(), engines: Default::default(), mesh: Mesh::Sockets(store), name: "web".into(), making: Default::default() };
-    let build = FILE.replace("reference: app", "build: {context: .}");
-    let data = format!("{FILE}  data: {{mountPoint: /data, sizeGiB: 1}}\n");
-    let mut looks = request(FILE);
-    looks.dry_run = true;
-    for (request, code) in [
-        (request(&build), "unsupportedOperation"),
-        (request(&data), "unsupportedOperation"),
-        (looks, "unsupportedOperation"),
-        (request(&FILE.replace("name: web", "name: db")), "invalidRequest"),
-        (request(&FILE.replace("  port: 80\n", "")), "configurationInvalid"),
+    let context = Context {
+        store: store.clone(),
+        engines: Default::default(),
+        mesh: Mesh::Sockets(store),
+        name: "web".into(),
+        making: Default::default(),
+    };
+    let build = |lines: &str| file("").replace("reference: app", &format!("build: {{context: .{lines}}}"));
+    for (file, code, why) in [
+        (file("").replace("name: web", "name: db"), "invalidRequest", "service db"),
+        (file("").replace("  port: 80\n", ""), "configurationInvalid", "port"),
+        (build(", dockerfile: hamn-has-no-such-file"), "configurationInvalid", "hamn-has-no-such-file"),
+        (file("  connects: [db]\n"), "configurationInvalid", "db"),
+        (file("  secretEnv: [HAMN_TEST_IS_NOT_SET]\n"), "configurationInvalid", "HAMN_TEST_IS_NOT_SET"),
     ] {
-        let shown = String::from_utf8(request.definition.clone()).unwrap();
-        let answer = apply(&context, &Openers::default(), request, &CancellationToken::new(), None).await;
+        let answer = apply(&context, &Openers::default(), request(&file), &CancellationToken::new(), None).await;
         let failure = answer.unwrap_err();
-        assert_eq!(failure.code, code, "{}\n{shown}", failure.message);
+        assert_eq!(failure.code, code, "{}\n{file}", failure.message);
+        says(&failure.message, &[why]);
+        assert_eq!(failure.details.unwrap()["stage"], "definition");
         assert!(!context.store.root.exists());
     }
+}
+
+/// Requirement 11.16.
+#[tokio::test]
+async fn socket_path() {
+    let bare = TestHome::new("a-path").store.service("w").unwrap().dir().join("mesh.sock").as_os_str().len();
+    let home = TestHome::new(&format!("a-path{}", "x".repeat(100_usize.saturating_sub(bare))));
+    let store = home.store.clone();
+    let mut context = Context {
+        store: store.clone(),
+        engines: Default::default(),
+        mesh: Mesh::Sockets(store),
+        name: "w".into(),
+        making: Default::default(),
+    };
+    let long = 107 - context.service().dir().join("mesh.sock").as_os_str().len() + 1;
+    for (name, fits) in [("w".repeat(long), true), ("w".repeat(long + 1), false)] {
+        assert_eq!(fits_sockets(context.store.service(&name).unwrap()).is_ok(), fits, "{long}");
+        context.name = name;
+    }
+    let file = file("").replace("name: web", &format!("name: {}", context.name));
+    let failure = apply(&context, &Openers::default(), request(&file), &CancellationToken::new(), None).await.unwrap_err();
+    assert_eq!(failure.code, "configurationInvalid");
+    says(&failure.message, &["use a shorter name"]);
+    assert!(!context.store.root.exists());
+}
+
+/// Requirement 14.7, before anything is made.
+#[tokio::test]
+async fn at_login_needs_a_manager() {
+    let bench = Bench::new("a-login").await;
+    let process = Opener::Resident(resident::Client::new(bench.store.clone()));
+    let openers = Openers { instead: Some(process) };
+    let login = file("  atLogin: true\n");
+    let answer = apply(&bench.context("web"), &openers, request(&login), &CancellationToken::new(), None).await;
+    let failure = answer.unwrap_err();
+    assert_eq!(failure.code, "unsupportedOnPlatform", "{}", failure.message);
+    says(&failure.message, &["systemd user manager"]);
+    assert!(!bench.store.service("web").unwrap().dir().exists() && bench.engine.requests().is_empty());
+}
+
+/// Requirement 13.25: there is no real engine like it to try.
+#[tokio::test]
+async fn no_memory_limit_is_refused() {
+    let bench = Bench::new("a-nolimit").await;
+    bench.engine.info("MemoryLimit", false.into());
+    for answer in [applied(&bench, &file("")).await, looked(&bench, &file("")).await] {
+        says(&answer.unwrap_err().message, &["cannot limit the memory"]);
+    }
+    assert!(!bench.store.service("web").unwrap().dir().exists() && containers(&bench).is_empty());
+}
+
+/// Requirement 12.15.
+#[tokio::test]
+async fn an_image_that_cannot_run_is_refused_unless_the_definition_has_the_command() {
+    let bench = Bench::new("a-image").await;
+    bench.engine.image("app", FakeImage { architecture: "amd64", ..Default::default() });
+    let failure = applied(&bench, &file("")).await.unwrap_err();
+    assert_eq!(failure.message, "the image is for linux/amd64, and the engine runs linux/arm64");
+    assert_eq!(failure.details.unwrap()["stage"], "convert");
+    let told = looked(&bench, &file("")).await.unwrap();
+    assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(true)));
+    says(&warnings(&told), &["vm apply would be refused: the image is for linux/amd64"]);
+
+    bench.engine.image("app", FakeImage { has_command: false, ..Default::default() });
+    says(&applied(&bench, &file("")).await.unwrap_err().message, &["neither ENTRYPOINT nor CMD"]);
+    assert!(containers(&bench).is_empty() && !bench.store.service("web").unwrap().dir().exists());
+    applied(&bench, &file("  args: [serve]\n")).await.unwrap();
 }
 
 #[tokio::test]
 async fn registers_once() {
     let bench = Bench::new("a-once").await;
-    let context = bench.context("web");
-    let apply = async || {
-        apply(&context, &bench.openers, request(FILE), &CancellationToken::new(), None).await.map(|answer| {
-            (answer["action"].as_str().unwrap().to_owned(), answer["version"].as_str().unwrap().to_owned())
-        })
-    };
-    let (action, version) = apply().await.unwrap();
-    assert_eq!((action.as_str(), Some(version.clone())), ("create", context.service().version().unwrap()));
+    let service = bench.store.service("web").unwrap();
+    let answer = applied(&bench, &file("")).await.unwrap();
+    assert_eq!((&answer["action"], &answer["changes"], &answer["dryRun"]), (&json!("create"), &json!([]), &json!(false)));
+    assert_eq!(answer["version"], json!(service.version().unwrap()));
+    assert_eq!(answer["engine"]["place"], json!(service.holdings().unwrap().unwrap().place.to_string()));
+    assert_eq!(answer["notApplied"][0], json!({"setting": "rootGiB", "applied": null}));
+    assert!(answer["started"].is_null() && answer["address"].is_null());
     let made = bench.engine.snapshot();
     assert_eq!((made.containers.len(), made.networks.len()), (1, 1));
-    assert_eq!(apply().await.unwrap(), ("none".into(), version));
+    // Without the temporary names of a build, and with the one that keeps it.
+    let tag = service.names().image_tag(&bench.app).unwrap();
+    assert!(made.tags.contains(&tag), "{:?}", made.tags);
+    let again = applied(&bench, &file("")).await.unwrap();
+    assert_eq!((&again["action"], &again["version"]), (&json!("none"), &answer["version"]));
     assert_eq!(bench.engine.snapshot(), made);
+}
+
+/// With a definition that is there already: a stopped service, one that is on,
+/// and one that is on with `--start`.
+#[tokio::test]
+async fn unchanged() {
+    let bench = Bench::new("a-same").await;
+    let address = free_address();
+    let text = open_file(address, "");
+    applied(&bench, &text).await.unwrap();
+    let there = containers(&bench);
+    let answer = started(&bench, &text).await.unwrap();
+    assert_eq!((&answer["action"], &answer["started"]), (&json!("none"), &json!(true)));
+    assert_eq!(answer["address"], json!(address.to_string()));
+    client(address).await.unwrap();
+    // It may be on, since nothing is done to it.
+    assert_eq!(applied(&bench, &text).await.unwrap()["action"], "none");
+    let answer = started(&bench, &text).await.unwrap();
+    assert_eq!((&answer["action"], &answer["started"]), (&json!("none"), &json!(false)));
+    client(address).await.unwrap();
+    let web = bench.container("web");
+    assert_eq!((containers(&bench).len() >= there.len(), web.0, web.1.len()), (true, true, 1), "one start");
 }
 
 /// The engine can make what a killed `vm apply` had asked for after the sweep
@@ -86,7 +239,7 @@ async fn a_container_that_a_killed_apply_asked_for_goes_when_it_comes_late() {
     let created = format!("POST /containers/create?name={}", late.strip_suffix("late").unwrap());
     bench.engine.fail(&created, 1, When::Before, How::Hold);
     let cancel = CancellationToken::new();
-    let applied = apply(&context, &bench.openers, request(FILE), &cancel, None);
+    let applied = apply(&context, &bench.openers, request(&file("")), &cancel, None);
     let comes_late = async {
         until("the sweep is over", async || bench.engine.requests().iter().any(|text| text.starts_with(&created))).await;
         let body = bollard::models::ContainerCreateBody {
@@ -104,59 +257,720 @@ async fn a_container_that_a_killed_apply_asked_for_goes_when_it_comes_late() {
     assert_eq!(bench.engine.snapshot().containers.into_keys().collect::<Vec<_>>(), [own]);
 }
 
-/// The old engine is reached and has nothing of the service any more: its
-/// definition does not say that the new one has.
+/// Requirements 12.18 and 13.16: the dry run and the change say the same, and
+/// neither the volume nor what is in it is touched.
 #[tokio::test]
-async fn a_service_does_not_move_to_another_engine_yet() {
-    let bench = Bench::new("a-moves").await;
-    let context = bench.context("web");
-    let apply = async || {
-        let mut request = request(FILE);
-        request.start = true;
-        apply(&context, &bench.openers, request, &CancellationToken::new(), None).await
-    };
-    apply().await.unwrap();
-    bench.stop("web").await.unwrap();
-    let engine = bench.docker("web").await;
-    for container in engine.containers(&bench.store.home.label()).await.unwrap() {
-        engine.remove(&container.id).await.unwrap();
-    }
-    let service = context.service();
-    service.update_holdings(|holdings| holdings.engine_id = "old".into()).unwrap();
-    let info = crate::service::transport::raw(&Reach::Tcp(bench.engine.address()), "/v1.44/info").await.unwrap();
-    let mut info: Value = serde_json::from_slice(&info).unwrap();
-    info["ID"] = "old".into();
-    // The first question is to the engine of now, the second to the old one.
-    bench.engine.fail("GET /info", 2, When::Before, How::Answer(info.to_string().into()));
-    let failure = apply().await.unwrap_err();
-    assert_eq!(failure.code, "unsupportedOperation", "{}", failure.message);
-    assert_eq!(service.holdings().unwrap().unwrap().engine_id, "old");
-    assert!(bench.engine.snapshot().containers.is_empty());
+async fn env_change_says_lost() {
+    let bench = with_data("a-env").await;
+    let (before, change) = (bench.engine.snapshot(), file(&format!("{DATA}  env: {{MODE: fast}}\n")));
+    let told = looked(&bench, &change).await.unwrap();
+    assert_eq!((&told["action"], &told["rootDisk"]), (&json!("configure"), &json!("replaced")));
+    says(&warnings(&told), &["the container is replaced, since env changes: every file written outside the data volume is lost"]);
+    assert_eq!(bench.engine.snapshot(), before);
+
+    let answer = applied(&bench, &change).await.unwrap();
+    assert_eq!((&answer["action"], &answer["changes"][0]["key"]), (&json!("configure"), &json!("env")));
+    says(&warnings(&answer), &["env changed, so the container is a new one: every file written outside the data volume is lost"]);
+    assert!(!warnings(&answer).contains("is new"), "{}", warnings(&answer));
+    let after = bench.engine.snapshot();
+    assert_eq!((after.volumes, after.networks, after.tags), (before.volumes, before.networks, before.tags));
+    assert_eq!(after.containers.len(), 1);
+    assert_eq!(bench.container("web"), (false, Vec::new()));
+
+    // Limits keep the container.
+    let answer = applied(&bench, &change.replace("memoryMiB: 128", "memoryMiB: 256")).await.unwrap();
+    assert!(!warnings(&answer).contains("lost"), "{}", warnings(&answer));
+    assert_eq!(bench.engine.snapshot().containers, after.containers);
 }
 
-/// Whatever fails, the engine has what it had, and nothing is registered.
+/// Requirement 12.4.
 #[tokio::test]
-async fn a_failure_leaves_nothing() {
-    let run = async |label: &str, nth: usize| {
-        let bench = Bench::new(label).await;
-        let context = bench.context("web");
+async fn a_dry_run_makes_and_writes_nothing() {
+    let bench = Bench::new("a-dry").await;
+    let address = free_address();
+    let before = bench.engine.snapshot();
+    let told = looked(&bench, &open_file(address, DATA)).await.unwrap();
+    for (member, value) in [
+        ("action", json!("create")),
+        ("rootDisk", json!("created")),
+        ("dryRun", json!(true)),
+        ("version", Value::Null),
+        ("image", json!({"id": bench.app, "checked": true, "reason": null})),
+    ] {
+        assert_eq!(told[member], value, "{member}");
+    }
+    assert_eq!(told["definition"]["data"]["mountPoint"], "/data");
+    assert_eq!(told["definitionVersion"].as_str().unwrap().len(), 64);
+    says(&warnings(&told), &["would be made", "memory for the service was not checked"]);
+    assert_eq!(bench.engine.snapshot(), before);
+    assert!(!bench.store.root.join("web").exists());
+
+    // Of one that runs, with an image that would have to be pulled.
+    started(&bench, &open_file(address, DATA)).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let record = |file: &str| std::fs::read(service.dir().join(file)).unwrap();
+    let records = || ["config.yaml", "service-engine.json", "operation.json"].map(record);
+    let (there, written, asked) = (bench.engine.snapshot(), records(), bench.engine.requests().len());
+    let far = open_file(address, DATA).replace("reference: app", "reference: far");
+    let told = looked(&bench, &far).await.unwrap();
+    assert_eq!((&told["action"], &told["rootDisk"]), (&json!("configure"), &json!("unknown")));
+    assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(false)));
+    assert_eq!(told["version"], json!(service.version().unwrap()));
+    says(&warnings(&told), &["is running", "up to 242 s", "the data volume is not rolled back", "if this is another image"]);
+    assert_eq!((bench.engine.snapshot(), records()), (there, written));
+    let changing: Vec<_> = bench.engine.requests()[asked..].iter().filter(|text| !text.starts_with("GET ")).cloned().collect();
+    assert_eq!(changing, Vec::<String>::new());
+    client(address).await.unwrap();
+
+    // And the change itself gets it.
+    bench.engine.registry("far", FakeImage::default());
+    let answer = started(&bench, &far).await.unwrap();
+    assert_eq!(answer["changes"].as_array().unwrap().len(), 2, "{answer}");
+    says(&warnings(&answer), &["the image changed, so the container is a new one"]);
+    assert_ne!(service.spec().unwrap().unwrap().image_id, bench.app);
+    client(address).await.unwrap();
+}
+
+/// Without the build nobody knows whether anything changes. Its check fails here
+/// for want of the Docker CLI, which is told and is no failure.
+#[tokio::test]
+async fn a_dry_run_of_a_build_says_what_only_the_build_tells() {
+    let bench = Bench::new("a-drybuild").await;
+    let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap().join("src");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Dockerfile"), "FROM scratch\n").unwrap();
+    let text = file("").replace("reference: app", "build: {context: src, args: {TOKEN: abc123}}");
+    let mut context = bench.context("web");
+    context.engines.program = "hamn-has-no-such-program".into();
+    let ask = async |dry_run| {
+        let request = Request { folder: folder.parent().unwrap().into(), dry_run, ..request(&text) };
+        apply(&context, &bench.openers, request, &CancellationToken::new(), None).await
+    };
+    let told = ask(true).await.unwrap();
+    assert_eq!((&told["action"], &told["image"]["checked"]), (&json!("create"), &json!(false)));
+    assert_eq!(told["definition"]["image"]["build"]["args"], json!(["TOKEN"]));
+    assert!(told["buildCheck"].is_object() && !told.to_string().contains("abc123"), "{told}");
+    let failure = ask(false).await.unwrap_err();
+    assert_eq!(failure.details.unwrap()["stage"], "build");
+    assert!(!context.service().dir().exists());
+
+    // As if it had been built once.
+    let mut stored = Definition::parse(Host::Posix, text.as_bytes()).unwrap();
+    folders::resolve(&mut stored, folder.parent().unwrap(), System::Linux).unwrap();
+    stored.set(field("stored.imageId"), &bench.app).unwrap();
+    stored.set(field("stored.rootDisk"), "root-7.img").unwrap();
+    applied(&bench, &file("")).await.unwrap();
+    context.service().set_config(&replace::text(&stored).unwrap()).unwrap();
+    let told = ask(true).await.unwrap();
+    assert_eq!((&told["action"], &told["rootDisk"]), (&json!("unknown"), &json!("unknown")));
+    says(&warnings(&told), &["known only after the build", "if this is another image"]);
+}
+
+/// Requirement 13.16: a volume that is ours by its labels is used and said; one
+/// that is not ours is not touched.
+#[tokio::test]
+async fn volume_without_record() {
+    // Ended between making the volume and recording it, or after `--forget`.
+    for forget in [true, false] {
+        let bench = with_data(if forget { "a-forgot" } else { "a-norecord" }).await;
+        let before = data(&bench.engine, &bench);
+        if forget {
+            forgotten(&bench).await.unwrap();
+        } else {
+            deleted(&bench, false).await.unwrap();
+            bench.store.service("web").unwrap().update_holdings(|holdings| holdings.volume = None).unwrap();
+        }
+        assert_eq!(data(&bench.engine, &bench), before);
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        says(&warnings(&answer), &["from an earlier registration, and its contents are used", &volume(&bench)]);
+        assert_eq!(data(&bench.engine, &bench), before);
+        assert!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().volume.is_some());
+    }
+    let bench = Bench::new("a-foreign").await;
+    let engine = bench.engine.engines().engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+    engine.create_volume(&volume(&bench), Default::default()).await.unwrap();
+    let failure = applied(&bench, &file(DATA)).await.unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    says(&failure.message, &["is not the data of service web", "docker volume rm"]);
+    assert!(data(&bench.engine, &bench).is_some() && containers(&bench).is_empty());
+}
+
+/// Requirement 1.7: also when a definition without data came between.
+#[tokio::test]
+async fn size_of_a_left_volume() {
+    let bench = with_data("a-size").await;
+    let two = file(DATA).replace("sizeGiB: 1", "sizeGiB: 2");
+    let refused = async || {
+        for answer in [applied(&bench, &two).await, looked(&bench, &two).await] {
+            let failure = answer.unwrap_err();
+            assert_eq!(failure.code, "configurationInvalid", "{}", failure.message);
+            says(&failure.message, &["from 1 to 2", "vm delete --purge"]);
+        }
+    };
+    refused().await;
+    let answer = applied(&bench, &file("")).await.unwrap();
+    says(&warnings(&answer), &["stays and is not used", &volume(&bench)]);
+    refused().await;
+    deleted(&bench, false).await.unwrap();
+    refused().await;
+    let answer = applied(&bench, &file(DATA)).await.unwrap();
+    says(&warnings(&answer), &["was kept by vm delete, and its contents are used again"]);
+    assert_eq!(data(&bench.engine, &bench).unwrap().len(), 1);
+    // A first registration that failed has settled nothing.
+    let bench = Bench::new("a-unsettled").await;
+    bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no"));
+    let failure = applied(&bench, &file(DATA)).await.unwrap_err();
+    says(&failure.message, &["the data volume", &volume(&bench), "stays in"]);
+    applied(&bench, &two).await.unwrap();
+    assert_eq!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().volume.unwrap().size_gib, 2);
+}
+
+/// Requirement 13.10.
+#[tokio::test]
+async fn clears_lost() {
+    let bench = Bench::new("a-lost").await;
+    applied(&bench, &file("")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let lost = || service.holdings().unwrap().unwrap().root_disk_lost_ms;
+    let prune = async || {
+        let engine = bench.docker("web").await;
+        engine.remove(&containers(&bench)[0]).await.unwrap();
+    };
+    prune().await;
+    bench.start("web").await.unwrap();
+    bench.stop("web").await.unwrap();
+    assert!(lost().is_some());
+    applied(&bench, &file("")).await.unwrap();
+    assert!(lost().is_none());
+    // One that this very start finds is said, and stays in `vm status`.
+    prune().await;
+    let answer = started(&bench, &file("")).await.unwrap();
+    says(&warnings(&answer), &["was gone and was made again"]);
+    assert!(lost().is_some());
+}
+
+/// Requirement 12.8: what another command does while an image is looked for.
+#[tokio::test]
+async fn changed_meanwhile() {
+    let bench = Bench::new("a-between").await;
+    applied(&bench, &file("")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let there = containers(&bench);
+    let while_it_looks = async |change: &str, meanwhile: &dyn Fn()| {
+        bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
+        let asked = bench.engine.requests().len();
+        let change = file(change);
+        let (answer, ()) = tokio::join!(applied(&bench, &change), async {
+            let looks = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with("GET /images/app/json"));
+            until("it looks for the image", looks).await;
+            meanwhile();
+            bench.engine.release();
+        });
+        answer.unwrap_err()
+    };
+    let other = service.config().unwrap().unwrap().replace("memoryMiB: 128", "memoryMiB: 129");
+    assert_ne!(Some(&other), service.config().unwrap().as_ref());
+    let failure = while_it_looks("  env: {A: b}\n", &|| service.set_config(&other).unwrap()).await;
+    assert_eq!(failure.code, "conflict");
+    says(&failure.message, &["changed by another command", "nothing was written"]);
+    assert_eq!((service.config().unwrap(), containers(&bench)), (Some(other), there.clone()));
+    let failure = while_it_looks("  env: {A: b}\n", &|| service.set_deleted(true).unwrap()).await;
+    assert_eq!(failure.code, "conflict");
+    assert_eq!(containers(&bench), there);
+}
+
+/// Requirements 1.3 and 11.1, first without the lock and then under it.
+#[tokio::test]
+async fn set_is_checked_twice() {
+    let bench = Bench::new("a-set").await;
+    let taken = bench.register("db", &bench.app, "").await;
+    let same = open_file(taken, "");
+    let failure = applied(&bench, &same).await.unwrap_err();
+    says(&failure.message, &["db"]);
+    assert!(!bench.engine.requests().iter().any(|text| text.starts_with("GET /images/app/json")));
+    let db = bench.store.service("db").unwrap();
+    let config = db.config().unwrap().unwrap();
+    std::fs::remove_file(db.dir().join("config.yaml")).unwrap();
+    bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
+    let (answer, ()) = tokio::join!(applied(&bench, &same), async {
+        let looks = async || bench.engine.requests().iter().any(|text| text.starts_with("GET /images/app/json"));
+        until("it looks for the image", looks).await;
+        db.set_config(&config).unwrap();
+        bench.engine.release();
+    });
+    assert_eq!(answer.unwrap_err().message, failure.message);
+    assert!(containers(&bench).is_empty() && !bench.store.service("web").unwrap().dir().exists());
+}
+
+/// Requirement 11.9, with the text of macOS.
+#[tokio::test]
+async fn delete_of_a_target() {
+    let bench = Bench::new("a-target").await;
+    applied(&bench, &file(DATA)).await.unwrap();
+    bench.add("shop", &bench.app, "connects: [web]").await;
+    let there = bench.engine.snapshot();
+    for answer in [deleted(&bench, false).await, deleted(&bench, true).await, forgotten(&bench).await] {
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code, "conflict");
+        assert_eq!(
+            failure.message,
+            "service web cannot be deleted: these services connect to it: shop; delete them, or take it out of their connects, first"
+        );
+    }
+    assert_eq!(bench.engine.snapshot(), there);
+    assert!(bench.store.service("web").unwrap().is_registered().unwrap());
+}
+
+/// Requirement 12.14: a value of `config.yaml` is kept when this environment has
+/// none.
+#[tokio::test]
+async fn secret_is_kept_or_named() {
+    let bench = Bench::new("a-secret").await;
+    let secrets = "secretEnv: [HAMN_TEST_IS_NOT_SET]";
+    let missing = applied(&bench, &file(&format!("  {secrets}\n"))).await.unwrap_err();
+    assert_eq!(missing.code, "configurationInvalid");
+    says(&missing.message, &["HAMN_TEST_IS_NOT_SET"]);
+    let mut stored = Definition::parse(Host::Posix, file(&format!("  {secrets}\n")).as_bytes()).unwrap();
+    stored.set_secret("HAMN_TEST_IS_NOT_SET", "kept-value").unwrap();
+    stored.set(field("stored.imageId"), &bench.app).unwrap();
+    stored.set(field("stored.rootDisk"), "root-7.img").unwrap();
+    applied(&bench, &file("")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    service.set_config(&replace::text(&stored).unwrap()).unwrap();
+    let answer = applied(&bench, &file(&format!("  {secrets}\n  env: {{A: b}}\n"))).await.unwrap();
+    assert!(!answer.to_string().contains("kept-value"), "{answer}");
+    says(&warnings(&answer), &["docker inspect"]);
+    let env = json!(["A=b", "HAMN_TEST_IS_NOT_SET=kept-value"]);
+    assert!(bench.engine.create_bodies().iter().any(|body| body["Env"] == env));
+}
+
+/// Requirements 6.7 and 12.18.
+#[tokio::test]
+async fn says_what_inspect_shows() {
+    let bench = Bench::new("a-inspect").await;
+    let image = FakeImage { volumes: vec!["/data/sub".into(), "/var/cache".into()], ..Default::default() };
+    bench.engine.image("app", image);
+    bench.add("db", &bench.app, "").await;
+    let answer = applied(&bench, &file(&format!("{DATA}  env: {{A: b}}\n  connects: [db]\n"))).await.unwrap();
+    let told = warnings(&answer);
+    says(&told, &["docker inspect", "169.254.169.254", "/var/cache (VOLUME)", "is new; data.sizeGiB is fixed until vm delete --purge"]);
+    assert!(!told.contains("/data/sub"), "{told}");
+    let plain = Bench::new("a-plain").await;
+    let told = warnings(&applied(&plain, &file("")).await.unwrap());
+    assert!(["docker inspect", "169.254", "VOLUME", "volume"].iter().all(|part| !told.contains(part)), "{told}");
+}
+
+/// Requirement 16.5.
+#[tokio::test]
+async fn reachable_loopback() {
+    for reached in [true, false] {
+        let bench = Bench::new(if reached { "a-loop" } else { "a-noloop" }).await;
+        bench.engine.rootless(reached);
+        let answer = applied(&bench, &file("")).await.unwrap();
+        assert_eq!(warnings(&answer).contains("reach programs that listen on 127.0.0.1"), reached, "{answer}");
+        assert_eq!(bench.busy(), Vec::<String>::new());
+    }
+}
+
+/// Requirement 13.23: the address is closed, and all that is there stays.
+#[tokio::test]
+async fn unreached_removes_nothing() {
+    let bench = Bench::new("a-off").await;
+    let address = free_address();
+    started(&bench, &open_file(address, DATA)).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let (there, config) = (bench.engine.snapshot(), service.config().unwrap());
+    let holdings = || serde_json::to_value(service.holdings().unwrap().unwrap()).unwrap();
+    for operation in ["reset", "delete", "purge"] {
+        bench.engine.off(false);
+        let answer = match operation {
+            "reset" => reset(&bench).await,
+            _ => deleted(&bench, operation == "purge").await,
+        };
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code, "dockerUnreachable", "{operation}: {}", failure.message);
+        says(&failure.message, &["its address is closed, and nothing confirms that its container has ended"]);
+        assert_eq!(failure.message.contains("vm delete --forget"), operation != "reset");
+        assert!(client(address).await.is_err() && service.is_registered().unwrap(), "{operation}");
+        bench.engine.on();
+        let now = bench.engine.snapshot();
+        assert_eq!((now.volumes, now.networks, now.tags), (there.volumes.clone(), there.networks.clone(), there.tags.clone()));
+        let own = |all: std::collections::BTreeMap<String, (bool, Vec<String>)>| {
+            all.into_iter().find(|(name, _)| name.contains(".service.")).unwrap()
+        };
+        assert_eq!(own(now.containers), own(there.containers.clone()), "{operation}");
+        assert_eq!(service.config().unwrap(), config);
+        assert!(holdings()["volume"].is_object());
+    }
+    deleted(&bench, false).await.unwrap();
+    assert_eq!(data(&bench.engine, &bench), there.volumes.get(&volume(&bench)).cloned());
+}
+
+/// Requirement 13.14: it goes on running.
+#[tokio::test]
+async fn reset_needs_the_image() {
+    let bench = Bench::new("a-noimage").await;
+    let address = free_address();
+    started(&bench, &open_file(address, DATA)).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let (there, config) = (bench.container("web"), service.config().unwrap());
+    let look = format!("GET /images/{}/json", bench.app);
+    bench.engine.fail(&look, 1, When::Before, How::Status(404, "No such image"));
+    let failure = reset(&bench).await.unwrap_err();
+    assert_eq!(failure.code, "operationFailed");
+    says(&failure.message, &["is gone", "the present one stays"]);
+    client(address).await.unwrap();
+    assert_eq!((bench.container("web"), service.config().unwrap()), (there, config));
+    // Nor with a volume that is not its own.
+    let engine = bench.docker("web").await;
+    bench.stop("web").await.unwrap();
+    let container = containers(&bench);
+    engine.remove(&container[0]).await.unwrap();
+    engine.remove_volume(&volume(&bench)).await.unwrap();
+    let failure = reset(&bench).await.unwrap_err();
+    says(&failure.message, &["the data volume of service web is gone"]);
+    assert!(data(&bench.engine, &bench).is_none());
+}
+
+/// Requirement 13.14: another container, the same volume, stopped.
+#[tokio::test]
+async fn a_reset_gives_up_the_container_and_keeps_the_data() {
+    let bench = Bench::new("a-reset").await;
+    let address = free_address();
+    started(&bench, &open_file(address, DATA)).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let (there, version) = (bench.engine.snapshot(), service.version().unwrap());
+    let row = reset(&bench).await.unwrap();
+    assert_eq!((&row["state"], &row["lastOperation"]["operation"]), (&json!("stopped"), &json!("vm reset")));
+    assert_eq!(row["lastOperation"]["status"], "completed");
+    assert_eq!((bench.container("web"), bench.busy()), ((false, Vec::new()), Vec::new()));
+    assert_ne!(service.version().unwrap(), version);
+    let now = bench.engine.snapshot();
+    assert_eq!((now.volumes, now.networks, now.tags), (there.volumes, there.networks, there.tags));
+    assert_eq!(now.containers.len(), 1);
+    assert!(client(address).await.is_err());
+    bench.start("web").await.unwrap();
+    client(address).await.unwrap();
+    assert_eq!((bench.container("web").1.len(), data(&bench.engine, &bench).unwrap().len()), (1, 2));
+
+    // The old contents are given up before the new container is there.
+    bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no space left"));
+    let failure = reset(&bench).await.unwrap_err();
+    says(&failure.message, &["no space left", "the contents outside the data volume are given up"]);
+    assert_eq!(service.operation().status, "failed");
+    bench.start("web").await.unwrap();
+    client(address).await.unwrap();
+    assert_eq!((bench.container("web").1.len(), data(&bench.engine, &bench).unwrap().len()), (1, 3));
+}
+
+/// Requirement 13.13. `--purge` afterwards takes the volume and the folder, also
+/// when the last definition had no data.
+#[tokio::test]
+async fn a_delete_keeps_the_volume_and_a_purge_takes_it() {
+    for (label, last) in [("a-delete", DATA), ("a-deldata", "")] {
+        let bench = with_data(label).await;
+        applied(&bench, &file(last)).await.unwrap();
+        let service = bench.store.service("web").unwrap();
+        let before = data(&bench.engine, &bench);
+        assert_eq!(deleted(&bench, false).await.unwrap(), json!({"deleted": true}));
+        let left = bench.engine.snapshot();
+        assert_eq!((left.containers.len(), left.networks.len(), left.volumes.len()), (0, 0, 1));
+        assert_eq!((left.tags, before), (vec!["app:latest".to_owned()], data(&bench.engine, &bench)));
+        assert!(!service.is_registered().unwrap() && service.dir().join("config.yaml").exists());
+        deleted(&bench, false).await.unwrap();
+        assert_eq!(bench.engine.snapshot().volumes.len(), 1);
+        let answer = deleted(&bench, true).await.unwrap();
+        assert_eq!(answer, json!({"deleted": true, "purged": true, "alreadyAbsent": false}));
+        assert!(bench.engine.snapshot().volumes.is_empty() && !service.dir().exists());
+    }
+}
+
+/// Requirement 13.16: an empty volume in place of a lost one only after a
+/// `vm delete`, and the answer says it.
+#[tokio::test]
+async fn lost_data_are_told_and_not_replaced() {
+    let bench = with_data("a-gone").await;
+    let engine = bench.docker("web").await;
+    engine.remove(&containers(&bench)[0]).await.unwrap();
+    engine.remove_volume(&volume(&bench)).await.unwrap();
+    let change = file(&format!("{DATA}  env: {{A: b}}\n"));
+    for answer in [applied(&bench, &change).await, started(&bench, &change).await, started(&bench, &file(DATA)).await] {
+        says(&answer.unwrap_err().message, &["the data volume of service web is gone", "use vm delete and then vm apply"]);
+        assert_eq!(data(&bench.engine, &bench), None);
+    }
+    deleted(&bench, false).await.unwrap();
+    let answer = applied(&bench, &change).await.unwrap();
+    says(&warnings(&answer), &["nothing was left of the data of service web", &volume(&bench)]);
+}
+
+/// Only `docker volume rm` by the user takes what Hamn did not record.
+#[tokio::test]
+async fn a_purge_leaves_a_volume_that_it_does_not_know() {
+    let bench = with_data("a-unknown").await;
+    let service = bench.store.service("web").unwrap();
+    let there = data(&bench.engine, &bench);
+    service.update_holdings(|holdings| holdings.volume.as_mut().unwrap().value = "another".into()).unwrap();
+    for _ in 0..2 {
+        let failure = deleted(&bench, true).await.unwrap_err();
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["docker volume rm", &volume(&bench)]);
+        assert_eq!(data(&bench.engine, &bench), there);
+        assert!(service.dir().join("service-engine.json").exists() && service.is_deleted().unwrap());
+    }
+    bench.docker("web").await.remove_volume(&volume(&bench)).await.unwrap();
+    deleted(&bench, true).await.unwrap();
+    assert!(!service.dir().exists());
+
+    // One of the same name without our labels is nobody's data here.
+    let bench = Bench::new("a-notours").await;
+    applied(&bench, &file("")).await.unwrap();
+    bench.docker("web").await.create_volume(&volume(&bench), Default::default()).await.unwrap();
+    deleted(&bench, true).await.unwrap();
+    assert!(data(&bench.engine, &bench).is_some());
+    // A folder that is not one of a service.
+    let dir = bench.store.service("web").unwrap().dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes"), "mine").unwrap();
+    assert_eq!(deleted(&bench, true).await.unwrap_err().code, "conflict");
+    assert!(dir.join("notes").exists());
+}
+
+/// Requirement 13.28, with an engine that is gone and with records that cannot
+/// be read.
+#[tokio::test]
+async fn forget_asks_no_engine_and_names_what_is_left() {
+    for damaged in [false, true] {
+        let bench = Bench::new(if damaged { "a-forgetbad" } else { "a-forget" }).await;
+        let address = free_address();
+        started(&bench, &open_file(address, DATA)).await.unwrap();
+        let service = bench.store.service("web").unwrap();
+        let there = bench.engine.snapshot();
+        if damaged {
+            std::fs::write(service.dir().join("service-engine.json"), "{").unwrap();
+            std::fs::write(service.dir().join("config.yaml"), "{").unwrap();
+        }
+        bench.engine.off(false);
+        let asked = bench.engine.requests().len();
+        let answer = forgotten(&bench).await.unwrap();
+        assert_eq!(answer["forgotten"], true);
+        let left = &answer["mayBeLeft"];
+        assert_eq!(left["volume"], json!(volume(&bench)));
+        assert_eq!((left["engine"].is_null(), left["containers"].as_array().unwrap().is_empty()), (damaged, damaged));
+        for name in left["containers"].as_array().unwrap() {
+            assert!(there.containers.contains_key(name.as_str().unwrap()), "{name}");
+        }
+        assert!(there.networks.contains_key(left["network"].as_str().unwrap()));
+        let filter = left["filter"].as_str().unwrap().strip_prefix("name=").unwrap().to_owned();
+        assert!(there.containers.keys().chain(there.volumes.keys()).all(|name| name.contains(&filter)));
+        says(&warnings(&answer), &["may still run", &filter]);
+        assert!(!service.dir().exists() && client(address).await.is_err());
+        let requests = bench.engine.requests();
+        assert!(requests[asked..].iter().all(|text| !text.contains("/volumes") && !text.starts_with("DELETE /networks")), "{requests:?}");
+        bench.engine.on();
+        assert_eq!(bench.engine.snapshot().volumes, there.volumes);
+        // A new registration ends the old container and has the data again.
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        says(&warnings(&answer), &["its contents are used"]);
+        assert_eq!((containers(&bench).len(), bench.engine.snapshot().volumes), (1, there.volumes));
+    }
+}
+
+/// Requirement 13.17.
+#[tokio::test]
+async fn other_engine() {
+    // With its container there.
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    let bench = Bench::beside("a-other", &second).await;
+    let app = second.image("app", FakeImage::default());
+    bench.add_beside("web", &app, "data: {mountPoint: /data, sizeGiB: 1}").await;
+    let service = bench.store.service("web").unwrap();
+    let there = second.snapshot();
+    for answer in [applied(&bench, &file(DATA)).await, looked(&bench, &file(DATA)).await, started(&bench, &file(DATA)).await] {
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["unix:///second/docker.sock", "its container or its data is there", "not moved"]);
+    }
+    assert_eq!(second.snapshot(), there);
+    // Deleted there, with its data: a failure in the new engine forgets nothing.
+    deleted(&bench, false).await.unwrap();
+    let kept = second.snapshot().volumes;
+    assert_eq!(kept.len(), 1);
+    let old = serde_json::to_value(service.holdings().unwrap()).unwrap();
+    bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no"));
+    let failure = applied(&bench, &file(DATA)).await.unwrap_err();
+    says(&failure.message, &["the data volume", "stays in"]);
+    assert_eq!(serde_json::to_value(service.holdings().unwrap()).unwrap(), old);
+    assert!(service.is_deleted().unwrap() && containers(&bench).is_empty());
+    let answer = applied(&bench, &file(DATA)).await.unwrap();
+    says(&warnings(&answer), &["the data of service web was not moved", "unix:///second/docker.sock"]);
+    assert!(!warnings(&answer).contains("nothing was left"), "{answer}");
+    assert_eq!(second.snapshot().volumes, kept);
+    assert_ne!(service.holdings().unwrap().unwrap().engine_id, "second");
+    deleted(&bench, true).await.unwrap();
+    assert_eq!((second.snapshot().volumes, bench.engine.snapshot().volumes.len()), (kept, 0));
+}
+
+/// The old engine is reached and has nothing of the service any more.
+#[tokio::test]
+async fn a_service_moves_from_an_engine_that_has_nothing_of_it() {
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    let bench = Bench::beside("a-moves", &second).await;
+    let app = second.image("app", FakeImage::default());
+    bench.add_beside("web", &app, "data: {mountPoint: /data, sizeGiB: 1}").await;
+    let service = bench.store.service("web").unwrap();
+    for name in second.snapshot().containers.keys() {
+        bench.docker("web").await.remove(name).await.unwrap();
+    }
+    assert_eq!(applied(&bench, &file(DATA)).await.unwrap_err().code, "conflict");
+    bench.docker("web").await.remove_volume(&volume(&bench)).await.unwrap();
+    let told = looked(&bench, &file(DATA)).await.unwrap();
+    assert_eq!((&told["action"], &told["rootDisk"]), (&json!("configure"), &json!("replaced")));
+    says(&warnings(&told), &["moves to another Docker Engine"]);
+    // As it was when that fails.
+    bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no"));
+    let config = service.config().unwrap();
+    applied(&bench, &file(DATA)).await.unwrap_err();
+    assert_eq!((service.holdings().unwrap().unwrap().engine_id.as_str(), service.config().unwrap()), ("second", config));
+    let answer = started(&bench, &file(DATA)).await.unwrap();
+    assert_eq!((&answer["action"], &answer["started"]), (&json!("configure"), &json!(true)));
+    assert!(!warnings(&answer).contains("was not moved"), "{answer}");
+    assert_ne!(service.holdings().unwrap().unwrap().engine_id, "second");
+    assert!(bench.container("web").0 && second.snapshot().networks.is_empty());
+}
+
+/// Requirement 12.5: also when it was started while the image was looked for.
+#[tokio::test]
+async fn started_meanwhile() {
+    let bench = Bench::new("a-meanwhile").await;
+    let address = free_address();
+    let (text, change) = (open_file(address, ""), open_file(address, "  env: {A: b}\n"));
+    applied(&bench, &text).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let config = service.config().unwrap();
+    bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
+    let asked = bench.engine.requests().len();
+    let (answer, ()) = tokio::join!(applied(&bench, &change), async {
+        let looks = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with("GET /images/app/json"));
+        until("it looks for the image", looks).await;
+        bench.start("web").await.unwrap();
+        bench.engine.release();
+    });
+    for answer in [answer, applied(&bench, &change).await] {
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["service web is not stopped", "vm apply --start"]);
+        assert_eq!(service.config().unwrap(), config);
+        client(address).await.unwrap();
+    }
+    assert_eq!(containers(&bench).iter().filter(|name| name.contains(".service.")).count(), 1);
+    // And that is how it goes.
+    let answer = started(&bench, &change).await.unwrap();
+    assert_eq!((&answer["action"], &answer["started"]), (&json!("configure"), &json!(true)));
+    says(&warnings(&answer), &["env changed"]);
+    client(address).await.unwrap();
+    assert_eq!(bench.container("web").1.len(), 1);
+}
+
+/// Requirement 12.12: what a version that does not answer leaves behind.
+#[tokio::test]
+async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
+    let bench = Bench::within("a-back", HURRY).await;
+    let address = free_address();
+    started(&bench, &open_file(address, "")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let (config, tags) = (service.config().unwrap(), bench.engine.snapshot().tags);
+    let path = std::env::var("PATH").unwrap();
+    let app = App { ready_after: None, prints: format!("PATH is {path}\n").into_bytes(), ..App::default() };
+    bench.engine.app(app);
+    let change = open_file(address, &format!("{DATA}  secretEnv: [PATH]\n"));
+    let failure = started(&bench, &change).await.unwrap_err();
+    let details = failure.details.unwrap();
+    assert_eq!((&details["stage"], &details["dataDiskNotRolledBack"]), (&json!("start"), &json!(true)), "{details}");
+    assert!(!details.to_string().contains(&path) && details["output"].to_string().contains("PATH is"), "{details}");
+    says(&failure.message, &["the previous version of service web", "the data volume", "stays in"]);
+    assert_eq!((service.config().unwrap(), bench.engine.snapshot().tags), (config, tags));
+    assert!(data(&bench.engine, &bench).is_some());
+}
+
+/// Requirement 12.9: a first start that fails.
+#[tokio::test]
+async fn a_new_service_that_does_not_answer_stays_registered_and_stopped() {
+    let bench = Bench::within("a-first", HURRY).await;
+    bench.engine.app(App { ready_after: None, ..App::default() });
+    let address = free_address();
+    let failure = started(&bench, &open_file(address, "")).await.unwrap_err();
+    says(&failure.message, &["service web stays registered and stopped"]);
+    let details = failure.details.unwrap();
+    assert_eq!((&details["stage"], &details["rolledBack"]), (&json!("start"), &Value::Null));
+    assert!(bench.store.service("web").unwrap().is_registered().unwrap() && client(address).await.is_err());
+}
+
+/// Whatever fails, the engine has what it had, nothing is registered, and a new
+/// data volume is named.
+#[tokio::test]
+async fn a_failure_leaves_nothing_but_the_volume_that_it_names() {
+    let run = async |nth: usize| {
+        let bench = Bench::new(&format!("a-{nth}")).await;
+        let service = bench.store.service("web").unwrap();
         let tags = |tags: Vec<String>| tags.into_iter().filter(|tag| !tag.contains("hamn/helper")).collect::<Vec<_>>();
         let before = bench.engine.snapshot();
         if nth > 0 {
             bench.engine.fail("", nth, When::After, How::Status(500, "no"));
         }
-        let answer = apply(&context, &bench.openers, request(FILE), &CancellationToken::new(), None).await;
-        if answer.is_err() {
+        let answer = applied(&bench, &file(DATA)).await;
+        if let Err(failure) = &answer {
             let left = bench.engine.snapshot();
-            assert!(!context.service().is_registered().unwrap(), "request {nth}");
+            assert!(!service.is_registered().unwrap(), "request {nth}");
             assert_eq!((left.containers, left.networks), (before.containers, before.networks), "request {nth}");
             assert_eq!(tags(left.tags), tags(before.tags), "request {nth}");
+            let named = failure.message.contains(&volume(&bench));
+            assert_eq!(named, !left.volumes.is_empty(), "request {nth}: {}", failure.message);
+            assert!(service.dir().exists() == !left.volumes.is_empty(), "request {nth}");
+            applied(&bench, &file(DATA)).await.unwrap();
         }
         (answer.is_ok(), bench.engine.requests().len())
     };
-    let (is_registered, requests) = run("a-count", 0).await;
+    let (is_registered, requests) = run(0).await;
     assert!(is_registered && requests > 5);
-    for nth in 1..=requests {
-        run(&format!("a-{nth}"), nth).await;
+    stream::iter(1..=requests).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
+}
+
+/// The same for the commands on a service that is there: the volume and what is
+/// in it are the same after each failure, and the command again comes to its end.
+#[tokio::test]
+async fn every_request_may_fail() {
+    for operation in ["change", "reset", "delete"] {
+        let run = async |nth: usize| {
+            let bench = with_data(&format!("a-{operation}{nth}")).await;
+            let there = data(&bench.engine, &bench);
+            let perform = async || match operation {
+                "change" => applied(&bench, &file(&format!("{DATA}  env: {{A: b}}\n"))).await,
+                "reset" => reset(&bench).await,
+                _ => deleted(&bench, false).await,
+            };
+            let asked = bench.engine.requests().len();
+            if nth > 0 {
+                bench.engine.fail("", nth, When::After, How::Status(500, "no"));
+            }
+            let first = perform().await;
+            let requests = bench.engine.requests().len() - asked;
+            assert_eq!(data(&bench.engine, &bench), there, "{operation}, request {nth}");
+            bench.engine.mend();
+            if operation == "change" && first.is_err() {
+                // What it was before it still is, and starts.
+                bench.start("web").await.unwrap_or_else(|failure| panic!("request {nth}: {}", failure.message));
+                bench.stop("web").await.unwrap();
+            }
+            perform().await.unwrap_or_else(|failure| panic!("{operation}, request {nth}: {}", failure.message));
+            let left = bench.engine.snapshot();
+            let own = left.containers.keys().filter(|name| name.contains(".service.")).count();
+            assert_eq!((own, left.volumes.len()), (usize::from(operation != "delete"), 1), "{operation}, request {nth}");
+            (first.is_ok(), requests)
+        };
+        let (is_done, requests) = run(0).await;
+        assert!(is_done && requests > 5, "{operation}");
+        stream::iter(1..=requests).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
     }
 }

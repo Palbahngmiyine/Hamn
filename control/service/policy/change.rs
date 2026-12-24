@@ -1,6 +1,6 @@
 //! What a changed definition means for the container that is there (design.md
 //! 17.8, requirements.md 1.7 and 12.18).
-#![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
+#![cfg_attr(all(target_os = "macos", not(test)), allow(dead_code, reason = "services in an engine use it"))]
 
 /// What has to be done. In this order: of several changed settings, the
 /// largest one decides.

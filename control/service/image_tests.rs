@@ -36,11 +36,8 @@ impl Here {
         let engine = engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
         Self { home, fake, engine }
     }
-    fn service(&self) -> Service<'_> {
-        self.home.store.service("web").unwrap()
-    }
     async fn choose(&self, source: &Source, cancel: &CancellationToken) -> Result<Chosen> {
-        choose(&self.engine, self.service(), source, cancel, None).await
+        choose(&self.engine, source, cancel, None).await
     }
     fn said(&self) -> String {
         fs::read_to_string(self.home.path.join("said")).unwrap_or_default()
@@ -73,7 +70,6 @@ async fn an_image_that_is_there_is_not_pulled_and_one_that_is_not_is() {
     let app = here.choose(&reference("app"), &never).await.unwrap().image;
     let pulls = || here.fake.requests().iter().filter(|text| text.contains("/images/create")).cloned().collect::<Vec<_>>();
     assert!(pulls().is_empty() && app.has_command);
-    assert!(here.tags().contains(&here.service().names().image_tag(&app.id).unwrap()));
 
     let far = fake_engine::Image { has_command: false, ..Default::default() };
     here.fake.registry("example.test:5000/team/far", far);
@@ -122,15 +118,15 @@ async fn a_pull_that_fails_or_is_cancelled_says_so() {
 
 /// Requirements 12.1, 12.13 and 12.17.
 #[tokio::test]
-async fn a_build_works_in_this_engine_alone_and_leaves_only_the_tag_of_the_service() {
+async fn a_build_works_in_this_engine_alone_and_leaves_only_its_tag() {
     let here = Here::new("i-build", BUILDS).await;
     // A variable that every test has.
     let source = build(&here.home.path, &["HOME"]);
     let chosen = here.choose(&source, &CancellationToken::new()).await.unwrap();
-    assert!(chosen.warning.is_none());
-    let tag = here.service().names().image_tag(&chosen.image.id).unwrap();
-    assert!(here.tags().contains(&tag) && here.tags().contains(&"app:latest".to_owned()), "{:?}", here.tags());
-    assert!(!here.tags().iter().any(|tag| tag.starts_with("hamn.invalid")), "{:?}", here.tags());
+    let temporary = chosen.temporary.unwrap();
+    assert_eq!(here.engine.image(&temporary).await.unwrap().unwrap().id, chosen.image.id);
+    assert_eq!(forget(&here.engine, &temporary).await, None);
+    assert_eq!(here.tags(), ["app:latest"]);
     let said = here.said();
     let lines: Vec<_> = said.lines().collect();
     assert_eq!(lines[0], "buildx version");
@@ -163,7 +159,7 @@ async fn a_failed_build_shows_its_end_without_a_secret() {
     assert!(failure.message.ends_with("has no HAMN_NO_SUCH") && here.said().is_empty(), "{}", failure.message);
     let engines = Engines { program: "/no/such/docker".into(), ..here.fake.engines() };
     let none = engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
-    let failure = choose(&none, here.service(), &build(&here.home.path, &[]), &CancellationToken::new(), None).await.err().unwrap();
+    let failure = choose(&none, &build(&here.home.path, &[]), &CancellationToken::new(), None).await.err().unwrap();
     assert_eq!(failure.code, "cliUnavailable");
 }
 

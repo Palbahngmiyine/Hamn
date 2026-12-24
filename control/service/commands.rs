@@ -4,11 +4,16 @@
 use super::{
     address::Openers,
     admission, apply,
-    engine::Engines,
+    engine::{Engine, Engines},
     mesh::Mesh,
     objects, output,
-    policy::{self, Definition, Error, Host, TEXT_CAP},
-    store::{LockName, Record, Replacement, Store},
+    policy::{
+        self, Definition, Error, Host, TEXT_CAP,
+        identity::{Number, Object},
+    },
+    replace,
+    spec::Spec,
+    store::{LockName, Record, Replacement, Service, Store},
     switch::{self, Purpose},
     wake::{self, Context},
 };
@@ -17,7 +22,7 @@ use crate::{
     stream::Events,
 };
 use serde_json::{Value, json};
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, io::Read, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -95,7 +100,14 @@ async fn obey(
     // near a service that is not there: it would leave records of one.
     let there = if operation == "vm delete" { service.dir().is_dir() } else { service.is_registered()? };
     if !there {
-        return Err(switch::missing(name));
+        return match operation.as_str() {
+            "vm delete" if request.purge => Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+            "vm reset" | "vm start" if service.is_deleted()? => Err(Failure::new(
+                "notFound",
+                format!("service {name} is deleted; vm apply with its definition brings it back, with its data volume"),
+            )),
+            _ => Err(switch::missing(name)),
+        };
     }
     if request.cpu.or(request.memory).or(request.disk).is_some() {
         let message = format!("service {name} takes its resources from its definition; change it with vm apply");
@@ -106,6 +118,7 @@ async fn obey(
         "vm start" => start(&context, openers, cancel).await,
         "vm stop" => stop(&context, openers, cancel).await,
         "vm reset" => reset(&context, openers, cancel).await,
+        "vm delete" if request.forget => forget(&context, openers, cancel).await,
         "vm delete" => delete(&context, openers, request.purge, cancel).await,
         "vm logs" => {
             let logs = service.dir().join("logs");
@@ -121,8 +134,9 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     let invalid = |why: String| Failure::new("invalidRequest", why);
     let file = request.file.as_deref().ok_or_else(|| invalid("--file is required".into()))?;
     let unreadable = |error: std::io::Error| invalid(format!("cannot read {file}: {error}"));
-    // `context` is relative to the folder of the file itself, not of a link.
-    let path = std::fs::canonicalize(file).map_err(unreadable)?;
+    // `context` is relative to the folder of this name, also when it is a link to
+    // the file.
+    let path = std::path::absolute(file).map_err(unreadable)?;
     let mut definition = Vec::new();
     let opened = std::fs::File::open(&path).map_err(unreadable)?;
     opened.take(TEXT_CAP as u64 + 1).read_to_end(&mut definition).map_err(unreadable)?;
@@ -189,28 +203,199 @@ pub async fn stop(context: &Context, openers: &Openers, cancel: &CancellationTok
     off?;
     super::view::status(context, openers, None).await
 }
-/// In this order: registration lock, `Service::settle` (a record that it leaves
-/// is a `conflict`), the image is there, the wish, `switch::end`, a new number,
-/// `objects::sweep`, a new container. The number changes before anything is
-/// removed, so that no crash brings the old contents back. Stays stopped.
-pub async fn reset(context: &Context, _openers: &Openers, _cancel: &CancellationToken) -> Result<Value> {
-    Err(not_yet("vm reset", context))
+/// A new container in place of the present one; the volume stays, and so does
+/// the service, stopped. An image or a volume that is missing is told before
+/// anything stops. The number changes before anything is removed, so that no
+/// crash brings the old contents back.
+pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
+    let service = context.service();
+    let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
+    if service.settle()?.is_some() {
+        return Err(Failure::new(
+            "conflict",
+            format!("a replacement of service {0} was interrupted; use vm start --profile {0} or vm apply first", context.name),
+        ));
+    }
+    let present = service.spec()?.ok_or_else(|| switch::missing(&context.name))?;
+    // One that is not reached is told by `switch::end`, with the address closed.
+    if let Ok((engine, _)) = wake::reach(context).await {
+        can_be_made(&engine, service, &present).await?;
+    }
+    switch::note(service, "vm reset", "stopping")?;
+    let done = async {
+        let _lifecycle = switch::end(context, openers, cancel).await?;
+        let made = made_anew(context, &present, cancel).await;
+        // The lock is not given back before: a probe has the name of the next one.
+        let _ = tokio::time::timeout(Duration::from_secs(20), wake::made(context)).await;
+        made
+    }
+    .await;
+    switch::ended(service, &done);
+    done?;
+    super::view::status(context, openers, None).await
 }
-/// Refused while another service names this one in `connects`. In this order:
-/// registration lock, the wish, `switch::end`, the marker of a deleted service,
-/// containers, network and tags, the records. The volume and
-/// service-engine.json stay; `purge` removes them last. Repeatable.
+/// Lifecycle lock held and nothing on.
+async fn made_anew(context: &Context, present: &Spec, cancel: &CancellationToken) -> Result<()> {
+    let service = context.service();
+    let site = wake::site(context).await?;
+    can_be_made(&site.engine, service, present).await?;
+    if cancel.is_cancelled() {
+        return Err(Failure::new("cancelled", "the service is stopped, and its container is the same"));
+    }
+    let number = Number::random(wake::random()?);
+    let text = {
+        let mut definition = service.definition()?.ok_or_else(|| switch::missing(&context.name))?;
+        definition.set(apply::field("stored.rootDisk"), &number.root_disk()).map_err(wake::not_valid)?;
+        replace::text(&definition)?
+    };
+    service.set_config(&text)?;
+    let made = async {
+        switch::note(service, "vm reset", "root-disk-replaced")?;
+        objects::sweep(&site.engine, service).await?;
+        objects::create(&site, service, &Spec { number, ..present.clone() }).await
+    };
+    made.await.map(drop).map_err(|failure| {
+        let left = "the contents outside the data volume are given up, and the next vm start makes a new container";
+        Failure { message: format!("{}; {left}", failure.message), ..failure }
+    })
+}
+/// What a new container of the present definition needs.
+async fn can_be_made(engine: &Engine, service: Service<'_>, spec: &Spec) -> Result<()> {
+    let image = engine.image(&spec.image_id).await.map_err(|fault| fault.failure("find the image"))?;
+    if image.is_none() {
+        return Err(Failure::new(
+            "operationFailed",
+            format!(
+                "the image {} of service {} is gone, so that no new container can be made, and the present one stays; vm apply brings an image",
+                spec.image_id, service.name
+            ),
+        ));
+    }
+    objects::has_data(engine, service, spec).await
+}
+/// Refused while another service names this one in `connects`. The volume and
+/// service-engine.json, which knows it, stay; `purge` removes the volume last,
+/// and then the whole folder. Repeatable at every point.
 pub async fn delete(
     context: &Context,
-    _openers: &Openers,
-    _purge: bool,
-    _cancel: &CancellationToken,
+    openers: &Openers,
+    purge: bool,
+    cancel: &CancellationToken,
 ) -> Result<Value> {
-    Err(not_yet("vm delete", context))
+    let service = context.service();
+    let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
+    is_unused(service)?;
+    if purge && !is_known(service) {
+        return Err(Failure::new(
+            "conflict",
+            format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
+        ));
+    }
+    if let Err(failure) = switch::note(service, "vm delete", "stopping") {
+        crate::query_process::report(failure.message);
+    }
+    let done = async {
+        let lifecycle = switch::end(context, openers, cancel).await.map_err(|failure| {
+            if failure.code == "cancelled" {
+                return failure;
+            }
+            let hint = format!("nothing was removed; when the engine is gone for good: vm delete --forget --profile {}", context.name);
+            Failure { message: format!("{}; {hint}", failure.message), ..failure }
+        })?;
+        service.set_deleted(true)?;
+        if service.holdings()?.is_some() {
+            let (engine, _) = wake::reach(context).await?;
+            objects::remove_all(&engine, service, purge).await?;
+            wake::forget_helper(context, &engine).await;
+        }
+        service.forget_run()?;
+        if purge {
+            service.remove_all()?;
+        }
+        Ok(lifecycle)
+    }
+    .await;
+    // It would make the folder again.
+    if !(purge && done.is_ok()) {
+        switch::ended(service, &done);
+    }
+    done?;
+    Ok(if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) })
 }
-/// For a command without a body, which must not begin what it cannot end.
-fn not_yet(operation: &str, context: &Context) -> Failure {
-    Failure::new("unsupportedOperation", format!("{operation} of service {} is not in this build", context.name))
+/// `vm delete --forget` (requirement 13.28): the address and the records go,
+/// and no engine is asked. What may be left there is told by name, since
+/// nothing here knows it afterwards; a volume of the same names is found again
+/// by the next registration.
+pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
+    let service = context.service();
+    let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
+    is_unused(service)?;
+    if !is_known(service) {
+        return Err(switch::missing(&context.name));
+    }
+    let left = maybe_left(context);
+    let _lifecycle = switch::close(context, openers, cancel).await?;
+    service.remove_all()?;
+    let (place, names) = (&left["engine"], &left["filter"]);
+    let place = place.as_str().map_or_else(|| "the Docker Engine, whose address is not known".into(), |place| format!("the Docker Engine at {place}"));
+    let told = format!(
+        "no engine was asked: in {place} the container of service {0} may still run, and its network and data volume may be there; docker ps --all --filter {1}, docker network ls --filter {1} and docker volume ls --filter {1} show them",
+        context.name,
+        names.as_str().unwrap_or_default()
+    );
+    Ok(json!({"deleted": true, "forgotten": true, "mayBeLeft": left, "warnings": [told]}))
+}
+/// From what can be read of the records; the filter finds the rest.
+fn maybe_left(context: &Context) -> Value {
+    let (service, home) = (context.service(), context.store.home.to_string());
+    let holdings = service.recorded();
+    // Everything has the hash of the home that made it.
+    let there = holdings.as_ref().ok().and_then(Option::as_ref);
+    let made_by = there.map_or(home.as_str(), |holdings| &holdings.home);
+    let name = |object: &Object| service.names().name(object).replacen(&home, made_by, 1);
+    let previous = service.read::<Replacement>(Record::Replacement).ok().flatten();
+    let numbers = there.into_iter().flat_map(|holdings| holdings.containers.keys()).filter_map(|number| Number::new(number));
+    let numbers = numbers.chain(service.spec().ok().flatten().map(|spec| spec.number));
+    let numbers = numbers.chain(previous.and_then(|record| Some(wake::previous(service, &record).ok()?.number)));
+    let containers: BTreeSet<_> = numbers.map(|number| name(&Object::Service(number))).collect();
+    let volume = there.is_none_or(|holdings| holdings.volume.is_some()).then(|| name(&Object::Volume));
+    json!({
+        "engine": there.map(|holdings| holdings.place.to_string()),
+        "containers": containers,
+        "network": name(&Object::Network),
+        "volume": volume,
+        "filter": format!("name=hamn.{made_by}.{}.", context.name),
+    })
+}
+/// Two services that cannot be read must not keep each other from being
+/// deleted, so one that cannot itself is nobody's target.
+fn is_unused(service: Service<'_>) -> Result<()> {
+    let users = match service.store.set()?.users(service.name) {
+        Ok(users) => users,
+        Err(_) if !matches!(service.definition(), Ok(Some(_))) => return Ok(()),
+        Err(error) => {
+            let why = wake::not_valid(error).message;
+            return Err(Failure::new(
+                "operationFailed",
+                format!("cannot tell whether another service connects to {}: {why}", service.name),
+            ));
+        }
+    };
+    if users.is_empty() {
+        return Ok(());
+    }
+    let users = users.join(", ");
+    Err(Failure::new(
+        "conflict",
+        format!(
+            "service {} cannot be deleted: these services connect to it: {users}; delete them, or take it out of their connects, first",
+            service.name
+        ),
+    ))
+}
+/// Whether its folder is one of ours, before all of it is removed.
+fn is_known(service: Service<'_>) -> bool {
+    !matches!(service.recorded(), Ok(None)) || matches!(service.definition(), Ok(Some(_)))
 }
 pub fn schema(host: Host) -> Result<Value> {
     let failed = |why: String| Failure::new("operationFailed", why);
@@ -266,16 +451,17 @@ mod tests {
         }
         home.add("web", TestHome::CONFIG);
         let service = home.store.service("web").unwrap();
-        for words in ["vm reset", "vm delete", "vm env"] {
-            let failure = told(&home.store, &openers, &request(words)).await.unwrap_err();
-            assert_eq!(failure.code, "unsupportedOperation", "{words}");
-        }
+        assert_eq!(told(&home.store, &openers, &request("vm env")).await.unwrap_err().code, "unsupportedOperation");
         let sized = Request { memory: Some(4), ..request("vm start") };
         assert!(told(&home.store, &openers, &sized).await.unwrap_err().message.contains("vm apply"));
         service.set_deleted(true).unwrap();
         assert_eq!(told(&home.store, &openers, &request("vm stop")).await.unwrap_err().code, "notFound");
-        // It has work to finish there.
-        assert_eq!(told(&home.store, &openers, &request("vm delete")).await.unwrap_err().code, "unsupportedOperation");
+        for words in ["vm start", "vm reset"] {
+            let failure = told(&home.store, &openers, &request(words)).await.unwrap_err();
+            assert!(failure.code == "notFound" && failure.message.contains("vm apply"), "{words}: {}", failure.message);
+        }
+        let purge = Request { purge: true, profile: Some("never".into()), ..request("vm delete") };
+        assert_eq!(told(&home.store, &openers, &purge).await.unwrap()["alreadyAbsent"], true);
     }
 
     #[tokio::test]
@@ -356,9 +542,10 @@ mod tests {
             let request = Request { file, start: true, profile: profile.map(str::to_owned), ..request("vm apply") };
             registration(&request, Instant::now())
         };
-        for profile in [None, Some("web")] {
-            let (request, name) = read(&link, profile).unwrap();
-            assert_eq!((name.as_str(), request.folder.as_path()), ("web", folder.as_path()));
+        // The rule that macOS has: `context` is relative to the name that was given.
+        for (path, profile, holds) in [(&file, None, &folder), (&link, None, &home.path), (&link, Some("web"), &home.path)] {
+            let (request, name) = read(path, profile).unwrap();
+            assert_eq!((name.as_str(), request.folder.as_path()), ("web", holds.as_path()));
             assert!(request.definition == text.as_bytes() && request.start && !request.dry_run);
         }
         let refused = |path: &std::path::Path, profile| read(path, profile).err().expect("a refusal");

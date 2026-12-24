@@ -118,6 +118,15 @@ impl Opener {
             _ => Kind::Resident,
         }
     }
+    /// Requirement 14.7: a process that nothing starts at the login opens nothing
+    /// then. On Windows the login of the user starts it.
+    pub fn can_open(&self, name: &str, at_login: bool) -> Result<()> {
+        if at_login && cfg!(not(windows)) && matches!(self, Self::Resident(_)) {
+            let why = "atLogin needs a systemd user manager, and none opens addresses for this home";
+            return Err(Failure::new("unsupportedOnPlatform", format!("service {name}: {why}")));
+        }
+        Ok(())
+    }
     /// The address of `spec`, and no other, is open and wakes the service.
     /// Closes first what differs. On failure nothing is left behind.
     /// Lifecycle lock held. Within 15 s, and as long as a run takes to end that
@@ -126,11 +135,7 @@ impl Opener {
         if let Self::Systemd(manager) = self {
             return manager.open(service, spec).await;
         }
-        // Requirement 14.7. On Windows the login of the user starts the process.
-        if spec.at_login && cfg!(not(windows)) && matches!(self, Self::Resident(_)) {
-            let why = "atLogin needs a systemd user manager, and none opens addresses for this home";
-            return Err(Failure::new("unsupportedOnPlatform", format!("service {}: {why}", service.name)));
-        }
+        self.can_open(service.name, spec.at_login)?;
         let name = || service.name.to_owned();
         // The process reads the list and not the command, so that one that
         // starts later opens the same.

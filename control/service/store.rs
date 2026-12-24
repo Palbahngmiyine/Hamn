@@ -639,7 +639,7 @@ impl Service<'_> {
         Ok(holdings)
     }
     /// In place of what is there, so only for a service that has nothing in an
-    /// engine. Registration lock held.
+    /// engine but the volume of a `vm delete`. Registration lock held.
     pub fn set_first_holdings(&self, holdings: &Holdings) -> Result<()> {
         let _records = self.store.records(self.name)?;
         self.replace(&self.dir().join(HOLDINGS), RECORD_CAP, holdings)
@@ -724,6 +724,39 @@ impl Service<'_> {
     /// has to be so for every command but a registration and `vm delete`.
     pub fn is_registered(&self) -> Result<bool> {
         Ok(self.has(CONFIG)? && !self.has(DELETED)?)
+    }
+    /// What `vm delete` leaves: the folder of a service and its volume.
+    pub fn is_deleted(&self) -> Result<bool> {
+        self.has(DELETED)
+    }
+    /// The whole folder, with the definition, all records and the logs. Absent is
+    /// success. config.yaml goes first, so that what an interruption leaves is no
+    /// service, and service-engine.json last, so that the next `vm delete` knows
+    /// the folder. Registration and lifecycle lock held.
+    pub fn remove_all(&self) -> Result<()> {
+        let dir = self.dir();
+        let removed = || {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else if entry.file_name() != HOLDINGS {
+                    private_files::remove(&entry.path())?;
+                }
+            }
+            private_files::remove(&dir.join(HOLDINGS))?;
+            fs::remove_dir(&dir)
+        };
+        self.remove_file(CONFIG)?;
+        match removed() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed("remove", &dir, error)),
+            _ => Ok(()),
+        }
+    }
+    /// What `vm delete` does not keep: all that is about a run or a replacement.
+    pub fn forget_run(&self) -> Result<()> {
+        self.forget_replacement()?;
+        [Record::On, Record::Start, Record::Outcome].into_iter().try_for_each(|record| self.remove(record))
     }
     /// The marker of `vm delete`: the first record that a deletion writes, and
     /// the last one that goes when the service is registered again.

@@ -18,7 +18,7 @@
 //! name too: a bind mount, or `\\localhost\C$\Users` for `C:\Users`. The caller has to
 //! compare the identity of the context, and of the Dockerfile's folder, with
 //! that of the home and each folder above it as well.
-#![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
+#![cfg_attr(all(target_os = "macos", not(test)), allow(dead_code, reason = "services in an engine use it"))]
 use super::system::System;
 use std::fmt;
 

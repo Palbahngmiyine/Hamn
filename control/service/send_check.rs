@@ -15,6 +15,7 @@ fn commands(e: &engine::Engines, o: &address::Openers, x: &wake::Context, r: &Re
     spawns(commands::stop(x, o, c));
     spawns(commands::reset(x, o, c));
     spawns(commands::delete(x, o, true, c));
+    spawns(commands::forget(x, o, c));
     spawns(view::status(x, o, None));
     spawns(view::list(&x.store, e, o));
 }
@@ -23,8 +24,8 @@ fn a_registration(x: &wake::Context, o: &address::Openers, r: apply::Request, c:
     spawns(apply::apply(x, o, r, c, None));
 }
 
-fn an_image(e: &engine::Engine, s: store::Service<'_>, i: &spec::Source, c: &CancellationToken) {
-    spawns(image::choose(e, s, i, c, None));
+fn an_image(e: &engine::Engine, i: &spec::Source, c: &CancellationToken) {
+    spawns(image::choose(e, i, c, None));
     spawns(image::look(e, i));
 }
 

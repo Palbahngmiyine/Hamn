@@ -632,6 +632,14 @@ pub mod windows_files {
         Ok(info)
     }
 
+    /// The volume and the number of the file or folder there, which two names of
+    /// one share.
+    pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
+        let info = information(&open(path, 0, OPEN_EXISTING, None)?)?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok((info.dwVolumeSerialNumber.into(), index))
+    }
+
     pub fn owner(file: &File) -> io::Result<Vec<u8>> {
         let mut owner: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();

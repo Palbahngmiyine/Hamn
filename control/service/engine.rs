@@ -33,7 +33,7 @@ use bollard::{
     },
     query_parameters::{
         ContainerArchiveInfoOptions, CreateContainerOptions, CreateImageOptions, DownloadFromContainerOptions, InspectContainerOptions,
-        InspectNetworkOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, RemoveImageOptions,
+        InspectNetworkOptions, ListContainersOptions, ListImagesOptions, ListNetworksOptions, RemoveContainerOptions, RemoveImageOptions,
         RemoveVolumeOptions, StartContainerOptions, StatsOptions, StopContainerOptions, TagImageOptions,
         UploadToContainerOptions, WaitContainerOptions,
     },
@@ -491,6 +491,15 @@ impl Engine {
         let (repository, tag) = self.parts(tag)?;
         let options = TagImageOptions { repo: Some(repository.into()), tag: Some(tag.into()) };
         self.ask(Call::Change, self.docker.tag_image(image_id, Some(options))).await
+    }
+    /// The tags in `repository`, as `repository:tag`.
+    pub async fn tags(&self, repository: &str) -> Answer<Vec<String>> {
+        let filters = HashMap::from([("reference".to_owned(), vec![repository.to_owned()])]);
+        let options = ListImagesOptions { filters: Some(filters), ..Default::default() };
+        let images = self.ask(Call::Read, self.docker.list_images(Some(options))).await?;
+        let is_there = |tag: &String| tag.strip_prefix(repository).is_some_and(|rest| rest.starts_with(':'));
+        // An image can have others beside the one that was asked for.
+        Ok(images.into_iter().flat_map(|image| image.repo_tags).filter(is_there).collect())
     }
     /// Removes only the tag, never an image by ID. Absent is success. The
     /// engine removes an image with its last tag, and refuses that while a

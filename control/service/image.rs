@@ -1,10 +1,9 @@
-//! The image of a definition: found, pulled or built, and tagged for this
-//! service. Knows no container and no lock. Used by apply only, which judges
-//! whether the image can run.
+//! The image of a definition: found, pulled or built. Knows no service, no
+//! container and no lock. Used by apply only, which judges whether the image can
+//! run and gives it the tag that keeps it.
 use super::{
     engine::{Engine, Image},
     spec::{Build, Source},
-    store::Service,
     wake,
 };
 use crate::{
@@ -25,10 +24,10 @@ const GRACE: Duration = Duration::from_secs(4);
 const CHECK_GRACE: Duration = Duration::from_secs(1);
 
 pub struct Chosen {
-    /// It has the tag of the service, which keeps it.
     pub image: Image,
-    /// What was left behind, in a sentence.
-    pub warning: Option<String>,
+    /// The only name of an image that was built, which goes with it: for `forget`,
+    /// once the image has the tag of the service or nobody wants it.
+    pub temporary: Option<String>,
 }
 /// `build`: `docker buildx build` as a child in its own group, with the texts of
 /// macOS. `reference`: the engine's, pulled when absent.
@@ -37,7 +36,6 @@ pub struct Chosen {
 /// within 5 s. `events`: progress; without them it goes to standard error.
 pub async fn choose(
     engine: &Engine,
-    service: Service<'_>,
     source: &Source,
     cancel: &CancellationToken,
     events: Option<&Events>,
@@ -45,14 +43,9 @@ pub async fn choose(
     let hidden = source.build.as_ref().map(|build| values(&build.hidden)).unwrap_or_default();
     let mut log = Log { shown: Some((events.is_none(), events.cloned())), ..Log::new(patterns(hidden)) };
     let chosen = match (&source.build, &source.reference) {
-        (Some(build), _) => built(engine, service, build, cancel, &mut log).await,
+        (Some(build), _) => built(engine, build, cancel, &mut log).await,
         (None, Some(reference)) => {
-            let found = found(engine, reference, cancel, &log).await;
-            let tagged = async |image: Image| tag(engine, service, &image).await.map(|()| image);
-            match found {
-                Ok(image) => tagged(image).await.map(|image| Chosen { image, warning: None }),
-                Err(failure) => Err(failure),
-            }
+            found(engine, reference, cancel, &log).await.map(|image| Chosen { image, temporary: None })
         }
         (None, None) => Err(Failure::new("configurationInvalid", "the definition has no image")),
     };
@@ -119,19 +112,9 @@ async fn found(engine: &Engine, reference: &str, cancel: &CancellationToken, log
     }
     image().await?.ok_or_else(|| missing(" after it was pulled".into()))
 }
-async fn tag(engine: &Engine, service: Service<'_>, image: &Image) -> Result<()> {
-    let tag = service
-        .names()
-        .image_tag(&image.id)
-        .ok_or_else(|| Failure::new("invalidResponse", "the Docker Engine gave the image an ID that is no digest"))?;
-    engine.tag(&image.id, &tag).await.map_err(|fault| fault.failure("tag the image"))
-}
 
-/// The tag of the service comes before the temporary one goes: Docker removes an
-/// image with its last tag.
 async fn built(
     engine: &Engine,
-    service: Service<'_>,
     build: &Build,
     cancel: &CancellationToken,
     log: &mut Log,
@@ -144,22 +127,27 @@ async fn built(
     let made = async {
         command.run(&temporary, &limit, log).await?;
         let image = engine.image(&temporary).await.map_err(|fault| fault.failure("find the image that was built"))?;
-        let image = image.ok_or_else(|| {
-            Failure::new("operationFailed", "the Docker Engine does not know the image that it built")
-        })?;
-        tag(engine, service, &image).await?;
-        Ok(image)
+        image.ok_or_else(|| Failure::new("operationFailed", "the Docker Engine does not know the image that it built"))
     }
     .await;
-    // Also after a cancel: the build may have come to its tag.
-    let warning = engine.untag(&temporary).await.err().map(|fault| {
+    match made {
+        Ok(image) => Ok(Chosen { image, temporary: Some(temporary) }),
+        Err(failure) => {
+            // Also after a cancel: the build may have come to its tag.
+            if let Some(left) = forget(engine, &temporary).await {
+                log.show(&left).await;
+            }
+            Err(failure)
+        }
+    }
+}
+/// Removes the temporary tag, and the image if it has no other. A sentence when
+/// it stays.
+pub async fn forget(engine: &Engine, temporary: &str) -> Option<String> {
+    engine.untag(temporary).await.err().map(|fault| {
         let why = fault.failure("remove it").message;
         format!("the temporary tag {temporary} stays in the Docker Engine: {why}")
-    });
-    if let (Err(_), Some(left)) = (&made, &warning) {
-        log.show(left).await;
-    }
-    Ok(Chosen { image: made?, warning })
+    })
 }
 /// The command, and the empty folder that it works in.
 async fn prepared(
@@ -192,10 +180,10 @@ impl Folder {
         let random = wake::random::<16>().map_err(|failure| io::Error::other(failure.message))?;
         let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let path = std::env::temp_dir().join(format!("hamn-build-{name}"));
-        let mut folder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-        folder.create(&path)?;
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&path)?;
+        #[cfg(windows)]
+        std::fs::create_dir(&path)?;
         Ok(Self(path))
     }
 }

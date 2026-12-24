@@ -26,6 +26,9 @@ const OFF: Duration = Duration::from_secs(26 + 20);
 /// Of a start: 15 s for the address, 60 s until it answers.
 const ON: Duration = Duration::from_secs(15 + 60);
 
+/// The longest that nothing answers, there and back, for a warning before.
+pub const AWAY_SECONDS: u64 = 2 * (OFF.as_secs() + ON.as_secs());
+
 /// What the answer of `vm apply --start` says of the way.
 pub enum Went {
     Forward(Started),
@@ -113,13 +116,13 @@ pub async fn replace(
     Ok(went)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Before {
+pub enum Before {
     Stopped,
     Asleep,
     Awake,
 }
 /// `Lost` counts as asleep: the user wants it open.
-async fn state(context: &Context, openers: &Openers) -> Result<Before> {
+pub async fn state(context: &Context, openers: &Openers) -> Result<Before> {
     let service = context.service();
     let Some(spec) = service.spec()? else { return Err(switch::missing(&context.name)) };
     for opener in openers.of(service, &context.store) {
@@ -154,7 +157,8 @@ fn can_come_back(service: Service<'_>) -> Result<()> {
         Failure { message: format!("the present version could not come back: {}", why.message), ..why }
     })
 }
-fn text(definition: &Definition) -> Result<String> {
+/// config.yaml, whole.
+pub fn text(definition: &Definition) -> Result<String> {
     let text = definition.text().map_err(wake::not_valid)?;
     Ok(String::from_utf8_lossy(text.as_bytes()).into_owned())
 }

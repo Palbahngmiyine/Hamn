@@ -344,7 +344,7 @@ fn digest(text: &str) -> String {
     Sha256::digest(text).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 fn with_tag(name: &str) -> String {
-    let name = name.strip_prefix("docker.io/library/").unwrap_or(name);
+    let name = ["docker.io/library/", "docker.io/"].iter().find_map(|hub| name.strip_prefix(hub)).unwrap_or(name);
     match name.rsplit('/').next().unwrap().contains(':') {
         true => name.to_owned(),
         false => format!("{name}:latest"),
@@ -719,6 +719,7 @@ impl Core {
                 None => Err(no(404, format!("get {name}: no such volume"))),
             },
             ("DELETE", ["volumes", name]) => state.remove_volume(name),
+            ("GET", ["images", "json"]) => state.list_images(request),
             ("POST", ["images", "create"]) => state.pull(&format!("{}:{}", request.text("fromImage"), request.text("tag"))),
             ("POST", ["images", "load"]) => state.load(&request.body),
             ("GET", ["images", name @ .., "json"]) => {
@@ -1833,6 +1834,17 @@ impl State {
         let (full, id) = (with_tag(name), format!("sha256:{}", name.trim_start_matches("sha256:")));
         let found = self.images.iter().position(|image| image.id == id || image.names.contains(&full));
         found.ok_or_else(|| no(404, format!("No such image: {name}")))
+    }
+    /// Only by the filter `reference` for one repository.
+    fn list_images(&self, request: &Request) -> Answer {
+        let filters: Value = serde_json::from_str(request.text("filters")).unwrap_or_default();
+        let repository = filters["reference"][0].as_str().unwrap_or_default();
+        let is_in = |name: &String| name.strip_prefix(repository).is_some_and(|rest| rest.starts_with(':'));
+        let images = self.images.iter().filter(|image| image.names.iter().any(is_in)).map(|image| {
+            json!({"Id": image.id, "ParentId": "", "RepoTags": image.names, "RepoDigests": [], "Created": 0, "Size": 0,
+                   "SharedSize": -1, "Labels": {}, "Containers": -1})
+        });
+        Ok(told(200, images.collect()))
     }
     fn pull(&mut self, name: &str) -> Answer {
         let Some((name, image)) = self.registry.iter().find(|(there, _)| there == name).cloned() else {

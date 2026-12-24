@@ -28,7 +28,7 @@ fn limits(ready_ms: u64) -> MachineLimits {
 
 /// Nobody listens there, and nobody is given it before the test does: a port
 /// that the system chooses it can give to the client of another test as well.
-fn free_address() -> SocketAddr {
+pub fn free_address() -> SocketAddr {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     loop {
         let port = 20_000 + (std::process::id() * 61 + NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;

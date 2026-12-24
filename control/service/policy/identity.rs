@@ -248,7 +248,17 @@ impl Names<'_> {
         let digits = image_id.strip_prefix("sha256:")?;
         let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
         (digits.len() == 64 && digits.bytes().all(hex))
-            .then(|| format!("hamn-service/{}:{}-{}", self.home, &digits[..12], self.service))
+            .then(|| format!("{}:{}-{}", self.image_repository(), &digits[..12], self.service))
+    }
+    /// Of the tags of every service of this home.
+    pub fn image_repository(&self) -> String {
+        format!("hamn-service/{}", self.home)
+    }
+    /// Whether `image_tag` makes this tag of some image.
+    pub fn owns_image_tag(&self, tag: &str) -> bool {
+        let rest = tag.strip_prefix(&self.image_repository()).and_then(|rest| rest.strip_prefix(':'));
+        let service = rest.and_then(|rest| rest.split_at_checked(12)).and_then(|(_, rest)| rest.strip_prefix('-'));
+        service == Some(self.service)
     }
 }
 

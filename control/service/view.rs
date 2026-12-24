@@ -10,7 +10,7 @@ use super::{
     engine::Engines,
     policy::{Definition, Limits, Listen, identity::Object},
     spec::Spec,
-    store::{Answered, Kind, Outcome, Record, Replacement, Service, Store},
+    store::{Answered, Holdings, Kind, Outcome, Record, Replacement, Service, Store},
     switch::{self, Started},
     wake::{self, Context},
 };
@@ -244,8 +244,8 @@ async fn target(store: &Arc<Store>, openers: &Openers, name: &str, until: Instan
     }
 }
 
-/// What the records say.
-fn settings(service: Service<'_>, definition: &Definition, spec: &Spec, detailed: bool) -> Result<Value> {
+/// The settings without a value of `env`, `secretEnv` or `image.build.args`.
+pub fn shown(definition: &Definition) -> Result<Value> {
     let text = definition.json().map_err(|_| Failure::new("operationFailed", "out of memory"))?;
     let mut shown: Value = serde_json::from_slice(text.as_bytes())
         .map_err(|error| Failure::new("operationFailed", format!("the settings are no JSON: {error}")))?;
@@ -253,6 +253,11 @@ fn settings(service: Service<'_>, definition: &Definition, spec: &Spec, detailed
     if let Some(args) = shown["image"]["build"].get_mut("args") {
         *args = args.as_object().into_iter().flatten().map(|(name, _)| name.as_str()).collect();
     }
+    Ok(shown)
+}
+/// What the records say.
+fn settings(service: Service<'_>, definition: &Definition, spec: &Spec, detailed: bool) -> Result<Value> {
+    let mut shown = shown(definition)?;
     if let Some(members) = shown.as_object_mut() {
         members.remove("name");
     }
@@ -295,18 +300,19 @@ fn held(service: Service<'_>, row: &mut Value) {
         }
     };
     let holdings = holdings.as_ref();
-    row["engine"] = holdings.map_or(Value::Null, |holdings| {
-        // Whether another kernel was seen is not recorded.
-        let same = holdings.shared_kernel.is_some() && holdings.shared_kernel == clock::boot().ok();
-        json!({"place": holdings.place.to_string(), "sameKernel": same.then_some(true)})
-    });
+    row["engine"] = holdings.map_or(Value::Null, engine);
     row["openedBy"] = json!(holdings.and_then(|holdings| holdings.opener));
-    row["notApplied"] = holdings
-        .into_iter()
-        .flat_map(|holdings| &holdings.not_applied)
-        .map(|(setting, instead)| json!({"setting": setting, "applied": instead}))
-        .collect();
+    row["notApplied"] = holdings.map_or_else(|| json!([]), not_applied);
     row["rootDiskLostMs"] = json!(holdings.and_then(|holdings| holdings.root_disk_lost_ms));
+}
+pub fn engine(holdings: &Holdings) -> Value {
+    // Whether another kernel was seen is not recorded.
+    let same = holdings.shared_kernel.is_some() && holdings.shared_kernel == clock::boot().ok();
+    json!({"place": holdings.place.to_string(), "sameKernel": same.then_some(true)})
+}
+pub fn not_applied(holdings: &Holdings) -> Value {
+    let settings = holdings.not_applied.iter();
+    settings.map(|(setting, instead)| json!({"setting": setting, "applied": instead})).collect()
 }
 /// As in a refusal.
 fn limits(limits: &Limits) -> Value {

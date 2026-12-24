@@ -1,216 +1,308 @@
-//! `vm apply` up to the point where a service that is there has to give way: the
-//! order of a registration, what is taken back when it fails, and `--dry-run`
-//! (design 17.8). The rest of `--start` is `replace`.
+//! `vm apply`: what is refused before anything is made, the order of a
+//! registration, and what is taken back when it fails (design 17.8). `plan` is
+//! the answer of `--dry-run`; how a service that is there gives way to its new
+//! version is `replace`.
+//!
+//! A data volume is made, adopted or left here, and never removed or replaced,
+//! whatever fails: only `vm delete --purge` does that.
 use super::{
     address::Openers,
-    admission,
-    engine::{Engine, Reach},
-    objects::{self, GRACE, Probes},
+    admission::{self, Settings},
+    engine::{Described, Engine, Image, Reach},
+    folders, image,
+    objects::{self, GRACE, Probes, Volume},
+    plan,
     policy::{
-        Definition, Field,
+        Definition, FIELDS, Field,
+        change::{Change, classify},
         engine::{Address, local_address},
         identity::{Number, Object},
+        resources::NoMemoryLimit,
         system::System,
     },
+    probe::{self, Site},
+    replace::{self, Before, Went},
     spec::{self, Spec},
     store::{Holdings, LockName, Place, Service, Store},
-    switch::{self, Purpose, Started},
+    switch::{self, Purpose},
+    view,
     wake::{self, Context},
 };
 use crate::{
+    build_text::{patterns, redacted},
+    docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
+    query_process,
     stream::Events,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::{path::Path, time::Duration};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// For a probe that was given up, until the engine has made and removed it.
+const PROBES: Duration = Duration::from_secs(20);
 
 pub struct Request {
     pub definition: Vec<u8>,
-    /// Of the file, links resolved: what `context` is relative to.
+    /// The one that holds the name of the file: what `context` is relative to.
     pub folder: std::path::PathBuf,
     pub dry_run: bool,
     pub start: bool,
     /// When the request's time is over.
-    pub until: tokio::time::Instant,
+    pub until: Instant,
 }
 /// The whole command. Until the service is stopped or config.yaml is written,
 /// everything that was made is removed again after a failure or a cancel, but
-/// not a new data volume, which the failure names.
-///
-/// Not yet: `--dry-run`, `image.build`, an image that the engine has to pull,
-/// `data`, a change of a service that is registered, and its move to another
-/// engine. Each is refused before anything is made.
+/// not a data volume, which the failure names. Every failure has `details` with
+/// its `stage`, and what the service or a build printed without a secret.
 pub async fn apply(
     context: &Context,
     openers: &Openers,
     request: Request,
     cancel: &CancellationToken,
-    _events: Option<&Events>,
+    events: Option<&Events>,
+) -> Result<Value> {
+    let answer = applied(context, openers, request, cancel, events).await;
+    // This process may end now, and nobody else knows of them.
+    let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
+    answer.map_err(|failure| at("definition", failure))
+}
+async fn applied(
+    context: &Context,
+    openers: &Openers,
+    request: Request,
+    cancel: &CancellationToken,
+    events: Option<&Events>,
 ) -> Result<Value> {
     let (store, service) = (&context.store, context.service());
-    let definition = Definition::parse(wake::host(store), &request.definition).map_err(wake::not_valid)?;
-    if definition.name() != context.name {
+    let mut next = Definition::parse(wake::host(store), &request.definition).map_err(wake::not_valid)?;
+    if next.name() != context.name {
         return Err(Failure::new(
             "invalidRequest",
-            format!("the file defines service {}, not {}", definition.name(), context.name),
+            format!("the file defines service {}, not {}", next.name(), context.name),
         ));
     }
-    let source = spec::source(&definition);
-    let has_data = definition.string(field("data.mountPoint")).is_some();
-    let reference = match source.reference {
-        Some(reference) if !request.dry_run && !has_data => reference,
-        _ => {
-            return Err(Failure::new(
-                "unsupportedOperation",
-                "on this system only a service with image.reference and without data can be registered yet, and without --dry-run",
-            ));
-        }
-    };
-    fits_beside(store, &definition)?;
+    folders::resolve(&mut next, &request.folder, store.system)?;
+    fits_sockets(service)?;
+    let source = spec::source(&next);
+    if let Some(build) = &source.build {
+        docker_build::secrets(build.secrets.iter().map(String::as_str)).map_err(|failure| at("build", failure))?;
+    }
+    let present = Present::read(service)?;
+    complete(present.definition.as_ref(), &mut next)?;
+    storable(&mut next)?;
+    fits_beside(store, &next)?;
+    if next.number(field("atLogin")) == Some(1) {
+        let recorded = service.recorded()?.and_then(|holdings| holdings.opener);
+        openers.choose(store, recorded).await?.can_open(service.name, true)?;
+    }
     let settings = request.start.then(admission::settings).transpose()?;
 
     let place = chosen(store.system)?;
     let engine = context.engines.engine(&place)?;
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
-    same_engine(context, &place, &described.id).await?;
-    let found = engine.image(&reference).await.map_err(|fault| fault.failure("find the image"))?;
-    let image = found.ok_or_else(|| {
-        Failure::new("notFound", format!("the Docker Engine has no image {reference}; get it with docker pull"))
-    })?;
-    let platform = format!("linux/{}", image.architecture);
-    if platform != described.info.architecture.platform() {
-        return Err(Failure::new(
-            "operationFailed",
-            format!("image {reference} is for {platform} and the engine for {}", described.info.architecture.platform()),
-        ));
+    if !described.info.abilities.memory {
+        return Err(Failure::new("operationFailed", NoMemoryLimit));
     }
-
-    let _registration = store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
-    fits_beside(store, &definition)?;
-    if service.settle()?.is_some() {
-        return Err(Failure::new("conflict", "a replacement was interrupted; use vm start or vm delete first"));
+    let moves = !same_engine(context, &place, &described.id).await?;
+    let size_gib = next.number(field("data.sizeGiB"));
+    if !moves {
+        fits_volume(service, &present, size_gib)?;
     }
-    let next = stored(service, definition, &image.id)?;
-    if !next.is_new && service.holdings()?.is_some_and(|holdings| holdings.engine_id != described.id) {
-        return Err(Failure::new(
-            "unsupportedOperation",
-            format!(
-                "service {} is registered on another engine, and moving one is not supported on this system yet; use vm delete first",
-                context.name
-            ),
-        ));
-    }
-    let action = if next.is_new {
-        let first = Holdings {
-            schema_version: 1,
-            home: store.home.to_string(),
-            place,
-            engine_id: described.id,
-            opener: None,
-            volume: None,
-            network_id: None,
-            containers: Default::default(),
-            root_disk_lost_ms: None,
-            shared_kernel: None,
-            isolation: None,
-            not_applied: Vec::new(),
+    if request.dry_run {
+        let about = plan::About {
+            place: &place,
+            engine: &engine,
+            described: &described,
+            file_version: Sha256::digest(&request.definition).iter().map(|byte| format!("{byte:02x}")).collect(),
+            moves,
+            until: request.until,
         };
-        register(context, &engine, first, &next, cancel).await?;
-        "create"
-    } else {
-        "none"
+        return plan::plan(context, openers, about, present, next, &source, cancel).await;
+    }
+    // A build can take minutes, and the same is asked again after it.
+    let changes = |present| Ok(moves || compare(present, &next)?.0 != Change::Same);
+    if (settings.is_none() || moves) && present.definition.as_ref().map_or(Ok(false), changes)? {
+        stopped(context, openers).await?;
+    }
+    let mut hidden: Vec<_> = source.build.iter().flat_map(|build| &build.secrets).filter_map(std::env::var_os).collect();
+    hidden.extend([Some(&next), present.definition.as_ref()].into_iter().flatten().flat_map(secrets).map(Into::into));
+    let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
+
+    let chosen = image::choose(&engine, &source, cancel, events).await?;
+    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
+    let first = first_holdings(store, place, described.id.clone());
+    let changed = match usable(&chosen.image, &described, &next) {
+        Ok(()) => work.change(present, next, &chosen.image, first, moves).await,
+        Err(failure) => Err(at("convert", failure)),
     };
-    service.update_holdings(|holdings| holdings.root_disk_lost_ms = None)?;
-    let started = match &settings {
+    let left = match &chosen.temporary {
+        Some(temporary) => image::forget(&engine, temporary).await,
         None => None,
-        Some(settings) => Some(switch::bring_up(context, openers, Purpose::Start, settings, cancel).await),
     };
-    // Also the container that a killed `vm apply` had asked for, which the engine
-    // can make after the sweep of `register`. Under the lock that is held here;
-    // `commands::start` would wait for it.
-    let left = async {
-        if service.settle()?.is_none() {
-            objects::sweep(&engine, service).await?;
+    match changed {
+        Ok((mut answer, mut warnings)) => {
+            warnings.extend(left);
+            if !warnings.is_empty() {
+                answer["warnings"] = json!(warnings);
+            }
+            Ok(answer)
         }
-        Result::Ok(())
-    };
-    if let Err(failure) = left.await {
-        crate::query_process::report(failure.message);
+        Err(failure) => {
+            left.into_iter().for_each(query_process::report);
+            Err(without_secrets(failure, &hidden))
+        }
     }
-    let started = started.transpose()?;
-    Ok(answer(&context.name, action, service.version()?, started.as_ref()))
 }
-fn answer(name: &str, action: &str, version: Option<String>, started: Option<&Started>) -> Value {
-    let mut answer = json!({
-        "profile": name,
-        "kind": "Service",
-        "action": action,
-        "changes": [],
-        "dryRun": false,
-        "version": version,
-    });
-    if let Some(started) = started {
-        answer["started"] = started.launched.into();
-        answer["address"] = json!(started.address);
-        answer["startedTargets"] = started
-            .targets
-            .iter()
-            .map(|(name, result, message)| json!({"name": name, "result": result, "message": message}))
-            .collect();
-        answer["warnings"] = json!(started.warnings);
+/// `details` of macOS: the first stage that is told stays.
+fn at(stage: &str, mut failure: Failure) -> Failure {
+    let mut details = json!({"stage": stage, "rolledBack": null, "previousRunning": null, "output": []});
+    let told = failure.details.take().unwrap_or_default();
+    for (member, value) in told.as_object().into_iter().flatten() {
+        details[member] = value.clone();
     }
-    answer
+    failure.details = Some(details);
+    failure
 }
-/// The definition as it will be stored: image ID, number, secrets of this
-/// environment or of the stored one.
-struct Next {
-    /// config.yaml.
-    text: String,
-    spec: Spec,
-    /// Otherwise it is the one that is stored already.
-    is_new: bool,
-}
-/// Registration lock held. `unsupportedOperation` for a service that is there
-/// and differs.
-fn stored(service: Service<'_>, mut definition: Definition, image_id: &str) -> Result<Next> {
-    let present = service.definition()?;
-    let names: Vec<_> = definition.entries(field("secretEnv")).map(|(_, name)| name.to_owned()).collect();
-    for name in names {
-        let given = std::env::var(&name).ok();
-        let kept = present.as_ref().and_then(|present| Some(present.secret(&name)?.expose().to_owned()));
-        let value = given.or(kept).ok_or_else(|| {
-            Failure::new("configurationInvalid", format!("secretEnv names {name}, which is not set in this environment"))
-        })?;
-        definition.set_secret(&name, &value).map_err(wake::not_valid)?;
+/// What the service printed may hold what it was given.
+fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
+    let output = failure.details.as_mut().and_then(|details| details["output"].as_array_mut());
+    for line in output.into_iter().flatten() {
+        *line = redacted(line.as_str().unwrap_or_default().as_bytes(), hidden, usize::MAX).into();
     }
-    let number = match present.as_ref().and_then(|present| present.string(field("stored.rootDisk"))) {
-        Some(number) => number.to_owned(),
-        None => Number::random(wake::random()?).root_disk(),
-    };
-    definition.set(field("stored.rootDisk"), &number).map_err(wake::not_valid)?;
-    definition.set(field("stored.imageId"), image_id).map_err(wake::not_valid)?;
-    if present.as_ref().is_some_and(|present| present.diff(&definition) != 0) {
-        return Err(Failure::new(
-            "unsupportedOperation",
-            format!("service {} is there, and changing one is not supported on this system yet", service.name),
-        ));
-    }
-    let text = definition.text().map_err(wake::not_valid)?;
-    Ok(Next {
-        text: String::from_utf8_lossy(text.as_bytes()).into_owned(),
-        spec: spec::spec(&definition)?,
-        is_new: present.is_none(),
-    })
+    failure
 }
-fn field(key: &str) -> Field {
+fn secrets(definition: &Definition) -> Vec<String> {
+    let names = definition.entries(field("secretEnv"));
+    names.filter_map(|(_, name)| Some(definition.secret(name)?.expose().to_owned())).collect()
+}
+
+/// What is stored before the change.
+pub struct Present {
+    /// `None`: not registered, or deleted.
+    pub definition: Option<Definition>,
+    pub version: Option<String>,
+    is_deleted: bool,
+}
+impl Present {
+    fn read(service: Service<'_>) -> Result<Self> {
+        Ok(Self { definition: service.definition()?, version: service.version()?, is_deleted: service.is_deleted()? })
+    }
+}
+pub fn field(key: &str) -> Field {
     Field::named(key).expect("a key of the definition")
 }
+/// The secrets of this environment or else those that are stored, and the
+/// container of now (requirement 12.14). What needs another one is `compare`'s.
+fn complete(present: Option<&Definition>, next: &mut Definition) -> Result<()> {
+    let names: Vec<_> = next.entries(field("secretEnv")).map(|(_, name)| name.to_owned()).collect();
+    for name in names {
+        let given = match std::env::var(&name) {
+            Ok(given) => Some(given),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Failure::new("configurationInvalid", format!("the value of {name} is not UTF-8")));
+            }
+        };
+        let kept = || Some(present?.secret(&name)?.expose().to_owned());
+        let value = given.or_else(kept).ok_or_else(|| {
+            Failure::new("configurationInvalid", format!("secretEnv names {name}, which is not set in this environment"))
+        })?;
+        next.set_secret(&name, &value).map_err(wake::not_valid)?;
+    }
+    if let Some(number) = present.and_then(|present| present.string(field("stored.rootDisk"))) {
+        next.set(field("stored.rootDisk"), number).map_err(wake::not_valid)?;
+    }
+    Ok(())
+}
+const NO_IMAGE: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+/// Whether config.yaml can hold it, with stand-ins for what is not known yet:
+/// better now than after a build.
+fn storable(next: &mut Definition) -> Result<()> {
+    next.set(field("stored.imageId"), NO_IMAGE).map_err(wake::not_valid)?;
+    if next.string(field("stored.rootDisk")).is_none() {
+        let number = Number::random(wake::random()?).root_disk();
+        next.set(field("stored.rootDisk"), &number).map_err(wake::not_valid)?;
+    }
+    next.text().map_err(wake::not_valid).map(|_| ())
+}
+/// As in the answer: without a value of `env` or of a secret.
+pub fn changes(present: &Definition, next: &Definition) -> Result<Value> {
+    let changes = present.changes(next).map_err(wake::not_valid)?;
+    serde_json::from_slice(changes.as_bytes())
+        .map_err(|error| Failure::new("operationFailed", format!("the changes are no JSON: {error}")))
+}
+/// What the change asks for, and the keys that need a new container. Without
+/// an image yet, everything but that.
+pub fn compare(present: &Definition, next: &Definition) -> Result<(Change, Vec<&'static str>)> {
+    let mut differing = present.diff(next);
+    if next.string(field("stored.imageId")) == Some(NO_IMAGE) {
+        differing &= !field("stored.imageId").bit();
+    }
+    let data_in_both = [present, next].iter().all(|one| one.string(field("data.mountPoint")).is_some());
+    let index = |key: &str| Field::named(key).map(|field| field.bit().trailing_zeros());
+    let class = |bits| {
+        classify(bits, index, data_in_both)
+            .map_err(|unknown| Failure::new("operationFailed", format!("a changed setting is not known: {unknown:?}")))
+    };
+    let change = class(differing)?;
+    if change == Change::Refused {
+        return Err(Failure::new(
+            "configurationInvalid",
+            "data.sizeGiB cannot change; vm delete --purge removes the service with its data volume",
+        ));
+    }
+    let named = [
+        ("the image", "stored.imageId"), ("rootGiB", "rootGiB"), ("env", "env"), ("secretEnv", "secretEnv"),
+        ("secretEnv", "stored.secrets"), ("command", "command"), ("args", "args"), ("connects", "connects"),
+        ("data", "data.mountPoint"), ("data", "data.sizeGiB"),
+    ];
+    let mut keys = Vec::new();
+    for bit in (0..FIELDS).map(|index| 1 << index).filter(|bit| differing & bit != 0) {
+        if class(bit)? == Change::NewContainer {
+            let name = named.iter().find(|(_, key)| field(key).bit() == bit).map_or("a setting", |(name, _)| name);
+            if !keys.contains(&name) {
+                keys.push(name);
+            }
+        }
+    }
+    Ok((change, keys))
+}
+
 /// The checks among services (requirement 1.3, design 5.6): without the lock
 /// first, then again under it.
 fn fits_beside(store: &Store, next: &Definition) -> Result<()> {
     store.set()?.check(next).map_err(wake::not_valid)
+}
+/// Requirement 11.16. Nothing listens at a path on Windows.
+fn fits_sockets(service: Service<'_>) -> Result<()> {
+    let dir = service.dir();
+    if cfg!(windows) || dir.join("mesh.sock").as_os_str().len() <= 107 {
+        return Ok(());
+    }
+    let why = "is too long for the Unix sockets of a service; use a shorter name";
+    Err(Failure::new("configurationInvalid", format!("{} {why}", dir.display())))
+}
+/// Requirement 1.7, by the record of the volume: a definition without `data`
+/// may have come between. A registration that never came to its end has not
+/// settled the size.
+fn fits_volume(service: Service<'_>, present: &Present, size_gib: Option<u32>) -> Result<()> {
+    let volume = service.holdings()?.and_then(|holdings| holdings.volume);
+    let settled = volume.filter(|_| present.definition.is_some() || present.is_deleted);
+    match (settled, size_gib) {
+        (Some(volume), Some(size)) if volume.size_gib != size => Err(Failure::new(
+            "configurationInvalid",
+            format!(
+                "data.sizeGiB cannot change from {} to {size}: the data volume {} is there; vm delete --purge removes it with its contents",
+                volume.size_gib,
+                service.names().name(&Object::Volume)
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 /// The engine that Docker's own command uses here.
 fn chosen(system: System) -> Result<Place> {
@@ -224,90 +316,497 @@ fn chosen(system: System) -> Result<Place> {
         Address::Pipe(name) => Ok(Place::Pipe(name)),
     }
 }
-/// A new service, from its tag to its config.yaml. The lifecycle lock is held
-/// throughout: nothing can wake it before.
-async fn register(
-    context: &Context,
-    engine: &Engine,
-    first: Holdings,
-    next: &Next,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let service = context.service();
-    let _lifecycle =
-        context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), cancel).await?;
-    // What an interrupted registration or delete left.
-    if service.holdings()?.is_some_and(|holdings| holdings.engine_id == first.engine_id) {
-        objects::sweep(engine, service).await?;
-        service.update_holdings(|holdings| holdings.place = first.place)?;
-    } else {
-        service.set_first_holdings(&first)?;
+/// Whether an image can run as this definition says (requirement 12.15).
+pub fn usable(image: &Image, described: &Described, next: &Definition) -> Result<()> {
+    let (own, engine) = (format!("linux/{}", image.architecture), described.info.architecture.platform());
+    if own != engine {
+        return Err(Failure::new("operationFailed", format!("the image is for {own}, and the engine runs {engine}")));
     }
-    let tag = service
-        .names()
-        .image_tag(&next.spec.image_id)
-        .ok_or_else(|| Failure::new("invalidResponse", "the Docker Engine gave the image an ID that is no digest"))?;
-    let made = async {
-        engine.tag(&next.spec.image_id, &tag).await.map_err(|fault| fault.failure("tag the image"))?;
-        let site = wake::site(context).await?;
-        objects::create(&site, service, &next.spec).await?;
-        if cancel.is_cancelled() {
-            return Err(Failure::new("cancelled", "nothing was registered"));
-        }
-        service.set_config(&next.text)
+    let is_told = ["command", "args"].iter().any(|key| next.entries(field(key)).next().is_some());
+    if !image.has_command && !is_told {
+        let why = "the image has neither ENTRYPOINT nor CMD, and the definition has no command";
+        return Err(Failure::new("operationFailed", why));
     }
-    .await;
-    if let Err(failure) = made {
-        let undone = async {
-            // Also a probe that the engine made and did not confirm.
-            let (known, within) = ([next.spec.number.clone()], Duration::from_secs(40));
-            objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
-                .await
-                .map_err(|fault| fault.failure("stop what was made"))?;
-            objects::remove_all(engine, service, false).await?;
-            objects::untag(engine, &tag).await
-        };
-        return Err(match undone.await {
-            Ok(()) => failure,
-            Err(left) => {
-                Failure { message: format!("{}; what was made is still there: {}", failure.message, left.message), ..failure }
-            }
-        });
-    }
-    service.set_deleted(false)
+    Ok(())
 }
-/// Requirement 13.17: a service that is recorded on another engine is refused,
-/// with both addresses, unless that engine is reached and has neither a
-/// container nor the volume of it. `Ok(())` also for one that is new or deleted.
-async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Result<()> {
+/// The address is closed, else `conflict`.
+async fn stopped(context: &Context, openers: &Openers) -> Result<()> {
+    if replace::state(context, openers).await? == Before::Stopped { Ok(()) } else { Err(not_stopped(&context.name)) }
+}
+fn not_stopped(name: &str) -> Failure {
+    Failure::new(
+        "conflict",
+        format!("service {name} is not stopped, and nothing was changed: use vm stop --profile {name} first, or vm apply --start"),
+    )
+}
+/// Whether what the service has is in this engine or nowhere. `Ok(false)`: it
+/// moves, and the other engine has at most the volume of a `vm delete`.
+/// Requirement 13.17: a service that is not deleted is refused, with both
+/// addresses, unless the recorded engine is reached and has neither a container
+/// nor the volume of it.
+async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Result<bool> {
     let service = context.service();
     let Some(holdings) = service.holdings()?.filter(|holdings| holdings.engine_id != engine_id) else {
-        return Ok(());
+        return Ok(true);
     };
+    if service.is_deleted()? && holdings.containers.is_empty() && holdings.network_id.is_none() {
+        return Ok(false);
+    }
     let refused = |why: String| {
         Failure::new(
             "conflict",
             format!(
-                "service {} is registered on {} and not on {}: {why}; to change the engine, use vm delete first",
+                "service {} is registered on {} and not on {}: {why}; to change the engine, use vm delete first: its data volume stays in the old one and is not moved",
                 context.name,
                 Reach::Place(holdings.place.clone()),
                 Reach::Place(wanted.clone())
             ),
         )
     };
-    let asking = "ask the other engine";
     let (engine, _) = wake::reach(context).await.map_err(|failure| refused(failure.message))?;
-    let listed = engine.containers(&service.store.home.label()).await.map_err(|fault| fault.failure(asking))?;
-    let has = |id: &str| holdings.containers.values().any(|made| made.id == id);
-    let owned = listed.iter().any(|container| {
-        let owned = service.store.home.owned(&container.name, &container.labels, has(&container.id));
-        owned.is_some_and(|(name, _)| name == service.name)
-    });
-    let volume = service.names().name(&Object::Volume);
-    if owned || engine.volume(&volume).await.map_err(|fault| fault.failure(asking))?.is_some() {
+    let volume = engine.volume(&service.names().name(&Object::Volume)).await;
+    let volume = volume.map_err(|fault| refused(fault.failure("find the data volume").message))?;
+    let containers = objects::own(&engine, service).await.map_err(|failure| refused(failure.message))?;
+    if volume.is_some() || !containers.is_empty() {
         return Err(refused("its container or its data is there".into()));
     }
-    Ok(())
+    Ok(false)
+}
+fn first_holdings(store: &Store, place: Place, engine_id: String) -> Holdings {
+    Holdings {
+        schema_version: 1,
+        home: store.home.to_string(),
+        place,
+        engine_id,
+        opener: None,
+        volume: None,
+        network_id: None,
+        containers: Default::default(),
+        root_disk_lost_ms: None,
+        shared_kernel: None,
+        isolation: None,
+        not_applied: Vec::new(),
+    }
+}
+
+/// The definition as it is stored, in plain values.
+struct Next {
+    /// config.yaml.
+    text: String,
+    spec: Spec,
+    tag: String,
+    size_gib: Option<u32>,
+    change: Change,
+    was_deleted: bool,
+    /// It had a volume, and an empty one is all that it can get now, unless one is
+    /// there that is not recorded.
+    data_is_gone: bool,
+    /// `VOLUME`s of the image outside of the data volume.
+    unkept: Vec<String>,
+}
+/// What the change under the registration lock needs all the way.
+struct Work<'a> {
+    context: &'a Context,
+    openers: &'a Openers,
+    engine: &'a Engine,
+    /// With `--start`.
+    settings: Option<Settings>,
+    until: Instant,
+    cancel: &'a CancellationToken,
+}
+impl Work<'_> {
+    fn service(&self) -> Service<'_> {
+        self.context.service()
+    }
+    /// The answer and its warnings. `seen`: what the checks were about.
+    async fn change(
+        &self,
+        seen: Present,
+        mut definition: Definition,
+        image: &Image,
+        first: Holdings,
+        moves: bool,
+    ) -> Result<(Value, Vec<String>)> {
+        let (store, service) = (&self.context.store, self.service());
+        let registration = store.lock(LockName::Registration, Duration::from_secs(60), self.cancel).await?;
+        let present = Present::read(service)?;
+        if (&present.version, present.is_deleted) != (&seen.version, seen.is_deleted) {
+            return Err(Failure::new(
+                "conflict",
+                format!("service {} was changed by another command in the meantime; nothing was written", service.name),
+            ));
+        }
+        fits_beside(store, &definition)?;
+        let left = service.settle()?.is_some();
+        definition.set(field("stored.imageId"), &image.id).map_err(wake::not_valid)?;
+        let is_new = present.definition.is_none();
+        let (action, changes, change, keys) = match &present.definition {
+            None => ("create", json!([]), Change::NewContainer, Vec::new()),
+            Some(present) => {
+                let (change, keys) = compare(present, &definition)?;
+                let action = if change == Change::Same && !moves { "none" } else { "configure" };
+                (action, changes(present, &definition)?, change, keys)
+            }
+        };
+        let change = if moves { Change::NewContainer } else { change };
+        if change == Change::NewContainer {
+            let number = Number::random(wake::random()?).root_disk();
+            definition.set(field("stored.rootDisk"), &number).map_err(wake::not_valid)?;
+        }
+        let was = service.holdings()?;
+        // In another engine it is there after a `vm delete`, and else `same_engine`
+        // has looked for it.
+        let had_data = was.as_ref().is_some_and(|holdings| holdings.volume.is_some());
+        let data_is_gone = had_data && !(moves && present.is_deleted);
+        let next = Next { data_is_gone, ..self.next(&definition, image, change, present.is_deleted)? };
+        drop((present, seen));
+
+        let mut warnings = Vec::new();
+        let lost_ms = was.as_ref().and_then(|holdings| holdings.root_disk_lost_ms);
+        let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || left);
+        let mut started = None;
+        let changed = if is_new || moves {
+            self.register(first, was.as_ref(), &next, &mut warnings).await.map(|()| None)
+        } else {
+            let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, &mut warnings).await;
+            changed.map_err(|failure| self.with_volume(failure, was.as_ref()))
+        };
+        match changed.map_err(|failure| at("convert", failure))? {
+            None => {}
+            Some(Went::Forward(done)) => started = Some(done),
+            Some(Went::Back { rolled_back, previous_running, failure }) => {
+                let failure = gone_back(service.name, rolled_back, previous_running, failure, next.size_gib.is_some());
+                return Err(self.with_volume(failure, was.as_ref()));
+            }
+        }
+        if change == Change::NewContainer && !is_new && !moves {
+            warnings.push(format!("{} changed, so the container is a new one: {LOST}", keys.join(", ")));
+        }
+        if let Some(settings) = self.settings.as_ref().filter(|_| started.is_none()) {
+            let up = switch::bring_up(self.context, self.openers, Purpose::Start, settings, self.cancel).await;
+            self.settled().await;
+            started = Some(up.map_err(|failure| {
+                let failure = at("start", failure);
+                if action == "none" { failure } else { stays(service.name, failure, next.size_gib.is_some()) }
+            })?);
+        } else {
+            self.settled().await;
+        }
+        if replaces && next.size_gib.is_some() {
+            warnings.push(format!(
+                "the data volume is not part of a replacement: what the new version wrote to {} stays there, also when an earlier version is applied again",
+                service.names().name(&Object::Volume)
+            ));
+        }
+        self.tell_lost(lost_ms, &mut warnings)?;
+        let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
+        let mut answer = json!({
+            "profile": service.name,
+            "kind": "Service",
+            "action": action,
+            "changes": changes,
+            "dryRun": false,
+            "version": service.version()?,
+            "engine": view::engine(&holdings),
+            "notApplied": view::not_applied(&holdings),
+        });
+        if let Some(started) = started {
+            answer["started"] = (started.launched || action != "none").into();
+            answer["address"] = json!(started.address);
+            answer["startedTargets"] = started
+                .targets
+                .iter()
+                .map(|(name, result, message)| json!({"name": name, "result": result, "message": message}))
+                .collect();
+            warnings.extend(started.warnings);
+        }
+        Ok((answer, warnings))
+    }
+    fn next(&self, definition: &Definition, image: &Image, change: Change, was_deleted: bool) -> Result<Next> {
+        let spec = spec::spec(definition)?;
+        let kept = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
+        Ok(Next {
+            text: replace::text(definition)?,
+            tag: self.service().names().image_tag(&image.id).ok_or_else(|| {
+                Failure::new("invalidResponse", "the Docker Engine gave the image an ID that is no digest")
+            })?,
+            size_gib: definition.number(field("data.sizeGiB")),
+            unkept: image.volumes.iter().filter(kept).cloned().collect(),
+            change,
+            was_deleted,
+            data_is_gone: false,
+            spec,
+        })
+    }
+
+    /// A new service, from its tag to its config.yaml, or one that moves to this
+    /// engine, stopped. The lifecycle lock is held throughout: nothing can wake
+    /// it before. `was`: its holdings until now.
+    async fn register(
+        &self,
+        first: Holdings,
+        was: Option<&Holdings>,
+        next: &Next,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let (context, engine, service) = (self.context, self.engine, self.service());
+        let had_folder = service.dir().is_dir();
+        let _lifecycle =
+            context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), self.cancel).await?;
+        let elsewhere = was.filter(|was| was.engine_id != first.engine_id);
+        if elsewhere.is_some() && service.is_registered()? {
+            stopped(context, self.openers).await?;
+            // A network, which `same_engine` does not look for.
+            objects::remove_all(&wake::reach(context).await?.0, service, false).await?;
+        }
+        let before = service.holdings()?;
+        if was.is_none() || elsewhere.is_some() {
+            service.set_first_holdings(&first)?;
+        } else {
+            service.update_holdings(|holdings| holdings.place = first.place)?;
+        }
+        let made = async {
+            // What an interrupted registration or `vm delete --forget` left, which
+            // can run.
+            wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+            objects::sweep(engine, service).await?;
+            self.tag(&next.tag, &next.spec.image_id).await?;
+            let site = self.make(next, warnings).await?;
+            wake::isolated(service, &site).await?;
+            if self.cancel.is_cancelled() {
+                return Err(Failure::new("cancelled", "nothing was registered"));
+            }
+            service.set_config(&next.text)?;
+            service.set_deleted(false)
+        }
+        .await;
+        // A probe of this service has its names, so the lock is not given back
+        // before.
+        let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
+        let Err(failure) = made else {
+            if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
+                warnings.push(format!(
+                    "the data of service {} was not moved: volume {} stays in {}, and vm delete --purge does not remove it there",
+                    service.name,
+                    service.names().name(&Object::Volume),
+                    Reach::Place(elsewhere.place.clone())
+                ));
+            }
+            return Ok(());
+        };
+        let undone = async {
+            let (known, within) = ([next.spec.number.clone()], Duration::from_secs(40));
+            objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
+                .await
+                .map_err(|fault| fault.failure("stop what was made"))?;
+            objects::remove_all(engine, service, false).await
+        }
+        .await;
+        let failure = self.with_volume(failure, was);
+        let volume = service.holdings()?.and_then(|holdings| holdings.volume);
+        // Whatever became of the rest: it leads to the data of the service.
+        if let Some(before) = before.filter(|_| elsewhere.is_some()) {
+            service.set_first_holdings(&before)?;
+        } else if undone.is_ok() && !had_folder && volume.is_none() {
+            service.remove_all()?;
+        }
+        Err(match undone {
+            Ok(()) => failure,
+            Err(left) => {
+                Failure { message: format!("{}; what was made is still there: {}", failure.message, left.message), ..failure }
+            }
+        })
+    }
+
+    /// A service that is there, in its engine. Without `replaces` it has to be
+    /// stopped, unless nothing changes. On failure the engine has what it had,
+    /// and maybe a new data volume.
+    async fn reconfigure(
+        &self,
+        place: Place,
+        next: &Next,
+        definition: Definition,
+        replaces: bool,
+        registration: &crate::private_files::Lock,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Went>> {
+        let (context, engine, service) = (self.context, self.engine, self.service());
+        // Another address of the same engine.
+        service.update_holdings(|holdings| holdings.place = place)?;
+        objects::sweep(engine, service).await?;
+        self.tag(&next.tag, &next.spec.image_id).await?;
+        if next.change == Change::Same && !replaces {
+            return Ok(None);
+        }
+        let changed = async {
+            // The run of a wake gives it back once the service answers, so the
+            // present version does its work meanwhile; one that sleeps wakes
+            // after it.
+            let lifecycle = LockName::Lifecycle(context.name.clone());
+            let lifecycle = context.store.lock(lifecycle, Duration::from_secs(120), self.cancel).await?;
+            if !replaces {
+                stopped(context, self.openers).await?;
+                if objects::own(engine, service).await?.iter().any(|(container, _)| container.running) {
+                    return Err(not_stopped(service.name));
+                }
+            }
+            let site = self.make(next, warnings).await;
+            let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
+            let site = site?;
+            if self.cancel.is_cancelled() {
+                return Err(Failure::new("cancelled", "nothing was changed"));
+            }
+            let Some(settings) = self.settings.as_ref().filter(|_| replaces) else {
+                return service.set_config(&next.text).map(|()| None);
+            };
+            drop(lifecycle);
+            let went = replace::replace(
+                context, self.openers, &site, definition, settings, registration, self.until, self.cancel,
+            );
+            went.await.map(Some).map_err(|failure| at("stop", failure))
+        }
+        .await;
+        // The old container after a change, the new one after a failure: what
+        // neither config.yaml nor a replacement names.
+        if let Err(left) = objects::sweep(engine, service).await {
+            query_process::report(left.message);
+        }
+        changed
+    }
+    async fn tag(&self, tag: &str, image_id: &str) -> Result<()> {
+        self.engine.tag(image_id, tag).await.map_err(|fault| fault.failure("tag the image"))
+    }
+    /// The volume and the container of `next`, when it needs a new one. Lifecycle
+    /// lock held, since what looks for a network or at the kernel has the names
+    /// of the helpers of a wake.
+    async fn make(&self, next: &Next, warnings: &mut Vec<String>) -> Result<Site> {
+        let service = self.service();
+        let site = wake::site(self.context).await?;
+        if next.change != Change::NewContainer {
+            return Ok(site);
+        }
+        let name = service.names().name(&Object::Volume);
+        if let Some(size_gib) = next.size_gib {
+            let volume = objects::register_volume(&site.engine, service, size_gib).await?;
+            // Another size got this far only when no registration settled it.
+            service.update_holdings(|holdings| {
+                if let Some(volume) = &mut holdings.volume {
+                    volume.size_gib = size_gib;
+                }
+            })?;
+            warnings.extend(match volume {
+                Volume::New if next.data_is_gone => Some(format!(
+                    "nothing was left of the data of service {}: it begins with an empty data volume, {name}", service.name
+                )),
+                Volume::New => Some(format!("the data volume {name} is new; data.sizeGiB is fixed until vm delete --purge")),
+                Volume::Adopted => {
+                    Some(format!("the data volume {name} was there from an earlier registration, and its contents are used"))
+                }
+                Volume::Same if next.was_deleted => {
+                    Some(format!("the data volume {name} was kept by vm delete, and its contents are used again"))
+                }
+                Volume::Same => None,
+            });
+        } else if service.holdings()?.is_some_and(|holdings| holdings.volume.is_some()) {
+            warnings.push(format!("the data volume {name} stays and is not used: the definition has no data"));
+        }
+        objects::create(&site, service, &next.spec).await?;
+        for folder in &next.unkept {
+            // The path comes from the image and goes to a terminal.
+            let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };
+            warnings.push(format!(
+                "the image keeps data in {shown} (VOLUME), which is lost with the container when the image changes, and at vm reset and vm delete; set data.mountPoint to keep it"
+            ));
+        }
+        if !next.spec.env.is_empty() {
+            warnings.push("everyone who can use the Docker Engine can read the values of env and secretEnv with docker inspect".into());
+        }
+        if !next.spec.connects.is_empty() {
+            warnings.push(format!(
+                "service {} cannot reach 169.254.169.254, where a cloud has its metadata, since it uses connects", service.name
+            ));
+        }
+        if !site.kernel.here {
+            warnings.push(
+                "the Docker Engine does not run on the kernel of this computer, but in a VM or on another one; its memory is what counts".into(),
+            );
+        }
+        match probe::reaches_loopback(&site.engine, service, &site.helper).await {
+            Ok(false) => {}
+            Ok(true) => warnings.push(
+                "containers of this Docker Engine reach programs that listen on 127.0.0.1 of this computer, and so does this service".into(),
+            ),
+            Err(failure) => warnings.push(format!(
+                "whether the service reaches programs on 127.0.0.1 of this computer is not known: {}", failure.message
+            )),
+        }
+        Ok(site)
+    }
+
+    /// Ends a replacement whose version has answered, and removes what only that
+    /// named, also a container that a killed `vm apply` had asked for and the
+    /// engine makes late. Under the lock that is held; `commands::start` would
+    /// wait for it.
+    async fn settled(&self) {
+        let service = self.service();
+        let left = async {
+            if service.settle()?.is_none() {
+                objects::sweep(self.engine, service).await?;
+            }
+            Result::Ok(())
+        };
+        if let Err(failure) = left.await {
+            query_process::report(failure.message);
+        }
+    }
+    /// A loss of before is told until this registration; one of its own start
+    /// is told now and stays in `vm status`.
+    fn tell_lost(&self, before: Option<i64>, warnings: &mut Vec<String>) -> Result<()> {
+        let service = self.service();
+        let now = service.holdings()?.and_then(|holdings| holdings.root_disk_lost_ms);
+        if now != before {
+            warnings.push(format!("the container of service {} was gone and was made again: {LOST}", service.name));
+        } else if before.is_some() {
+            service.update_holdings(|holdings| holdings.root_disk_lost_ms = None)?;
+        }
+        Ok(())
+    }
+    /// Names a volume that this command has made or found.
+    fn with_volume(&self, failure: Failure, was: Option<&Holdings>) -> Failure {
+        let service = self.service();
+        let known = |holdings: &Holdings| holdings.volume.as_ref().map(|volume| volume.value.clone());
+        match service.holdings() {
+            Ok(Some(holdings)) if known(&holdings).is_some() && was.and_then(known) != known(&holdings) => {
+                let name = service.names().name(&Object::Volume);
+                let place = Reach::Place(holdings.place);
+                Failure { message: format!("{}; the data volume {name} stays in {place}", failure.message), ..failure }
+            }
+            _ => failure,
+        }
+    }
+}
+pub const LOST: &str = "every file written outside the data volume is lost";
+
+/// The version that was tried did not answer.
+fn gone_back(name: &str, rolled_back: bool, previous_running: Option<bool>, failure: Failure, has_data: bool) -> Failure {
+    let mut failure = at("start", failure);
+    let how = match (rolled_back, previous_running) {
+        (false, _) => "is not confirmed; vm status shows the unfinished replacement",
+        (true, Some(false)) => "is back and stopped",
+        (true, _) => "is back",
+    };
+    failure.message += &format!("; the previous version of service {name} {how}");
+    let details = failure.details.as_mut().expect("`at` makes them");
+    details["rolledBack"] = rolled_back.into();
+    details["previousRunning"] = json!(previous_running);
+    details["dataDiskNotRolledBack"] = has_data.into();
+    failure
+}
+/// A first start failed: there is nothing to go back to.
+fn stays(name: &str, mut failure: Failure, has_data: bool) -> Failure {
+    failure.message += &format!("; service {name} stays registered and stopped");
+    failure.details.as_mut().expect("`at` makes them")["dataDiskNotRolledBack"] = has_data.into();
+    failure
 }
 
 #[cfg(test)]

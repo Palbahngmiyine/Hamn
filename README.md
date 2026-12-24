@@ -220,13 +220,15 @@ What is different from macOS:
 
 - Every `image.profile` means the same engine: that of `DOCKER_HOST`, or
   `/var/run/docker.sock`. An engine on another computer (`tcp://`, `ssh://`) is
-  refused. The service stays with the engine that it was registered on.
+  refused. The service stays with the engine that it was registered on. To
+  move it, use `vm delete` and `vm apply`; its data volume is not moved.
 - A service shares the kernel with every other container; on macOS it has one
   of its own. It gets the default rights of a Docker container without
   `CAP_NET_RAW`, a network of its own and no published port. Hamn checks that
-  other containers cannot connect to it, at the first start and after a change
-  of the engine, its default network or a reboot; such a start takes about
-  5 seconds longer. If the check fails, the service does not start. Programs on
+  other containers cannot connect to it, when it registers the service and
+  after a change of the engine, its default network or a reboot; this takes
+  about 5 seconds. If the check fails, the service is not registered or does not
+  start. Programs on
   this computer can reach the container by its IP address, also without
   `listen`.
 - The files outside the data volume are in the container. They are lost when the
@@ -241,6 +243,11 @@ What is different from macOS:
 - `vm delete` keeps the data volume, and `vm delete --purge` removes it. If the
   volume is missing, for example after `docker volume prune --all`, the service
   does not start with an empty one but fails.
+- `vm stop`, `vm reset` and `vm delete` need the engine and remove nothing when
+  it does not answer. If the engine is gone for good, `vm delete --forget`
+  closes the address and deletes the settings and records of the service without
+  asking an engine. The answer names the container, network and volume that may
+  still be there.
 
 The address of a sleeping service stays open in one of two ways. `openedBy` of
 `vm status` tells which:
