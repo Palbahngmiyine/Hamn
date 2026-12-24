@@ -3,7 +3,7 @@ use crate::service::{
     fake_engine::{How, When},
     mesh::Mesh,
     store::TestHome,
-    wake::bench::Bench,
+    wake::bench::{Bench, until},
 };
 
 const FILE: &str = "\
@@ -72,6 +72,36 @@ async fn registers_once() {
     assert_eq!((made.containers.len(), made.networks.len()), (1, 1));
     assert_eq!(apply().await.unwrap(), ("none".into(), version));
     assert_eq!(bench.engine.snapshot(), made);
+}
+
+/// The engine can make what a killed `vm apply` had asked for after the sweep
+/// that the next one begins with.
+#[tokio::test]
+async fn a_container_that_a_killed_apply_asked_for_goes_when_it_comes_late() {
+    let bench = Bench::new("a-late").await;
+    let context = bench.context("web");
+    let service = context.service();
+    let of_service = |number: &str| Object::Service(Number::new(number).unwrap());
+    let late = service.names().name(&of_service("late"));
+    let created = format!("POST /containers/create?name={}", late.strip_suffix("late").unwrap());
+    bench.engine.fail(&created, 1, When::Before, How::Hold);
+    let cancel = CancellationToken::new();
+    let applied = apply(&context, &bench.openers, request(FILE), &cancel, None);
+    let comes_late = async {
+        until("the sweep is over", async || bench.engine.requests().iter().any(|text| text.starts_with(&created))).await;
+        let body = bollard::models::ContainerCreateBody {
+            image: Some("app".into()),
+            labels: Some(objects::labels(service, &of_service("late"))),
+            ..Default::default()
+        };
+        bench.docker("web").await.create(&late, body).await.unwrap();
+        assert!(bench.engine.snapshot().containers.contains_key(&late));
+        bench.engine.release();
+    };
+    let (answer, ()) = tokio::join!(applied, comes_late);
+    answer.unwrap();
+    let own = service.names().name(&Object::Service(service.spec().unwrap().unwrap().number));
+    assert_eq!(bench.engine.snapshot().containers.into_keys().collect::<Vec<_>>(), [own]);
 }
 
 /// The old engine is reached and has nothing of the service any more: its

@@ -125,21 +125,21 @@ pub async fn apply(
     service.update_holdings(|holdings| holdings.root_disk_lost_ms = None)?;
     let started = match &settings {
         None => None,
-        Some(settings) => {
-            let started = switch::bring_up(context, openers, Purpose::Start, settings, cancel).await;
-            // Under the lock that is held here; `commands::start` would wait for it.
-            let left = async {
-                if service.settle()?.is_none() {
-                    objects::sweep(&engine, service).await?;
-                }
-                Result::Ok(())
-            };
-            if let Err(failure) = left.await {
-                crate::query_process::report(failure.message);
-            }
-            Some(started?)
-        }
+        Some(settings) => Some(switch::bring_up(context, openers, Purpose::Start, settings, cancel).await),
     };
+    // Also the container that a killed `vm apply` had asked for, which the engine
+    // can make after the sweep of `register`. Under the lock that is held here;
+    // `commands::start` would wait for it.
+    let left = async {
+        if service.settle()?.is_none() {
+            objects::sweep(&engine, service).await?;
+        }
+        Result::Ok(())
+    };
+    if let Err(failure) = left.await {
+        crate::query_process::report(failure.message);
+    }
+    let started = started.transpose()?;
     Ok(answer(&context.name, action, service.version()?, started.as_ref()))
 }
 fn answer(name: &str, action: &str, version: Option<String>, started: Option<&Started>) -> Value {
