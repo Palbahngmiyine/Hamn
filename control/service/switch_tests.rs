@@ -80,6 +80,42 @@ async fn older_start_closes_nothing() {
     client(web).await.unwrap();
 }
 
+/// The later one writes its record, ends the run of the first, which says that
+/// it was told to stop, and begins its own. `vm stop` ends that run too, but
+/// writes no record.
+#[tokio::test]
+async fn a_start_follows_a_later_one_and_not_a_stop() {
+    let bench = Bench::new("s-later").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.open("web").await;
+    let (context, opener) = (bench.context("web"), bench.openers.instead.clone().unwrap());
+    let service = context.service();
+    let spec = service.spec().unwrap().unwrap();
+    let start = |token: &str| Start { schema_version: 1, token: token.into() };
+    let outcome = |token: &str, result: &str| {
+        let outcome = Outcome { schema_version: 1, token: Some(token.into()), result: result.into(), ..Outcome::default() };
+        service.write(Record::Outcome, &outcome).unwrap()
+    };
+    let cancel = CancellationToken::new();
+    let answer = || answered(service, &opener, &spec, ("first", "vm start"), 0, &cancel);
+
+    service.write(Record::Start, &start("later")).unwrap();
+    outcome("first", "none");
+    let ready = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        outcome("later", "ready");
+    };
+    let (followed, ()) = tokio::join!(answer(), ready);
+    assert_eq!(followed.unwrap().token.as_deref(), Some("later"));
+
+    service.write(Record::Start, &start("first")).unwrap();
+    outcome("first", "none");
+    assert_eq!(answer().await.err().unwrap().code, "stopped");
+    service.remove(Record::Start).unwrap();
+    outcome("before", "ready");
+    assert_eq!(answer().await.err().unwrap().code, "stopped");
+}
+
 #[tokio::test]
 async fn a_start_that_fails_closes_what_it_opened() {
     let bench = Bench::within("s-fails", HURRY).await;

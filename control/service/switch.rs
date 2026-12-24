@@ -206,12 +206,14 @@ async fn open_target(
     }
     Ok("registered")
 }
-/// The outcome with `token`, looked for every 100 ms. Ends as well when none
-/// will come: service-start.json is gone (a stop) or has another token, the
-/// address is closed or lost, another command than `operation` is noted, or, from 5 s after `wake` and twice seen 1 s
-/// apart, `Run::Asleep`. `Changing` is waited for: an engine that is gone makes
-/// the end of the run before this one take 23 s. At most `MARGIN`, and `WAKE`
-/// for this service and each target; `cancelled` at once.
+/// The outcome with `token`, or with that of a later `vm start` that took over,
+/// looked for every 100 ms. Ends as well when none will come:
+/// service-start.json is gone (a stop), the address is closed or lost, or, from
+/// 5 s after `wake` and twice seen 1 s apart, `Run::Asleep`. A lost address is
+/// `stopped` when operation.json no longer names `operation`. `Changing` is
+/// waited for: an engine that is gone makes the end of the run before this one
+/// take 23 s. At most `MARGIN`, and `WAKE` for this service and each target;
+/// `cancelled` at once.
 async fn answered(
     service: Service<'_>,
     opener: &Opener,
@@ -220,23 +222,25 @@ async fn answered(
     targets: usize,
     cancel: &CancellationToken,
 ) -> Result<Outcome> {
-    let name = service.name;
+    let (name, mut token) = (service.name, token.to_owned());
     let stopped = || Failure::new("stopped", format!("another command stopped service {name} while it started"));
     let woken = Instant::now();
     let within = MARGIN + WAKE * (1 + targets as u32);
     let (mut look, mut asleep) = (woken + Duration::from_secs(1), false);
     loop {
         // In this order: the outcome is there before anyone removes the record.
-        let start = service.read::<Start>(Record::Start)?;
-        if let Some(outcome) = service.read::<Outcome>(Record::Outcome)?
-            && outcome.token.as_deref() == Some(token)
-        {
-            // Neither an answer nor a failure: the run was told to stop.
-            return if outcome.result == "none" { Err(stopped()) } else { Ok(outcome) };
+        let mut start = service.read::<Start>(Record::Start)?;
+        let outcome = service.read::<Outcome>(Record::Outcome)?;
+        if let Some(outcome) = outcome.filter(|outcome| outcome.token.as_ref() == Some(&token)) {
+            if outcome.result != "none" {
+                return Ok(outcome);
+            }
+            // Neither an answer nor a failure: the run was told to stop, by a
+            // later `vm start` only if that has written its own record before.
+            start = service.read::<Start>(Record::Start)?.filter(|start| start.token != token);
         }
-        if start.is_none_or(|start| start.token != token) {
-            return Err(stopped());
-        }
+        // The result of a later start is as good as an own one, as on macOS.
+        token = start.ok_or_else(stopped)?.token;
         // Not each time: it can cost a process.
         if Instant::now() >= look {
             look = Instant::now() + Duration::from_secs(1);
