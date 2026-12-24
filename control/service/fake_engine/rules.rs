@@ -1166,12 +1166,10 @@ async fn images_have_names(on: On) {
     // A name moves to another image.
     assert_eq!(tag(&two, "1").await.0, 201);
     assert_eq!(id(&kept).await.unwrap(), two);
-    // Asked for one repository, the engine tells every name of its images.
+    // Asked for one repository, the engine leaves the other names out.
     let filter = escaped(&json!({"reference": [on.name("kept")]}).to_string());
     let found = on.get(&format!("/images/json?filters={filter}")).await.1;
-    let mut names = texts(&found[0]["RepoTags"]);
-    names.sort();
-    assert_eq!((found.as_array().unwrap().len(), names), (1, vec![kept.clone(), format!("{second}:latest")]));
+    assert_eq!((found.as_array().unwrap().len(), texts(&found[0]["RepoTags"])), (1, vec![kept.clone()]));
     assert_eq!(on.delete(&format!("/images/{kept}")).await, (200, json!([{"Untagged": kept}])));
     refused(on.get(&format!("/images/{kept}/json")).await, 404, "No such image");
     refused(on.delete(&format!("/images/{kept}")).await, 404, "No such image");

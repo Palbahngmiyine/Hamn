@@ -513,9 +513,7 @@ impl Engine {
         let filters = HashMap::from([("reference".to_owned(), vec![repository.to_owned()])]);
         let options = ListImagesOptions { filters: Some(filters), ..Default::default() };
         let images = self.ask(Call::Read, self.docker.list_images(Some(options))).await?;
-        let is_there = |tag: &String| tag.strip_prefix(repository).is_some_and(|rest| rest.starts_with(':'));
-        // An image can have others beside the one that was asked for.
-        Ok(images.into_iter().flat_map(|image| image.repo_tags).filter(is_there).collect())
+        Ok(images.into_iter().flat_map(|image| image.repo_tags).collect())
     }
     /// Removes only the tag, never an image by ID. Absent is success. The
     /// engine removes an image with its last tag, and refuses that while a

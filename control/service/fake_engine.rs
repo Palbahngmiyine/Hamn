@@ -1840,8 +1840,9 @@ impl State {
         let filters: Value = serde_json::from_str(request.text("filters")).unwrap_or_default();
         let repository = filters["reference"][0].as_str().unwrap_or_default();
         let is_in = |name: &String| name.strip_prefix(repository).is_some_and(|rest| rest.starts_with(':'));
-        let images = self.images.iter().filter(|image| image.names.iter().any(is_in)).map(|image| {
-            json!({"Id": image.id, "ParentId": "", "RepoTags": image.names, "RepoDigests": [], "Created": 0, "Size": 0,
+        let named = self.images.iter().map(|image| (image, image.names.iter().filter(|name| is_in(name)).collect::<Vec<_>>()));
+        let images = named.filter(|(_, names)| !names.is_empty()).map(|(image, names)| {
+            json!({"Id": image.id, "ParentId": "", "RepoTags": names, "RepoDigests": [], "Created": 0, "Size": 0,
                    "SharedSize": -1, "Labels": {}, "Containers": -1})
         });
         Ok(told(200, images.collect()))
