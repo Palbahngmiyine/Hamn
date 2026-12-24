@@ -283,6 +283,15 @@ pub async fn execute(
     }
 }
 
+/// Fills `bytes` from the generator of the system.
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "used where services are containers"))]
+pub fn random(bytes: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return unix::random(bytes);
+    #[cfg(windows)]
+    return pipe::random(bytes);
+}
+
 #[cfg(unix)]
 mod unix {
     use super::{MAX_CONNECTIONS, bridge};
@@ -299,10 +308,13 @@ mod unix {
         directory: PathBuf,
         pub(super) path: PathBuf,
     }
+    pub(super) fn random(bytes: &mut [u8]) -> io::Result<()> {
+        std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+    }
     impl PrivateSocket {
         pub(super) fn create() -> io::Result<(Self, UnixListener)> {
             let mut random = [0u8; 16];
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+            self::random(&mut random)?;
             let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
             // Keep the address below Darwin's 104-byte sockaddr_un bound.
             let directory = PathBuf::from(format!("/tmp/hamn-docker-{token}"));
@@ -380,6 +392,14 @@ mod pipe {
         descriptor: Vec<u64>,
     }
 
+    pub(super) fn random(bytes: &mut [u8]) -> io::Result<()> {
+        // SAFETY: the pointer and the length are those of the slice.
+        if unsafe { rtl_gen_random(bytes.as_mut_ptr(), bytes.len() as u32) } == 0 {
+            return Err(io::Error::other("RtlGenRandom failed"));
+        }
+        Ok(())
+    }
+
     impl PrivatePipe {
         /// Creates the first instance of a new pipe. The name is random so
         /// requests do not collide; it is not what protects the pipe. If any
@@ -387,10 +407,7 @@ mod pipe {
         /// DACL keeps other users from connecting or adding instances.
         pub(super) fn create() -> io::Result<(Self, NamedPipeServer)> {
             let mut random = [0u8; 16];
-            // SAFETY: the buffer holds the 16 bytes asked for.
-            if unsafe { rtl_gen_random(random.as_mut_ptr(), random.len() as u32) } == 0 {
-                return Err(io::Error::other("RtlGenRandom failed"));
-            }
+            self::random(&mut random)?;
             let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
             Self::create_named(format!(
                 r"\\.\pipe\hamn-docker-{}-{token}",
