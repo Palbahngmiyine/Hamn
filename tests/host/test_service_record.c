@@ -37,6 +37,7 @@ static char dir[96]; /* of service web */
 #define RESULT "web/service-result.json"
 #define ADMISSION "web/service-admission.json"
 #define START "web/service-start.json"
+#define STOP "web/service-stop.lock"
 #define REPLACEMENT "web/service-replacement.json"
 #define ANSWERED "web/service-answered.json"
 #define LIST ".services.json"
@@ -459,6 +460,60 @@ static int is_hex_token(const char *token)
 {
     return strlen(token) == 32 &&
            strspn(token, "0123456789abcdef") == 32;
+}
+
+/* A stop in another process; returns once it has begun. */
+static pid_t begin_stop(void)
+{
+    int ready[2];
+    char byte;
+    REQUIRE(pipe(ready) == 0);
+    fflush(NULL);
+    pid_t stop = fork();
+    REQUIRE(stop >= 0);
+    if (stop == 0) {
+        close(ready[0]);
+        if (service_stop_begin(dir) < 0 || write(ready[1], "", 1) != 1)
+            _exit(1);
+        /* Until it is killed, or this test is. */
+        while (getppid() != 1)
+            usleep(10 * 1000);
+        _exit(0);
+    }
+    close(ready[1]);
+    REQUIRE(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    return stop;
+}
+
+static void kill_stop(pid_t stop)
+{
+    int status;
+    REQUIRE(kill(stop, SIGKILL) == 0 && waitpid(stop, &status, 0) == stop);
+}
+
+static void a_stop_is_under_way_while_its_process_lives(void)
+{
+    REQUIRE(!service_stop_under_way(dir) && !exists(STOP));
+    pid_t first = begin_stop(), second = begin_stop();
+    is_private(STOP);
+    REQUIRE(service_stop_under_way(dir) && service_stop_under_way(dir));
+    kill_stop(second);
+    REQUIRE(service_stop_under_way(dir));
+    second = begin_stop();
+    kill_stop(first);
+    REQUIRE(service_stop_under_way(dir));
+    kill_stop(second);
+    REQUIRE(!service_stop_under_way(dir));
+
+    int stop = service_stop_begin(dir);
+    REQUIRE(stop >= 0);
+    service_stop_end(stop);
+    service_stop_end(-1);
+    REQUIRE(unlink(in_hamn(STOP)) == 0 &&
+            symlink("elsewhere", in_hamn(STOP)) == 0);
+    REQUIRE(service_stop_begin(dir) == -1 && errno == ELOOP &&
+            !service_stop_under_way(dir) && unlink(in_hamn(STOP)) == 0);
 }
 
 static void a_start_request_is_taken_once(void)
@@ -968,6 +1023,7 @@ int main(int argc, char **argv)
         REQUIRE(mkdir(in_hamn(""), 0700) == 0 && mkdir(dir, 0700) == 0);
         a_result_is_read_as_written();
         a_start_request_is_taken_once();
+        a_stop_is_under_way_while_its_process_lives();
         a_result_names_its_request();
         a_process_is_not_taken_for_another();
         admission_limits_travel_to_the_wake();

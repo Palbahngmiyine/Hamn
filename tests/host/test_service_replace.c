@@ -56,6 +56,7 @@ static struct {
     /* Unless NULL: only steps with the first name count, and only after one with
      * the second. */
     const char *only, *after;
+    const char *until; /* what FAULT_WAITS waits for, FAKE/go when NULL */
     enum fault fault;
 } steps;
 
@@ -77,7 +78,7 @@ static int step(const char *what)
     snprintf(text, sizeof(text), "%d %s", steps.count, what);
     put(at("step"), text);
     if (steps.fault == FAULT_WAITS) {
-        wait_for(at("go"), 1);
+        wait_for(at("%s", steps.until ? steps.until : "go"), 1);
         return 0;
     }
     if (steps.fault == FAULT_FAILS)
@@ -136,12 +137,30 @@ int step_profile_mutation_lock(const struct profile *profile)
 }
 
 /* When FAKE/<file> is there, once: what a vm stop does before it has the
- * lifecycle lock. */
+ * lifecycle lock, for which it then waits while the command goes on. */
 static void stop_without_the_lock(const char *file,
                                   const struct service_job *job)
 {
-    if (unlink(at("%s", file)) == 0)
-        REQUIRE(service_job_unregister(job) == 0);
+    if (unlink(at("%s", file)) != 0)
+        return;
+    pid_t command = getpid();
+    fflush(NULL);
+    pid_t stop = fork();
+    REQUIRE(stop >= 0);
+    if (stop == 0) {
+        struct profile handle = { .name = "web" };
+        /* Not the locks that the command holds. */
+        for (int fd = 3; fd < 64; fd++)
+            close(fd);
+        REQUIRE(profile_locate(&handle) == 0 &&
+                service_stop_begin(handle.dir) >= 0 &&
+                service_job_unregister(job) == 0);
+        put(at("stop-stands"), "");
+        while (getppid() == command)
+            usleep(5 * 1000);
+        _exit(0);
+    }
+    wait_for(at("stop-stands"), 1);
 }
 
 int step_service_job_register(const struct service_job *job,
@@ -170,6 +189,11 @@ int step_service_job_start(const struct service_job *job, int restart,
     if (step("service_job_start"))
         return -1;
     stop_without_the_lock("ended-before-start", job);
+    /* The same by a vm start that failed, and stands before that. */
+    if (strcmp(job->name, "web") == 0 && unlink(at("undone-before-start")) == 0) {
+        put(at("undo"), "");
+        wait_for(at("job-%s", job->label), 0);
+    }
     return service_job_start(job, restart, pid);
 }
 
@@ -1344,6 +1368,34 @@ static void a_stop_that_ended_the_start_needs_no_record(void)
     one_is_back(STATE_STOPPED);
 }
 
+/* Two stops at once, of which one ends before it has a record: the other is
+ * still under way. */
+static void one_of_two_stops_is_enough(void)
+{
+    for (int killed = 0; killed < 2; killed++) {
+        begin_with_one(STATE_AWAKE);
+        plan("two", "hold");
+        define("two", "");
+        unlink(at("holds-web"));
+        unlink(at("go"));
+        pid_t command = begin(run_replace, "web"), stops[2];
+        wait_for(at("holds-web"), 1);
+        /* The replacement looks for the result only after both have begun. */
+        REQUIRE(kill(command, SIGSTOP) == 0);
+        for (int i = 0; i < 2; i++)
+            stops[i] = a_stop_without_the_lock();
+        int status;
+        REQUIRE(kill(stops[killed], SIGKILL) == 0 &&
+                waitpid(stops[killed], &status, 0) == stops[killed]);
+        REQUIRE(kill(command, SIGCONT) == 0);
+        ends_as_the_stop_asked(command);
+        put(at("go"), "");
+        REQUIRE(finish(stops[!killed]) == OK);
+        one_is_back(STATE_STOPPED);
+        remove_service();
+    }
+}
+
 /* Regression: the same while launchd is asked to register the new version. */
 static void a_stop_that_ended_the_registration_needs_no_record(void)
 {
@@ -1429,11 +1481,113 @@ static void a_stop_after_a_start_needs_no_record(void)
         usleep(5 * 1000);
     }
     pid_t stop = a_stop_without_the_lock();
-    ends_as_the_stop_asked(command);
     REQUIRE(finish(start) == FAILED);
+    /* That start tries only once to have the lock and to take its request back,
+     * and the stop, which would remove it, stands before the lock. */
+    unlink(HAMN("web/service-start.json"));
+    ends_as_the_stop_asked(command);
     put(at("go"), "");
     REQUIRE(finish(stop) == OK);
     one_is_back(STATE_STOPPED);
+}
+
+/* Regression: vm apply said that the version before waits for connections. */
+static void a_stop_of_a_version_that_only_sleeps_needs_no_record(void)
+{
+    begin_with_one(STATE_ASLEEP);
+    plan("two", "failed");
+    define("two", "");
+    stand_before("service_job_register", "/config.yaml", 1);
+    pid_t command = begin_standing(run_replace);
+    wait_for(at("step"), 1);
+    put(at("ended-at-once"), "");
+    put(at("go"), "");
+    ends_as_the_stop_asked(command);
+}
+
+/* ---- A vm start that fails, and is no vm stop ---- */
+
+/* While the replacement, or another vm start, wakes what two connects to, the
+ * user starts two. The Mac has no room for it, and that vm start stands before
+ * it ends the registration that it made, which the first command can find. */
+static void two_connects(void)
+{
+    write_definition("db", "  # idleSeconds\n  atLogin: true\n");
+    EXPECT(run_apply, "db", OK, NULL);
+    put(at("plan-db"), "hold");
+    plan("two", "refused");
+    define("two", "  connects: [db]\n  atLogin: true\n");
+}
+
+static pid_t a_failed_start_that_ends_later(pid_t *command,
+                                            int (*first)(const char *))
+{
+    unlink(at("holds-db"));
+    unlink(at("go"));
+    *command = begin(first, "web");
+    wait_for(at("holds-db"), 1);
+    stand_before("service_job_unregister", "service_job_start", 1);
+    steps.until = "undo";
+    pid_t start = begin_standing(run_start_with_steps);
+    wait_for(at("step"), 1);
+    return start;
+}
+
+static void two_failed_and_one_answers(pid_t command)
+{
+    REQUIRE(finish(command) == FAILED);
+    REQUIRE(!strstr(why, "as vm stop asked"));
+    TOLD("rolledBack", "true");
+    TOLD("previousRunning", "true");
+    one_is_back(STATE_AWAKE);
+}
+
+/* Regression: the version before stayed off, "as vm stop asked". */
+static void the_undoing_of_another_start_is_no_stop(void)
+{
+    begin_with_one(STATE_AWAKE);
+    two_connects();
+    pid_t command, start = a_failed_start_that_ends_later(&command, run_replace);
+    put(at("undone-before-start"), "");
+    put(at("go"), "");
+    two_failed_and_one_answers(command);
+    REQUIRE(finish(start) != OK);
+    one_is_back(STATE_AWAKE);
+}
+
+/* The same when it ends the process that the replacement has started, and has
+ * the lock before the replacement looks why. */
+static void the_undoing_before_the_look_for_a_result_is_no_stop(void)
+{
+    begin_with_one(STATE_AWAKE);
+    two_connects();
+    /* After the start of db: the locks for web, and for the look. */
+    stand_before("vm_lifecycle_lock_acquire_within", "service_job_start", 2);
+    steps.until = "look";
+    pid_t command, start = a_failed_start_that_ends_later(&command, run_replace);
+    unlink(at("step"));
+    plan("two", "silent");
+    put(at("go"), "");
+    wait_for(at("step"), 1);
+    REQUIRE(!there(HAMN("web/service-start.json")));
+    put(at("undo"), "");
+    REQUIRE(finish(start) != OK);
+    put(at("look"), "");
+    two_failed_and_one_answers(command);
+}
+
+/* Two vm starts of one registration fail: nothing of it stays. */
+static void the_last_failed_start_leaves_nothing_registered(void)
+{
+    begin_with_one(STATE_STOPPED);
+    two_connects();
+    EXPECT(run_apply, "web", OK, NULL);
+    pid_t command, start = a_failed_start_that_ends_later(&command, run_start);
+    put(at("undone-before-start"), "");
+    put(at("go"), "");
+    REQUIRE(finish(command) != OK && finish(start) != OK);
+    REQUIRE(!registered("web") && !there(HAMN("web/service.plist")) &&
+            !there(job("web").login_plist));
 }
 
 /* A vm start after the stop that ended the start is the last word, unless it
@@ -2007,11 +2161,16 @@ static const struct world_case cases[] = {
     CASE(a_version_that_answered_once_counts_whatever_came_later),
     CASE(a_stop_between_the_steps_is_obeyed),
     CASE(a_stop_that_ended_the_start_needs_no_record),
+    CASE(one_of_two_stops_is_enough),
     CASE(a_stop_that_ended_the_registration_needs_no_record),
     CASE(a_stop_right_after_the_registration_needs_no_record),
     CASE(a_stop_of_the_version_before_needs_no_record),
     CASE(a_stop_of_a_registration_that_was_found_needs_no_record),
     CASE(a_stop_after_a_start_needs_no_record),
+    CASE(a_stop_of_a_version_that_only_sleeps_needs_no_record),
+    CASE(the_undoing_of_another_start_is_no_stop),
+    CASE(the_undoing_before_the_look_for_a_result_is_no_stop),
+    CASE(the_last_failed_start_leaves_nothing_registered),
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
     CASE(a_version_that_did_not_answer_before_is_no_failed_return),

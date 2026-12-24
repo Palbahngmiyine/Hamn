@@ -67,8 +67,9 @@ struct service_wishes {
  * nothing falls in between. */
 void service_wishes_begin(const struct profile *handle,
                           struct service_wishes *wishes);
-/* Looks again: under the lifecycle lock, and before each operation_begin of
- * this process, whose record hides the one before. */
+/* Looks again: before each operation_begin of this process, whose record hides
+ * the one before, and then under the lifecycle lock. A vm stop that is under way
+ * is the last wish, although it has no record yet. */
 void service_wishes_read(const struct profile *handle,
                          struct service_wishes *wishes);
 

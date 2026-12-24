@@ -79,8 +79,7 @@ struct wake {
     int registered_here;  /* by this call, which has to undo it */
     /* The property list that this call wrote; st_ino 0: none. */
     struct stat plist;
-    int ended_early;      /* this call saw that a stop ended the registration
-                           * which it made, or found */
+    struct service_wishes since; /* as they were when the lock was held */
     /* The request of this call, "" before it was written, and its file. */
     char token[SERVICE_START_TOKEN_CAP];
     struct stat request;
@@ -314,15 +313,11 @@ static int register_job(struct wake *wake)
             .program = program,
             .listen = definition->listen ? &listen : NULL,
             .always_on = definition->idle_seconds == 0,
-            .at_login = definition->at_login }) != 0) {
-        wake->ended_early = errno == EIDRM;
+            .at_login = definition->at_login }) != 0)
         return -1;
-    }
     if (lstat(definition->at_login ? wake->job.login_plist : wake->job.plist,
-              &wake->plist) != 0) {
+              &wake->plist) != 0)
         memset(&wake->plist, 0, sizeof(wake->plist));
-        wake->ended_early = 1;
-    }
     return 0;
 }
 
@@ -351,30 +346,25 @@ static enum registration registration(const struct wake *wake)
         REGISTRATION_OTHER : REGISTRATION_STAYS;
 }
 
-static int is_stopped(const struct wake *wake)
+/* Whether the user has stopped the service since this call had the lifecycle
+ * lock, or is about to. The registration does not tell: the undoing of another
+ * vm start ends it too. wishes, unless NULL, learns of a stop. */
+static int ended_by_stop(const struct wake *wake, struct service_wishes *wishes)
 {
-    return registration(wake) != REGISTRATION_STAYS;
+    struct service_wishes now = wake->since;
+    service_wishes_read(&wake->handle, &now);
+    if (now.last != SERVICE_WISH_STOPPED)
+        return 0;
+    if (wishes)
+        *wishes = now;
+    return 1;
 }
 
-/* After a failure of what was opened with how: whether a stop ended the
- * registration, which none has made anew. The stop comes before the lifecycle
- * lock and its record, so wishes, unless NULL, learns of it here: it is the last
- * one, but for a vm start that is recorded, or ends, after this look. */
-static int ended_by_stop(const struct wake *wake, enum opened how,
-                         struct service_wishes *wishes)
+/* For the reason of a failure: also when the service was registered anew. */
+static int is_stopped(const struct wake *wake)
 {
-    struct service_wishes stop;
-    if (how == OPEN_FAILED && !wake->plist.st_ino && !wake->ended_early)
-        return 0;
-    /* First: a vm start that has its record by now had registered the service
-     * before, and that is what the stop ended. */
-    service_wishes_begin(&wake->handle, &stop);
-    if (registration(wake) != REGISTRATION_ENDED)
-        return 0;
-    stop.last = SERVICE_WISH_STOPPED;
-    if (wishes)
-        *wishes = stop;
-    return 1;
+    return ended_by_stop(wake, NULL) ||
+        registration(wake) == REGISTRATION_OTHER;
 }
 
 /* When the process that launchctl named began. For some milliseconds it still
@@ -407,10 +397,8 @@ static int kick(struct wake *wake)
                           &wake->process.pid) != 0) {
         wake->process.pid = 0;
         /* vm stop does not wait for the lock that this call holds. */
-        if (is_stopped(wake)) {
-            wake->ended_early = 1;
+        if (is_stopped(wake))
             logerr("service %s was stopped while it started", wake->job.name);
-        }
         return -1;
     }
     if (identify(&wake->process) == 0)
@@ -722,8 +710,12 @@ static int open_service(const char *name, enum purpose purpose,
     if (definition_read(name, &wake.definition, NULL) != 0)
         goto unlock;
     service_definition_profile(&wake.definition, &wake.handle);
-    if (wishes)
+    if (wishes) {
         service_wishes_read(&wake.handle, wishes);
+        wake.since = *wishes;
+    } else {
+        service_wishes_begin(&wake.handle, &wake.since);
+    }
     if (wishes && wishes->last == SERVICE_WISH_STOPPED) {
         logerr("service %s was stopped while it was being replaced", name);
         *stopped = 1;
@@ -754,8 +746,15 @@ unlock:
     vm_lifecycle_lock_release(&lock);
     if (rc == OK && *how == OPEN_LAUNCHED)
         rc = wait_for_result(&wake, failed);
-    if (rc != OK && ended_by_stop(&wake, *how, wishes))
+    /* Without a definition nothing was opened. */
+    if (rc != OK && wake.handle.dir[0] && ended_by_stop(&wake, wishes))
         *stopped = 1;
+    /* Nothing waits for one that sleeps, so its end would go unnoticed. */
+    if (rc == OK && purpose == TO_RESTORE && ended_by_stop(&wake, wishes)) {
+        logerr("service %s was stopped while it was being registered", name);
+        *stopped = 1;
+        rc = FAILED;
+    }
     /* A target keeps its registration: launchd starts one that never sleeps
      * again, and for another it is what lets a connection wake it. */
     if (purpose == TO_CONNECT)

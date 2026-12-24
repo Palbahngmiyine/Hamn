@@ -22,6 +22,7 @@
 #define RESULT_FILE "service-result.json"
 #define ADMISSION_FILE "service-admission.json"
 #define START_FILE "service-start.json"
+#define STOP_LOCK "service-stop.lock"
 #define REPLACEMENT_FILE "service-replacement.json"
 #define ANSWERED_FILE "service-answered.json"
 #define LIST_FILE ".services.json"
@@ -605,6 +606,45 @@ int service_start_request_take(const char *dir,
 int service_start_request_clear(const char *dir)
 {
     return remove_file(dir, START_FILE);
+}
+
+/* ---- A stop that is under way ---- */
+
+static int stop_lock_open(const char *dir, int flags)
+{
+    char path[PROFILE_PATH_CAP];
+    if (path_in(dir, STOP_LOCK, path) != 0)
+        return -1;
+    return open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+}
+
+int service_stop_begin(const char *dir)
+{
+    struct flock shared = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    int fd = stop_lock_open(dir, O_RDWR | O_CREAT);
+    if (fd < 0 || fcntl(fd, F_SETLK, &shared) == 0)
+        return fd;
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+}
+
+void service_stop_end(int stop)
+{
+    if (stop >= 0)
+        close(stop);
+}
+
+int service_stop_under_way(const char *dir)
+{
+    struct flock wanted = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    int fd = stop_lock_open(dir, O_RDWR);
+    if (fd < 0)
+        return 0;
+    int held = fcntl(fd, F_GETLK, &wanted) == 0 && wanted.l_type != F_UNLCK;
+    close(fd);
+    return held;
 }
 
 /* ---- The admission limits of a start ---- */

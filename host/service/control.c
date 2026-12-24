@@ -263,9 +263,17 @@ int service_control_stop(const char *name)
     char users[1024];
     if (service_handle(name, &handle) != 0)
         return FAILED;
+    /* The stop goes on without it: only a replacement at the same time can
+     * then start the version before once more, until this ends that too. */
+    int stop = is_directory(handle.dir) ? service_stop_begin(handle.dir) : -1;
+    if (stop < 0 && is_directory(handle.dir))
+        logmsg("warning: cannot note that service %s is being stopped: %s",
+               name, strerror(errno));
     int rc = end_and_lock(&handle, &lifecycle, &mutation);
-    if (rc != OK)
+    if (rc != OK) {
+        service_stop_end(stop);
         return rc;
+    }
     /* The record settles an earlier start that was cut off. */
     rc = operation_begin(&handle, "vm stop") == 0 ? OK : FAILED;
     operation_reached("stopped");
@@ -273,6 +281,7 @@ int service_control_stop(const char *name)
     if (rc != OK)
         logerr("service %s is stopped, but its operation record was not "
                "written", name);
+    service_stop_end(stop);
     profile_mutation_unlock(mutation);
     vm_lifecycle_lock_release(&lifecycle);
     if (rc != OK)
@@ -357,10 +366,17 @@ void service_wishes_read(const struct profile *handle,
 {
     char id[33];
     int starting;
+    /* First: when it has just ended, its record is there. */
+    int stopping = service_stop_under_way(handle->dir);
     enum service_wish wish = wish_of(handle, id, &starting);
     if (wish != SERVICE_WISH_NONE && strcmp(id, wishes->seen) != 0)
         wishes->last = wish;
+    /* It ends whatever a vm start has recorded until now. */
+    if (stopping)
+        wishes->last = SERVICE_WISH_STOPPED;
     memcpy(wishes->seen, id, sizeof(id));
+    if (starting)
+        wishes->seen[0] = '\0';
 }
 
 /* ---- vm delete ---- */

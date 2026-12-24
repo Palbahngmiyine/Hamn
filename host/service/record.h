@@ -22,6 +22,8 @@
  *                                   that answered
  *   ~/.hamn/.services.json          the names that launchd may know
  *
+ * and, empty, <dir>/service-stop.lock, which every vm stop locks.
+ *
  * dir is a service's directory and exists. Each file is one JSON object with
  * "schemaVersion": 1, 0600, replaced atomically.
  *
@@ -123,6 +125,25 @@ int service_start_request_take(const char *dir,
                                char token[SERVICE_START_TOKEN_CAP]);
 /* What a vm start that gives up and vm stop do. 0 also without a request. */
 int service_start_request_clear(const char *dir);
+
+/* ---- A stop that is under way ---- */
+
+/* vm stop ends a service before it can have the lifecycle lock, under which it
+ * writes its operation record. Until then a lock of its own tells a replacement
+ * (service/replace.h) that the user, and nothing else, has ended the service.
+ * Any number of stops can hold it, and it goes with the process of a killed one.
+ * It is a lock of fcntl, so that looking at it does not take it. */
+
+/* Before anything is ended. Returns a descriptor for service_stop_end, or -1
+ * with errno. The process holds it once at most and does not ask meanwhile
+ * whether a stop is under way, which would end its hold. */
+int service_stop_begin(const char *dir);
+/* After the operation record was written, or when the stop has failed. Does
+ * nothing for -1. */
+void service_stop_end(int stop);
+/* 1 while another process stops this service, otherwise 0, also when that
+ * cannot be told. */
+int service_stop_under_way(const char *dir);
 
 /* ---- The admission limits of a start ---- */
 
