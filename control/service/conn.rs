@@ -125,6 +125,16 @@ fn end_in_order(stream: &TcpStream) {
     #[expect(deprecated, reason = "it blocks only for a time above 0, and nothing else takes a zero linger back")]
     let _ = stream.set_linger(None);
 }
+/// Windows reports a reset as the end of both directions and not as an error,
+/// and nothing at all while input waits; but there a reset drops that input, so
+/// that a look at it fails.
+#[cfg(windows)]
+async fn reset_of(stream: &TcpStream) {
+    while stream.peek(&mut [0]).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+#[cfg(not(windows))]
 async fn reset_of(stream: &TcpStream) {
     if stream.ready(Interest::ERROR).await.is_err() {
         std::future::pending().await
