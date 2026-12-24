@@ -781,8 +781,12 @@ impl TestHome {
     pub fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!("h-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
-        let store = Arc::new(Store::at(Some(path.clone().into()), "1000", None).unwrap());
+        let store = Self::store_at(&path);
         Self { path: fs::canonicalize(path).unwrap(), store }
+    }
+    /// For a folder that the test makes and removes itself.
+    pub fn store_at(home: &Path) -> Arc<Store> {
+        Arc::new(Store::at(Some(home.into()), "1000", None).unwrap())
     }
     /// A registered service with holdings.
     pub fn add(&self, name: &str, config: &str) {
