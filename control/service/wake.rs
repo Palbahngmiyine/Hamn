@@ -4,7 +4,7 @@
 //! and `clean` puts it right. When a step runs is `driver`'s decision.
 use super::{
     admission::{self, Promise},
-    engine::{Attached, Described, Engine, Engines, Fault},
+    engine::{Attached, Described, Engine, Engines, Fault, Reach},
     helper_image::{self, HelperImage},
     helper_kit,
     mesh::Mesh,
@@ -28,7 +28,7 @@ use crate::{
 };
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// What every step needs. Cheap to clone.
@@ -80,8 +80,9 @@ pub async fn reach(context: &Context) -> Result<(Engine, Described)> {
         return Err(Failure::new(
             "conflict",
             format!(
-                "another engine answers at {:?} than the one that service {} was registered on; its container may still run there",
-                holdings.place, context.name
+                "{} is another one than service {} was registered on; its container may still run there",
+                Reach::Place(holdings.place),
+                context.name
             ),
         ));
     }
@@ -206,32 +207,44 @@ pub async fn start(
 /// Created, attached, not started.
 async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> Result<(String, Attached)> {
     let service = context.service();
+    let command = helper_command(service, &prepared.spec, &prepared.container, &object)?;
     let (id, _) = prepared
         .site
         .engine
-        .create(&service.names().name(&object), helper_body(service, prepared, &object)?)
+        .create(&service.names().name(&object), helper_body(service, &prepared.site.helper, &object, command))
         .await
         .map_err(|fault| fault.failure("make a helper"))?;
     let attached = prepared.site.engine.attach(&id, true).await.map_err(|fault| fault.failure("attach to a helper"))?;
     Ok((id, attached))
 }
-/// The inner helper is in the network namespace of the service, the outer one
-/// beside it, with one address for each target. Neither may do anything else
-/// (requirement 13.12).
-fn helper_body(service: Service<'_>, prepared: &Prepared, object: &Object) -> Result<ContainerCreateBody> {
-    let spec = &prepared.spec;
-    let (command, network, addresses) = if *object == Object::InnerHelper {
-        (vec!["inner".into(), spec.port.to_string()], format!("container:{}", prepared.container), Vec::new())
-    } else {
-        let addresses = link_local(spec.connects.len()).expect("the parser allows as many").targets;
-        let mut command = vec!["outer".to_owned()];
-        for (target, address) in spec.connects.iter().zip(&addresses) {
-            command.push(format!("{address}:{}={target}", port(service, target)?));
-        }
-        (command, service.names().name(&Object::Network), addresses)
-    };
-    Ok(ContainerCreateBody {
-        image: Some(prepared.site.helper.clone()),
+/// Command, network mode and addresses: the inner helper is in the network
+/// namespace of the service, the outer one beside it, with one address for each
+/// target.
+fn helper_command(
+    service: Service<'_>,
+    spec: &Spec,
+    container: &str,
+    object: &Object,
+) -> Result<(Vec<String>, String, Vec<Ipv4Addr>)> {
+    if *object == Object::InnerHelper {
+        return Ok((vec!["inner".into(), spec.port.to_string()], format!("container:{container}"), Vec::new()));
+    }
+    let addresses = link_local(spec.connects.len()).expect("the parser allows as many").targets;
+    let mut command = vec!["outer".to_owned()];
+    for (target, address) in spec.connects.iter().zip(&addresses) {
+        command.push(format!("{address}:{}={target}", port(service, target)?));
+    }
+    Ok((command, service.names().name(&Object::Network), addresses))
+}
+/// It may do nothing but carry connections (requirement 13.12).
+fn helper_body(
+    service: Service<'_>,
+    image: &str,
+    object: &Object,
+    (command, network, addresses): (Vec<String>, String, Vec<Ipv4Addr>),
+) -> ContainerCreateBody {
+    ContainerCreateBody {
+        image: Some(image.into()),
         cmd: Some(command),
         labels: Some(objects::labels(service, object)),
         open_stdin: Some(true),
@@ -251,7 +264,7 @@ fn helper_body(service: Service<'_>, prepared: &Prepared, object: &Object) -> Re
             ..HostConfig::default()
         }),
         ..ContainerCreateBody::default()
-    })
+    }
 }
 /// The one that a target has now; a later change of it reaches this service
 /// with its next start (design 5.6).
@@ -266,7 +279,7 @@ fn port(service: Service<'_>, target: &str) -> Result<u16> {
 /// Until it does not run, then why. A service that ended before the question
 /// is answered the same way.
 async fn watch(engine: &Engine, id: &str) -> Watched {
-    let lost = |fault: Fault| Watched::Lost(format!("{fault:?}"));
+    let lost = |fault: Fault| Watched::Lost(fault.failure("wait for the end of the service").message);
     if let Err(fault) = engine.wait(id).await {
         return lost(fault);
     }

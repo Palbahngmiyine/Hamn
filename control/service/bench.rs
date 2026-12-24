@@ -1,0 +1,156 @@
+//! Services in a fake engine whose addresses this process keeps: what the tests
+//! of a run, of a switch and of a replacement share.
+use super::*;
+use crate::service::{
+    address::{Opener, Openers},
+    admission, driver,
+    fake_engine::{FakeEngine, Image},
+    policy::MachineLimits,
+    resident::{self, Host as Resident},
+    store::{Kind, On, Outcome, TestHome},
+    switch::{self, Purpose, Started},
+};
+use std::net::SocketAddr;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+pub const LIMITS: MachineLimits =
+    MachineLimits { lock_wait_ms: 3000, ready_ms: 2000, stop_ms: 1500, force_stop_ms: 1500, hold_ms: 100 };
+
+pub struct Bench {
+    pub engine: FakeEngine,
+    /// The ID of the image `app`, whose behaviour `FakeEngine::app` changes.
+    pub app: String,
+    pub store: Arc<Store>,
+    pub openers: Openers,
+    pub host: Arc<Resident>,
+    home: TestHome,
+}
+impl Bench {
+    /// With the service `web` of the image `app`, which runs.
+    pub async fn on(label: &str) -> (Self, SocketAddr) {
+        let bench = Self::new(label).await;
+        let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+        bench.start("web").await.unwrap();
+        (bench, web)
+    }
+    pub async fn new(label: &str) -> Self {
+        let (engine, home) = (FakeEngine::start().await, TestHome::new(label));
+        let app = engine.image("app", Image::default());
+        let store =
+            Arc::new(Store { root: home.store.root.clone(), home: home.store.home.clone(), system: home.store.system });
+        let host = Resident::new(store.clone(), engine.engines(), LIMITS);
+        let openers = Openers { instead: Some(Opener::Here(host.clone())) };
+        Self { engine, app, store, openers, host, home }
+    }
+    pub fn context(&self, name: &str) -> Context {
+        Context {
+            store: self.store.clone(),
+            engines: self.engine.engines(),
+            mesh: Mesh::Sockets(self.store.clone()),
+            name: name.into(),
+        }
+    }
+    /// config.yaml of a service of 128 MiB with the image of this ID; `lines`
+    /// are further keys. Without idleSeconds in them it never sleeps.
+    pub fn config(id: &str, address: SocketAddr, number: u32, lines: &str) -> String {
+        format!(
+            "kind: Service\nimage: {{profile: default, reference: app}}\nport: 80\nlisten: \"{address}\"\n\
+             protocol: tcp\ncpus: 1\nmemoryMiB: 128\nrootGiB: 1\n{lines}\n\
+             stored:\n  imageId: \"{id}\"\n  rootDisk: \"root-{number}.img\"\n"
+        )
+    }
+    /// Registers it, with its container and closed. Its address, which is free.
+    pub async fn add(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        self.home.add(name, &Self::config(id, free, 7, lines));
+        let context = self.context(name);
+        let service = context.service();
+        let engine = self.engine.engines().engine(&service.holdings().unwrap().unwrap().place).unwrap();
+        let described = engine.describe().await.unwrap();
+        service.update_holdings(|holdings| holdings.engine_id = described.id).unwrap();
+        self.make(name, &service.spec().unwrap().unwrap()).await;
+        free
+    }
+    /// Tag and container of a version, as `vm apply` makes them.
+    pub async fn make(&self, name: &str, spec: &Spec) -> Site {
+        let context = self.context(name);
+        let site = site(&context).await.unwrap();
+        let tag = context.service().names().image_tag(&spec.image_id).unwrap();
+        site.engine.tag(&spec.image_id, &tag).await.unwrap();
+        objects::create(&site, context.service(), spec).await.unwrap();
+        site
+    }
+    /// Its address, as a login opens it: nothing runs yet.
+    pub async fn open(&self, name: &str) {
+        let service = self.store.service(name).unwrap();
+        service.update_holdings(|holdings| holdings.opener = Some(Kind::Resident)).unwrap();
+        self.openers.instead.as_ref().unwrap().open(service, &service.spec().unwrap().unwrap()).await.unwrap();
+    }
+    pub async fn start(&self, name: &str) -> Result<Started> {
+        self.start_until(name, &CancellationToken::new()).await
+    }
+    pub async fn start_until(&self, name: &str, cancel: &CancellationToken) -> Result<Started> {
+        let settings = admission::recorded(self.store.service(name)?)?;
+        switch::bring_up(&self.context(name), &self.openers, Purpose::Start, &settings, cancel).await
+    }
+    /// `commands::stop` without the status that it answers with.
+    pub async fn stop(&self, name: &str) -> Result<()> {
+        let (context, service) = (self.context(name), self.store.service(name)?);
+        switch::note(service, "vm stop", "stopping")?;
+        let off = switch::end(&context, &self.openers, &CancellationToken::new()).await;
+        let off = off.and_then(|_lifecycle| switch::note(service, "vm stop", "stopped"));
+        switch::ended(service, &off);
+        off
+    }
+    /// `None`: its address is closed.
+    pub async fn report(&self, name: &str) -> Option<driver::Report> {
+        let report = self.host.command(resident::Command::Status { service: name.into() }).await.ok()?;
+        Some(serde_json::from_value(report).unwrap())
+    }
+    pub async fn is_asleep(&self, name: &str) -> bool {
+        self.report(name).await.is_some_and(|report| report.state.is_empty())
+    }
+    pub fn outcome(&self, name: &str) -> Option<Outcome> {
+        self.store.service(name).unwrap().read(Record::Outcome).unwrap()
+    }
+    pub fn promised(&self, name: &str) -> bool {
+        self.store.service(name).unwrap().read::<On>(Record::On).unwrap().is_some()
+    }
+    /// What each start of its container left in the root disk; whether it runs.
+    pub fn container(&self, name: &str) -> (bool, Vec<String>) {
+        let service = self.store.service(name).unwrap();
+        let container = service.names().name(&Object::Service(service.spec().unwrap().unwrap().number));
+        self.engine.snapshot().containers.remove(&container).unwrap_or_default()
+    }
+    /// Containers of the engine that run or are helpers.
+    pub fn busy(&self) -> Vec<String> {
+        let containers = self.engine.snapshot().containers;
+        containers.into_iter().filter(|(_, (running, _))| *running).map(|(name, _)| name).collect()
+    }
+    pub async fn docker(&self, name: &str) -> Engine {
+        reach(&self.context(name)).await.unwrap().0
+    }
+}
+/// A client whose connection the service has answered.
+pub async fn client(address: SocketAddr) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream.write_all(b"ping").await?;
+    let mut answer = [0; 4];
+    let read = tokio::time::timeout(Duration::from_secs(20), stream.read_exact(&mut answer));
+    read.await.map_err(|_| std::io::ErrorKind::TimedOut)??;
+    assert_eq!(&answer, b"ping");
+    Ok(stream)
+}
+/// Within 20 s; `what` names it when it does not come.
+pub async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+    for _ in 0..1000 {
+        if is_so().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("not within 20 s: {what}");
+}

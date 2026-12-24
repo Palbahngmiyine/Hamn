@@ -1,0 +1,120 @@
+use super::{
+    bench::{Bench, client},
+    *,
+};
+use crate::service::fake_engine::{How, When};
+use futures_util::StreamExt;
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn helper_is_loaded_again() {
+    let (bench, web) = Bench::on("w-pruned").await;
+    bench.stop("web").await.unwrap();
+    let there = bench.engine.snapshot().tags;
+    let helper = there.iter().find(|tag| tag.starts_with("hamn/helper")).unwrap();
+    bench.docker("web").await.untag(helper).await.unwrap();
+    bench.open("web").await;
+    client(web).await.unwrap();
+    assert_eq!(bench.engine.snapshot().tags, there);
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn other_engine_confirms_nothing() {
+    let (bench, _web) = Bench::on("w-other").await;
+    bench.engine.info("ID", "another".into());
+    let failure = bench.stop("web").await.unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    assert!(bench.promised("web"));
+    assert_eq!(bench.store.service("web").unwrap().operation().status, "failed");
+}
+
+/// Its run was killed: the container went on with nobody to read its output.
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn gap_is_noted() {
+    let bench = Bench::new("w-gap").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let container = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+    bench.docker("web").await.start(&container).await.unwrap();
+    bench.open("web").await;
+    client(web).await.unwrap();
+    let logs = bench.store.service("web").unwrap().dir().join("logs");
+    let (lines, _) = output::tail(&logs, 50).unwrap();
+    assert_eq!(lines.iter().filter(|line| line.contains("output was not received")).count(), 1, "{lines:?}");
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn clean_gives_up() {
+    let (bench, _web) = Bench::on("w-gives-up").await;
+    bench.engine.fail("GET /containers/json", 1, When::Before, How::Hold);
+    let begun = std::time::Instant::now();
+    let failure = clean(&bench.context("web"), GRACE, Duration::from_secs(1), Probes::Leave).await.err().unwrap();
+    assert_eq!(failure.code, "outcomeUnknown");
+    assert!(begun.elapsed() < Duration::from_secs(5) && bench.promised("web"));
+}
+
+/// Each request of a wake fails in turn, before and after its effect. Then
+/// `vm stop` leaves nothing that runs, and the service answers afterwards.
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn every_request_may_fail() {
+    let (bench, _web) = Bench::on("w-count").await;
+    bench.stop("web").await.unwrap();
+    let before = bench.engine.requests().len();
+    bench.start("web").await.unwrap();
+    let requests = bench.engine.requests().len() - before;
+    assert!(requests > 5);
+    let ways = [(When::Before, How::Drop), (When::After, How::Drop), (When::Before, How::Status(500, "no"))];
+    let cases =
+        (1..=requests).flat_map(|nth| ways.iter().enumerate().map(move |(way, (when, how))| (nth, way, when, how)));
+    futures_util::stream::iter(cases)
+        .for_each_concurrent(16, |(nth, way, when, how)| async move {
+            let shown = format!("request {nth}, {when:?} {how:?}");
+            let (bench, web) = Bench::on(&format!("w-{nth}-{way}")).await;
+            bench.stop("web").await.unwrap();
+            let networks = bench.engine.snapshot().networks;
+            bench.engine.fail("", nth, *when, how.clone());
+            // It may succeed: some answers are asked for again.
+            let _ = bench.start("web").await;
+            bench.stop("web").await.unwrap_or_else(|failure| panic!("{shown}: {failure:?}"));
+            assert_eq!((bench.busy(), bench.promised("web")), (Vec::new(), false), "{shown}");
+            assert_eq!(bench.engine.snapshot().networks, networks, "{shown}");
+            assert!(!bench.container("web").1.is_empty(), "{shown}: the root disk is another one");
+            bench.start("web").await.unwrap_or_else(|failure| panic!("{shown}: {failure:?}"));
+            client(web).await.unwrap();
+        })
+        .await;
+}
+
+/// The program takes what a service gives it and nothing else (13.12).
+#[test]
+fn a_helper_can_do_nothing_else() {
+    let home = crate::service::store::TestHome::new("w-body");
+    let config = crate::service::store::TestHome::CONFIG;
+    home.add("db", &config.replace("port: 80", "port: 5432").replace(":18080", ":18081"));
+    home.add("web", &config.replace("cpus: 1", "cpus: 1\nconnects: [db]"));
+    let service = home.store.service("web").unwrap();
+    let body = |object| {
+        let spec = service.spec().unwrap().unwrap();
+        helper_command(service, &spec, "c0ffee", &object).unwrap()
+    };
+    let (command, network, addresses) = body(Object::InnerHelper);
+    assert_eq!((command.join(" ").as_str(), network.as_str()), ("inner 80", "container:c0ffee"));
+    assert!(addresses.is_empty());
+    let (command, network, addresses) = body(Object::OuterHelper);
+    assert_eq!(command, ["outer", &format!("{}:5432=db", addresses[0])]);
+    assert_eq!(network, service.names().name(&Object::Network));
+    let body = helper_body(service, "sha256:1", &Object::OuterHelper, (command, network, addresses));
+    let host = body.host_config.unwrap();
+    assert_eq!(host.cap_drop.unwrap(), ["ALL"]);
+    assert_eq!(host.security_opt.unwrap(), ["no-new-privileges"]);
+    assert_eq!((host.readonly_rootfs, host.auto_remove, host.pids_limit), (Some(true), Some(true), Some(16)));
+    assert!(body.exposed_ports.is_none() && host.port_bindings.is_none() && host.binds.is_none());
+}
+
+#[test]
+fn random_bytes_differ() {
+    assert_ne!(random::<16>().unwrap(), random::<16>().unwrap());
+}

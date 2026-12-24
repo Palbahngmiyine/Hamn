@@ -113,7 +113,8 @@ pub async fn bring_up(
     }
     .await;
     let released = release(context, &opener, &spec, &token, result.is_ok() || was_open).await;
-    if !result.as_ref().is_err_and(|failure| failure.code == "stopped") {
+    // operation.json is about the command that stopped it then.
+    if service.operation().operation == operation {
         ended(service, &result);
     }
     match (result, released) {
@@ -217,6 +218,7 @@ async fn answered(
     cancel: &CancellationToken,
 ) -> Result<Outcome> {
     let name = service.name;
+    let stopped = || Failure::new("stopped", format!("another command stopped service {name} while it started"));
     let woken = Instant::now();
     let within = MARGIN + WAKE * (1 + targets as u32);
     let (mut look, mut asleep) = (woken + Duration::from_secs(1), false);
@@ -224,10 +226,11 @@ async fn answered(
         if let Some(outcome) = service.read::<Outcome>(Record::Outcome)?
             && outcome.token.as_deref() == Some(token)
         {
-            return Ok(outcome);
+            // Neither an answer nor a failure: the run was told to stop.
+            return if outcome.result == "none" { Err(stopped()) } else { Ok(outcome) };
         }
         if service.read::<Start>(Record::Start)?.is_none_or(|start| start.token != token) {
-            return Err(Failure::new("stopped", format!("another command stopped service {name} while it started")));
+            return Err(stopped());
         }
         // Not each time: it can cost a process.
         if Instant::now() >= look {
@@ -407,7 +410,8 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome) -> Failure {
     let why = match reason {
         Some("lock") => "another command held it for too long",
         Some("prepare") => "what it needs could not be prepared",
-        Some("admission") => "this computer has no room for it",
+        Some("admission") if outcome.result == "refused" => "this computer has no room for it",
+        Some("admission") => "it cannot be told whether this computer has room for it",
         Some("backoff") => "it waits after earlier failures",
         Some("vm") => "its container did not start or went off",
         Some("guest") => "the connection to its container failed",

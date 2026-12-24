@@ -1,0 +1,222 @@
+use super::*;
+use crate::service::{
+    fake_engine::App,
+    policy::identity::Home,
+    store::{Store, TestHome},
+    wake::bench::{Bench, client, until},
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+fn seconds(count: u64) -> App {
+    App { ready_after: Some(Duration::from_secs(count)), ..App::default() }
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn looks_again_under_the_lock() {
+    let bench = Bench::new("s-again").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let held = bench.store.try_lock(LockName::Lifecycle("web".into())).unwrap().unwrap();
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        service.set_config(&Bench::config(&bench.app, web, 7, "idleSeconds: 61")).unwrap();
+        drop(held);
+    };
+    let (started, ()) = tokio::join!(bench.start("web"), change);
+    assert!(started.unwrap().launched);
+    assert_eq!(bench.report("web").await.unwrap().version, service.version().unwrap());
+    // The same version runs: nothing to do.
+    assert!(!bench.start("web").await.unwrap().launched);
+    assert_eq!(bench.container("web").1.len(), 1);
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn stop_wins() {
+    let bench = Bench::new("s-stop").await;
+    bench.engine.app(seconds(1));
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let stop = async {
+        until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+        bench.stop("web").await
+    };
+    let (started, stopped) = tokio::join!(bench.start("web"), stop);
+    stopped.unwrap();
+    assert!(started.is_err());
+    assert!(client(web).await.is_err() && bench.report("web").await.is_none());
+    assert_eq!((bench.busy(), bench.promised("web")), (Vec::new(), false));
+    let operation = bench.store.service("web").unwrap().operation();
+    let told = (operation.operation.as_str(), operation.phase.as_str(), operation.status.as_str());
+    assert_eq!(told, ("vm stop", "stopped", "completed"));
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn older_start_closes_nothing() {
+    let bench = Bench::new("s-older").await;
+    bench.engine.app(seconds(1));
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let cancel = CancellationToken::new();
+    let newer = async {
+        until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+        // The run of the first has the lock, for which the second waits.
+        let cancelled = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        };
+        tokio::join!(bench.start("web"), cancelled).0
+    };
+    let (older, newer) = tokio::join!(bench.start_until("web", &cancel), newer);
+    assert_eq!(older.err().unwrap().code, "cancelled");
+    newer.unwrap();
+    client(web).await.unwrap();
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn a_start_that_fails_closes_what_it_opened() {
+    let bench = Bench::new("s-fails").await;
+    bench.engine.app(App { ready_after: None, ..App::default() });
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let failure = bench.start("web").await.err().unwrap();
+    assert_eq!((failure.code.as_str(), &failure.details.unwrap()["waitedForPort"]), ("operationFailed", &json!(80)));
+    assert!(client(web).await.is_err() && bench.report("web").await.is_none());
+    // One that was open before stays.
+    bench.open("web").await;
+    bench.start("web").await.err().unwrap();
+    assert!(bench.report("web").await.is_some());
+}
+
+/// Whatever cannot be read, the address is closed and the run ends its
+/// container. Without the record of the engine nothing confirms it.
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn damaged_records() {
+    for (label, file, is_confirmed) in [
+        ("s-config", "config.yaml", true),
+        ("s-record", "service-replacement.json", true),
+        ("s-engine", "service-engine.json", false),
+    ] {
+        let (bench, web) = Bench::on(label).await;
+        let service = bench.store.service("web").unwrap();
+        std::fs::write(service.dir().join(file), "{").unwrap();
+        let stopped = bench.stop("web").await;
+        let code = stopped.err().map(|failure| failure.code);
+        assert_eq!(code.as_deref(), if is_confirmed { None } else { Some("recordInvalid") }, "{file}");
+        assert!(client(web).await.is_err(), "{file}");
+        assert!(bench.busy().is_empty(), "{file}");
+    }
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn other_home() {
+    let (bench, web) = Bench::on("s-home").await;
+    let home = Home::new("1000", bench.store.root.as_os_str().as_encoded_bytes(), Some("another"));
+    let store = Arc::new(Store { root: bench.store.root.clone(), home, system: bench.store.system });
+    let context = Context { store: store.clone(), ..bench.context("web") };
+    let failure = end(&context, &bench.openers, &CancellationToken::new()).await.err().unwrap();
+    for hash in [store.home.to_string(), bench.store.home.to_string()] {
+        assert!(failure.message.contains(&hash), "{}", failure.message);
+    }
+    assert!(client(web).await.is_err());
+}
+
+#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[tokio::test]
+async fn too_much_memory() {
+    let bench = Bench::new("s-memory").await;
+    bench.add("db", &bench.app, "idleSeconds: 60").await;
+    bench.add("web", &bench.app, "idleSeconds: 60\nconnects: [db]").await;
+    let both = |started: &Started| started.warnings.iter().any(|warning| warning.contains("256 MiB"));
+    bench.engine.info("MemTotal", (200_u64 << 20).into());
+    let started = bench.start("web").await.unwrap();
+    assert!(both(&started), "{:?}", started.warnings);
+    assert_eq!(started.targets, [("db".to_owned(), "registered", None)]);
+    assert!(bench.is_asleep("db").await);
+    bench.stop("web").await.unwrap();
+    bench.engine.info("MemTotal", (256_u64 << 20).into());
+    let started = bench.start("web").await.unwrap();
+    assert!(!both(&started), "{:?}", started.warnings);
+    assert_eq!(started.targets, [("db".to_owned(), "unchanged", None)]);
+}
+
+fn failure(label: &str, outcome: Outcome) -> Failure {
+    let home = TestHome::new(label);
+    home.add("web", TestHome::CONFIG);
+    let service = home.store.service("web").unwrap();
+    refused(service, &service.spec().unwrap().unwrap(), &outcome)
+}
+
+/// A client of macOS reads the refusal itself in the details.
+#[test]
+fn a_refusal_has_the_measurement_as_its_details() {
+    let refusal = json!({"admission": "refused"});
+    let outcome = Outcome {
+        result: "refused".into(),
+        reason: Some("admission".into()),
+        message: Some("no room".into()),
+        refusal: Some(refusal.clone()),
+        ..Outcome::default()
+    };
+    let failure = failure("s-refused", outcome);
+    assert_eq!((failure.code.as_str(), failure.details), ("admissionRefused", Some(refusal)));
+    assert!(failure.message.ends_with(": no room"), "{}", failure.message);
+}
+
+#[test]
+fn a_failure_before_the_program_ran_has_no_output() {
+    let outcome = Outcome {
+        result: "failed".into(),
+        reason: Some("prepare".into()),
+        message: Some("no engine".into()),
+        ..Outcome::default()
+    };
+    let failure = failure("s-failed", outcome);
+    assert_eq!(failure.message, "service web did not answer: what it needs could not be prepared: no engine");
+    let details = failure.details.unwrap();
+    // Those of start_details in host/service/failure.c.
+    let mut members = vec![
+        "stage",
+        "rolledBack",
+        "previousRunning",
+        "output",
+        "waitedForPort",
+        "listening",
+        "exitCode",
+        "exitSignal",
+        "oom",
+        "dataDiskNotRolledBack",
+    ];
+    let mut told: Vec<_> = details.as_object().unwrap().keys().collect();
+    members.sort();
+    told.sort();
+    assert_eq!(told, members);
+    assert_eq!((&details["output"], &details["waitedForPort"]), (&json!([]), &Value::Null));
+}
+
+#[test]
+fn an_address_is_written_as_in_the_definition() {
+    assert_eq!(address(&Listen { ipv6: false, port: 80 }), "127.0.0.1:80");
+    assert_eq!(address(&Listen { ipv6: true, port: 80 }), "[::1]:80");
+}
+
+#[test]
+fn a_start_gives_way_to_a_replacement_and_a_replacement_to_a_stop() {
+    let home = TestHome::new("s-allowed");
+    home.add("web", TestHome::CONFIG);
+    let service = home.store.service("web").unwrap();
+    let since_ms = super::super::clock::wall_ms();
+    let code = |purpose| allowed(service, purpose).err().map(|failure| failure.code);
+    for purpose in [Purpose::Start, Purpose::Replace { since_ms }, Purpose::Restore { since_ms }] {
+        assert_eq!(code(purpose), None);
+    }
+    note(service, "vm stop", "stopping").unwrap();
+    assert_eq!(code(Purpose::Start), None);
+    assert_eq!(code(Purpose::Replace { since_ms }).as_deref(), Some("stopped"));
+    assert_eq!(code(Purpose::Restore { since_ms }).as_deref(), Some("stopped"));
+    let _replacing = home.store.try_lock(LockName::Replacing("web".into())).unwrap().unwrap();
+    assert_eq!(code(Purpose::Start).as_deref(), Some("conflict"));
+}

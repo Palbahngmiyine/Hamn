@@ -4,7 +4,7 @@
 use super::{
     address::Openers,
     admission,
-    engine::Engine,
+    engine::{Engine, Reach},
     objects,
     policy::{
         Definition, Field,
@@ -20,7 +20,6 @@ use super::{
 use crate::{
     model::{Failure, Result},
     platform::{self, Platform},
-    private_files,
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -261,8 +260,7 @@ async fn register(
             }
         });
     }
-    private_files::remove(&service.dir().join("deleted"))
-        .map_err(|error| Failure::new("operationFailed", format!("cannot remove the mark of a deleted service: {error}")))
+    service.set_deleted(false)
 }
 /// Requirement 13.17: a service that is recorded on another engine is refused,
 /// with both addresses, unless that engine is reached and has neither a
@@ -276,8 +274,10 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
         Failure::new(
             "conflict",
             format!(
-                "service {} is registered on the engine at {:?} and this one is at {wanted:?}: {why}; to change the engine, use vm delete first",
-                context.name, holdings.place
+                "service {} is registered on {} and not on {}: {why}; to change the engine, use vm delete first",
+                context.name,
+                Reach::Place(holdings.place.clone()),
+                Reach::Place(wanted.clone())
             ),
         )
     };
