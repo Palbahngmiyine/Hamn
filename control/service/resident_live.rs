@@ -71,8 +71,13 @@ impl Live {
     fn vm(&self, place: Where, verb: &str, name: &str) -> Value {
         Self::end(self.begin(place, verb, name)).unwrap_or_else(|error| panic!("vm {verb} {name}: {error}"))
     }
-    /// Its port. `lines`: further keys.
+    /// Registered. Its port. `lines`: further keys.
     fn add(&mut self, place: Where, name: &str, listens: bool, lines: &str) -> (String, u16) {
+        let (name, port) = self.define(name, listens, lines);
+        self.vm(place, "apply", &name);
+        (name, port)
+    }
+    fn define(&mut self, name: &str, listens: bool, lines: &str) -> (String, u16) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let name = format!("{name}-{}", std::process::id());
         let image = setting("HAMN_SERVICE_TEST_IMAGE");
@@ -84,7 +89,6 @@ impl Live {
         );
         fs::write(self.home.join(format!("{name}.yaml")), text).unwrap();
         self.names.push(name.clone());
-        self.vm(place, "apply", &name);
         (name, port)
     }
     /// `service-host` or `service-run` of this home.
@@ -229,8 +233,8 @@ fn a_home_that_systemd_cannot_serve_has_the_process() {
     live.vm(Here, "stop", &web);
     assert!(is_refused(port));
 
-    let (login, port) = live.add(Here, "oddlogin", true, "  idleSeconds: 10\n  atLogin: true\n");
-    let refused = Live::end(live.begin(Here, "start", &login)).unwrap_err();
+    let (login, port) = live.define("oddlogin", true, "  idleSeconds: 10\n  atLogin: true\n");
+    let refused = Live::end(live.begin(Here, "apply", &login)).unwrap_err();
     assert!(refused.contains("atLogin") && is_refused(port), "{refused}");
 }
 

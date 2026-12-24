@@ -16,6 +16,7 @@ mod kills;
 mod output;
 mod paths;
 mod proxy;
+mod registration;
 mod replace;
 mod together;
 
@@ -56,6 +57,7 @@ pub fn main(filters: &[String]) -> ExitCode {
         address::scenarios(),
         output::scenarios(),
         replace::scenarios(),
+        registration::scenarios(),
         disposable::scenarios(),
     ];
     let mut chosen: Vec<Scenario> = all.into_iter().flatten().collect();
@@ -128,7 +130,8 @@ fn run<'a>(lab: &Lab, group: &[&'a Scenario], workers: usize) -> Vec<&'a str> {
     })
 }
 
-/// The name of an image is `REPOSITORY:PID` of the suite that loaded it.
+/// The name of an image is `REPOSITORY:PID` of the suite that loaded it, or
+/// `REPOSITORY-LABEL:PID` for that of one scenario.
 const REPOSITORY: &str = "hamn-lx";
 
 impl Lab {
@@ -163,7 +166,8 @@ impl Lab {
         let images = self.engine.get("/images/json").expect("a list");
         let tags = images.as_array().into_iter().flatten().filter_map(|image| image["RepoTags"].as_array()).flatten();
         for tag in tags.filter_map(|tag| tag.as_str()) {
-            if tag.strip_prefix(REPOSITORY).and_then(|tag| tag.strip_prefix(':')).is_some_and(is_gone) {
+            let ours = tag.strip_prefix(REPOSITORY).filter(|rest| rest.starts_with([':', '-']));
+            if ours.and_then(|rest| rest.split_once(':')).is_some_and(|(_, pid)| is_gone(pid)) {
                 self.engine.change("DELETE", &format!("/images/{tag}"));
             }
         }

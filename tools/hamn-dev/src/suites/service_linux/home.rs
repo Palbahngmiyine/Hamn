@@ -57,6 +57,8 @@ impl Got {
 const CLIENT: Duration = Duration::from_secs(120);
 const COMMAND: Duration = Duration::from_secs(240);
 pub const IDLE: u64 = 10;
+/// For `define`.
+pub const DATA: &str = "  data: {mountPoint: /data, sizeGiB: 1}\n";
 
 pub struct Home<'a> {
     pub lab: &'a Lab,
@@ -163,14 +165,16 @@ impl<'a> Home<'a> {
         assert!(text.contains(from), "no {from:?} in {text}");
         fs::write(path, text.replace(from, to)).expect("write a definition");
     }
-    /// `vm OPERATION` of `web`.
+    /// `vm OPERATION` of `web`; its options can follow the operation.
     pub fn begin_vm(&self, operation: &str) -> Begun {
         self.begin_vm_of("web", operation)
     }
     pub fn begin_vm_of(&self, name: &str, operation: &str) -> Begun {
         let file = self.path.join(format!("{name}.yaml"));
-        let mut words = vec!["vm", operation, "--profile", name];
-        if operation == "apply" {
+        let mut words = vec!["vm"];
+        words.extend(operation.split(' '));
+        words.extend(["--profile", name]);
+        if words[1] == "apply" {
             words.extend(["--file", file.to_str().expect("a path of this suite")]);
         }
         if !matches!(operation, "status" | "logs") {
@@ -212,6 +216,11 @@ impl<'a> Home<'a> {
             let shown = systemctl(&["show", "--property=ActiveState", "--value", &self.unit("service")]);
             matches!(String::from_utf8_lossy(&shown.stdout).trim(), "inactive" | "failed")
         }
+    }
+    /// Names of its data volumes.
+    pub fn volumes(&self) -> Vec<String> {
+        let volumes = self.engine.labelled("/volumes?", &self.hash().expect("a registered service"));
+        volumes.iter().filter_map(|volume| volume["Name"].as_str()).map(str::to_owned).collect()
     }
     pub fn folder(&self) -> PathBuf {
         self.path.join(".hamn/web")

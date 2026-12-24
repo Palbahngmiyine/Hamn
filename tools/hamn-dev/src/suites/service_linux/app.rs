@@ -2,7 +2,7 @@
 //! container, with the libraries of the computer that it was started on, so the
 //! suite needs no compiler, no base image and no download.
 use super::engine::Engine;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
@@ -32,6 +32,10 @@ pub fn command(mode: &[&str]) -> Vec<String> {
 
 /// Loads the image under `tag` and gives its ID.
 pub fn load(engine: &Engine, tag: &str) -> String {
+    load_with(engine, tag, "")
+}
+/// `lines`: of a Dockerfile, in the form of a query.
+pub fn load_with(engine: &Engine, tag: &str, lines: &str) -> String {
     let program = std::env::current_exe().expect("this program");
     let output = Command::new("ldd").arg(&program).output().expect("run ldd");
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -52,7 +56,7 @@ pub fn load(engine: &Engine, tag: &str) -> String {
     let archive = archive.into_inner().expect("write to memory");
     let (name, version) = tag.split_once(':').expect("a tag with a version");
     let environment = format!("ENV%20HAMN_DEV_FIXTURE%3D{FIXTURE}");
-    let path = format!("/images/create?fromSrc=-&repo={name}&tag={version}&changes={environment}");
+    let path = format!("/images/create?fromSrc=-&repo={name}&tag={version}&changes={environment}{lines}");
     let (status, answer) = engine.send("POST", &path, "application/x-tar", &archive);
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
     let image = engine.get(&format!("/images/{tag}/json")).expect("the image that was just loaded");
@@ -65,8 +69,9 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// Every request is a GET of its own connection:
 /// `/` says at which start of the container it is answered, `/wait/S` the same
 /// after S seconds; `/big/N` has N bytes; `/print/N` writes N bytes to standard
-/// output first; `/keep/WORD` writes to the root disk and `/kept` reads it;
-/// `/env/NAME` has this variable;
+/// output first; `/keep/WORD` writes to the root disk and `/kept` reads it,
+/// `/store/WORD` and `/stored` do the same below `/data`; `/env/NAME` has this
+/// variable;
 /// `/ask/PATH` has what `db` answers to `/PATH`.
 pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     let mode = arguments.first().map_or("", String::as_str);
@@ -174,13 +179,12 @@ fn answer(mut client: TcpStream, start: u64) -> io::Result<()> {
     match name {
         "wait" => std::thread::sleep(Duration::from_secs(count() as u64)),
         "print" => print(count())?,
-        "keep" => OpenOptions::new().append(true).create(true).open("/kept")?.write_all(value.as_bytes())?,
+        "keep" => append("/kept", value)?,
+        "store" => append("/data/kept", value)?,
         "ask" => body = of_db(value)?,
         "env" => body = std::env::var(value).unwrap_or_default(),
-        "kept" => {
-            body.clear();
-            File::open("/kept")?.read_to_string(&mut body)?;
-        }
+        "kept" => body = fs::read_to_string("/kept")?,
+        "stored" => body = fs::read_to_string("/data/kept")?,
         _ => {}
     }
     let size = if name == "big" { count() } else { body.len() };
@@ -193,6 +197,10 @@ fn answer(mut client: TcpStream, start: u64) -> io::Result<()> {
     client.shutdown(Shutdown::Write)?;
     // Closing with unread input would reset the connection.
     io::copy(&mut head, &mut io::sink()).map(drop)
+}
+
+fn append(path: &str, word: &str) -> io::Result<()> {
+    OpenOptions::new().append(true).create(true).open(path)?.write_all(word.as_bytes())
 }
 
 /// Numbered lines, so that a missing one is seen.

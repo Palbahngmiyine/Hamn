@@ -3,11 +3,11 @@
 //! disturbs nobody but itself.
 use super::app;
 use super::engine::Engine;
-use super::home::{Got, Home, Lab, clean_up, error, sudo, user, user_units};
+use super::home::{DATA, Got, Home, Lab, clean_up, error, sudo, user, user_units};
 use super::together::takes;
 use super::{Scenario, When, scenario};
 use serde_json::{Value, json};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,8 +18,10 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("second_engine", When::Shared, second_engine),
         scenario("second_engine_off", When::Alone, second_engine_off),
+        scenario("routes", When::Alone, routes),
         scenario("prunes", When::Alone, prunes),
         scenario("engine_off", When::Alone, engine_off),
+        scenario("a_look_starts_no_engine", When::Alone, a_look_starts_no_engine),
         scenario("never_sleeps/engine_restarts", When::Disposable, |lab| engine_restarts(lab, false)),
         scenario("never_sleeps/engine_restarts_with_live_restore", When::Disposable, |lab| engine_restarts(lab, true)),
         scenario("never_sleeps/engine_off_for_long", When::Disposable, engine_off_for_long),
@@ -81,16 +83,20 @@ impl SecondEngine {
         app::load(&this.engine, &lab.image);
         this
     }
+    /// PID of the process that keeps its namespaces.
+    fn holder(&self) -> String {
+        sudo(&["systemctl", "show", "--property=MainPID", "--value", &engine_units(&self.folder)[1]])
+    }
     fn start(&self) {
-        let [engine, holder] = engine_units(&self.folder);
-        let pid = sudo(&["systemctl", "show", "--property=MainPID", "--value", &holder]);
+        let engine = &engine_units(&self.folder)[0];
+        let pid = self.holder();
         // Shims and containers outlive it, as with the docker.service of Docker.
         // Where they do, the unit is still loaded and cannot be made again.
         let script = "systemctl start \"$1\" 2>/dev/null || exec systemd-run --quiet --collect --unit=\"$1\" \
                       --property=KillMode=process --property=Delegate=yes nsenter --target \"$2\" --mount --net \
                       dockerd --config-file \"$3/daemon.json\" --data-root \"$3/data\" --exec-root \"$3/exec\" \
                       --pidfile \"$3/pid\" --host \"unix://$3/docker.sock\"";
-        sudo(&["sh", "-c", script, "sh", &engine, &pid, &self.folder.display().to_string()]);
+        sudo(&["sh", "-c", script, "sh", engine, &pid, &self.folder.display().to_string()]);
         let began = Instant::now();
         while !self.engine.answers() {
             assert!(began.elapsed().as_secs() < 60, "the second engine does not answer; see journalctl -u {engine}");
@@ -116,12 +122,59 @@ impl Drop for SecondEngine {
 
 fn second_engine(lab: &Lab) {
     let second = SecondEngine::new(lab, false);
-    let home = second.home(lab, true).started();
+    let home = second.home(lab, true);
+    home.define("web", "serve 80", true, DATA);
+    let mut home = home.started();
+    home.get("/store/a").start();
     home.sleep_now();
     assert_eq!(home.get("/").start(), 2);
-    let of_first = lab.engine.containers(&home.hash().expect("a registered service"));
-    assert!(of_first.is_empty(), "{of_first:?}");
+    let of_first = |home: &Home| lab.engine.containers(&home.hash().expect("a registered service"));
+    assert!(of_first(&home).is_empty(), "{:?}", of_first(&home));
     home.stopped("after vm stop");
+
+    // `DOCKER_HOST` names another one now: no second service beside the first.
+    home.engine = lab.engine.clone();
+    let refused = error(home.vm("apply"));
+    assert_eq!(refused["code"], "conflict", "{refused}");
+    assert!(of_first(&home).is_empty());
+    // The commands of the service go to its own engine.
+    home.done("start");
+    assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()));
+
+    home.done("delete");
+    let moved = home.done("apply");
+    let data = second.engine.labelled("/volumes?", &home.hash().unwrap());
+    let name = data[0]["Name"].as_str().unwrap();
+    assert!(data.len() == 1 && moved["warnings"].to_string().contains(name), "{moved}");
+    home.done("start");
+    assert!(!matches!(home.get("/stored"), Got::Answer(200, _)));
+    home.done("delete --purge");
+    assert_eq!(second.engine.labelled("/volumes?", name.split('.').nth(1).unwrap()).len(), 1);
+}
+
+/// The computer of the engine has a route to every private address but the 16
+/// from 192.168.7.16 on: its LAN and a VPN, which the engine would take.
+fn routes(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let mut ranges = vec!["10.0.0.0/8".to_owned(), "172.16.0.0/12".to_owned()];
+    for prefix in 17..=28 {
+        let free = u32::from(Ipv4Addr::new(192, 168, 7, 16));
+        let beside = Ipv4Addr::from((free >> (32 - prefix) ^ 1) << (32 - prefix));
+        ranges.push(format!("{beside}/{prefix}"));
+    }
+    let script = "ip link add lan type dummy && ip link set lan up && for range; do ip route add \"$range\" dev lan || exit 1; done";
+    let pid = second.holder();
+    let mut command = vec!["nsenter", "--target", &pid, "--net", "sh", "-c", script, "sh"];
+    command.extend(ranges.iter().map(String::as_str));
+    sudo(&command);
+    let home = second.home(lab, true).started();
+    let networks = || home.engine.labelled("/networks?", &home.hash().expect("a registered service"));
+    assert_eq!(networks()[0]["IPAM"]["Config"][0]["Subnet"], "192.168.7.16/28");
+    home.define("other", "serve 80", true, "");
+    let refused = error(home.begin_vm_of("other", "apply").end());
+    assert!(refused["message"].as_str().unwrap().contains("in use"), "{refused}");
+    assert_eq!(networks().len(), 1);
+    assert!(!home.containers().iter().any(|container| container.name.contains(".other.")), "{:?}", home.containers());
 }
 
 /// What was started in another engine on this kernel counts while that engine is
@@ -183,20 +236,79 @@ fn prunes(lab: &Lab) {
     home.stopped("after vm stop");
 }
 
-/// A stop that the engine cannot confirm closes the address, ends all of Hamn
-/// in time, and says that it failed.
+/// What the engine cannot confirm closes the address, ends all of Hamn in time,
+/// says that it failed and removes nothing. `vm delete --forget` needs no engine,
+/// and the data is there for the next registration.
 fn engine_off(lab: &Lab) {
     let second = SecondEngine::new(lab, false);
-    let home = second.home(lab, true).started();
+    let home = second.home(lab, true);
+    home.define("web", "serve 80", true, DATA);
+    let home = home.started();
+    home.get("/store/a").start();
+    home.get("/keep/b").start();
+    for operation in ["stop", "reset", "delete", "delete --purge"] {
+        second.stop();
+        let began = Instant::now();
+        let error = error(home.vm(operation));
+        assert!(began.elapsed().as_secs() < 60, "vm {operation} took {:?}", began.elapsed());
+        assert!(error["message"].as_str().unwrap().contains("address is closed"), "{operation}: {error}");
+        home.refused(operation);
+        home.until("without a process of Hamn", 5, || home.processes().is_empty());
+        second.start();
+        home.done("start");
+        assert_eq!(home.get("/kept"), Got::Answer(200, "b".into()), "{operation}");
+        assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()), "{operation}");
+    }
+    let (hash, data) = (home.hash().unwrap(), home.volumes());
     second.stop();
-    let began = Instant::now();
-    let error = error(home.vm("stop"));
-    assert!(began.elapsed().as_secs() < 60, "vm stop took {:?}", began.elapsed());
-    assert!(error["message"].as_str().unwrap().contains("its address is closed"), "{error}");
-    home.refused("after vm stop");
-    home.until("without a process of Hamn", 5, || home.processes().is_empty());
+    let told = home.done("delete --forget");
+    assert!(told["warnings"].to_string().contains(&hash), "{told}");
+    home.refused("after vm delete --forget");
+    assert!(!home.folder().exists() && home.units().is_empty());
     second.start();
-    home.stopped("with the engine");
+    assert!(!second.engine.containers(&hash).is_empty());
+
+    let home = home.started();
+    assert_eq!(home.volumes(), data);
+    assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()));
+    home.done("delete --purge");
+    assert_eq!(second.engine.remove_all_of(&hash), Vec::<String>::new());
+}
+
+/// systemd holds the socket of an engine that is off, as `docker.socket` does.
+fn a_look_starts_no_engine(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let mut home = Home::new(lab, "held", "serve 80", true);
+    home.define("far", "serve 80", true, "");
+    let first = std::mem::replace(&mut home.engine, second.engine.clone());
+    home.done_of("far", "apply");
+    home.done_of("far", "start");
+    home.engine = first;
+    let home = home.started();
+    home.sleep_now();
+    second.stop();
+
+    let unit = format!("hamn-lx-{}-held", std::process::id());
+    let (socket, asked) = (second.folder.join("docker.sock"), second.folder.join("asked"));
+    let listen = format!("--socket-property=ListenStream={}", socket.display());
+    let unit_name = format!("--unit={unit}");
+    let marker = asked.display().to_string();
+    sudo(&["systemd-run", "--quiet", "--collect", &unit_name, &listen, "--socket-property=SocketMode=0666", "touch", &marker]);
+    let was_asked = || asked.exists();
+    let listed = home.begin(&["vm", "list"]).end();
+    let status = home.done_of("far", "status");
+    let got = home.get("/");
+    thread::sleep(Duration::from_secs(1));
+    let was_left_alone = !was_asked();
+    // Anybody who does connect is seen.
+    let connected = std::os::unix::net::UnixStream::connect(&socket).is_ok();
+    home.until("asked", 5, was_asked);
+    sudo(&["sh", "-c", "systemctl stop \"$1.socket\" \"$1.service\" 2>/dev/null; rm -f \"$2\"", "sh", &unit, &socket.display().to_string()]);
+    assert!(was_left_alone && connected, "{listed} {status}");
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(got.start(), 2);
+    second.start();
+    home.stopped_with("far", "after vm stop");
 }
 
 /// The state is asked of files and of the run, so this wakes nobody.

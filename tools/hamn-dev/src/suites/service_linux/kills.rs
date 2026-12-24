@@ -1,7 +1,7 @@
 //! A process of Hamn ends in the middle of what it does. `kill_at_each_step`
 //! goes through every request that it sends to the engine, once before the engine
 //! has it and once before Hamn has the answer.
-use super::home::{Begun, Got, Home, Lab, error};
+use super::home::{Begun, DATA, Got, Home, Lab, error};
 use super::proxy::At;
 use super::{Scenario, When, scenario};
 use std::ops::RangeInclusive;
@@ -27,11 +27,15 @@ pub fn scenarios() -> Vec<Scenario> {
     type Step<'a> = (&'a str, RangeInclusive<usize>, usize, &'a [At], fn(&Lab, &mut Lane));
     const ALL: usize = 99;
     let both = [At::Request, At::Answer];
-    let steps: [Step; 10] = [
+    let steps: [Step; 14] = [
         ("wake", 15..=ALL, 2, &both, wake_is_killed),
         ("wake_then_stop", 15..=ALL, 2, &both, wake_is_killed_then_stop),
         ("sleep", 5..=40, 4, &both, sleep_is_killed),
         ("apply", 15..=ALL, 2, &both, apply_is_killed),
+        ("change", 15..=ALL, 2, &both, change_is_killed),
+        ("reset", 15..=ALL, 2, &both, reset_is_killed),
+        ("delete", 5..=ALL, 2, &both, |lab, lane| delete_is_killed(lab, lane, "delete")),
+        ("purge", 5..=ALL, 2, &both, |lab, lane| delete_is_killed(lab, lane, "delete --purge")),
         ("start", 15..=ALL, 2, &both[..1], start_is_killed),
         ("first_start", 25..=ALL, 4, &both, first_start_is_killed),
         ("stop", 5..=ALL, 2, &both, stop_is_killed),
@@ -165,13 +169,77 @@ fn kill_command(home: &Home, operation: &str, nth: usize, at: At) -> Option<Stri
 fn apply_is_killed(lab: &Lab, lane: &mut Lane) {
     lane.go(|nth, at| {
         let home = Home::behind_proxy(lab, "apply", "serve 80", true);
+        home.define("web", "serve 80", true, DATA);
         let line = kill_command(&home, "apply", nth, at)?;
         let home = home.started();
+        assert_eq!(home.volumes().len(), 1, "{line}");
         // Nothing of the first attempt is left beside.
         home.container();
         let networks = home.engine.labelled("/networks?", &home.hash().expect("a registered service"));
         assert_eq!(networks.len(), 1, "{line}: {networks:?}");
         home.stopped(&line);
+        Some(line)
+    });
+}
+
+/// On, with data that the next kill may not take. One word more in it for each.
+fn with_data<'a>(lab: &'a Lab, label: &str) -> Home<'a> {
+    let home = Home::behind_proxy(lab, label, "serve 80", true);
+    home.define("web", "serve 80", true, DATA);
+    let home = home.started();
+    home.get("/store/a").start();
+    home
+}
+fn has_its_data(home: &Home, line: &str) {
+    home.done("start");
+    assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()), "{line}");
+    assert_eq!(home.volumes().len(), 1, "{line}");
+    home.container();
+}
+
+fn change_is_killed(lab: &Lab, lane: &mut Lane) {
+    let home = with_data(lab, "change");
+    lane.go(|nth, at| {
+        home.done("stop");
+        home.define("web", "serve 80", true, &format!("{DATA}  env: {{A: \"{nth}\"}}\n"));
+        let line = kill_command(&home, "apply", nth, at)?;
+        home.done("apply");
+        has_its_data(&home, &line);
+        Some(line)
+    });
+    has_its_data(&home, "at the end");
+}
+
+fn reset_is_killed(lab: &Lab, lane: &mut Lane) {
+    let home = with_data(lab, "reset");
+    lane.go(|nth, at| {
+        let line = kill_command(&home, "reset", nth, at)?;
+        home.done("reset");
+        has_its_data(&home, &line);
+        assert_eq!(home.get("/").start(), 1, "{line}");
+        Some(line)
+    });
+    has_its_data(&home, "at the end");
+}
+
+/// The same command again ends what the killed one began.
+fn delete_is_killed(lab: &Lab, lane: &mut Lane, operation: &str) {
+    let home = with_data(lab, if operation == "delete" { "delete" } else { "purge" });
+    let hash = home.hash().expect("a registered service");
+    lane.go(|nth, at| {
+        let line = kill_command(&home, operation, nth, at)?;
+        home.done(operation);
+        home.refused(&line);
+        assert!(home.engine.containers(&hash).is_empty() && home.engine.tags(&hash).is_empty(), "{line}");
+        assert!(home.engine.labelled("/networks?", &hash).is_empty(), "{line}");
+        let volumes = home.engine.labelled("/volumes?", &hash).len();
+        assert_eq!(volumes, usize::from(operation == "delete"), "{line}");
+        home.done("apply");
+        home.done("start");
+        if operation != "delete" {
+            home.get("/store/a").start();
+        }
+        has_its_data(&home, &line);
         Some(line)
     });
 }
