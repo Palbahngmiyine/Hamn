@@ -5,7 +5,7 @@ use super::{
     address::Openers,
     admission,
     engine::{Engine, Reach},
-    objects,
+    objects::{self, GRACE, Probes},
     policy::{
         Definition, Field,
         engine::{Address, local_address},
@@ -250,6 +250,11 @@ async fn register(
     .await;
     if let Err(failure) = made {
         let undone = async {
+            // Also a probe that the engine made and did not confirm.
+            let (known, within) = ([next.spec.number.clone()], Duration::from_secs(40));
+            objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
+                .await
+                .map_err(|fault| fault.failure("stop what was made"))?;
             objects::remove_all(engine, service, false).await?;
             objects::untag(engine, &tag).await
         };

@@ -2,7 +2,7 @@ use super::*;
 use crate::service::{
     fake_engine::{App, Image},
     store::{Record, TestHome},
-    wake::bench::{Bench, client, until},
+    wake::bench::{Bench, HURRY, client, until},
 };
 use std::net::SocketAddr;
 
@@ -16,7 +16,7 @@ struct Two {
 }
 impl Two {
     async fn new(label: &str, before: Before) -> Self {
-        let bench = Bench::new(label).await;
+        let bench = Bench::within(label, HURRY).await;
         let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
         match before {
             Before::Awake => drop(bench.start("web").await.unwrap()),
@@ -49,7 +49,7 @@ impl Two {
     }
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn forward_and_back() {
     for (index, before) in [Before::Awake, Before::Asleep, Before::Stopped].into_iter().enumerate() {
@@ -71,7 +71,7 @@ async fn forward_and_back() {
     }
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn one_that_does_not_fit_or_has_no_time_stops_nothing() {
     let two = Two::new("r-fits", Before::Awake).await;
@@ -88,7 +88,7 @@ async fn one_that_does_not_fit_or_has_no_time_stops_nothing() {
     assert_eq!(two.bench.container("web"), (true, two.bench.container("web").1[..1].to_vec()));
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn stop_during_a_replacement_wins() {
     let two = Two::new("r-stop", Before::Awake).await;
@@ -112,7 +112,7 @@ async fn stop_during_a_replacement_wins() {
 
 /// Killed after config.yaml was written. The version to go back to is the last
 /// one that answered.
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn left_replacement() {
     for (label, answered) in [("r-left", false), ("r-left-on", true)] {

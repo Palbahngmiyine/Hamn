@@ -226,13 +226,15 @@ async fn answered(
     let within = MARGIN + WAKE * (1 + targets as u32);
     let (mut look, mut asleep) = (woken + Duration::from_secs(1), false);
     loop {
+        // In this order: the outcome is there before anyone removes the record.
+        let start = service.read::<Start>(Record::Start)?;
         if let Some(outcome) = service.read::<Outcome>(Record::Outcome)?
             && outcome.token.as_deref() == Some(token)
         {
             // Neither an answer nor a failure: the run was told to stop.
             return if outcome.result == "none" { Err(stopped()) } else { Ok(outcome) };
         }
-        if service.read::<Start>(Record::Start)?.is_none_or(|start| start.token != token) {
+        if start.is_none_or(|start| start.token != token) {
             return Err(stopped());
         }
         // Not each time: it can cost a process.

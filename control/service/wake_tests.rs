@@ -5,7 +5,7 @@ use super::{
 use crate::service::fake_engine::{How, When};
 use futures_util::StreamExt;
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn helper_is_loaded_again() {
     let (bench, web) = Bench::on("w-pruned").await;
@@ -18,7 +18,7 @@ async fn helper_is_loaded_again() {
     assert_eq!(bench.engine.snapshot().tags, there);
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn other_engine_confirms_nothing() {
     let (bench, _web) = Bench::on("w-other").await;
@@ -30,7 +30,7 @@ async fn other_engine_confirms_nothing() {
 }
 
 /// Its run was killed: the container went on with nobody to read its output.
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn gap_is_noted() {
     let bench = Bench::new("w-gap").await;
@@ -44,7 +44,7 @@ async fn gap_is_noted() {
     assert_eq!(lines.iter().filter(|line| line.contains("output was not received")).count(), 1, "{lines:?}");
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn clean_gives_up() {
     let (bench, _web) = Bench::on("w-gives-up").await;
@@ -57,7 +57,7 @@ async fn clean_gives_up() {
 
 /// Each request of a wake fails in turn, before and after its effect. Then
 /// `vm stop` leaves nothing that runs, and the service answers afterwards.
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn every_request_may_fail() {
     let (bench, _web) = Bench::on("w-count").await;

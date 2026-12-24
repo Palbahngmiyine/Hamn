@@ -3,7 +3,7 @@ use crate::service::{
     fake_engine::App,
     policy::identity::Home,
     store::{Store, TestHome},
-    wake::bench::{Bench, client, until},
+    wake::bench::{Bench, HURRY, client, until},
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ fn seconds(count: u64) -> App {
     App { ready_after: Some(Duration::from_secs(count)), ..App::default() }
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn looks_again_under_the_lock() {
     let bench = Bench::new("s-again").await;
@@ -32,7 +32,7 @@ async fn looks_again_under_the_lock() {
     assert_eq!(bench.container("web").1.len(), 1);
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn stop_wins() {
     let bench = Bench::new("s-stop").await;
@@ -52,7 +52,7 @@ async fn stop_wins() {
     assert_eq!(told, ("vm stop", "stopped", "completed"));
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn older_start_closes_nothing() {
     let bench = Bench::new("s-older").await;
@@ -83,10 +83,10 @@ async fn older_start_closes_nothing() {
     client(web).await.unwrap();
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn a_start_that_fails_closes_what_it_opened() {
-    let bench = Bench::new("s-fails").await;
+    let bench = Bench::within("s-fails", HURRY).await;
     bench.engine.app(App { ready_after: None, ..App::default() });
     let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
     let failure = bench.start("web").await.err().unwrap();
@@ -100,7 +100,7 @@ async fn a_start_that_fails_closes_what_it_opened() {
 
 /// Whatever cannot be read, the address is closed and the run ends its
 /// container. Without the record of the engine nothing confirms it.
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn damaged_records() {
     for (label, file, is_confirmed) in [
@@ -119,7 +119,7 @@ async fn damaged_records() {
     }
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn other_home() {
     let (bench, web) = Bench::on("s-home").await;
@@ -133,7 +133,7 @@ async fn other_home() {
     assert!(client(web).await.is_err());
 }
 
-#[ignore = "P5: needs the bodies of engine, streams and probe"]
+#[ignore = "P5: needs the bodies of probe"]
 #[tokio::test]
 async fn too_much_memory() {
     let bench = Bench::new("s-memory").await;

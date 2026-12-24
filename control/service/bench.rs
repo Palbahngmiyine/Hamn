@@ -16,8 +16,12 @@ use tokio::{
     net::TcpStream,
 };
 
-pub const LIMITS: MachineLimits =
-    MachineLimits { lock_wait_ms: 3000, ready_ms: 2000, stop_ms: 1500, force_stop_ms: 1500, hold_ms: 100 };
+/// How long a service has to answer where a test waits for the end of that. The
+/// others have the time of the product, whatever else this computer does.
+pub const HURRY: u64 = 2000;
+fn limits(ready_ms: u64) -> MachineLimits {
+    MachineLimits { ready_ms, stop_ms: 1500, force_stop_ms: 1500, hold_ms: 100, ..driver::LIMITS }
+}
 
 pub struct Bench {
     pub engine: FakeEngine,
@@ -37,11 +41,13 @@ impl Bench {
         (bench, web)
     }
     pub async fn new(label: &str) -> Self {
+        Self::within(label, driver::LIMITS.ready_ms).await
+    }
+    pub async fn within(label: &str, ready_ms: u64) -> Self {
         let (engine, home) = (FakeEngine::start().await, TestHome::new(label));
         let app = engine.image("app", Image::default());
-        let store =
-            Arc::new(Store { root: home.store.root.clone(), home: home.store.home.clone(), system: home.store.system });
-        let host = Resident::new(store.clone(), engine.engines(), LIMITS);
+        let store = home.store.clone();
+        let host = Resident::new(store.clone(), engine.engines(), limits(ready_ms));
         let openers = Openers { instead: Some(Opener::Here(host.clone())) };
         Self { engine, app, store, openers, host, home }
     }
