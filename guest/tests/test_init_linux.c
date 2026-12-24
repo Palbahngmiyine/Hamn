@@ -6,9 +6,11 @@
  *
  *   test_init_linux HAMN_INIT SERVICE_FIXTURE
  *
- * Needs root, cgroup v2, `ip` and `nft`. Moves this process and its
- * neighbours in the current cgroup to a child group while it runs, when the
- * memory controller is not yet available below it. Everything it makes is below one
+ * Needs root, cgroup v2, `ip`, `nft` and `ping`. Its cgroup is at the top of the
+ * hierarchy that it sees, and not below its own: systemd stops a unit when the
+ * kernel ends a process below it for want of memory, which is a case here. In a
+ * container the top has processes; they are in a child group while it runs, when
+ * the memory controller is not yet available. Everything it makes is below one
  * fresh temporary directory and one cgroup, removed at the end; the processes
  * it starts die with it.
  */
@@ -48,8 +50,7 @@ static const char *scenario = "";
 static const char *init_path, *fixture_path;
 static char work[128];
 static char cgroup_base[300];
-static char cgroup_parent[280];
-static int moved;              /* the neighbours are in the child group */
+static int moved;              /* the processes at the top are in LEAF */
 
 static void fail_at(int line, const char *text)
 {
@@ -1686,7 +1687,8 @@ static int has_word(const char *path, const char *word)
     return found && (found[strlen(word)] == ' ' || found[strlen(word)] == '\n');
 }
 
-#define LEAF "/hamn-init-test-leaf"
+#define TOP "/sys/fs/cgroup"
+#define LEAF TOP "/hamn-init-test-leaf"
 
 static void move_processes(const char *from, const char *to)
 {
@@ -1706,24 +1708,17 @@ static void move_processes(const char *from, const char *to)
 /* A place for the guests' cgroups with memory accounting. */
 static void prepare_cgroup(void)
 {
-    static const char mountpoint[] = "/sys/fs/cgroup";
-    char own[256] = "", path[400], leaf[320];
-    char *parent = cgroup_parent;
-    const char *line = strstr(read_text("/proc/self/cgroup"), "0::/");
-    must(line != NULL, "cgroup v2");
-    snprintf(own, sizeof(own), "%.*s", (int)strcspn(line + 3, "\n"), line + 3);
-    snprintf(parent, sizeof(cgroup_parent), "%s%s", mountpoint,
-             strcmp(own, "/") == 0 ? "" : own);
-    snprintf(path, sizeof(path), "%s/cgroup.subtree_control", parent);
-    if (!has_word(path, "memory") && write_text(path, "+memory") != 0) {
+    static const char control[] = TOP "/cgroup.subtree_control";
+    char path[400];
+    must(strstr(read_text("/proc/self/cgroup"), "0::/") != NULL, "cgroup v2");
+    if (!has_word(control, "memory") && write_text(control, "+memory") != 0) {
         /* A group with processes cannot also have children with limits. */
-        snprintf(leaf, sizeof(leaf), "%s" LEAF, parent);
-        must(mkdir(leaf, 0755) == 0, leaf);
+        must(mkdir(LEAF, 0755) == 0, LEAF);
         moved = 1;
-        move_processes(parent, leaf);
-        must(write_text(path, "+memory") == 0, path);
+        move_processes(TOP, LEAF);
+        must(write_text(control, "+memory") == 0, control);
     }
-    snprintf(cgroup_base, sizeof(cgroup_base), "%.250s/hamn-init-test-%d", parent,
+    snprintf(cgroup_base, sizeof(cgroup_base), TOP "/hamn-init-test-%d",
              (int)getpid());
     must(mkdir(cgroup_base, 0755) == 0, cgroup_base);
     snprintf(path, sizeof(path), "%.260s/cgroup.subtree_control", cgroup_base);
@@ -1760,14 +1755,10 @@ static void clean_up(void)
     if (cgroup_base[0])
         nftw(cgroup_base, remove_group, 16, FTW_DEPTH | FTW_PHYS);
     if (moved) {
-        char path[400], leaf[320];
-        snprintf(leaf, sizeof(leaf), "%s" LEAF, cgroup_parent);
-        snprintf(path, sizeof(path), "%s/cgroup.subtree_control",
-                 cgroup_parent);
-        (void)write_text(path, "-memory");
-        move_processes(leaf, cgroup_parent);
-        if (rmdir(leaf) != 0)
-            fprintf(stderr, "test_init_linux: %s stays: %s\n", leaf,
+        (void)write_text(TOP "/cgroup.subtree_control", "-memory");
+        move_processes(LEAF, TOP);
+        if (rmdir(LEAF) != 0)
+            fprintf(stderr, "test_init_linux: %s stays: %s\n", LEAF,
                     strerror(errno));
     }
 }
