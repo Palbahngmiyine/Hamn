@@ -86,6 +86,9 @@ pub async fn bring_up(
     for opener in openers.of(service, &context.store) {
         match opener.seen(service, &spec).await? {
             Seen::Open(Run::On(run)) if run.state == "running" && run.version.as_ref() == Some(&spec.version) => {
+                // The start that began it may be cancelled before it has seen its
+                // answer. Without the record it leaves the address open.
+                service.remove(Record::Start)?;
                 started.warnings.extend(after_a_logout(&opener, &spec).await);
                 return Ok(started);
             }

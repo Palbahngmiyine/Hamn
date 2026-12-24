@@ -72,6 +72,15 @@ async fn older_start_closes_nothing() {
     assert_eq!(older.err().unwrap().code, "cancelled");
     newer.unwrap();
     client(web).await.unwrap();
+
+    // The first is ready, but has not seen it yet when the second finds the
+    // service running and the first is cancelled.
+    let (context, opener) = (bench.context("web"), bench.openers.instead.clone().unwrap());
+    let service = context.service();
+    service.write(Record::Start, &Start { schema_version: 1, token: "first".into() }).unwrap();
+    assert!(!bench.start("web").await.unwrap().launched);
+    release(&context, &opener, &service.spec().unwrap().unwrap(), "first", false).await.unwrap();
+    client(web).await.unwrap();
 }
 
 #[ignore = "P5: needs the bodies of engine, streams and probe"]
