@@ -115,6 +115,9 @@ impl fmt::Display for Reach {
 pub struct Engines {
     #[cfg(test)]
     pub instead: Option<std::net::SocketAddr>,
+    /// Places that have a fake engine of their own.
+    #[cfg(test)]
+    pub besides: Vec<(Place, std::net::SocketAddr)>,
 }
 impl Engines {
     /// Connects to nothing. Whether it is the recorded one is `wake::reach`'s.
@@ -128,7 +131,9 @@ impl Engines {
         };
         local_address(system, &address).map_err(|reason| Failure::new("recordInvalid", reason))?;
         #[cfg(test)]
-        if let Some(address) = self.instead {
+        if let Some(address) =
+            self.besides.iter().find(|(other, _)| other == place).map(|(_, address)| *address).or(self.instead)
+        {
             return Engine::new(Reach::Tcp(address));
         }
         Engine::new(Reach::Place(place.clone()))

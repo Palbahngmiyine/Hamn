@@ -501,7 +501,7 @@ fn a_record_leads_only_to_an_engine_of_this_computer() {
         "the Docker Engine at npipe:////./pipe/docker_engine"
     );
     assert!(place(wsl("/run/docker.sock")).unwrap().contains("Ubuntu"));
-    let instead = Engines { instead: Some(([127, 0, 0, 1], 9).into()) };
+    let instead = Engines { instead: Some(([127, 0, 0, 1], 9).into()), ..Engines::default() };
     assert_eq!(
         instead.engine(&Place::Unix("/run/docker.sock".into())).unwrap().reach.to_string(),
         "the Docker Engine at 127.0.0.1:9"

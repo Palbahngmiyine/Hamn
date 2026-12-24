@@ -166,7 +166,7 @@ impl FakeEngine {
         self.core.address
     }
     pub fn engines(&self) -> Engines {
-        Engines { instead: Some(self.core.address) }
+        Engines { instead: Some(self.core.address), ..Engines::default() }
     }
     /// What the containers of image `app` do from their next start on.
     pub fn app(&self, app: App) {

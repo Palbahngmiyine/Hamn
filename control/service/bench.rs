@@ -7,7 +7,7 @@ use crate::service::{
     fake_engine::{FakeEngine, Image},
     policy::MachineLimits,
     resident::{self, Host as Resident},
-    store::{Kind, On, Outcome, TestHome},
+    store::{Kind, On, Outcome, Place, TestHome},
     switch::{self, Purpose, Started},
 };
 use std::{
@@ -46,7 +46,11 @@ pub struct Bench {
     pub store: Arc<Store>,
     pub openers: Openers,
     pub host: Arc<Resident>,
+    engines: Engines,
     home: TestHome,
+}
+fn second_place() -> Place {
+    Place::Unix("/second/docker.sock".into())
 }
 impl Bench {
     /// With the service `web` of the image `app`, which runs.
@@ -60,17 +64,28 @@ impl Bench {
         Self::within(label, driver::LIMITS.ready_ms).await
     }
     pub async fn within(label: &str, ready_ms: u64) -> Self {
-        let (engine, home) = (FakeEngine::start().await, TestHome::new(label));
+        let engine = FakeEngine::start().await;
+        let engines = engine.engines();
+        Self::of(label, ready_ms, engine, engines)
+    }
+    /// With a second engine, for `add_beside`.
+    pub async fn beside(label: &str, second: &FakeEngine) -> Self {
+        let engine = FakeEngine::start().await;
+        let engines = Engines { besides: vec![(second_place(), second.address())], ..engine.engines() };
+        Self::of(label, driver::LIMITS.ready_ms, engine, engines)
+    }
+    fn of(label: &str, ready_ms: u64, engine: FakeEngine, engines: Engines) -> Self {
+        let home = TestHome::new(label);
         let app = engine.image("app", Image::default());
         let store = home.store.clone();
-        let host = Resident::new(store.clone(), engine.engines(), limits(ready_ms));
+        let host = Resident::new(store.clone(), engines.clone(), limits(ready_ms));
         let openers = Openers { instead: Some(Opener::Here(host.clone())) };
-        Self { engine, app, store, openers, host, home }
+        Self { engine, app, store, openers, host, engines, home }
     }
     pub fn context(&self, name: &str) -> Context {
         Context {
             store: self.store.clone(),
-            engines: self.engine.engines(),
+            engines: self.engines.clone(),
             mesh: Mesh::Sockets(self.store.clone()),
             name: name.into(),
             making: Default::default(),
@@ -87,13 +102,20 @@ impl Bench {
     }
     /// Registers it, with its container and closed. Its address, which is free.
     pub async fn add(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
+        self.register(None, name, id, lines).await
+    }
+    /// The same in the engine of `beside`.
+    pub async fn add_beside(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
+        self.register(Some(second_place()), name, id, lines).await
+    }
+    async fn register(&self, place: Option<Place>, name: &str, id: &str, lines: &str) -> SocketAddr {
         let free = free_address();
         self.home.add(name, &Self::config(id, free, 7, lines));
         let context = self.context(name);
         let service = context.service();
-        let engine = self.engine.engines().engine(&service.holdings().unwrap().unwrap().place).unwrap();
-        let described = engine.describe().await.unwrap();
-        service.update_holdings(|holdings| holdings.engine_id = described.id).unwrap();
+        let place = place.unwrap_or_else(|| service.holdings().unwrap().unwrap().place);
+        let described = self.engines.engine(&place).unwrap().describe().await.unwrap();
+        service.update_holdings(|holdings| (holdings.place, holdings.engine_id) = (place, described.id)).unwrap();
         self.make(name, &service.spec().unwrap().unwrap()).await;
         free
     }
