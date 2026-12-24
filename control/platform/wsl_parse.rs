@@ -368,6 +368,18 @@ pub fn wsl_command(program: impl AsRef<OsStr>, args: &[&str]) -> tokio::process:
     command
 }
 
+/// `platformUnavailable` for a `wsl.exe <args>` that exited non-zero.
+pub fn exit_failure(args: &[&str], output: &std::process::Output) -> Failure {
+    // wsl.exe may write its message to either stream, in either encoding.
+    let message = [&output.stderr, &output.stdout]
+        .into_iter()
+        .map(|bytes| decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).replace('\0', "")))
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    let message: String = message.trim().chars().take(DETAIL_CHARS).collect();
+    unavailable(format!("wsl.exe {} exited with {}: {message}", args.join(" "), output.status))
+}
+
 fn holder_exited(name: &str, status: std::process::ExitStatus) -> Failure {
     unavailable(format!(
         "the wsl.exe holding {name} open exited ({status}); run wsl --distribution {name} to see WSL's own message"

@@ -11,7 +11,7 @@
 //! does not wrap in a timeout, so they also stop at the request's timeout
 //! or when `cancel` fires, with `outcomeUnknown`.
 
-use super::wsl_parse::{self, DETAIL_CHARS, unavailable};
+use super::wsl_parse::{self, unavailable};
 use super::{CURRENT, policy};
 use crate::model::{Failure, Request, Result};
 use serde_json::Value;
@@ -165,7 +165,7 @@ async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) 
 /// `[]` (`wsl_parse::list_after_failure`). A deadline or `cancel` during
 /// either list is reported as such, never as the verbose failure.
 async fn list(deadline: Instant, cancel: Option<&CancellationToken>) -> Result<Vec<wsl_parse::Distro>> {
-    wsl_parse::list(|args| output(args, deadline, cancel), exit_failure).await
+    wsl_parse::list(|args| output(args, deadline, cancel), wsl_parse::exit_failure).await
 }
 
 /// `wsl.exe <args>`'s decoded standard output; a non-zero exit is
@@ -173,7 +173,7 @@ async fn list(deadline: Instant, cancel: Option<&CancellationToken>) -> Result<V
 async fn run(args: &[&str], deadline: Instant, cancel: Option<&CancellationToken>) -> Result<String> {
     let output = output(args, deadline, cancel).await?;
     if !output.status.success() {
-        return Err(exit_failure(args, &output));
+        return Err(wsl_parse::exit_failure(args, &output));
     }
     wsl_parse::decode(&output.stdout)
 }
@@ -184,7 +184,7 @@ async fn run(args: &[&str], deadline: Instant, cancel: Option<&CancellationToken
 /// (`platformUnavailable`). `wsl_parse::wsl_command` asks it for UTF-8.
 /// Only managed operations pass `cancel`, so its presence selects
 /// `outcomeUnknown`.
-async fn output(
+pub async fn output(
     args: &[&str],
     deadline: Instant,
     cancel: Option<&CancellationToken>,
@@ -224,18 +224,6 @@ async fn output(
         let _ = child.start_kill();
     }
     result
-}
-
-/// `platformUnavailable` for a `wsl.exe <args>` that exited non-zero.
-fn exit_failure(args: &[&str], output: &std::process::Output) -> Failure {
-    // wsl.exe may write its message to either stream, in either encoding.
-    let message = [&output.stderr, &output.stdout]
-        .into_iter()
-        .map(|bytes| wsl_parse::decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).replace('\0', "")))
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or_default();
-    let message: String = message.trim().chars().take(DETAIL_CHARS).collect();
-    unavailable(format!("wsl.exe {} exited with {}: {message}", args.join(" "), output.status))
 }
 
 fn deadline(request: &Request) -> Instant {

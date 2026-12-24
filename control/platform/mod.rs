@@ -13,9 +13,9 @@ mod linux;
 mod macos;
 mod policy;
 #[cfg(windows)]
-mod windows;
+pub mod windows;
 // Pure wsl.exe output parsing, compiled and tested on every OS (T4 fills it).
-mod wsl_parse;
+pub mod wsl_parse;
 
 #[cfg(target_os = "linux")]
 use linux as backend;

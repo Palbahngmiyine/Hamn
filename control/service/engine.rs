@@ -317,6 +317,31 @@ impl Engine {
         let program = "docker".into();
         Ok(Cli { program, endpoint: endpoint?, folder })
     }
+
+    /// Until something listens there, for an engine whose distribution was just
+    /// started: that says so before its engine does. Every other reason for no
+    /// connection is final.
+    pub async fn listens(&self, within: Duration) -> Answer<()> {
+        let end = tokio::time::Instant::now() + within;
+        loop {
+            let answer = tokio::time::timeout(self.patience.answer, transport::raw(&self.reach, "/version")).await;
+            match answer {
+                Ok(Err(error)) => {
+                    let is_early = transport::unreached(&error).is_some_and(|why| why.0.kind() == transport::NOT_ON);
+                    if !is_early || tokio::time::Instant::now() >= end {
+                        return Err(self.fault(&error, Call::Read));
+                    }
+                }
+                // What it says is for `describe`.
+                Ok(Ok(_)) => return Ok(()),
+                Err(_) if tokio::time::Instant::now() >= end => {
+                    return Err(Fault::Unknown(format!("{} did not answer within {} s", self.reach, within.as_secs())));
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
     /// `Refused` for an engine that cannot run services: too old, or one for
     /// other containers.
     pub async fn describe(&self) -> Answer<Described> {
@@ -614,6 +639,9 @@ impl Engine {
         let engine = &self.reach;
         if let Some(cause) = transport::unreached(error) {
             return Fault::Unreached(format!("cannot reach {engine}: {cause}"));
+        }
+        if let Some(said) = transport::said(error) {
+            return Fault::Unknown(format!("the connection to {engine} broke: {said}"));
         }
         let unreadable = match error {
             // It comes after the head, which has said 200.
