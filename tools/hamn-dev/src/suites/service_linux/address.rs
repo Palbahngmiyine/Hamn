@@ -125,7 +125,8 @@ fn start_replaces_the_run(lab: &Lab) {
 }
 
 /// All of them wait in the queue of the socket and get an answer. A service has
-/// places for 200 connections: who finds none is told to come again.
+/// places for 200 connections: who finds none is told to come again, or is reset
+/// while 128 are being told.
 fn four_hundred_at_a_wake(lab: &Lab) {
     let home = Home::behind_proxy(lab, "many", "serve 80", true).started();
     home.sleep_now();
@@ -137,7 +138,9 @@ fn four_hundred_at_a_wake(lab: &Lab) {
     let got: Vec<Got> = clients.into_iter().map(|client| client.join().unwrap()).collect();
     let count = |wanted: Got| got.iter().filter(|got| **got == wanted).count();
     let (answered, told) = (count(Got::Answer(200, "start 2".into())), count(Got::Answer(503, "busy".into())));
-    assert!(answered >= 200 && answered + told == 400, "{answered} and {told} of {got:?}");
+    let reset = got.iter().filter(|got| matches!(got, Got::Cut(why) if why.contains("reset"))).count();
+    let all_are_told = answered + told + reset == 400 && (reset == 0 || told >= 128);
+    assert!(answered >= 200 && all_are_told, "{answered}, {told} and {reset} of {got:?}");
     assert_eq!(home.get("/").start(), 2);
 }
 
