@@ -47,6 +47,7 @@ mod repository;
 mod rust_sdk;
 #[cfg(target_os = "macos")]
 mod service_build;
+mod service_linux;
 #[cfg(target_os = "macos")]
 mod service_views;
 mod single_binary;
@@ -113,6 +114,7 @@ const SUITES: &[Suite] = &[
     ("release-publish", release_publish::main),
     #[cfg(target_os = "macos")]
     ("service-build", service_build::main),
+    ("service-linux", service_linux::main),
     #[cfg(target_os = "macos")]
     ("service-views", service_views::main),
     ("single-binary", single_binary::main),
@@ -201,6 +203,7 @@ const FIXTURES: &[(&str, Fixture)] = &[
     ("docker-context-failing-transport", docker_context::failing_transport),
     ("exec-auth", exec_auth::fixture),
     ("native-regressions", tui_native_regressions::fixture),
+    (service_linux::app::FIXTURE, service_linux::app::main),
     ("tui-command-completion-kinds", tui_command_completion::kinds_peer),
     (ssh_deadline::UNRESPONSIVE_SSH, ssh_deadline::unresponsive_ssh),
     (ssh_deadline::SLOW_START_SSH, ssh_deadline::slow_start_ssh),

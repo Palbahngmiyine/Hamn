@@ -1,0 +1,105 @@
+//! What the scenarios ask of the engine themselves, one request on each
+//! connection.
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Engine {
+    pub socket: PathBuf,
+}
+
+/// Name and `State` of a container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+}
+impl Container {
+    pub fn is_service(&self) -> bool {
+        self.name.contains(".service.")
+    }
+}
+
+impl Engine {
+    pub fn new(socket: &Path) -> Self {
+        Self { socket: socket.to_owned() }
+    }
+    /// The status and the body. With HTTP/1.0 the body ends with the
+    /// connection.
+    pub fn send(&self, method: &str, path: &str, content: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        self.try_send(method, path, content, body).unwrap_or_else(|error| panic!("{method} {path}: {error}"))
+    }
+    fn try_send(&self, method: &str, path: &str, content: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
+        let mut stream = UnixStream::connect(&self.socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let length = body.len();
+        write!(
+            stream,
+            "{method} /v1.44{path} HTTP/1.0\r\nHost: docker\r\nContent-Type: {content}\r\nContent-Length: {length}\r\n\r\n"
+        )?;
+        stream.write_all(body)?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer)?;
+        let head = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n").ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        let status = String::from_utf8_lossy(&answer[..head]).split(' ').nth(1).and_then(|code| code.parse().ok());
+        Ok((status.ok_or(std::io::ErrorKind::InvalidData)?, answer.split_off(head + 4)))
+    }
+    pub fn answers(&self) -> bool {
+        self.try_send("GET", "/_ping", "text/plain", b"").is_ok_and(|(status, _)| status == 200)
+    }
+    /// `None`: it is not there.
+    pub fn get(&self, path: &str) -> Option<Value> {
+        let (status, body) = self.send("GET", path, "application/json", b"");
+        assert!(status == 200 || status == 404, "GET {path}: {status} {}", String::from_utf8_lossy(&body));
+        (status == 200).then(|| serde_json::from_slice(&body).expect("JSON"))
+    }
+    /// What is gone already is no failure.
+    pub fn change(&self, method: &str, path: &str) {
+        let (status, body) = self.send(method, path, "application/json", b"");
+        assert!(status < 400 || status == 404, "{method} {path}: {status} {}", String::from_utf8_lossy(&body));
+    }
+    /// Entries of a list that have the label of a home.
+    pub fn labelled(&self, list: &str, home: &str) -> Vec<Value> {
+        let filter = format!("%7B%22label%22%3A%5B%22dev.hamn.home%3D{home}%22%5D%7D");
+        let answer = self.get(&format!("{list}filters={filter}")).expect("a list");
+        // Volumes are in an object of their own.
+        let rows = if answer.is_object() { answer["Volumes"].clone() } else { answer };
+        rows.as_array().cloned().unwrap_or_default()
+    }
+    /// Of one home, the running ones and all others.
+    pub fn containers(&self, home: &str) -> Vec<Container> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().trim_start_matches('/').to_owned();
+        let rows = self.labelled("/containers/json?all=true&", home);
+        let row =
+            |row: &Value| Container { id: text(&row["Id"]), name: text(&row["Names"][0]), state: text(&row["State"]) };
+        rows.iter().map(row).collect()
+    }
+    /// Everything that a home has in the engine, and what of it is left.
+    pub fn remove_all_of(&self, home: &str) -> Vec<String> {
+        for container in self.containers(home) {
+            self.change("DELETE", &format!("/containers/{}?force=true&v=true", container.id));
+        }
+        for network in self.labelled("/networks?", home) {
+            self.change("DELETE", &format!("/networks/{}", network["Id"].as_str().unwrap_or_default()));
+        }
+        for volume in self.labelled("/volumes?", home) {
+            self.change("DELETE", &format!("/volumes/{}", volume["Name"].as_str().unwrap_or_default()));
+        }
+        for tag in self.tags(home) {
+            self.change("DELETE", &format!("/images/{tag}?noprune=true"));
+        }
+        let lists = ["/containers/json?all=true&", "/networks?", "/volumes?"].map(|list| self.labelled(list, home));
+        lists.into_iter().flatten().map(|row| row.to_string()).chain(self.tags(home)).collect()
+    }
+    /// The tags that keep the images of a home's services.
+    pub fn tags(&self, home: &str) -> Vec<String> {
+        let images = self.get("/images/json").expect("a list");
+        let tags = images.as_array().into_iter().flatten().flat_map(|image| image["RepoTags"].as_array());
+        let ours = format!("hamn-service/{home}:");
+        tags.flatten().filter_map(Value::as_str).filter(|tag| tag.starts_with(&ours)).map(str::to_owned).collect()
+    }
+}
