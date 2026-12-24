@@ -707,6 +707,7 @@ impl Core {
             let container = &mut state.containers[at];
             container.exit_code = if container.exit_code == 0 { 128 } else { container.exit_code };
             container.error = reason.clone();
+            container.clients.clear();
             if container.config["HostConfig"]["AutoRemove"] == true {
                 state.forget(at, true);
             }

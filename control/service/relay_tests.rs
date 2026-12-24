@@ -1,8 +1,10 @@
 use super::*;
 use crate::service::{
     conn::Stream,
+    engine::Engine,
     mesh::Queues,
     store::{Store, TestHome},
+    transport::small,
 };
 use tokio::{
     io::{DuplexStream, duplex},
@@ -27,7 +29,8 @@ const ASK: u8 = 9;
 struct Helper {
     output: Option<DuplexStream>,
     input: DuplexStream,
-    errors: Option<watch::Sender<String>>,
+    /// There to the end, as in `Engine::attach`: the reader of the output has it.
+    errors: watch::Sender<String>,
 }
 impl Helper {
     /// `room`: of the pipe, each way.
@@ -35,7 +38,7 @@ impl Helper {
         let ((output, theirs), (input, theirs_too)) = (duplex(room), duplex(room));
         let (sender, errors) = watch::channel(String::new());
         let attached = Attached { output: Box::pin(theirs), errors, input: Box::pin(theirs_too) };
-        (Self { output: Some(output), input, errors: Some(sender) }, attached)
+        (Self { output: Some(output), input, errors: sender }, attached)
     }
     async fn say(&mut self, kind: u8, id: u32, content: &[u8]) {
         let mut frame = (content.len() as u32).to_be_bytes().to_vec();
@@ -633,7 +636,6 @@ async fn finish_delivers_what_the_service_has_sent() {
         while helper.read().await.is_some() {}
         assert_eq!(start.elapsed(), limit);
         helper.output = None;
-        helper.errors = None;
     };
     tokio::join!(run.relay.finish(limit), ended);
     assert_eq!(start.elapsed(), limit, "a helper that ends is not waited for");
@@ -652,10 +654,10 @@ async fn finish_delivers_what_the_service_has_sent() {
 async fn a_helper_that_ends_or_lies_is_told_once() {
     // The outer one says it where its start waits.
     let run = Run::new("r-br0", Protocol::Tcp);
-    let (helper, attached) = Helper::new(100);
+    let (mut helper, attached) = Helper::new(100);
     let ready = run.relay.outer(attached);
-    helper.errors.as_ref().unwrap().send("hamn-helper: cannot listen\n".into()).unwrap();
-    drop(helper);
+    helper.errors.send("hamn-helper: cannot listen\n".into()).unwrap();
+    helper.output = None;
     let why = timeout(PATIENCE, ready).await.unwrap().unwrap().unwrap_err();
     assert_eq!(why, "the connection helper has ended: hamn-helper: cannot listen");
 
@@ -672,7 +674,7 @@ async fn a_helper_that_ends_or_lies_is_told_once() {
         if lies {
             helper.say(OPENED, 9, b"").await;
         } else {
-            (helper.output, helper.errors) = (None, None);
+            helper.output = None;
         }
         // What came before is delivered, and no end is made up.
         let mut buffer = [0; 9];
@@ -699,6 +701,114 @@ async fn a_helper_that_ends_or_lies_is_told_once() {
         }
         assert_eq!(run.told(), [], "Broken once");
     }
+}
+
+/// A frame of the helper in one of Docker, on standard output.
+fn docker(kind: u8, id: u32, content: &[u8]) -> Vec<u8> {
+    let mut frame = (content.len() as u32).to_be_bytes().to_vec();
+    frame[0] = kind;
+    frame.extend(id.to_be_bytes());
+    frame.extend(content);
+    [&[1, 0, 0, 0][..], &(frame.len() as u32).to_be_bytes(), &frame].concat()
+}
+
+/// Through the real reader of an attachment: a client does not hang any longer
+/// than its helper lives, and a stream that breaks off is told from its end.
+#[tokio::test]
+async fn an_end_of_the_attachment_is_told_at_once() {
+    const UPGRADED: &[u8] = b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n";
+    for (label, last, why) in [
+        ("r-end", &b""[..], "the connection helper has ended"),
+        ("r-cut", b"\x01\0\0", "the stream of the connection helper broke: unexpected end of file"),
+    ] {
+        let (end, mut ended) = mpsc::unbounded_channel();
+        let reach = small::serve(move |_, mut stream| {
+            let end = end.clone();
+            async move {
+                stream.write_all(&[UPGRADED, &docker(READY, 0, b"")].concat()).await.unwrap();
+                stream.read_exact(&mut [0; 8]).await.unwrap();
+                stream.write_all(&docker(OPENED, 1, b"")).await.unwrap();
+                stream.write_all(last).await.unwrap();
+                end.send(Instant::now()).unwrap();
+            }
+        })
+        .await;
+        let mut run = Run::new(label, Protocol::Tcp);
+        run.relay.inner(Engine::new(reach).unwrap().attach("a", true).await.unwrap());
+        run.expect(Event::Ready).await;
+        let mut client = run.tcp_client().await;
+        run.expect(Event::Broken(why.into())).await;
+        assert!(ended.recv().await.unwrap().elapsed() < HELPER_END / 2);
+        is_reset(timeout(PATIENCE, client.read(&mut [0])).await.unwrap());
+    }
+}
+
+/// While the service takes nothing, so that nothing is read from the caller.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_is_gone_does_not_keep_its_place() {
+    let (mut run, mut helper) = Run::ready("r-dead", Protocol::Tcp).await;
+    let (reading, mut writing) = run.client();
+    helper.open(1).await;
+    // More than the window; nothing is confirmed.
+    assert!(timeout(Duration::from_secs(1), writing.write(&[0; 80_000])).await.is_err());
+    drop((reading, writing));
+    timeout(2 * LINGER, run.expect(Event::Closed)).await.unwrap();
+    assert!(run.is_empty());
+}
+
+/// It has our end and has sent its own: it goes, however long the service takes.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_closes_after_both_ends_loses_nothing() {
+    const ALL: usize = 65536 + 900;
+    let (mut run, mut helper) = Run::ready("r-both", Protocol::Tcp).await;
+    let (mut reading, mut writing) = run.client();
+    helper.open(1).await;
+    helper.say(END, 1, b"").await;
+    assert_eq!(text(&mut reading).await.unwrap(), "");
+    timeout(PATIENCE, async {
+        writing.write(&[b'x'; ALL]).await.unwrap();
+        writing.end().await.unwrap();
+    })
+    .await
+    .expect("what the window leaves fits into the channel");
+    drop((reading, writing));
+    sleep(4 * LINGER).await;
+    let mut got = 0;
+    loop {
+        match helper.read().await.unwrap() {
+            (DATA, 1, bytes) => {
+                got += bytes.len();
+                helper.say(CREDIT, 1, &(bytes.len() as u32).to_be_bytes()).await;
+            }
+            last => break assert_eq!(last, (END, 1, Vec::new())),
+        }
+    }
+    assert_eq!(got, ALL);
+    run.expect(Event::Closed).await;
+}
+
+/// The service resets before the end of the client could be written to it.
+#[tokio::test(start_paused = true)]
+async fn a_reset_that_crosses_the_end_of_the_client_is_told() {
+    let mut run = Run::new("r-cross", Protocol::Tcp);
+    let (mut helper, attached) = Helper::new(64);
+    run.relay.inner(attached);
+    helper.say(READY, 0, b"").await;
+    run.expect(Event::Ready).await;
+    let mut client = run.tcp_client().await;
+    helper.open(1).await;
+    // Nobody empties the pipe that this fills, so the helper is told no more.
+    let (_other_reads, mut other) = run.client();
+    helper.open(2).await;
+    other.write(&[7; 1000]).await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    client.shutdown().await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    helper.say(END, 1, b"").await;
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(run.told(), []);
+    helper.say(RESET, 1, b"").await;
+    run.expect(Event::Closed).await;
 }
 
 #[tokio::test(start_paused = true)]

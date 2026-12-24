@@ -303,8 +303,11 @@ async fn watch(engine: &Engine, id: &str) -> Watched {
 pub async fn connect(context: &Context, prepared: &Prepared, relay: &Relay) -> Result<()> {
     let connected = async {
         let (id, attached) = run_helper(context, prepared, Object::InnerHelper).await?;
+        prepared.site.engine.start(&id).await.map_err(|fault| fault.failure("start the inner helper"))?;
+        // Not before: the engine ends the attachment of a helper that it cannot
+        // start, which is no helper that broke when the service has ended.
         relay.inner(attached);
-        prepared.site.engine.start(&id).await.map_err(|fault| fault.failure("start the inner helper"))
+        Ok(())
     }
     .await;
     match (&connected, prepared.site.engine.container(&prepared.container).await) {

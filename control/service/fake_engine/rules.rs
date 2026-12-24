@@ -900,7 +900,9 @@ async fn a_container_finds_its_network_at_its_start(on: On) {
     // Another network with the name is not the one that it knows.
     assert_eq!(on.delete(&format!("/networks/{net}")).await.0, 204);
     let new = on.network(&net, &on.range(0)).await;
+    let mut attachment = on.attach(&name).await;
     refused(on.post(&start).await, 404, &format!("network {old} not found"));
+    attachment.rest().await;
     let failed = on.inspect(&name).await;
     state(&failed, "exited", 128);
     assert!(failed["State"]["Error"].as_str().unwrap().contains(&old));

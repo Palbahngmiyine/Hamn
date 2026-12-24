@@ -43,15 +43,21 @@ fn helper(arguments: &[String]) -> (Child, Attached) {
         .spawn()
         .unwrap();
     let (sender, errors) = watch::channel(String::new());
-    let mut said = child.stderr.take().unwrap();
+    let (mut output, mut said) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (mut told, theirs) = duplex(1 << 16);
     tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut output, &mut told).await;
         let mut text = String::new();
         let _ = said.read_to_string(&mut text).await;
         eprint!("{text}");
+        // As in the one stream of an attachment: the output ends after them, and
+        // whoever tells them does not go before its reader.
         sender.send_replace(text);
+        drop(told);
+        sender.closed().await;
     });
-    let (output, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-    (child, Attached { output: Box::pin(output), errors, input: Box::pin(input) })
+    let input = child.stdin.take().unwrap();
+    (child, Attached { output: Box::pin(theirs), errors, input: Box::pin(input) })
 }
 async fn exit(mut child: Child) {
     let status = timeout(PATIENCE, child.wait()).await.expect("it ends with its input").unwrap();

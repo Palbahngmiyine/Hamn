@@ -45,7 +45,7 @@ const LINGER: Duration = Duration::from_secs(5);
 /// For a client that is refused only because of others or of a run's end.
 const RETRY_SOON_MS: u64 = 1000;
 const PORTS: Duration = Duration::from_secs(2);
-/// For a helper to end after its input, or for its last words after its output.
+/// For a helper to end after its input.
 const HELPER_END: Duration = Duration::from_secs(1);
 const LOG_PAUSE: Duration = Duration::from_secs(10);
 /// What is read from a client at once, in a buffer of each connection.
@@ -410,7 +410,7 @@ impl Shared {
 
     /// The task of one helper.
     async fn serve(self: Arc<Self>, which: Which, attached: Attached) {
-        let Attached { mut output, mut errors, mut input } = attached;
+        let Attached { mut output, errors, mut input } = attached;
         let due = self.lock().side(which).due.clone();
         let write = async {
             loop {
@@ -433,11 +433,14 @@ impl Shared {
         let read = async {
             let mut buffer = vec![0; DATA_MAX];
             loop {
-                let count = output.read(&mut buffer).await.unwrap_or(0);
-                if count == 0 {
-                    let _ = timeout(HELPER_END, errors.wait_for(|text| !text.is_empty())).await;
-                    return format!("the connection helper has ended: {}", errors.borrow().trim());
-                }
+                // Its last words came before, in the same stream.
+                let count = match output.read(&mut buffer).await {
+                    Ok(0) => return format!("the connection helper has ended: {}", errors.borrow().trim()),
+                    Ok(count) => count,
+                    Err(error) => {
+                        return format!("the stream of the connection helper broke: {error}: {}", errors.borrow().trim());
+                    }
+                };
                 if let Err(Broken(why)) = self.receive(which, &buffer[..count]) {
                     return format!("the connection helper broke the protocol: {why}");
                 }
@@ -673,15 +676,23 @@ impl Line {
     fn end(&self) {
         self.with(|side| side.mux.end(self.id));
     }
-    /// Until the helper was told of both ends. Until then it has its place.
-    async fn closed(&self) {
+    /// Until the helper was told of both ends, or the run ends. Until then it has
+    /// its place. Whether the service has reset it before.
+    async fn closed(&self) -> bool {
         loop {
             let mut closed = pin!(self.shared.closed.notified());
             closed.as_mut().enable();
-            if self.signals.cut.is_cancelled() || !self.with(|side| side.mux.is_open(self.id)) {
-                return;
+            if self.signals.cut.is_cancelled() {
+                return true;
             }
-            tokio::select! { () = closed => {}, () = self.shared.ending.cancelled() => return }
+            if !self.with(|side| side.mux.is_open(self.id)) {
+                return false;
+            }
+            tokio::select! {
+                () = closed => {}
+                () = self.signals.cut.cancelled() => {}
+                () = self.shared.ending.cancelled() => return false,
+            }
         }
     }
 }
@@ -817,16 +828,17 @@ async fn flow(line: &Line, conn: Conn) {
         Delivered::ClientReset => return,
     }
     // The service said everything. The client may go on.
-    tokio::select! {
+    let was_reset = tokio::select! {
         biased;
-        () = &mut up => {}
+        () = &mut up => false,
         () = ended.cancelled() => line.closed().await,
-        () = line.signals.cut.cancelled() => {
-            let _ = timeout(LINGER, writing.arrived()).await;
-            writing.reset();
-        }
-        () = line.shared.ending.cancelled() => writing.arrived().await,
-        () = async { deaf.cancelled().await; sleep(LINGER).await } => {}
+        () = line.signals.cut.cancelled() => true,
+        () = line.shared.ending.cancelled() => { writing.arrived().await; false }
+        () = async { deaf.cancelled().await; sleep(LINGER).await } => false,
+    };
+    if was_reset {
+        let _ = timeout(LINGER, writing.arrived()).await;
+        writing.reset();
     }
 }
 
