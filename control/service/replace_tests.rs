@@ -174,7 +174,7 @@ async fn goes_back() {
         let two = Two::new(&format!("r-back-{index}"), before).await;
         let went = two.replace(8, false, LONG, &CancellationToken::new()).await;
         let (rolled_back, previous_running, failure) = back(went);
-        assert_eq!((rolled_back, previous_running), (true, Some(before != Before::Stopped)));
+        assert_eq!((rolled_back, previous_running), (true, Some(before != Before::Stopped)), "{}", failure.message);
         assert_eq!(failure.code, "operationFailed");
         assert_eq!(two.seen(), ("7".into(), before == Before::Awake), "{before:?}");
         assert_eq!(two.bench.report("web").await.is_some(), before != Before::Stopped, "{before:?}");
@@ -534,7 +534,9 @@ async fn after_a_kill(point: Point, act: &str) {
     let two = Two::new(&format!("r-{point:?}-{act}"), Before::Awake).await;
     let never = CancellationToken::new();
     let written = two.writes("7").unwrap();
-    two.killed_at(&two.version(8, App { ready_after: Some(Duration::from_secs(1)), ..App::default() }), point).await;
+    // What answers before the next command is another case: `a_connection_answers_too`.
+    let ready_after = (act != "apply").then_some(Duration::from_secs(1));
+    two.killed_at(&two.version(8, App { ready_after, ..App::default() }), point).await;
     let left = two.service().read::<Replacement>(Record::Replacement).unwrap().unwrap();
     assert_eq!(left.previous_config, two.first, "{what}");
     assert!(two.writes("7").unwrap().starts_with(&written) && two.writes("8").is_some(), "{what}");
@@ -861,8 +863,9 @@ fn all_fail(ways: impl Fn(usize) -> Vec<Way>) {
     }
     // The records are synchronous files, for which one thread would wait.
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(8));
     std::thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..threads {
             scope.spawn(|| {
                 let worker = async || {
                     while let Some((flow, nth, way)) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
