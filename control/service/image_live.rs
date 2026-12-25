@@ -35,7 +35,7 @@ async fn is_there(engine: &Engine, tag: &str) -> bool {
 #[ignore = "run with a Docker Engine and buildx by hand: it builds images in it and removes them again"]
 async fn docker_builds_what_hamn_asks_for() {
     let engine = engine("docker".as_ref());
-    builds(&engine, &Windows::default()).await;
+    builds("i-live", &engine, &Windows::default()).await;
 }
 /// The command line and the environment that Hamn gives a build in a distribution
 /// of WSL, in this Linux: what plays `wsl.exe` here only runs the command.
@@ -43,7 +43,7 @@ async fn docker_builds_what_hamn_asks_for() {
 #[ignore = "run with a Docker Engine and buildx by hand: it builds images in it and removes them again"]
 async fn docker_builds_what_hamn_asks_for_through_wsl() {
     use std::os::unix::fs::PermissionsExt;
-    let home = TestHome::new("i-live-program");
+    let home = TestHome::new("i-live-cli");
     let program = home.path.join("wsl");
     // `WSLENV` of the user could hand such ones over.
     let script = "#!/bin/sh\nshift 3\nexport DOCKER_CONTEXT=none BUILDX_BUILDER=none\nexec \"$@\"\n";
@@ -53,14 +53,14 @@ async fn docker_builds_what_hamn_asks_for_through_wsl() {
     let Some(Place::Unix(socket)) = engine.place.take() else { panic!("no socket") };
     engine.place = Some(Place::Wsl { distribution: "Ubuntu".into(), socket });
     let (_installed, windows) = crate::service::wsl::tests::Installed::new(&[("Ubuntu", 2)]);
-    builds(&engine, &windows).await;
+    builds("i-live-wsl", &engine, &windows).await;
 }
 fn engine(program: &std::ffi::OsStr) -> Engine {
     let socket = std::env::var("HAMN_ENGINE_TEST_SOCKET").expect("HAMN_ENGINE_TEST_SOCKET is not set");
     Engines { program: program.into(), ..Default::default() }.engine(&Place::Unix(socket)).unwrap()
 }
-async fn builds(engine: &Engine, windows: &Windows) {
-    let home = TestHome::new("i-live");
+async fn builds(label: &str, engine: &Engine, windows: &Windows) {
+    let home = TestHome::new(label);
     let never = CancellationToken::new();
     let mount = format!("RUN --mount=type=secret,id={IMAGE}");
 
