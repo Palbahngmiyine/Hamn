@@ -3,6 +3,7 @@
 use super::home::{Got, Home, Lab, error, free_port, get};
 use super::{Scenario, When, scenario};
 use std::fs;
+use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,10 +53,14 @@ fn web_writes_while_stopping(lab: &Lab) {
     home.get("/").start();
     home.done("stop");
     home.done("start");
+    // While it is open, `web` does not go to sleep by itself: its last request
+    // comes with `vm stop`, when `db` sleeps, and not while `db` is stopped.
+    let held = TcpStream::connect(("127.0.0.1", home.port)).expect("the address is open");
     assert_eq!(of_db(&home, "kept"), "bye", "while db runs");
     home.done_of("db", "stop");
     home.done_of("db", "start");
     home.until("db asleep", 40, || home.done_of("db", "status")["state"] == "asleep");
+    drop(held);
     home.done("stop");
     home.done("start");
     assert_eq!(of_db(&home, "kept"), "byebye", "while db sleeps");
