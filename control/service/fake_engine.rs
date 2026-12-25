@@ -190,6 +190,7 @@ impl FakeEngine {
         self.core.state().registry.push((with_tag(name), image));
     }
     /// The ID that the image `made` of the registry gets.
+    #[cfg(unix)]
     pub fn made(&self) -> String {
         format!("sha256:{}", digest(&with_tag("made")))
     }
