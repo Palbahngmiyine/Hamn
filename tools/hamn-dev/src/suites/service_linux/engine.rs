@@ -1,6 +1,7 @@
 //! What the scenarios ask of the engine themselves, one request on each
 //! connection.
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,22 @@ impl Engine {
     /// The name that a home gives the image of the connection helper.
     pub fn helper_tags(&self, home: &str) -> Vec<String> {
         self.tags_in(&format!("hamn-helper/{home}:"))
+    }
+    /// IDs of the images with the label of Hamn that have neither a name nor a file:
+    /// what is left of one that took a tag from an image of the user. Nothing says
+    /// whose they are.
+    pub fn nameless_empty_images(&self) -> BTreeSet<String> {
+        /// The layer of an import of no bytes.
+        const OF_NOTHING: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let labelled = "%7B%22label%22%3A%5B%22dev.hamn.build%3D1%22%5D%7D";
+        let images = self.get(&format!("/images/json?all=true&filters={labelled}")).expect("a list");
+        let nameless = images.as_array().into_iter().flatten().filter(|image| image["RepoTags"].as_array().is_none_or(Vec::is_empty));
+        let ids = nameless.filter_map(|image| image["Id"].as_str());
+        // One can go between the two questions.
+        let is_empty = |id: &&str| {
+            self.get(&format!("/images/{id}/json")).is_some_and(|image| image["RootFS"]["Layers"] == json!([OF_NOTHING]))
+        };
+        ids.filter(is_empty).map(str::to_owned).collect()
     }
     fn tags_in(&self, repository: &str) -> Vec<String> {
         let images = self.get("/images/json").expect("a list");
