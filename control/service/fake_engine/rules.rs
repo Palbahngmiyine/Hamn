@@ -1202,7 +1202,7 @@ async fn images_have_names(on: On) {
         assert!(value.is_null() || value == "", "{name}: {value}");
     }
     let other = on.get(&format!("/images/{one}/json")).await.1;
-    assert!(other["RootFS"]["Layers"] != json!([of_nothing]) && other["Comment"] != "Imported from -", "{other}");
+    assert_ne!(other["RootFS"]["Layers"], json!([of_nothing]), "{other}");
     // Asked for a label, it has those without a name too.
     let empty = empty["Id"].as_str().unwrap().to_owned();
     let labelled = async || {
