@@ -668,6 +668,15 @@ impl Service<'_> {
             _ => Ok(holdings),
         }
     }
+    /// Where its containers run: when service-engine.json does not tell, as its
+    /// last start has written it down. `Ok(None)`: no engine is recorded yet.
+    pub fn place(&self) -> Result<Option<Place>> {
+        let lost = match self.lost_holdings().and_then(|lost| Ok((lost, self.holdings()?))) {
+            Ok((None, holdings)) => return Ok(holdings.map(|holdings| holdings.place)),
+            Ok((Some(lost), _)) | Err(lost) => lost,
+        };
+        self.read::<On>(Record::On).ok().flatten().map(|on| Some(on.place)).ok_or(lost)
+    }
     /// Reads again, changes and writes under `LockName::Records`, held for this
     /// call only (innermost, waits at most 5 s). The change must set members
     /// and not put back what the caller read earlier. Compares as `holdings`;

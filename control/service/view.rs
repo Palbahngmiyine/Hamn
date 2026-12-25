@@ -89,7 +89,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
             "timeMs": time,
         }),
     };
-    let mut warnings = still_running(&context.name, &row);
+    let mut warnings = still_running(&context.name, &row, store.system);
     // Requirement 14.2. Of an address that is not open the record names who
     // opened it last.
     let is_open = row["state"] != "stopped" && row["state"] != "closed";
@@ -107,7 +107,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     Ok(row)
 }
 /// Requirement 13.11: `left` in words.
-fn still_running(name: &str, row: &Value) -> Vec<String> {
+fn still_running(name: &str, row: &Value, system: System) -> Vec<String> {
     let left = &row["left"];
     let containers = left["containers"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let mut told: Vec<_> = containers
@@ -117,6 +117,8 @@ fn still_running(name: &str, row: &Value) -> Vec<String> {
         let not_checked = format!("whether something of service {name} still runs was not checked");
         told.push(if row["engine"].is_null() {
             format!("{not_checked}: its Docker Engine is not known")
+        } else if system == System::Windows {
+            format!("{not_checked}: hamn does not ask an engine on Windows for this; vm stop --profile {name} ends what runs")
         } else {
             format!("{not_checked}: its Docker Engine did not answer; when it does, vm stop --profile {name} ends what runs")
         });

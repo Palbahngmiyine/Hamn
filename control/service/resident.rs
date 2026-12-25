@@ -13,7 +13,7 @@ use super::{
     objects::{GRACE, Probes},
     policy::{Listen, Listening, MachineLimits},
     spec::Spec,
-    store::{LockName, OpenList, Opened, Store},
+    store::{LockName, OpenList, Opened, Place, Store},
     switch,
     wake::{self, Context},
 };
@@ -394,12 +394,16 @@ async fn keep(
     mut left: bool,
 ) {
     let mut again = never_sleeps && !rests(&host.store, &context.name);
+    let mut looks_again = false;
     loop {
         if left {
             // Who waits for a start must not take it for one that sleeps: the
             // service has its time to stop.
             status.send_replace(Status { state: "stopping", ..Status::default() });
-            left = !cleaned(&context).await;
+            (left, looks_again) = match cleaned(&context).await {
+                Ok(()) => (false, false),
+                Err(failure) => (true, !would_keep_on(&context, &failure)),
+            };
         }
         status.send_replace(Status::default());
         if stop.is_cancelled() {
@@ -414,7 +418,7 @@ async fn keep(
                 () = stop.cancelled() => return,
                 _ = listener.next(Listening::Watch) => {}
                 Some(poke) = pokes.recv() => if matches!(poke, Poke::Rest) { continue },
-                () = sleep(AGAIN), if left => continue,
+                () = sleep(AGAIN), if looks_again => continue,
             }
         }
         wakes(&host.store, &context.name).await;
@@ -432,20 +436,24 @@ async fn keep(
     }
 }
 /// What systemd has `service-clean` do between two runs, whether the service is
-/// to be closed or not: `vm stop` waits for it. Whether nothing is left.
-async fn cleaned(context: &Context) -> bool {
+/// to be closed or not: `vm stop` waits for it. `Err`: something may be left.
+async fn cleaned(context: &Context) -> Result<()> {
     let cleaned = async {
         context.making.close();
         context.making.wait().await;
         wake::clean(context, GRACE, Duration::from_secs(15), Probes::Leave).await
     };
-    let failure = match timeout(Duration::from_secs(60), cleaned).await {
-        Ok(Ok(())) => return true,
-        Ok(Err(failure)) => failure.message,
-        Err(_) => "the engine took more than 60 s".into(),
-    };
-    eprintln!("hamn: clean up service {}: {failure}", context.name);
-    false
+    let cleaned = timeout(Duration::from_secs(60), cleaned).await;
+    cleaned
+        .unwrap_or_else(|_| Err(Failure::new("operationFailed", "the engine took more than 60 s")))
+        .inspect_err(|failure| eprintln!("hamn: clean up service {}: {}", context.name, failure.message))
+}
+/// Whether to look again and again would keep a distribution on for nothing
+/// (requirement 15.3): the engine of the service is not there. A distribution in
+/// which a container of ours still runs is on for that.
+fn would_keep_on(context: &Context, failure: &Failure) -> bool {
+    matches!(failure.code.as_str(), "dockerUnreachable" | "conflict")
+        && matches!(context.service().place(), Ok(Some(Place::Wsl { .. })))
 }
 /// `do_not_wake` of the open list.
 fn rests(store: &Store, name: &str) -> bool {
