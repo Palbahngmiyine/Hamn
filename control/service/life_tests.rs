@@ -3,8 +3,8 @@
 use super::*;
 use crate::service::{
     engine::Fault,
-    fake_engine::{App, How, Image, When},
-    store::TestHome,
+    fake_engine::{App, FakeEngine, How, Image, When},
+    store::{Place, TestHome},
     wake::bench::{Bench, client, free_address, until},
 };
 use std::{
@@ -171,7 +171,8 @@ async fn a_command_that_ends_early_says_what_became_of_the_service() {
 #[tokio::test]
 async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
     for (second, told) in [
-        ("purge", json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+        // With where it has looked, since a `--forget` leaves no folder either.
+        ("purge", json!({"deleted": true, "purged": true, "alreadyAbsent": true, "warnings": 1})),
         ("delete", json!({"deleted": true})),
     ] {
         let life = Life::new(&format!("l-gone-{second}"), false).await;
@@ -182,7 +183,11 @@ async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
             life.run(second).await
         });
         first.unwrap();
-        assert_eq!(answer.unwrap(), told, "{second}");
+        let mut answer = answer.unwrap();
+        if let Some(warnings) = answer.get_mut("warnings") {
+            *warnings = warnings.as_array().unwrap().len().into();
+        }
+        assert_eq!(answer, told, "{second}");
         assert!(!life.service().dir().exists(), "{second}");
     }
 }
@@ -210,7 +215,7 @@ async fn a_purge_after_a_forget_tells_what_is_left() {
     let forgotten = life.run("forget").await.unwrap();
     assert_eq!(forgotten["forgotten"], true);
     let there = life.bench.engine.snapshot();
-    let engine = life.bench.context("web").engines.engine(&super::super::store::Place::Unix("/docker.sock".into())).unwrap();
+    let engine = docker(&life);
     for _ in 0..2 {
         let failure = life.run("purge").await.unwrap_err();
         assert_eq!(failure.code, "conflict", "{}", failure.message);
@@ -236,8 +241,10 @@ async fn a_purge_after_a_forget_tells_what_is_left() {
     engine.remove_volume(&volume).await.unwrap();
     // One of the same name that is not ours is nobody's data here.
     engine.create_volume(&volume, Default::default()).await.unwrap();
-    let absent = json!({"deleted": true, "purged": true, "alreadyAbsent": true});
-    assert_eq!(life.run("purge").await.unwrap(), absent);
+    let tag = there.tags.iter().find(|tag| tag.starts_with("hamn-service/")).unwrap();
+    engine.untag(tag).await.unwrap();
+    let answer = life.run("purge").await.unwrap();
+    assert_eq!((&answer["purged"], &answer["alreadyAbsent"]), (&json!(true), &json!(true)), "{answer}");
     assert!(!life.service().dir().exists());
     assert!(matches!(engine.volume(&volume).await, Ok::<_, Fault>(Some(_))));
 }
@@ -365,5 +372,232 @@ async fn the_logs_do_not_show_a_secret() {
     // Without its definition nobody can tell what has to be hidden.
     std::fs::write(life.service().dir().join("config.yaml"), "{").unwrap();
     let failure = life.run("logs").await.unwrap_err();
-    assert!(!failure.message.contains("hunter2") && failure.message.contains("logs"), "{}", failure.message);
+    // As on macOS, so that a script sees no difference.
+    assert_eq!(failure.code, "profileUnavailable");
+    let folder = format!("{}, which is therefore not shown: ", life.service().dir().join("logs").display());
+    assert!(!failure.message.contains("hunter2") && failure.message.contains(&folder), "{}", failure.message);
+}
+
+/// Requirement 12.13. Whatever the engine says to a failed start is in the answer,
+/// in the records and in later results.
+#[tokio::test]
+async fn a_failed_start_does_not_show_a_secret() {
+    let life = Life::new("l-start", false).await;
+    let text = life.service().config().unwrap().unwrap();
+    let text = text.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]").replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk");
+    life.service().set_config(&text).unwrap();
+    life.bench.engine.fail("POST /containers/", 1, When::Before, How::Status(500, "no such KEY=hunter2 here"));
+    let failure = life.run("start").await.unwrap_err();
+    let status = life.run("status").await.unwrap();
+    for told in [&failure.message, &status["lastResult"]["message"].to_string(), &status["lastOperation"]["error"].to_string()] {
+        assert!(told.contains("no such KEY=[redacted] here"), "{told}: {status}");
+    }
+    let records = std::fs::read_dir(life.service().dir()).unwrap().map(|file| file.unwrap().path());
+    for file in records.filter(|path| path.is_file() && !path.ends_with("config.yaml")) {
+        assert!(!String::from_utf8_lossy(&std::fs::read(&file).unwrap()).contains("hunter2"), "{}", file.display());
+    }
+    // The same for a failure that is no run's.
+    life.bench.engine.fail("POST /containers/create", 1, When::Before, How::Status(500, "no such KEY=hunter2 here"));
+    let failure = life.run("reset").await.unwrap_err();
+    let error = life.service().operation().end.unwrap().error;
+    for told in [&failure.message, &error] {
+        assert!(told.contains("no such KEY=[redacted] here"), "{told}");
+    }
+}
+
+fn docker(life: &Life) -> Engine {
+    life.bench.context("web").engines.engine(&Place::Unix("/docker.sock".into())).unwrap()
+}
+/// Everything that an answer says, or a failure with its details.
+fn text(answer: &Result<Value>) -> String {
+    match answer {
+        Ok(answer) => answer.to_string(),
+        Err(failure) => format!("{} {} {:?}", failure.code, failure.message, failure.details),
+    }
+}
+/// Nothing is registered yet.
+async fn unregistered(label: &str) -> Life {
+    let (bench, files) = (Bench::new(label).await, TestHome::new(&format!("{label}-f")));
+    Life { bench, files, web: free_address(), count: AtomicUsize::new(0) }
+}
+/// Stopped, of an image with a VOLUME outside of `data`, and the name of that volume.
+async fn with_cache(label: &str) -> (Life, String) {
+    let life = unregistered(label).await;
+    life.bench.engine.image("app", Image { volumes: vec!["/cache".into()], ..Default::default() });
+    life.run("replace").await.unwrap();
+    life.run("stop").await.unwrap();
+    let holdings = life.service().holdings().unwrap().unwrap();
+    let cache = holdings.containers.into_values().next().unwrap().anonymous_volumes.remove(0);
+    (life, cache)
+}
+/// `docker create` of a container `theirs` of the user with these volumes.
+async fn theirs(life: &Life, volumes: &[&str]) {
+    let mounts = volumes.iter().enumerate();
+    let mounts: Vec<_> =
+        mounts.map(|(at, volume)| json!({"Type": "volume", "Source": volume, "Target": format!("/x{at}")})).collect();
+    let body = serde_json::from_value(json!({"Image": "app:latest", "HostConfig": {"Mounts": mounts}})).unwrap();
+    docker(life).create("theirs", body).await.unwrap();
+}
+
+/// Requirement 13.13. It stays for a container of the user, and Hamn does not
+/// look for it again, so the failure of a later step may not swallow it.
+#[tokio::test]
+async fn a_volume_that_stays_is_named_although_a_later_step_fails() {
+    for (operation, fails) in [
+        ("purge", "DELETE /volumes/hamn"),
+        ("delete", "DELETE /networks/"),
+        ("reset", "POST /containers/create"),
+        ("replace", "POST /containers/create"),
+    ] {
+        let (life, cache) = with_cache(&format!("l-kept-{operation}")).await;
+        theirs(&life, &[&cache]).await;
+        life.bench.engine.fail(fails, 1, When::Before, How::Status(500, "no"));
+        let (first, second) = (life.run(operation).await, life.run(operation).await);
+        assert!(first.is_err(), "{operation}: {}", text(&first));
+        assert!(life.bench.engine.snapshot().volumes.contains_key(&cache), "{operation}");
+        let told = [text(&first), text(&second)].join("\n");
+        assert!(told.contains(&cache), "{operation}: it stays and is not named: {told}");
+    }
+}
+
+/// Requirement 12.17. Nothing records which engine and which home it was, and
+/// only one of each is asked.
+#[tokio::test]
+async fn a_purge_without_a_record_says_where_it_looked() {
+    let life = Life::new("l-elsewhere", false).await;
+    let volume = life.service().names().name(&Object::Volume);
+    life.run("forget").await.unwrap();
+    let other = FakeEngine::start().await;
+    let (engines, request, cancel) = (other.engines(), life.request("purge"), CancellationToken::new());
+    let store = life.bench.store.clone();
+    let answer = Box::pin(answer(store, &engines, &life.bench.openers, &request, &cancel, None)).await.unwrap();
+    assert!(life.bench.engine.snapshot().volumes.contains_key(&volume));
+    assert_eq!((&answer["deleted"], &answer["alreadyAbsent"]), (&json!(true), &json!(true)));
+    let told = answer["warnings"].to_string();
+    let home = life.bench.store.home.to_string();
+    for part in ["/docker.sock", home.as_str(), "vm delete --forget", "docker volume ls --filter name=.web.data"] {
+        assert!(told.contains(part), "{part:?} is not in: {answer}");
+    }
+}
+
+/// Requirement 12.17: `--forget` can still read the records, and a later
+/// `--purge` can ask the engine.
+#[tokio::test]
+async fn after_a_forget_the_tag_and_a_volume_without_a_name_are_told() {
+    let (life, cache) = with_cache("l-forgot-tag").await;
+    let (engine, image) = (docker(&life), life.bench.app.clone());
+    let tag = life.service().names().image_tag(&image).unwrap();
+    // As after `docker container prune`, which leaves the volume.
+    let container = life.bench.engine.snapshot().containers.into_keys().next().unwrap();
+    engine.remove(&container).await.unwrap();
+    let forgotten = life.run("forget").await.unwrap();
+    assert_eq!(forgotten["mayBeLeft"]["anonymousVolumes"], json!([cache]));
+    assert_eq!(forgotten["mayBeLeft"]["imageTags"], json!([tag]));
+    let there = life.bench.engine.snapshot();
+    for network in there.networks.values() {
+        engine.remove_network(network).await.unwrap();
+    }
+    for volume in there.volumes.keys() {
+        engine.remove_volume(volume).await.unwrap();
+    }
+    let failure = life.run("purge").await.unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    // It can be the last name of an image of the user.
+    for part in [format!("docker image rm {tag}"), "has no other name".into()] {
+        assert!(failure.message.contains(&part), "{part:?} is not in: {}", failure.message);
+    }
+    engine.untag(&tag).await.unwrap();
+    assert_eq!(life.run("purge").await.unwrap()["alreadyAbsent"], true);
+}
+
+/// The service runs in an engine that does not answer, and `--forget` asks none.
+#[tokio::test]
+async fn a_delete_that_waited_for_a_forget_tells_what_still_runs() {
+    let life = Life::new("l-beside", true).await;
+    life.bench.engine.off(false);
+    let (forgotten, deleted) = tokio::join!(life.run("forget"), async {
+        let is_held = async || life.bench.store.try_lock(LockName::Registration).unwrap().is_none();
+        until("the forget has the lock", is_held).await;
+        life.run("delete").await
+    });
+    forgotten.unwrap();
+    life.bench.engine.on();
+    assert!(!life.running().is_empty());
+    let deleted = deleted.unwrap();
+    assert!(deleted["warnings"].to_string().contains("was not checked"), "{deleted}");
+}
+
+/// What a `vm delete --forget` leaves that was killed between its last record and
+/// the folder.
+#[tokio::test]
+async fn an_empty_folder_is_no_service() {
+    for (operation, code) in [("delete", None), ("purge", Some("conflict")), ("forget", Some("notFound"))] {
+        let life = Life::new(&format!("l-empty-{operation}"), false).await;
+        life.run("forget").await.unwrap();
+        std::fs::create_dir(life.service().dir()).unwrap();
+        let answer = life.run(operation).await;
+        match (&answer, code) {
+            (Ok(answer), None) => assert!(answer["warnings"].to_string().contains(".web.data"), "{answer}"),
+            (Err(failure), Some(code)) => assert_eq!(failure.code, code, "{operation}: {}", failure.message),
+            _ => panic!("{operation}: {}", text(&answer)),
+        }
+        if operation == "purge" {
+            assert!(text(&answer).contains("docker volume rm"), "{}", text(&answer));
+        }
+        assert!(!life.service().dir().exists(), "{operation}");
+    }
+}
+
+/// Its commands would remove a service that has been registered since, with its
+/// data.
+#[tokio::test]
+async fn a_purge_of_nothing_does_not_name_what_is_registered_meanwhile() {
+    let life = unregistered("l-meanwhile").await;
+    life.bench.engine.fail("GET /containers/json", 1, When::Before, How::Hold);
+    let (purged, applied) = tokio::join!(life.run("purge"), async {
+        let asked = async || life.bench.engine.requests().iter().any(|text| text.starts_with("GET /containers/json"));
+        until("the purge asks", asked).await;
+        let applied = life.run("replace").await;
+        life.bench.engine.release();
+        applied
+    });
+    applied.unwrap();
+    client(life.web).await.unwrap();
+    let failure = purged.unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    assert!(!failure.message.contains("docker "), "{}", failure.message);
+    assert!(failure.message.contains("was registered in the meantime"), "{}", failure.message);
+}
+
+/// Requirement 6.7: its container is there with the values, although nothing ran.
+#[tokio::test]
+async fn a_registration_whose_start_fails_tells_what_inspect_shows() {
+    let life = unregistered("l-inspect").await;
+    let _taken = std::net::TcpListener::bind(life.web).unwrap();
+    let failure = life.run("replace").await.unwrap_err();
+    assert!(life.service().is_registered().unwrap());
+    let told = failure.details.unwrap()["warnings"].to_string();
+    for part in ["docker inspect", "the data volume hamn."] {
+        assert!(told.contains(part), "{part:?} is not in: {told}");
+    }
+}
+
+/// Requirement 12.13, second sentence: neither a value that was replaced nor that
+/// of a version that was taken back, which only its own definition names.
+#[tokio::test]
+async fn the_logs_do_not_show_a_secret_of_an_earlier_version() {
+    let life = Life::new("l-old-secret", false).await;
+    let plain = life.service().config().unwrap().unwrap();
+    let with = |value: &str| {
+        let text = plain.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+        text.replace("  rootDisk", &format!("  secrets: {{KEY: \"{value}\"}}\n  rootDisk"))
+    };
+    life.bench.engine.app(App { prints: b"key=hunter2;\n".to_vec(), ..App::default() });
+    life.service().set_config(&with("hunter2")).unwrap();
+    life.run("start").await.unwrap();
+    life.run("stop").await.unwrap();
+    for text in [with("other"), plain.clone()] {
+        life.service().set_config(&text).unwrap();
+        assert_eq!(life.run("logs").await.unwrap()["lines"], json!(["key=[redacted];"]));
+    }
 }

@@ -8,9 +8,9 @@
 #include <unistd.h>
 
 #include "service/log_tail.h"
+#include "service/redact.h"
 
 #define READ_MAX (128 * 1024)
-#define REDACTED "[redacted]"
 
 /* ---- The object ---- */
 
@@ -205,78 +205,6 @@ static int read_before(const char *dir, const char *name,
     return !marked;
 }
 
-/* Marks every byte that belongs to an occurrence of a pattern. */
-static void hide(const struct run_text *text, char *hidden,
-                 const char *pattern, size_t length)
-{
-    const char *at = text->bytes, *end = text->bytes + text->length;
-    while (length > 0 &&
-           (at = memmem(at, (size_t)(end - at), pattern, length))) {
-        memset(hidden + (at - text->bytes), 1, length);
-        at++;
-    }
-}
-
-/* The blanks of trim_ascii in control/service_image.rs. */
-static int is_blank(char byte)
-{
-    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\f' ||
-        byte == '\r';
-}
-
-/* The same without the blanks around it; returns the new length. */
-static size_t trim(const char **bytes, size_t length)
-{
-    while (length > 0 && is_blank((*bytes)[length - 1]))
-        length--;
-    while (length > 0 && is_blank(**bytes)) {
-        (*bytes)++;
-        length--;
-    }
-    return length;
-}
-
-/* Hides a value, also without the blanks around it, and when it has several
- * lines each of them. The patterns are those of patterns() in
- * control/service_image.rs, which does this for the output of a build. */
-static void hide_value(const struct run_text *text, char *hidden,
-                       const char *value)
-{
-    const char *bare = value;
-    size_t bare_length = trim(&bare, strlen(value));
-    hide(text, hidden, value, strlen(value));
-    hide(text, hidden, bare, bare_length);
-    if (!value[strcspn(value, "\r\n")])
-        return;
-    for (const char *line = value;; line++) {
-        const char *start = line;
-        line += strcspn(line, "\r\n");
-        size_t length = trim(&start, (size_t)(line - start));
-        if (strspn(start, "{}[](),") < length)
-            hide(text, hidden, start, length);
-        if (!*line)
-            return;
-    }
-}
-
-/* Marks every byte that belongs to an occurrence of a secret. Returns the
- * length of the longest one. */
-static size_t find_secrets(const struct run_text *text, char *hidden,
-                           const struct service_map *const secrets[],
-                           size_t count)
-{
-    size_t longest = 0;
-    for (size_t map = 0; map < count; map++) {
-        for (size_t i = 0; i < secrets[map]->count; i++) {
-            const char *secret = secrets[map]->items[i].value;
-            if (strlen(secret) > longest)
-                longest = strlen(secret);
-            hide_value(text, hidden, secret);
-        }
-    }
-    return longest;
-}
-
 /* The length of the printable UTF-8 character at bytes, or 0. */
 static size_t printable(const unsigned char *bytes, size_t length)
 {
@@ -303,7 +231,8 @@ static size_t printable(const unsigned char *bytes, size_t length)
 static char *shown_text(const struct run_text *text, const char *hidden,
                         size_t from)
 {
-    char *shown = malloc((text->length + 1) * (sizeof(REDACTED) - 1) + 1);
+    char *shown =
+        malloc((text->length + 1) * (sizeof(SERVICE_REDACTED) - 1) + 1);
     char *out = shown;
     if (!shown)
         return NULL;
@@ -312,7 +241,7 @@ static char *shown_text(const struct run_text *text, const char *hidden,
         if (hidden[i]) {
             while (i < text->length && hidden[i])
                 i++;
-            out = stpcpy(out, REDACTED);
+            out = stpcpy(out, SERVICE_REDACTED);
             continue;
         }
         size_t size = printable(next, text->length - i);
@@ -380,7 +309,8 @@ cJSON *service_output_since(const char *dir, const struct service_log_mark *mark
     if (text && hidden) {
         if (read_before(dir, SERVICE_LOG_FILE, mark, text))
             (void)read_before(dir, SERVICE_LOG_PREVIOUS_FILE, mark, text);
-        size_t longest = find_secrets(text, hidden, secrets, count);
+        size_t longest = service_redact_mark(text->bytes, text->length, secrets,
+                                             count, hidden);
         /* The end of a secret that began before the text cannot be told from
          * other text. */
         size_t from = text->cut && longest > 1 ? longest - 1 : 0;

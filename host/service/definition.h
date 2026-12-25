@@ -167,7 +167,8 @@ void service_text_version(const char *text, size_t length,
 void service_definition_free(struct service_definition *definition);
 
 /* Reads a definition file's text of length bytes, at most
- * PROFILE_DEFINITION_CAP. The paths of build are left as written. */
+ * PROFILE_DEFINITION_CAP. The paths of build are left as written. ENOTSUP: it
+ * has kind: Profile. */
 int service_definition_parse(const char *text, size_t length,
                              struct service_definition *definition,
                              char reason[SERVICE_REASON_CAP]);

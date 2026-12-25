@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "service/definition.h"
 #include "service/log_tail.h"
 #include "vmrun/capped_log.h"
 
@@ -55,10 +56,12 @@ static void clear(void)
     (void)unlink(at(PREVIOUS));
 }
 
+static struct service_definition owner; /* of the secrets */
+
 /* The answer as printed JSON, which must read back as what was printed. */
 static char *tail(unsigned lines)
 {
-    cJSON *value = service_log_tail(dir, lines);
+    cJSON *value = service_log_tail(dir, lines, &owner.secrets);
     REQUIRE(value);
     char *text = cJSON_PrintUnformatted(value);
     cJSON *again = cJSON_Parse(text);
@@ -180,6 +183,88 @@ static void replace_between(int stage)
     put(CURRENT, "new\n", 4);
 }
 
+static uint32_t state;
+static uint32_t draw(uint32_t below)
+{
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state % below;
+}
+
+static void give_secret(const char *name, const char *value)
+{
+    REQUIRE(service_map_set(&owner.secrets, name, value) == 0);
+}
+
+static void the_values_of_secrets_are_hidden(void)
+{
+    static char text[SERVICE_LOG_TEXT_MAX];
+    clear();
+    give_secret("KEY", "hunter2");
+    give_secret("LINES", "one\ntwo");
+    give_secret("NONE", "");
+    /* Across the two files, and every other byte as it was. */
+    put(PREVIOUS, "\tkey=hun", 8);
+    static const char ends[] = "ter2\x1b[0m\0\nhunter\none\ntwo\n1 two\n";
+    put(CURRENT, ends, sizeof(ends) - 1);
+    expect(9, "{\"lines\":[\"\\tkey=[redacted]\\u001b[0m" R "\",\"hunter\","
+           "\"[redacted]\",\"1 [redacted]\"],\"truncated\":false}");
+    /* What is shown for a value can be longer than the value. */
+    give_secret("KEY", "x");
+    for (size_t offset = 0; offset < sizeof(text); offset++)
+        text[offset] = "x \n"[offset % 3];
+    put(CURRENT, text, sizeof(text));
+    char *printed = tail(SERVICE_LOG_LINES_MAX);
+    REQUIRE(strlen(printed) <= SERVICE_LOG_TEXT_MAX + 64 &&
+            line_count(printed) == SERVICE_LOG_LINES_MAX &&
+            !strstr(printed, "x"));
+    cJSON_free(printed);
+    service_definition_free(&owner);
+}
+
+/* Capital letters are in the value only, so none may be in an answer. */
+static void no_part_of_a_secret_is_left_by_a_cut(uint32_t seed)
+{
+    static char text[SERVICE_LOG_TEXT_MAX + PROFILE_DEFINITION_CAP];
+    static char secret[PROFILE_DEFINITION_CAP];
+    state = seed;
+    for (int round = 0; round < 100; round++) {
+        clear();
+        int lines = (int)draw(2), breaks = (int)draw(2);
+        size_t length = 1 + draw(round % 2 ? 40 : lines ? 4000 :
+                                 sizeof(secret) - 1);
+        for (size_t index = 0; index < length; index++)
+            secret[index] = lines && draw(20) == 0 ? '\n' :
+                (char)('A' + draw(26));
+        secret[length] = '\0';
+        give_secret("KEY", secret);
+        for (size_t index = 0; index < sizeof(text); index++)
+            text[index] = breaks && draw(80) == 0 ? '\n' :
+                (char)('a' + draw(26));
+        /* What is read begins in the first one. When there is nothing between
+         * them, what is shown is much shorter than what was read. */
+        size_t begin = sizeof(text) - SERVICE_LOG_TEXT_MAX -
+            draw((uint32_t)length);
+        size_t copies = draw(2) ? 2 : sizeof(text), next = begin;
+        while (copies-- > 0 && next + length <= sizeof(text)) {
+            memcpy(text + next, secret, length);
+            next += length + (copies > 1 ? 0 : draw(1000));
+        }
+        int ends_with_it = next + length <= sizeof(text);
+        if (ends_with_it)
+            memcpy(text + sizeof(text) - length, secret, length);
+        size_t older = draw(sizeof(text));
+        put(PREVIOUS, text, older);
+        put(CURRENT, text + older, sizeof(text) - older);
+        char *printed = tail(1 + draw(SERVICE_LOG_LINES_MAX));
+        REQUIRE(!printed[strcspn(printed, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")]);
+        REQUIRE(!ends_with_it || strstr(printed, "[redacted]"));
+        cJSON_free(printed);
+    }
+    service_definition_free(&owner);
+}
+
 static void a_replacement_leaves_no_gap_and_no_repetition(void)
 {
     clear();
@@ -190,46 +275,45 @@ static void a_replacement_leaves_no_gap_and_no_repetition(void)
     expect(9, "{\"lines\":[\"two\",\"new\"],\"truncated\":false}");
     turns = 1000;
     errno = 0;
-    REQUIRE(!service_log_tail(dir, 9) && errno == EAGAIN);
+    REQUIRE(!service_log_tail(dir, 9, &owner.secrets) && errno == EAGAIN);
     service_log_tail_test_hook(NULL);
 }
 
 static void what_is_not_a_log_is_refused(void)
 {
     errno = 0;
-    REQUIRE(!service_log_tail(dir, 0) && errno == EINVAL);
+    REQUIRE(!service_log_tail(dir, 0, &owner.secrets) && errno == EINVAL);
     errno = 0;
-    REQUIRE(!service_log_tail(dir, SERVICE_LOG_LINES_MAX + 1) &&
+    REQUIRE(!service_log_tail(dir, SERVICE_LOG_LINES_MAX + 1, &owner.secrets) &&
             errno == EINVAL);
     clear();
     put("elsewhere", "private\n", 8);
     REQUIRE(symlink(at("elsewhere"), at(CURRENT)) == 0);
-    REQUIRE(!service_log_tail(dir, 1) && errno == ELOOP);
+    REQUIRE(!service_log_tail(dir, 1, &owner.secrets) && errno == ELOOP);
     REQUIRE(unlink(at(CURRENT)) == 0 && mkfifo(at(CURRENT), 0600) == 0);
-    REQUIRE(!service_log_tail(dir, 1) && errno == EINVAL);
+    REQUIRE(!service_log_tail(dir, 1, &owner.secrets) && errno == EINVAL);
     clear();
     REQUIRE(rename(at("logs"), at("real")) == 0 &&
             symlink("real", at("logs")) == 0);
-    REQUIRE(!service_log_tail(dir, 1) && errno == ENOTDIR);
+    REQUIRE(!service_log_tail(dir, 1, &owner.secrets) && errno == ENOTDIR);
     REQUIRE(unlink(at("logs")) == 0);
     expect(1, "{\"lines\":[],\"truncated\":false}");
     REQUIRE(rename(at("real"), at("logs")) == 0);
 }
 
-static uint32_t state;
-static uint32_t draw(uint32_t below)
-{
-    state ^= state << 13;
-    state ^= state >> 17;
-    state ^= state << 5;
-    return state % below;
-}
+/* A piece is at most this many times the cap, or a round with a small cap
+ * makes hundreds of files, and the test waits for the disk at each. */
+#define PIECES_MAX 7
+#define PIECE_CAPS 3
 
 /* What the product's writer leaves, against the text that was given to it. */
 static void random_texts_end_as_they_were_printed(uint32_t seed)
 {
     static const char alphabet[] = "ab\n\n\"\\\t\x01";
     static char all[4096], expected[8 * sizeof(all)];
+    /* What was drawn, so that a bound cannot take a boundary away unseen. */
+    size_t changes = 0, most = 0, empty = 0, below = 0, equal = 0, above = 0,
+           cut = 0;
     state = seed;
     for (int round = 0; round < 2000; round++) {
         clear();
@@ -237,9 +321,13 @@ static void random_texts_end_as_they_were_printed(uint32_t seed)
         struct capped_log *log = capped_log_open(at(CURRENT), at(PREVIOUS),
                                                  cap, "test");
         REQUIRE(log);
-        size_t length = 0, pieces = draw(8);
+        size_t length = 0, pieces = draw(PIECES_MAX + 1);
+        empty += pieces == 0;
         for (size_t piece = 0; piece < pieces; piece++) {
-            size_t size = draw(120);
+            size_t size = draw(cap < 40 ? PIECE_CAPS * (uint32_t)cap + 1 : 120);
+            below += size < cap;
+            equal += size == cap;
+            above += size >= 2 * cap;
             for (size_t index = 0; index < size; index++)
                 all[length + index] = alphabet[draw(sizeof(alphabet) - 1)];
             capped_log_write(log, all + length, size);
@@ -251,7 +339,11 @@ static void random_texts_end_as_they_were_printed(uint32_t seed)
         (void)stat(at(PREVIOUS), &second);
         size_t kept = (size_t)(first.st_size + second.st_size);
         REQUIRE(kept <= length);
+        size_t files = length ? (length - 1) / cap : 0;
+        changes += files;
+        most = files > most ? files : most;
         const char *text = all + length - kept;
+        cut += second.st_size > 0 && text[second.st_size - 1] != '\n';
         /* From the front: the lines, of which the last `wanted` count. */
         cJSON *lines = cJSON_CreateArray();
         for (size_t start = 0; start < kept;) {
@@ -273,6 +365,11 @@ static void random_texts_end_as_they_were_printed(uint32_t seed)
         cJSON_free(printed);
         cJSON_Delete(lines);
     }
+    printf("%zu changes of file, at most %zu in a round; pieces below the cap "
+           "%zu, of it %zu, of twice and more %zu; without a piece %zu; lines "
+           "cut %zu\n", changes, most, below, equal, above, empty, cut);
+    REQUIRE(most <= PIECES_MAX * PIECE_CAPS);
+    REQUIRE(empty && below && equal && above && cut);
 }
 
 int main(int argc, char **argv)
@@ -296,6 +393,8 @@ int main(int argc, char **argv)
         an_answer_has_a_largest_size();
         a_replacement_leaves_no_gap_and_no_repetition();
         what_is_not_a_log_is_refused();
+        the_values_of_secrets_are_hidden();
+        no_part_of_a_secret_is_left_by_a_cut(seed);
         random_texts_end_as_they_were_printed(seed);
         exit(0);
     }

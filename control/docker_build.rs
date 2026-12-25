@@ -25,6 +25,11 @@ use tokio::process::Command;
 /// built of the same files, and gave no name, would be the same image and go
 /// with the temporary tag. It is always the same, so that an unchanged build
 /// has an unchanged ID.
+///
+/// It proves nothing. Whatever is built from an image with it, or committed from
+/// its container, has it too, and is the same image as Hamn's when both are built
+/// of the same files. So a caller looks at what is there before a build, and only
+/// what was not there is Hamn's to remove.
 pub const LABEL: &str = "dev.hamn.build";
 pub const BUILT: &str = "1";
 

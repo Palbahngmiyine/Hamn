@@ -45,12 +45,13 @@ pub async fn plan(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let service = context.service();
-    let mut warnings = Vec::new();
+    let (mut warnings, mut volumes) = (Vec::new(), Vec::new());
     // `checked`: the engine was asked and has it, so that no ID is a refusal.
     let (checked, unknown) = match (&source.reference, image::look(about.engine, source).await?) {
         (Some(_), Some(image)) => match apply::usable(&image, about.described, &next) {
             Ok(()) => {
                 next.set(field("stored.imageId"), &image.id).map_err(wake::not_valid)?;
+                volumes = image.volumes;
                 (true, None)
             }
             Err(refused) => {
@@ -58,7 +59,11 @@ pub async fn plan(
                 (true, Some(refused.message))
             }
         },
-        (Some(named), None) => (false, Some(format!("the Docker Engine does not have {named} yet and would pull it"))),
+        (Some(named), None) => {
+            let refused = image::absent(about.engine, named).message;
+            warnings.push(format!("vm apply would be refused: {refused}"));
+            (true, Some(refused))
+        }
         (None, _) => (false, Some("the image would have to be built first".into())),
     };
     let shown = view::shown(&next)?;
@@ -148,19 +153,22 @@ pub async fn plan(
     } else if recorded.is_some() {
         warnings.push(format!("the data volume {volume} stays and is not used: the definition has no data"));
     }
+    if container == "created" || container == "replaced" {
+        warnings.extend(apply::unkept(&volumes, &spec));
+    }
     warnings.extend(apply::shown_by_inspect(&spec));
     let refused = |why: String| Some(format!("vm apply --start would be refused now: {why}"));
+    let not_checked = |why: &str| Some(format!("whether there is memory for the service was not checked: {why}"));
     let foretold = match admission::settings() {
         Err(wrong) => refused(wrong.message),
-        Ok(_) if about.moves => None,
+        Ok(_) if about.moves => not_checked("the service would be in another Docker Engine than before"),
         Ok(settings) => match admission::foretell(&context.engines, service, &spec, &settings.limits).await {
-            Some(Ok(())) => Some(String::new()),
-            Some(Err(refusal)) => refused(admission::sentence(&refusal)),
-            None => None,
+            Ok(Ok(_)) => None,
+            Ok(Err(refusal)) => refused(admission::sentence(&refusal)),
+            Err(why) => not_checked(&why),
         },
     };
-    let foretold = foretold.unwrap_or_else(|| "whether there is memory for the service was not checked".into());
-    warnings.extend(Some(foretold).filter(|told| !told.is_empty()));
+    warnings.extend(foretold);
 
     let mut answer = json!({
         "profile": context.name,

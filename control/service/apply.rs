@@ -9,6 +9,7 @@ use super::{
     address::Openers,
     admission::{self, Settings},
     engine::{Described, Engine, Image, Reach},
+    image::{Chosen, Ours},
     folders, image,
     objects::{self, GRACE, Probes, Volume},
     plan,
@@ -29,7 +30,7 @@ use super::{
     wake::{self, Context},
 };
 use crate::{
-    build_text::{patterns, redacted},
+    build_text::{self, patterns, redacted},
     docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
@@ -168,27 +169,29 @@ async fn applied(
     hidden.extend([Some(&next), present.definition.as_ref()].into_iter().flatten().flat_map(secrets).map(Into::into));
     let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
 
-    let chosen = image::choose(&engine, &context.engines.windows, &source, cancel, events).await?;
+    let recorded = built_images(store, &context.name, &described.id)?;
+    let chosen = image::choose(&engine, &context.engines.windows, &source, &recorded, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
     let first = first_holdings(store, place, described.id.clone());
+    let mut told = Told::default();
     let changed = match usable(&chosen.image, &described, &next) {
-        Ok(()) => work.change(present, next, &chosen.image, first, moves).await,
+        Ok(()) => work.change(present, next, &chosen, first, moves, &mut told).await,
         Err(failure) => Err(at("convert", failure)),
     };
-    let left = match &chosen.temporary {
-        Some(temporary) => image::forget(&engine, temporary).await,
-        None => None,
-    };
+    let Told { mut warnings, mut left } = told;
+    if let Some(temporary) = &chosen.temporary {
+        left.extend(image::forget(&engine, temporary, |_| chosen.is_ours).await);
+    }
     match changed {
-        Ok((mut answer, mut warnings)) => {
+        Ok(mut answer) => {
             warnings.extend(left);
             if !warnings.is_empty() {
                 answer["warnings"] = json!(warnings);
             }
             Ok(answer)
         }
-        Err(failure) => {
-            left.into_iter().for_each(query_process::report);
+        Err(mut failure) => {
+            switch::warn(&mut failure, left);
             Err(without_secrets(failure, &hidden))
         }
     }
@@ -203,8 +206,10 @@ pub fn at(stage: &str, mut failure: Failure) -> Failure {
     failure.details = Some(details);
     failure
 }
-/// What the service printed may hold what it was given.
+/// What the service printed may hold what it was given, and so may what the engine
+/// says.
 fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
+    failure.message = String::from_utf8_lossy(&build_text::hidden(failure.message.as_bytes(), hidden, usize::MAX)).into_owned();
     let output = failure.details.as_mut().and_then(|details| details["output"].as_array_mut());
     for line in output.into_iter().flatten() {
         *line = redacted(line.as_str().unwrap_or_default().as_bytes(), hidden, usize::MAX).into();
@@ -367,7 +372,15 @@ async fn engine_of(
     remarks: &mut Vec<String>,
 ) -> Result<Place> {
     if context.store.system == System::Linux {
-        return chosen(System::Linux);
+        let place = chosen(System::Linux)?;
+        // Requirement 12.4.
+        if context.engines.would_start(&place).await? {
+            return Err(Failure::new(
+                "dockerUnreachable",
+                format!("the Docker Engine at {place} is off, and vm apply does not start it; start it first, for example with docker version"),
+            ));
+        }
+        return Ok(place);
     }
     let picked = context.engines.windows.pick(profile, may_start).await?;
     remarks.extend(picked.remarks);
@@ -458,6 +471,22 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
     }
     Ok(false)
 }
+/// What Hamn built for the services of this home in this engine. Records that
+/// cannot be read tell of none, and then the image stays.
+fn built_images(store: &Store, name: &str, engine_id: &str) -> Result<Vec<Ours>> {
+    let mut names = store.services()?;
+    // After an interrupted registration it is none of them.
+    names.extend((!names.iter().any(|there| there == name)).then(|| name.to_owned()));
+    let mut built = Vec::new();
+    for name in &names {
+        let service = store.service(name)?;
+        let holdings = service.recorded().ok().flatten().filter(|holdings| holdings.engine_id == engine_id);
+        for id in holdings.map(|holdings| holdings.built_images).unwrap_or_default() {
+            built.extend(service.names().image_tag(&id).map(|tag| Ours { id, tag }));
+        }
+    }
+    Ok(built)
+}
 fn first_holdings(store: &Store, place: Place, engine_id: String) -> Holdings {
     Holdings {
         schema_version: 1,
@@ -468,6 +497,7 @@ fn first_holdings(store: &Store, place: Place, engine_id: String) -> Holdings {
         volume: None,
         network_id: None,
         containers: Default::default(),
+        built_images: Default::default(),
         root_disk_lost_ms: None,
         shared_kernel: None,
         isolation: None,
@@ -481,14 +511,24 @@ struct Next {
     text: String,
     spec: Spec,
     tag: String,
+    /// `Chosen::is_ours`.
+    is_ours: bool,
     size_gib: Option<u32>,
     change: Change,
     was_deleted: bool,
     /// It had a volume, and an empty one is all that it can get now, unless one is
     /// there that is not recorded.
     data_is_gone: bool,
-    /// `VOLUME`s of the image outside of the data volume.
-    unkept: Vec<String>,
+    /// The `VOLUME`s of the image.
+    volumes: Vec<String>,
+}
+/// What a change has to say besides its answer.
+#[derive(Default)]
+struct Told {
+    warnings: Vec<String>,
+    /// What stays true, and is told, also when the change fails: above all what is
+    /// left in the engine and not looked for again.
+    left: Vec<String>,
 }
 /// What the change under the registration lock needs all the way.
 struct Work<'a> {
@@ -504,15 +544,16 @@ impl Work<'_> {
     fn service(&self) -> Service<'_> {
         self.context.service()
     }
-    /// The answer and its warnings. `seen`: what the checks were about.
+    /// `seen`: what the checks were about.
     async fn change(
         &self,
         seen: Present,
         mut definition: Definition,
-        image: &Image,
+        chosen: &Chosen,
         first: Holdings,
         moves: bool,
-    ) -> Result<(Value, Vec<String>)> {
+        told: &mut Told,
+    ) -> Result<Value> {
         let (store, service) = (&self.context.store, self.service());
         if service.is_being_replaced()? {
             return Err(Failure::new("conflict", "another vm apply --start replaces this service"));
@@ -527,7 +568,7 @@ impl Work<'_> {
         }
         fits_beside(store, &definition)?;
         let is_left = self.settings.is_some() && replace::is_left(service)?;
-        definition.set(field("stored.imageId"), &image.id).map_err(wake::not_valid)?;
+        definition.set(field("stored.imageId"), &chosen.image.id).map_err(wake::not_valid)?;
         let is_new = present.definition.is_none();
         let (action, changes, change, keys) = match &present.definition {
             None => ("create", json!([]), Change::NewContainer, Vec::new()),
@@ -552,17 +593,16 @@ impl Work<'_> {
         // has looked for it.
         let had_data = was.as_ref().is_some_and(|holdings| holdings.volume.is_some());
         let data_is_gone = had_data && !(moves && present.is_deleted);
-        let next = Next { data_is_gone, ..self.next(&definition, image, change, present.is_deleted)? };
+        let next = Next { data_is_gone, ..self.next(&definition, chosen, change, present.is_deleted)? };
         drop((present, seen));
 
-        let mut warnings = Vec::new();
         let lost_ms = was.as_ref().and_then(|holdings| holdings.root_disk_lost_ms);
         let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || is_left);
         let mut started = None;
         let changed = if is_new || moves {
-            self.register(first, was.as_ref(), &next, &mut warnings).await.map(|()| None)
+            self.register(first, was.as_ref(), &next, told).await.map(|()| None)
         } else {
-            let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, &mut warnings).await;
+            let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, told).await;
             changed.map_err(|failure| self.with_volume(failure, was.as_ref()))
         };
         match changed.map_err(|failure| at("convert", failure))? {
@@ -571,20 +611,26 @@ impl Work<'_> {
             Some(Went::Back { failure, .. }) => return Err(self.with_volume(failure, was.as_ref())),
         }
         if change == Change::NewContainer && !is_new && !moves {
-            warnings.push(format!("{} changed, so the container is a new one: {LOST}", keys.join(", ")));
+            told.warnings.push(format!("{} changed, so the container is a new one: {LOST}", keys.join(", ")));
         }
         if let Some(settings) = self.settings.as_ref().filter(|_| started.is_none()) {
             let up = switch::bring_up(self.context, self.openers, Purpose::Start, settings, self.cancel).await;
-            warnings.extend(self.settled().await);
+            self.settled(&mut told.left).await;
             started = Some(up.map_err(|failure| {
                 let failure = at("start", failure);
-                if action == "none" { failure } else { stays(service.name, failure, next.size_gib.is_some()) }
+                if action == "none" {
+                    return failure;
+                }
+                // It is registered all the same.
+                told.left.append(&mut told.warnings);
+                told.left.extend(shown_by_inspect(&next.spec));
+                stays(service.name, failure, next.size_gib.is_some())
             })?);
         } else {
-            warnings.extend(self.settled().await);
+            self.settled(&mut told.left).await;
         }
-        self.tell_lost(lost_ms, &mut warnings)?;
-        warnings.extend(shown_by_inspect(&next.spec));
+        self.tell_lost(lost_ms, &mut told.warnings)?;
+        told.warnings.extend(shown_by_inspect(&next.spec));
         let holdings = service.holdings()?.ok_or_else(|| service.no_holdings())?;
         let mut answer = json!({
             "profile": service.name,
@@ -599,25 +645,22 @@ impl Work<'_> {
         if let Some(started) = started {
             answer["started"] = (started.launched || action != "none").into();
             answer["address"] = json!(started.address);
-            answer["startedTargets"] = started
-                .targets
-                .iter()
-                .map(|(name, result, message)| json!({"name": name, "result": result, "message": message}))
-                .collect();
-            warnings.extend(started.warnings);
+            started.tell_targets(&mut answer);
+            told.warnings.extend(started.warnings);
         }
-        Ok((answer, warnings))
+        Ok(answer)
     }
-    fn next(&self, definition: &Definition, image: &Image, change: Change, was_deleted: bool) -> Result<Next> {
+    fn next(&self, definition: &Definition, chosen: &Chosen, change: Change, was_deleted: bool) -> Result<Next> {
+        let image = &chosen.image;
         let spec = spec::spec(definition)?;
-        let kept = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
         Ok(Next {
             text: replace::text(definition)?,
             tag: self.service().names().image_tag(&image.id).ok_or_else(|| {
                 Failure::new("invalidResponse", "the Docker Engine gave the image an ID that is no digest")
             })?,
+            is_ours: chosen.is_ours,
             size_gib: definition.number(field("data.sizeGiB")),
-            unkept: image.volumes.iter().filter(kept).cloned().collect(),
+            volumes: image.volumes.clone(),
             change,
             was_deleted,
             data_is_gone: false,
@@ -633,7 +676,7 @@ impl Work<'_> {
         first: Holdings,
         was: Option<&Holdings>,
         next: &Next,
-        warnings: &mut Vec<String>,
+        told: &mut Told,
     ) -> Result<()> {
         let (context, engine, service) = (self.context, self.engine, self.service());
         let had_folder = service.dir().is_dir();
@@ -643,7 +686,7 @@ impl Work<'_> {
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
             // A network, which `same_engine` does not look for.
-            warnings.extend(objects::remove_all(&wake::reach(context).await?.0, service, false).await?);
+            objects::remove_all(&wake::reach(context).await?.0, service, false, &mut told.left).await?;
         }
         let before = service.holdings()?;
         if was.is_none() || elsewhere.is_some() {
@@ -655,9 +698,10 @@ impl Work<'_> {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
-            warnings.extend(objects::sweep(engine, service).await?);
-            self.tag(&next.tag, &next.spec.image_id).await?;
-            let site = self.make(next, warnings).await?;
+            // Before the sweep: an earlier tag can be the last name of this image.
+            self.tag(next).await?;
+            objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
+            let site = self.make(next, &mut told.warnings).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
                 return Err(Failure::new("cancelled", "nothing was registered"));
@@ -671,7 +715,7 @@ impl Work<'_> {
         let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
         let Err(failure) = made else {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
-                warnings.push(format!(
+                told.warnings.push(format!(
                     "the data of service {} was not moved: volume {} stays in {}, and vm delete --purge does not remove it there",
                     service.name,
                     service.names().name(&Object::Volume),
@@ -685,7 +729,7 @@ impl Work<'_> {
             objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
                 .await
                 .map_err(|fault| fault.failure("stop what was made"))?;
-            objects::remove_all(engine, service, false).await
+            objects::remove_all(engine, service, false, &mut told.left).await
         }
         .await;
         let failure = self.with_volume(failure, was);
@@ -697,10 +741,7 @@ impl Work<'_> {
             service.remove_all()?;
         }
         Err(match undone {
-            Ok(left) => {
-                left.into_iter().for_each(query_process::report);
-                failure
-            }
+            Ok(()) => failure,
             Err(left) => {
                 Failure { message: format!("{}; what was made is still there: {}", failure.message, left.message), ..failure }
             }
@@ -717,13 +758,14 @@ impl Work<'_> {
         definition: Definition,
         replaces: bool,
         registration: &crate::private_files::Lock,
-        warnings: &mut Vec<String>,
+        told: &mut Told,
     ) -> Result<Option<Went>> {
         let (context, engine, service) = (self.context, self.engine, self.service());
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
-        warnings.extend(objects::sweep(engine, service).await?);
-        self.tag(&next.tag, &next.spec.image_id).await?;
+        // Before the sweep: an earlier tag can be the last name of this image.
+        self.tag(next).await?;
+        objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
         if next.change == Change::Same && !replaces {
             return Ok(None);
         }
@@ -739,7 +781,7 @@ impl Work<'_> {
                     return Err(not_stopped(service.name));
                 }
             }
-            let site = self.make(next, warnings).await;
+            let site = self.make(next, &mut told.warnings).await;
             let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
             let site = site?;
             if self.cancel.is_cancelled() {
@@ -757,14 +799,19 @@ impl Work<'_> {
         .await;
         // The old container after a change, the new one after a failure: what
         // neither config.yaml nor a replacement names.
-        match objects::sweep(engine, service).await {
-            Ok(left) => warnings.extend(left),
-            Err(failure) => query_process::report(failure.message),
+        if let Err(failure) = objects::sweep(engine, service, None, &mut told.left).await {
+            query_process::report(failure.message);
         }
         changed
     }
-    async fn tag(&self, tag: &str, image_id: &str) -> Result<()> {
-        self.engine.tag(image_id, tag).await.map_err(|fault| fault.failure("tag the image"))
+    /// Written down first: a tag without the record would keep the image for ever.
+    async fn tag(&self, next: &Next) -> Result<()> {
+        let id = &next.spec.image_id;
+        self.service().update_holdings(|holdings| match next.is_ours {
+            true => drop(holdings.built_images.insert(id.clone())),
+            false => drop(holdings.built_images.remove(id)),
+        })?;
+        self.engine.tag(id, &next.tag).await.map_err(|fault| fault.failure("tag the image"))
     }
     /// The volume and the container of `next`, when it needs a new one. Lifecycle
     /// lock held, since what looks for a network or at the kernel has the names
@@ -801,16 +848,16 @@ impl Work<'_> {
             warnings.push(format!("the data volume {name} stays and is not used: the definition has no data"));
         }
         objects::create(&site, service, &next.spec).await?;
-        for folder in &next.unkept {
-            // The path comes from the image and goes to a terminal.
-            let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };
-            warnings.push(format!(
-                "the image keeps data in {shown} (VOLUME), which is lost with the container when the image changes, and at vm reset and vm delete; set data.mountPoint to keep it"
-            ));
-        }
+        warnings.extend(unkept(&next.volumes, &next.spec));
         if !next.spec.connects.is_empty() {
             warnings.push(format!(
                 "service {} cannot reach 169.254.169.254, where a cloud has its metadata, since it uses connects", service.name
+            ));
+        }
+        if site.kernel.here && !site.described.info.rootless {
+            warnings.push(format!(
+                "every user and program of this computer can connect to the container of service {} by its IP address, also without listen",
+                service.name
             ));
         }
         // On Windows that is so of every engine.
@@ -835,15 +882,14 @@ impl Work<'_> {
     /// named, also a container that a killed `vm apply` had asked for and the
     /// engine makes late. Under the lock that is held; `commands::start` would
     /// wait for it.
-    async fn settled(&self) -> Vec<String> {
+    async fn settled(&self, left: &mut Vec<String>) {
         let service = self.service();
-        let left = async {
-            if service.settle()?.is_none() { objects::sweep(self.engine, service).await } else { Ok(Vec::new()) }
+        let work = async {
+            if service.settle()?.is_none() { objects::sweep(self.engine, service, None, left).await } else { Ok(()) }
         };
-        left.await.unwrap_or_else(|failure| {
+        if let Err(failure) = work.await {
             query_process::report(failure.message);
-            Vec::new()
-        })
+        }
     }
     /// A loss of before is told until this registration; one of its own start
     /// is told now and stays in `vm status`.
@@ -870,6 +916,18 @@ impl Work<'_> {
             _ => failure,
         }
     }
+}
+/// Requirement 7.10, for a container that is made: the `volumes` of its image that
+/// `data` does not hold, and what makes the next one (row 12.18).
+pub fn unkept(volumes: &[String], spec: &Spec) -> impl Iterator<Item = String> {
+    let is_lost = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
+    volumes.iter().filter(is_lost).map(|folder| {
+        // The path comes from the image and goes to a terminal.
+        let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };
+        format!(
+            "the image keeps data in {shown} (VOLUME), which is lost with the container: when image, rootGiB, env, secretEnv, command, args, connects or the place of data changes, and at vm reset and vm delete; set data.mountPoint to keep it"
+        )
+    })
 }
 /// Requirement 6.7, whatever the registration changes.
 pub fn shown_by_inspect(spec: &Spec) -> Option<String> {

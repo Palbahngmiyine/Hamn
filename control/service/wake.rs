@@ -16,7 +16,7 @@ use super::{
         self, Definition, Host,
         addresses::link_local,
         engine::Architecture,
-        identity::{LABEL_HOME, Number, Object},
+        identity::{Number, Object},
         system::System,
     },
     probe::{self, Site},
@@ -26,6 +26,7 @@ use super::{
     wsl,
 };
 use crate::{
+    build_text::patterns,
     docker_context,
     model::{Failure, Result},
 };
@@ -67,7 +68,7 @@ pub struct Prepared {
 pub struct Ended {
     pub code: i64,
     pub signal: Option<i32>,
-    pub out_of_memory: bool,
+    pub out_of_memory: Option<bool>,
 }
 #[derive(Debug)]
 pub enum Watched {
@@ -111,33 +112,28 @@ async fn helper(context: &Context, engine: &Engine, described: &Described) -> Re
     let image = image(kit(described.info.architecture))?;
     let within = Duration::from_secs(120);
     let _one = context.store.lock(LockName::Helper, within, &CancellationToken::new()).await?;
-    tokio::time::timeout(within, image.ensure(engine.docker(), HELPER)).await.unwrap_or_else(|_| {
+    let repository = context.store.home.helper_repository();
+    tokio::time::timeout(within, image.ensure(engine.docker(), &repository)).await.unwrap_or_else(|_| {
         Err(Failure::new(
             "outcomeUnknown",
             format!("the Docker Engine did not finish loading the connection helper in {} s", within.as_secs()),
         ))
     })
 }
-const HELPER: &str = "hamn/helper";
-/// After the last service of this home: takes the name from the helper image,
-/// and the image goes with it. It stays while the engine has a container of
-/// another home, which may be about to start a helper from it. Registration lock
-/// held. A name that stays is no failure.
+/// After the last service of this home: takes its name from the helper image,
+/// which goes unless another home has given it a name too. Registration lock held.
+/// A name that stays is no failure.
 pub async fn forget_helper(context: &Context, engine: &Engine) {
     let is_there = |name: &String| context.store.service(name).and_then(|service| service.is_registered()).unwrap_or(true);
     if context.store.services().is_ok_and(|names| names.iter().any(is_there)) {
         return;
     }
     let left = async {
-        let others = engine.containers(LABEL_HOME).await.map_err(|fault| fault.failure("look for other homes"))?;
-        if !others.is_empty() {
-            return Ok(());
-        }
         let architecture = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
         let image = image(kit(architecture.info.architecture))?;
         let wait = Duration::from_secs(5);
         let _one = context.store.lock(LockName::Helper, wait, &CancellationToken::new()).await?;
-        match engine.untag(&format!("{HELPER}:{}", image.tag())).await {
+        match engine.untag(&format!("{}:{}", context.store.home.helper_repository(), image.tag())).await {
             Ok(()) | Err(Fault::Missing(_)) => Ok(()),
             Err(fault) => Err(fault.failure("remove the image of the helper")),
         }
@@ -303,7 +299,9 @@ pub async fn start(
         .attach(&prepared.container, false)
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
-    *output.lock().await = Some(Output::follow(attached, context.service().dir().join("logs")));
+    let service = context.service();
+    let secrets = service.definition()?.map(|definition| spec::secrets(&definition)).unwrap_or_default();
+    *output.lock().await = Some(Output::follow(attached, service.dir().join("logs"), patterns(secrets)));
     probe::still(engine, &prepared.isolation).await?;
     engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
@@ -396,7 +394,7 @@ async fn watch(engine: &Engine, id: &str) -> Watched {
         Ok(Some(end)) => Watched::Ended(Ended {
             code: end.exit_code,
             signal: (end.exit_code > 128).then(|| (end.exit_code - 128) as i32),
-            out_of_memory: end.out_of_memory,
+            out_of_memory: end.out_of_memory.then_some(true),
         }),
         Ok(None) => Watched::Lost("someone removed the container".into()),
         Err(fault) => lost(fault),
@@ -540,8 +538,9 @@ pub fn host(store: &Store) -> Host {
 /// other.
 pub fn not_valid(error: policy::Error) -> Failure {
     match error {
-        policy::Error::Invalid(reason) => Failure::new("configurationInvalid", reason),
-        policy::Error::NotStorable(reason) => Failure::new("configurationInvalid", reason),
+        policy::Error::Invalid(reason) | policy::Error::NotStorable(reason) | policy::Error::DockerVm(reason) => {
+            Failure::new("configurationInvalid", reason)
+        }
         policy::Error::NoMemory => Failure::new("operationFailed", "out of memory"),
     }
 }

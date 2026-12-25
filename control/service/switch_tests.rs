@@ -31,6 +31,28 @@ async fn looks_again_under_the_lock() {
     assert_eq!(bench.container("web").1.len(), 1);
 }
 
+/// The codes and texts of `operation_finish` in host/core/operation.c.
+#[test]
+fn an_operation_that_ended_has_its_exit_code() {
+    let home = TestHome::new("s-end");
+    home.add("web", TestHome::CONFIG);
+    let service = home.store.service("web").unwrap();
+    let end = |result: Result<()>| {
+        note(service, "vm stop", "waiting").unwrap();
+        assert!(service.operation().end.is_none(), "it runs");
+        ended(service, &result);
+        let operation = service.operation();
+        let end = operation.end.unwrap();
+        (operation.status, end.exit_code, end.error)
+    };
+    let failed = |code: &str| Err(Failure::new(code, "why"));
+    let told = |status: &str, code, error: &str| (status.to_owned(), code, error.to_owned());
+    assert_eq!(end(Ok(())), told("completed", 0, ""));
+    assert_eq!(end(failed("cancelled")), told("cancelled", 130, "why"));
+    assert_eq!(end(failed("outcomeUnknown")), told("outcomeUnknown", 1, "why"));
+    assert_eq!(end(failed("operationFailed")), told("failed", 1, "why"));
+}
+
 #[tokio::test]
 async fn stop_wins() {
     let bench = Bench::new("s-stop").await;
@@ -566,6 +588,33 @@ fn a_failure_before_the_program_ran_has_no_output() {
     told.sort();
     assert_eq!(told, members);
     assert_eq!((&details["output"], &details["waitedForPort"]), (&json!([]), &Value::Null));
+}
+
+/// Requirement 6.4.
+#[test]
+fn how_it_ended_is_told_as_far_as_the_engine_knows() {
+    let force = "(ended by force, perhaps for lack of memory)";
+    for (code, signal, out_of_memory, words) in [
+        (3, None, None, "with exit code 3"),
+        (143, Some(15), None, "with exit code 143 (perhaps by signal 15)"),
+        (137, Some(9), None, &format!("with exit code 137 {force}")),
+        (137, Some(9), Some(true), &format!("with exit code 137 {force}; while it ran, a process in its container")),
+    ] {
+        let failure = failure(&format!("s-end-{code}"), Outcome {
+            result: "failed".into(),
+            reason: Some("exited".into()),
+            exit_code: Some(code),
+            signal,
+            out_of_memory,
+            ..Outcome::default()
+        });
+        let begins = format!("service web did not answer: it ended by itself, {words}");
+        assert!(failure.message.starts_with(&begins), "{}", failure.message);
+        let details = failure.details.unwrap();
+        assert_eq!((&details["exitCode"], &details["exitSignal"]), (&json!(code), &json!(signal)));
+        // Never `false`: a kill for want of memory is not always seen.
+        assert_eq!(details["oom"], json!(out_of_memory));
+    }
 }
 
 #[test]

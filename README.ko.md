@@ -170,8 +170,9 @@ hamn --headless vm apply --profile web --file web.yaml --start --yes
   적고 `RUN --mount=type=secret`으로 읽습니다.
 - `build.secrets`와 `secretEnv`의 값은 `vm apply`의 환경변수에서 가져옵니다. `output`을
   포함해 어떤 결과에도 그 값이 나오지 않습니다. 다만 값이 여러 줄이면 괄호와 쉼표로만 된
-  줄은 보일 수 있습니다. `vm logs`는 서비스가 직접 출력한 내용을 그대로 보여 주고,
-  `vm diagnostics`는 그 내용을 넣지 않습니다.
+  줄은 보일 수 있습니다. `vm logs`도 지금 설정된 값을 가리며, 정의를 읽을 수 없으면
+  아무것도 보여 주지 않고 로그 폴더를 알려 줍니다. `vm diagnostics`는 서비스가 출력한
+  내용을 넣지 않습니다.
 - `vm list`와 `vm status`는 상태(`asleep`은 연결이 오면 깨어난다는 뜻), 마지막
   시작이 실패한 이유, 열린 연결 수, 지금 깨울 여유가 있는지를 알려 줍니다. 어느
   서비스가 연결했는지는 `vm status`가 알려 줍니다. 두 명령과 `vm logs`는 서비스를
@@ -212,10 +213,12 @@ macOS와 다른 점:
   없으면 `/var/run/docker.sock`입니다. 다른 컴퓨터의 엔진(`tcp://`, `ssh://`)은
   거부합니다. 서비스는 등록할 때의 엔진을 계속 씁니다. 엔진을 바꾸려면 `vm delete` 뒤에
   `vm apply`를 실행하세요. 데이터 볼륨은 옮겨지지 않습니다.
-- `reference`의 이미지가 엔진에 없으면 `vm apply`가 내려받습니다. 로그인이 필요한
-  이미지는 먼저 `docker pull`로 받아 두어야 합니다. `build`에는 이 컴퓨터의 Docker CLI와
-  buildx 플러그인이 필요하며, 이미지는 엔진의 아키텍처로 만듭니다. 엔진이 답하지 않으면
-  `--dry-run`도 실패합니다.
+- Hamn은 이미지를 내려받지 않습니다. `reference`의 이미지는 엔진에 이미 있어야 하며,
+  `docker pull`로 받을 수 있습니다. `build`에서만 Dockerfile에 적은 이미지를 내려받을 수
+  있습니다. `build`에는 이 컴퓨터의 Docker CLI와 buildx 플러그인이 필요하며, 이미지는
+  엔진의 아키텍처로 만듭니다.
+- `vm apply`는 꺼진 엔진을 켜지 않습니다. 첫 연결 때 systemd가 켜 주는 엔진도
+  마찬가지입니다. 이때는 `--dry-run`도 실패합니다.
 - 서비스는 다른 컨테이너와 커널을 공유합니다. macOS에서는 서비스마다 커널이
   따로 있습니다. 컨테이너는 Docker의 기본 권한에서 `CAP_NET_RAW`를 뺀 권한과 전용
   네트워크를 받고, 공개하는 포트는 없습니다. Hamn은 다른 컨테이너가 서비스에 연결할 수
@@ -227,7 +230,8 @@ macOS와 다른 점:
   `command`, `args`, `connects`, `data`의 위치가 바뀌면 사라집니다. `vm reset`,
   `vm delete`, `docker container prune`, `docker system prune`을 실행해도 사라집니다.
 - `env`와 `secretEnv`의 값은 엔진을 쓸 수 있는 사람이면 누구나 `docker inspect`로 볼 수
-  있습니다. `vm logs`는 지금 설정된 `secretEnv`의 값을 서비스가 직접 출력했더라도 가립니다.
+  있습니다. 서비스가 직접 출력한 `secretEnv`의 값은 로그에 적지 않으며, `vm logs`는
+  지금 설정된 값을 가립니다.
 - `rootGiB`와 `data.sizeGiB`는 적용되지 않습니다. Docker가 그 크기를 제한하지 않습니다.
   `cpus`는 엔진의 CPU 수를 넘을 수 없습니다. 적용되지 않는 설정은 `vm status`의
   `notApplied`에 나옵니다. `left`에는 서비스가 꺼졌는데도 실행 중인 컨테이너의 이름이
@@ -239,9 +243,10 @@ macOS와 다른 점:
   실패합니다.
 - `vm stop`, `vm reset`, `vm delete`는 엔진이 있어야 하며, 엔진이 답하지 않으면 아무것도
   지우지 않습니다. 엔진이 완전히 없어졌으면 `vm delete --forget`이 엔진에 묻지 않고 주소를
-  닫고 서비스의 설정과 기록을 지웁니다. 남아 있을 수 있는 컨테이너, 네트워크, 볼륨의 이름은
-  결과에 나옵니다. 그 뒤의 `vm delete --purge`는 이것들을 지우지 않습니다. 엔진에 남아 있는
-  동안에는 실패하며, 지우는 명령을 알려 줍니다.
+  닫고 서비스의 설정과 기록을 지웁니다. 남아 있을 수 있는 컨테이너, 네트워크, 볼륨, 이미지 태그의
+  이름은 결과에 나옵니다. 그 뒤의 `vm delete --purge`는 이것들을 지우지 않습니다. 지금
+  `DOCKER_HOST`가 가리키는 엔진에 남아 있는 동안에는 실패하며, 지우는 명령을 알려 줍니다.
+  다른 엔진은 확인하지 않습니다.
 
 잠든 서비스의 주소를 열어 두는 방법은 두 가지이며, `vm status`의 `openedBy`로 알 수
 있습니다.

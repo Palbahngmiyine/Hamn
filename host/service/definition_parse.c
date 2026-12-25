@@ -1076,7 +1076,7 @@ static int definition_read_text(enum service_rules rules, const char *text,
         goto fail;
     }
     if (root.kind != PROFILE_KIND_SERVICE) {
-        fail(reason, EINVAL, stored ?
+        fail(reason, !stored && root.is_docker ? ENOTSUP : EINVAL, stored ?
              "without kind: Service it is "
              SERVICE_WORDS("that of a Docker VM", "not that of a service") :
              "kind must be Service");

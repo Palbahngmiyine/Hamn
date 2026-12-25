@@ -52,7 +52,7 @@ fn brief(bytes: &[u8]) -> String {
 fn verdict<T>(result: &Result<T, Error>) -> String {
     match result {
         Ok(_) => "ok".into(),
-        Err(Error::Invalid(reason)) => format!("invalid: {}", as_on_macos(&reason.to_string())),
+        Err(Error::Invalid(reason) | Error::DockerVm(reason)) => format!("invalid: {}", as_on_macos(&reason.to_string())),
         Err(Error::NotStorable(reason)) => format!("not storable: {}", as_on_macos(&reason.to_string())),
         Err(Error::NoMemory) => panic!("no memory for this test"),
     }

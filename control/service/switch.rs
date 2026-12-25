@@ -13,11 +13,11 @@ use super::{
     output,
     policy::Listen,
     spec::{self, Spec},
-    store::{LockName, Outcome, Record, Service, Start},
+    store::{End, LockName, Outcome, Record, Service, Start},
     wake::{self, Context},
 };
 use crate::{
-    build_text::patterns,
+    build_text::{hidden, patterns},
     model::{Failure, Result},
     private_files::Lock,
 };
@@ -57,17 +57,23 @@ pub struct Started {
 }
 
 impl Started {
+    /// Adds `startedTargets` to an answer, as on macOS only when `connects` names
+    /// a service.
+    pub fn tell_targets(&self, answer: &mut Value) {
+        let targets = self.targets.iter();
+        let targets: Vec<_> =
+            targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message})).collect();
+        if !targets.is_empty() {
+            answer["startedTargets"] = targets.into();
+        }
+    }
     /// A failure as macOS has it: beside its own details what became of the
     /// targets, and the warnings.
     fn beside(self, mut failure: Failure) -> Failure {
-        let targets = self.targets.into_iter();
-        let targets: Vec<_> =
-            targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message})).collect();
-        for (member, told) in [("startedTargets", targets), ("warnings", self.warnings.into_iter().map(Value::from).collect())] {
-            if !told.is_empty() {
-                failure.details.get_or_insert_with(|| json!({}))[member] = told.into();
-            }
+        if !self.targets.is_empty() {
+            self.tell_targets(failure.details.get_or_insert_with(|| json!({})));
         }
+        warn(&mut failure, self.warnings);
         failure
     }
 }
@@ -576,22 +582,32 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
     service.update_operation(|record| {
         (record.schema_version, record.operation, record.phase, record.status) =
             (1, operation.into(), phase.into(), "running".into());
+        record.end = None;
         if is_a_stop(operation) {
             record.stopped_ms = Some(super::clock::wall_ms());
         }
     })
 }
+/// What went wrong, without the values of `secretEnv` (requirement 12.13): an engine
+/// can repeat what it was given. It gets them only after the definition was read, so
+/// a text about one that cannot be read has none.
+pub fn without_secrets(service: Service<'_>, text: &str) -> String {
+    let definition = service.definition().ok().flatten();
+    let secrets = patterns(definition.map(|definition| spec::secrets(&definition)).unwrap_or_default());
+    String::from_utf8_lossy(&hidden(text.as_bytes(), &secrets, usize::MAX)).into_owned()
+}
 /// The end of it. Only a report, so a full disk does not change the answer.
 pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
-    let status = match result {
-        Ok(_) => "completed",
-        Err(failure) => match failure.code.as_str() {
-            "cancelled" => "cancelled",
-            "outcomeUnknown" => "outcomeUnknown",
-            _ => "failed",
-        },
+    let (status, exit_code) = match result.as_ref().map_err(|failure| failure.code.as_str()) {
+        Ok(_) => ("completed", 0),
+        Err("cancelled") => ("cancelled", 130),
+        Err("outcomeUnknown") => ("outcomeUnknown", 1),
+        Err(_) => ("failed", 1),
     };
-    if let Err(failure) = service.update_operation(|record| record.status = status.into()) {
+    let error = result.as_ref().err().map(|failure| without_secrets(service, &failure.message)).unwrap_or_default();
+    if let Err(failure) =
+        service.update_operation(|record| (record.status, record.end) = (status.into(), Some(End { exit_code, error })))
+    {
         crate::query_process::report(failure.message);
     }
 }
@@ -655,12 +671,7 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome, begin: &std::io
         _ => "it did not start",
     };
     let mut message = format!("service {} did not answer: {why}", service.name);
-    match (outcome.exit_code, outcome.signal) {
-        (None, _) => {}
-        _ if outcome.out_of_memory == Some(true) => message += " (out of memory)",
-        (_, Some(signal)) => message += &format!(" (signal {signal})"),
-        (Some(code), None) => message += &format!(" (exit {code})"),
-    }
+    message += &how_it_ended(outcome);
     if let Some(detail) = &outcome.message {
         message += &format!(": {detail}");
     }
@@ -685,10 +696,25 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome, begin: &std::io
     details["output"] = output.into();
     details["waitedForPort"] = (reason == Some("notReady")).then_some(spec.port).into();
     details["listening"] = listening.into();
-    details["exitCode"] = outcome.exit_code.filter(|_| outcome.signal.is_none()).into();
+    details["exitCode"] = outcome.exit_code.into();
     details["exitSignal"] = outcome.signal.into();
-    details["oom"] = (outcome.out_of_memory == Some(true)).into();
+    details["oom"] = outcome.out_of_memory.into();
     Failure { details: Some(details), ..Failure::new("operationFailed", message) }
+}
+/// To add to a sentence; nothing for a service that did not end by itself. What
+/// the engine tells, and what that can mean (requirement 6.4).
+pub fn how_it_ended(outcome: &Outcome) -> String {
+    let Some(code) = outcome.exit_code else { return String::new() };
+    let mut text = format!(", with exit code {code}");
+    match outcome.signal {
+        _ if code == 137 => text += " (ended by force, perhaps for lack of memory)",
+        Some(signal) => text += &format!(" (perhaps by signal {signal})"),
+        None => {}
+    }
+    if outcome.out_of_memory == Some(true) {
+        text += "; while it ran, a process in its container was ended for lack of memory";
+    }
+    text
 }
 /// Since `begin`, for a result; nothing when it cannot be read.
 pub fn printed(service: Service<'_>, begin: &std::io::Result<output::Mark>, secrets: Vec<Vec<u8>>) -> Vec<String> {
@@ -708,9 +734,20 @@ pub fn details(stage: &str) -> Value {
         "listening": [],
         "exitCode": null,
         "exitSignal": null,
-        "oom": false,
+        "oom": null,
         "dataDiskNotRolledBack": false,
     })
+}
+/// What a command has to say besides its answer goes with its failure instead,
+/// where the answer has it.
+pub fn warn(failure: &mut Failure, warnings: impl IntoIterator<Item = String>) {
+    let mut warnings = warnings.into_iter().map(Value::from).peekable();
+    if warnings.peek().is_some() {
+        let details = failure.details.get_or_insert_with(|| json!({}));
+        let mut told = details["warnings"].as_array().cloned().unwrap_or_default();
+        told.extend(warnings);
+        details["warnings"] = told.into();
+    }
 }
 fn token() -> Result<String> {
     Ok(wake::random::<16>()?.iter().map(|byte| format!("{byte:02x}")).collect())

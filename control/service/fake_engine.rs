@@ -189,6 +189,15 @@ impl FakeEngine {
     pub fn registry(&self, name: &str, image: Image) {
         self.core.state().registry.push((with_tag(name), image));
     }
+    /// The ID that the image `made` of the registry gets.
+    #[cfg(unix)]
+    pub fn made(&self) -> String {
+        format!("sha256:{}", digest(&with_tag("made")))
+    }
+    /// The same engine for another home. It ends with the first of the two.
+    pub fn same(&self) -> Self {
+        Self { core: self.core.clone() }
+    }
     /// An image with the connection helper, as after a load. Its ID.
     pub fn helper(&self) -> String {
         let id = self.image("hamn-helper-of-a-test", Image { user: "65532:65532".into(), ..Default::default() });
@@ -1840,13 +1849,18 @@ impl State {
         let found = self.images.iter().position(|image| image.id == id || image.names.contains(&full));
         found.ok_or_else(|| no(404, format!("No such image: {name}")))
     }
-    /// Only by the filter `reference` for one repository.
+    /// By the filter `reference` for one repository, or else by `label` for one
+    /// name with its value, which also finds an image without a name.
     fn list_images(&self, request: &Request) -> Answer {
         let filters: Value = serde_json::from_str(request.text("filters")).unwrap_or_default();
+        let label = filters["label"][0].as_str().and_then(|label| label.split_once('='));
+        let is_labelled = |image: &Stored| {
+            label.is_some_and(|(name, value)| image.image.labels.get(name).is_some_and(|there| there == value))
+        };
         let repository = filters["reference"][0].as_str().unwrap_or_default();
-        let is_in = |name: &String| name.strip_prefix(repository).is_some_and(|rest| rest.starts_with(':'));
+        let is_in = |name: &String| label.is_some() || name.strip_prefix(repository).is_some_and(|rest| rest.starts_with(':'));
         let named = self.images.iter().map(|image| (image, image.names.iter().filter(|name| is_in(name)).collect::<Vec<_>>()));
-        let images = named.filter(|(_, names)| !names.is_empty()).map(|(image, names)| {
+        let images = named.filter(|(image, names)| is_labelled(image) || !names.is_empty() && label.is_none()).map(|(image, names)| {
             json!({"Id": image.id, "ParentId": "", "RepoTags": names, "RepoDigests": [], "Created": 0, "Size": 0,
                    "SharedSize": -1, "Labels": {}, "Containers": -1})
         });
@@ -1858,7 +1872,11 @@ impl State {
             return Err(no(404, format!("pull access denied for {name}, {why}")));
         };
         let id = format!("sha256:{}", digest(&name));
-        self.images.push(Stored { id: id.clone(), names: vec![name.clone()], image, helper: false });
+        self.images.iter_mut().for_each(|image| image.names.retain(|there| *there != name));
+        match self.images.iter_mut().find(|image| image.id == id) {
+            Some(there) => there.names.push(name.clone()),
+            None => self.images.push(Stored { id: id.clone(), names: vec![name.clone()], image, helper: false }),
+        }
         let layer = json!({"status": "Downloading", "progressDetail": {"current": 1, "total": 2}, "id": "0011223344"});
         let steps = [json!({"status": format!("Pulling from {name}")}), layer, json!({"status": format!("Digest: {id}")})];
         let body = steps.iter().map(|step| format!("{step}\r\n")).collect::<String>().into_bytes();

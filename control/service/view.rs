@@ -5,13 +5,13 @@
 //! every await.
 use super::{
     address::{Openers, Run, Seen},
-    admission::{self, Outlook},
+    admission::{self, Foretold, Outlook, Verdict},
     clock,
     driver::Report,
     engine::Engines,
     policy::{Definition, Limits, Listen, identity::Object, system::System},
     spec::Spec,
-    store::{Holdings, Kind, Outcome, Record, Replacement, Service, Store},
+    store::{End, Holdings, Kind, Outcome, Record, Replacement, Service, Store},
     switch::{self, Started},
     wake::{self, Context},
     wsl,
@@ -30,7 +30,8 @@ const LOOK: Duration = Duration::from_secs(3);
 
 /// Within `LOOK`; what did not answer is `unknown` with a reason. Also of a
 /// service whose records are damaged or of another home (`Service::recorded`).
-/// `started`: adds `startedTargets` and the `warnings` of a `vm start`.
+/// `started`: adds what `Started::tell_targets` tells and the `warnings` of a
+/// `vm start`.
 pub async fn status(context: &Context, openers: &Openers, started: Option<&Started>) -> Result<Value> {
     let (service, store) = (context.service(), &context.store);
     let until = Instant::now() + LOOK;
@@ -82,12 +83,19 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     let operation = service.operation();
     row["lastOperation"] = match operation.time_ms {
         0 => Value::Null,
-        time => json!({
-            "operation": operation.operation,
-            "phase": operation.phase,
-            "status": operation.status,
-            "timeMs": time,
-        }),
+        time => {
+            let mut told = json!({
+                "schemaVersion": operation.schema_version,
+                "operation": operation.operation,
+                "phase": operation.phase,
+                "status": operation.status,
+                "timeMs": time,
+            });
+            if let Some(End { exit_code, error }) = operation.end {
+                (told["exitCode"], told["error"]) = (exit_code.into(), error.into());
+            }
+            told
+        }
     };
     let mut warnings = still_running(&context.name, &row, store.system);
     // Requirement 14.2. Of an address that is not open the record names who
@@ -98,9 +106,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     }
     warnings.extend(beside);
     if let Some(started) = started {
-        let targets = started.targets.iter();
-        let targets = targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message}));
-        row["startedTargets"] = targets.collect();
+        started.tell_targets(&mut row);
         warnings.extend(started.warnings.iter().cloned());
     }
     row["warnings"] = json!(warnings);
@@ -224,7 +230,7 @@ async fn of_engines(
         let service = Service { store, name: &spec.name };
         row["wake"] = match admission::recorded(service) {
             Err(failure) => json!({"error": failure.message}),
-            Ok(_) => wake(wakes.get(&spec.name)),
+            Ok(_) => wake(service, wakes.get(&spec.name)),
         };
         let containers = running.get(&spec.name);
         // One that woke between the two looks is not left over.
@@ -240,20 +246,31 @@ async fn of_engines(
     }))
     .await;
 }
-/// The numbers are known only of a refusal.
-fn wake(outlook: Option<&std::result::Result<(), Value>>) -> Value {
-    let nothing = json!({});
-    let refusal = outlook.and_then(|outlook| outlook.as_ref().err()).unwrap_or(&nothing);
-    let mut wake = json!({
-        "admitted": outlook.map(std::result::Result::is_ok),
-        "reasons": refusal.get("reasons").unwrap_or(&json!([])),
-        "runningMemoryMiB": refusal["measured"]["runningMemoryMiB"],
-        "totalMemoryMiB": refusal["measured"]["totalMemoryMiB"],
-    });
-    if outlook.is_none() {
-        wake["error"] = "notChecked".into();
+fn wake(service: Service<'_>, outlook: Option<&Foretold>) -> Value {
+    let told = |reasons: &Value, running: Value, total: Value| {
+        json!({
+            "admitted": outlook.and_then(|outlook| outlook.as_ref().ok()).map(Verdict::is_ok),
+            "reasons": reasons,
+            "runningMemoryMiB": running,
+            "totalMemoryMiB": total,
+        })
+    };
+    match outlook {
+        Some(Ok(Ok(memory))) => told(&json!([]), json!(memory.running_mib), json!(memory.total_mib)),
+        Some(Ok(Err(refusal))) => {
+            let measured = |name: &str| refusal["measured"][name].clone();
+            told(&refusal["reasons"], measured("runningMemoryMiB"), measured("totalMemoryMiB"))
+        }
+        unknown => {
+            let why = unknown.and_then(|unknown| unknown.as_ref().err());
+            let mut wake = told(&json!([]), Value::Null, Value::Null);
+            wake["error"] = "notChecked".into();
+            wake["reason"] = why.map_or("the Docker Engine did not answer in time", String::as_str).into();
+            let last = service.read::<Outcome>(Record::Outcome).ok().flatten();
+            wake["lastCheckedMs"] = last.and_then(|last| last.judged_ms).into();
+            wake
+        }
     }
-    wake
 }
 
 struct Look {
@@ -406,9 +423,9 @@ fn last_result(service: Service<'_>, port: u16, detailed: bool) -> Value {
         "reason": outcome.reason.as_deref().unwrap_or("none"),
         "timeMs": outcome.time_ms,
         "message": sentence(&outcome, port),
-        "exitCode": outcome.exit_code.filter(|_| outcome.signal.is_none()),
+        "exitCode": outcome.exit_code,
         "signal": outcome.signal,
-        "outOfMemory": outcome.out_of_memory.unwrap_or(false),
+        "outOfMemory": outcome.out_of_memory,
         "listeningPorts": outcome.listening_ports.as_deref().unwrap_or_default(),
         "failures": outcome.failures,
         "lastFailureMs": outcome.last_failure_ms.filter(|_| outcome.failures > 0),
@@ -444,14 +461,7 @@ fn sentence(outcome: &Outcome, port: u16) -> String {
         Some("exited") => "the service ended by itself".into(),
         _ => "ended without a reason".into(),
     };
-    match (outcome.signal, outcome.exit_code) {
-        (Some(signal), _) => text += &format!(", by signal {signal}"),
-        (None, Some(code)) => text += &format!(", with exit code {code}"),
-        (None, None) => {}
-    }
-    if outcome.out_of_memory == Some(true) {
-        text += ", after it ran out of memory";
-    }
+    text += &switch::how_it_ended(outcome);
     if let Some(detail) = outcome.message.as_deref().filter(|detail| !ready && !detail.is_empty()) {
         text += &format!(": {detail}");
     }
@@ -578,11 +588,14 @@ mod tests {
         let last = json!({
             "result": "failed", "reason": "exited", "timeMs": 5, "exitCode": 3, "signal": null,
             "message": "the service ended by itself, with exit code 3: why", "detail": "why",
-            "outOfMemory": false, "listeningPorts": [], "refusal": null, "failures": 1, "lastFailureMs": 5,
+            "outOfMemory": null, "listeningPorts": [], "refusal": null, "failures": 1, "lastFailureMs": 5,
         });
         assert_eq!(row["lastResult"], last);
         assert_eq!(row["lastOperation"]["operation"], "vm stop");
         assert_eq!(row["startedTargets"], json!([{"name": "db", "result": "failed", "message": "why"}]));
+        let alone = Started { targets: Vec::new(), ..started };
+        let row = status(&context, &openers, Some(&alone)).await.unwrap();
+        assert!(row.get("startedTargets").is_none(), "{row}");
         assert_eq!(row["warnings"], json!(["w"]));
     }
 
@@ -612,6 +625,7 @@ mod tests {
         service.write(Record::Outcome, &refused).unwrap();
         db.write(Record::Outcome, &Outcome { result: "failed".into(), ..Outcome::default() }).unwrap();
         switch::note(service, "vm start", "launching").unwrap();
+        switch::ended::<()>(service, &Err(Failure::new("operationFailed", "why")));
         service
             .update_holdings(|holdings| {
                 holdings.opener = Some(Kind::Systemd);
@@ -638,9 +652,10 @@ mod tests {
             text.lines().filter(|line| !line.starts_with(['#', '['])).map(str::to_owned).collect()
         };
         let more = ["engine", "engine.place", "engine.sameKernel", "notApplied", "notApplied[].applied",
-            "notApplied[].setting", "left", "left.containers", "openedBy", "reason", "rootDiskLostMs", "wake.error"];
+            "notApplied[].setting", "left", "left.containers", "openedBy", "reason", "rootDiskLostMs", "wake.error",
+            "wake.lastCheckedMs", "wake.reason"];
         // The record of a command names its process on macOS.
-        let fewer = ["error", "executableUuid", "exitCode", "operationId", "pid", "schemaVersion", "startSec", "startUsec"];
+        let fewer = ["executableUuid", "operationId", "pid", "startSec", "startUsec"];
         let mut expected = [("list", lines(list)), ("status", lines(status))];
         for (_, members) in &mut expected {
             members.extend(more.map(str::to_owned));
@@ -733,26 +748,32 @@ mod tests {
     #[tokio::test]
     async fn wake_says_what_a_connection_would_meet_now() {
         let refusal = json!({"reasons": ["memory"], "measured": {"runningMemoryMiB": 5, "totalMemoryMiB": 9}});
-        for (outlook, expected) in [
-            (Some(Ok(())), json!({"admitted": true, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null})),
-            (
-                Some(Err(refusal)),
-                json!({"admitted": false, "reasons": ["memory"], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
-            ),
-            (
-                None,
-                json!({
-                    "admitted": null, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null,
-                    "error": "notChecked",
-                }),
-            ),
-        ] {
-            assert_eq!(wake(outlook.as_ref()), expected);
-        }
-
         let fake = Fake::new("wake", TestHome::CONFIG);
         let (context, openers) = of(&fake);
         let web = fake.web();
+        let of_last = Outcome { judged_ms: Some(7), ..Outcome::default() };
+        web.write(Record::Outcome, &of_last).unwrap();
+        for (outlook, expected) in [
+            (
+                Some(Ok(Ok(admission::Memory { total_mib: Some(9), running_mib: Some(5) }))),
+                json!({"admitted": true, "reasons": [], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
+            ),
+            (
+                Some(Ok(Err(refusal))),
+                json!({"admitted": false, "reasons": ["memory"], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
+            ),
+            (
+                Some(Err("why".into())),
+                json!({
+                    "admitted": null, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null,
+                    "error": "notChecked", "reason": "why", "lastCheckedMs": 7,
+                }),
+            ),
+        ] {
+            assert_eq!(wake(web, outlook.as_ref()), expected);
+        }
+        assert!(wake(web, None)["reason"].as_str().unwrap().contains("in time"));
+
         let row = async || status(&context, &openers, None).await.unwrap();
         let limits = json!({
             "memoryReserveMiB": 0, "memoryPressure": "critical", "maxLoadPerCpu": null, "minBatteryPercent": 0,
@@ -873,16 +894,25 @@ mod tests {
         let ports = |ports: &[u16]| Outcome { listening_ports: Some(ports.into()), ..outcome("failed", Some("notReady")) };
         assert_eq!(sentence(&ports(&[3000]), 80), "waited for port 80, but 3000 is open: why");
         assert_eq!(sentence(&ports(&[3000, 9000]), 80), "waited for port 80, but 3000, 9000 are open: why");
-        let exited = |code, signal, out_of_memory| Outcome {
-            exit_code: Some(code),
-            signal,
-            out_of_memory: Some(out_of_memory),
-            message: None,
-            ..outcome("failed", Some("exited"))
-        };
-        assert_eq!(sentence(&exited(3, None, false), 80), "the service ended by itself, with exit code 3");
-        let killed = "the service ended by itself, by signal 9, after it ran out of memory";
-        assert_eq!(sentence(&exited(137, Some(9), true), 80), killed);
+        // Requirement 6.4: the engine tells the code. A signal is a guess, and
+        // what it does not say of the memory proves nothing.
+        let lack = "while it ran, a process in its container was ended for lack of memory";
+        for (code, signal, out_of_memory, expected) in [
+            (3, None, None, "with exit code 3".to_owned()),
+            (143, Some(15), None, "with exit code 143 (perhaps by signal 15)".into()),
+            (137, Some(9), None, "with exit code 137 (ended by force, perhaps for lack of memory)".into()),
+            (137, Some(9), Some(true), format!("with exit code 137 (ended by force, perhaps for lack of memory); {lack}")),
+            (3, None, Some(true), format!("with exit code 3; {lack}")),
+        ] {
+            let exited = Outcome {
+                exit_code: Some(code),
+                signal,
+                out_of_memory,
+                message: None,
+                ..outcome("failed", Some("exited"))
+            };
+            assert_eq!(sentence(&exited, 80), format!("the service ended by itself, {expected}"));
+        }
     }
 
     /// `vm stop` answers with the status, so damage is told in it.

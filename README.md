@@ -187,8 +187,9 @@ What to know:
   again, and a later `vm apply` keeps the stored value of a name that is not
   set. No result shows them, not even in `output`; of a value with
   several lines, only a line of nothing but brackets and commas can stay
-  visible. `vm logs` shows what the service itself printed as it is;
-  `vm diagnostics` leaves that out.
+  visible. That is also so in `vm logs`, for the values that are set now, and
+  when the definition cannot be read `vm logs` shows nothing and names the
+  folder of the log. `vm diagnostics` leaves out what a service printed.
 - `vm list` and `vm status` tell the state (`asleep` means that a connection
   wakes it), why the last start failed, how many connections are open and
   whether the Mac has room for a wake now. `vm status` also tells which
@@ -230,11 +231,12 @@ What is different from macOS:
   `/var/run/docker.sock`. An engine on another computer (`tcp://`, `ssh://`) is
   refused. The service stays with the engine that it was registered on. To
   move it, use `vm delete` and `vm apply`; its data volume is not moved.
-- `reference` can name an image that the engine does not have: `vm apply` pulls
-  it. One that needs a login has to be there before, by `docker pull`. A `build`
-  needs the Docker CLI with the buildx plugin on this computer, and makes an
-  image for the architecture of the engine. `--dry-run` fails too when the engine
-  does not answer.
+- Hamn downloads no image. The engine must already have the one that `reference`
+  names; `docker pull` gets it. Only a `build` can download what its Dockerfile
+  names. A `build` needs the Docker CLI with the buildx plugin on this computer,
+  and makes an image for the architecture of the engine.
+- `vm apply` does not start an engine that is off, also not one that systemd
+  would start for the first connection. It fails then, and so does `--dry-run`.
 - A service shares the kernel with every other container; on macOS it has one
   of its own. It gets the default rights of a Docker container without
   `CAP_NET_RAW`, a network of its own and no published port. Hamn checks that
@@ -249,8 +251,9 @@ What is different from macOS:
   place of `data` changes, and with `vm reset`, `vm delete`,
   `docker container prune` and `docker system prune`.
 - The values of `env` and `secretEnv` can be read with `docker inspect` by
-  everyone who can use the engine. `vm logs` hides the values of `secretEnv`
-  that are set now, also where the service itself printed them.
+  everyone who can use the engine. The values of `secretEnv` that the
+  service itself prints are not written to its log, and `vm logs` hides those
+  that are set now.
 - `rootGiB` and `data.sizeGiB` are not applied: Docker sets no limit there.
   `cpus` cannot be more than the engine has. `vm status` lists what does not
   apply in `notApplied`. `left` names containers that still run although the
@@ -263,9 +266,10 @@ What is different from macOS:
 - `vm stop`, `vm reset` and `vm delete` need the engine and remove nothing when
   it does not answer. If the engine is gone for good, `vm delete --forget`
   closes the address and deletes the settings and records of the service without
-  asking an engine. The answer names the container, network and volume that may
-  still be there. A later `vm delete --purge` removes nothing of them; it fails
-  and names the commands that do, as long as the engine still has them.
+  asking an engine. The answer names the container, network, volumes and image
+  tag that may still be there. A later `vm delete --purge` removes nothing of
+  them; it fails and names the commands that do, as long as the engine that
+  `DOCKER_HOST` names now still has them. It looks into no other engine.
 
 The address of a sleeping service stays open in one of two ways. `openedBy` of
 `vm status` tells which:

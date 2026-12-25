@@ -1,7 +1,7 @@
 //! logs/service.log: what the service prints, at most 10 MiB and one previous
 //! file of that size, and the last lines of it for `vm logs`.
 use super::engine::Attached;
-use crate::build_text::{hidden, redacted};
+use crate::build_text::{Hiding, hidden, redacted};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -29,13 +29,17 @@ pub struct Output {
     task: tokio::task::JoinHandle<()>,
 }
 impl Output {
-    pub fn follow(attached: Attached, logs: PathBuf) -> Self {
+    /// What belongs to one of `secrets` (`build_text::patterns`) is not written: a
+    /// later version of the service does not know them any more. The beginning of
+    /// one waits for the rest, and is lost when `finish` gives the output up.
+    pub fn follow(attached: Attached, logs: PathBuf, secrets: Vec<Vec<u8>>) -> Self {
         let Attached { mut output, errors: _, input } = attached;
         let task = tokio::spawn(async move {
-            let (mut log, mut buffer) = (Log::new(&logs, CAP), vec![0; 65536]);
+            let (mut log, mut hiding, mut buffer) = (Log::new(&logs, CAP), Hiding::new(secrets), vec![0; 65536]);
             while let Ok(count @ 1..) = output.read(&mut buffer).await {
-                log.write(&buffer[..count]);
+                log.write(&hiding.next(&buffer[..count]));
             }
+            log.write(&hiding.end());
             // Dropped earlier it could close the attachment.
             drop(input);
         });

@@ -143,7 +143,7 @@ fn second_engine(lab: &Lab) {
 
     home.done("delete");
     let images = second.engine.get("/images/json").expect("a list").to_string();
-    assert!(!images.contains("hamn/helper:"), "no other home is in that engine: {images}");
+    assert!(!images.contains("hamn-helper/"), "no other home is in that engine: {images}");
     let moved = home.done("apply");
     let data = second.engine.labelled("/volumes?", &home.hash().unwrap());
     let name = data[0]["Name"].as_str().unwrap();
@@ -226,7 +226,7 @@ fn prunes(lab: &Lab) {
     assert_eq!(gone["NetworksDeleted"].as_array().map(Vec::len), Some(1), "{gone}");
     assert_eq!(home.get("/").start(), 2);
     let gone = prune("images", "?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D");
-    assert!(gone.to_string().contains("hamn/helper:"), "{gone}");
+    assert!(gone.to_string().contains("hamn-helper/"), "{gone}");
     assert_eq!(home.get("/").start(), 3);
     assert_eq!(home.get("/kept"), Got::Answer(200, "a".into()));
     assert_eq!(home.done("status")["rootDiskLostMs"], Value::Null);

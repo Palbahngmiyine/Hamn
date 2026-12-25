@@ -1,7 +1,7 @@
 use super::*;
 use crate::service::{
     engine::Engines,
-    fake_engine::{self, FakeEngine, How, When},
+    fake_engine::{self, FakeEngine},
     store::{Place, TestHome},
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -38,7 +38,7 @@ impl Here {
         Self { home, fake, engine, windows: engines.windows }
     }
     async fn choose(&self, source: &Source, cancel: &CancellationToken) -> Result<Chosen> {
-        choose(&self.engine, &self.windows, source, cancel, None).await
+        choose(&self.engine, &self.windows, source, &[], cancel, None).await
     }
     fn said(&self) -> String {
         fs::read_to_string(self.home.path.join("said")).unwrap_or_default()
@@ -64,57 +64,28 @@ fn build(home: &Path, secrets: &[&str]) -> Source {
     }
 }
 
+/// Requirement 13.2: only a Dockerfile of the user gets images.
 #[tokio::test]
-async fn an_image_that_is_there_is_not_pulled_and_one_that_is_not_is() {
-    let here = Here::new("i-pull", "").await;
+async fn an_image_that_is_not_there_is_not_downloaded() {
+    let here = Here::new("i-absent", "").await;
     let never = CancellationToken::new();
     let app = here.choose(&reference("app"), &never).await.unwrap().image;
-    let pulls = || here.fake.requests().iter().filter(|text| text.contains("/images/create")).cloned().collect::<Vec<_>>();
-    assert!(pulls().is_empty() && app.has_command);
+    assert!(app.has_command);
 
-    let far = fake_engine::Image { has_command: false, ..Default::default() };
-    here.fake.registry("example.test:5000/team/far", far);
-    assert!(look(&here.engine, &reference("example.test:5000/team/far")).await.unwrap().is_none());
-    let far = here.choose(&reference("example.test:5000/team/far"), &never).await.unwrap().image;
-    assert!(!far.has_command);
-    // Without a tag the engine would get every one of them.
-    assert_eq!(pulls(), ["POST /images/create?fromImage=example.test%3A5000%2Fteam%2Ffar&tag=latest&platform="]);
-    assert!(here.tags().contains(&"example.test:5000/team/far:latest".to_owned()), "it stays the user's");
-
-    let failure = here.choose(&reference("nobody/has:1"), &never).await.err().unwrap();
-    assert_eq!(failure.code, "notFound");
-    assert!(failure.message.contains("docker login") && failure.message.contains("docker pull"), "{}", failure.message);
-    assert_eq!(failure.details.unwrap()["stage"], "build");
+    let far = "example.test:5000/team/far";
+    here.fake.registry(far, fake_engine::Image::default());
+    assert!(look(&here.engine, &reference(far)).await.unwrap().is_none());
     let id = format!("sha256:{}", "0".repeat(64));
-    let before = pulls().len();
-    assert_eq!(here.choose(&reference(&id), &never).await.err().unwrap().code, "notFound");
-    assert_eq!(pulls().len(), before);
-}
-
-/// The engine says 200 first and what failed later.
-#[tokio::test]
-async fn a_pull_that_fails_or_is_cancelled_says_so() {
-    let here = Here::new("i-late", "").await;
-    let broken = br#"{"status":"Pulling"}
-{"errorDetail":{"message":"no space left on device"},"error":"no space left on device"}
-"#;
-    here.fake.fail("POST /images/create", 1, When::Before, How::Answer(broken.to_vec()));
-    let never = CancellationToken::new();
-    let failure = here.choose(&reference("far"), &never).await.err().unwrap();
-    assert_eq!(failure.code, "operationFailed");
-    assert!(failure.message.contains("no space left on device"), "{}", failure.message);
-
-    here.fake.fail("POST /images/create", 1, When::Before, How::Hold);
-    let cancel = CancellationToken::new();
-    let source = reference("far");
-    let (failure, ()) = tokio::join!(here.choose(&source, &cancel), async {
-        crate::service::wake::bench::until("the pull has begun", async || {
-            here.fake.requests().iter().filter(|text| text.contains("/images/create")).count() == 2
-        })
-        .await;
-        cancel.cancel();
-    });
-    assert_eq!(failure.err().unwrap().code, "cancelled");
+    for (name, helps) in [(far, true), (&id, false)] {
+        let failure = here.choose(&reference(name), &never).await.err().unwrap();
+        assert_eq!(failure.code, "notFound", "{name}");
+        assert!(failure.message.contains(&format!("has no image {name}")), "{}", failure.message);
+        // An ID names nothing in a registry.
+        assert_eq!(failure.message.contains(&format!("docker pull {name}")), helps, "{}", failure.message);
+        assert_eq!(failure.details.unwrap()["stage"], "build");
+    }
+    let changes: Vec<_> = here.fake.requests().into_iter().filter(|text| !text.starts_with("GET ")).collect();
+    assert_eq!(changes, Vec::<String>::new());
 }
 
 /// Requirements 12.1, 12.13 and 12.17.
@@ -126,7 +97,7 @@ async fn a_build_works_in_this_engine_alone_and_leaves_only_its_tag() {
     let chosen = here.choose(&source, &CancellationToken::new()).await.unwrap();
     let temporary = chosen.temporary.unwrap();
     assert_eq!(here.engine.image(&temporary).await.unwrap().unwrap().id, chosen.image.id);
-    assert_eq!(forget(&here.engine, &temporary).await, None);
+    assert_eq!(forget(&here.engine, &temporary, |_| true).await, None);
     assert_eq!(here.tags(), ["app:latest"]);
     let said = here.said();
     let lines: Vec<_> = said.lines().collect();
@@ -261,7 +232,7 @@ async fn a_failed_build_shows_its_end_without_a_secret() {
     assert!(failure.message.ends_with("has no HAMN_NO_SUCH") && here.said().is_empty(), "{}", failure.message);
     let engines = Engines { program: "/no/such/docker".into(), ..here.fake.engines() };
     let none = engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
-    let failure = choose(&none, &here.windows, &build(&here.home.path, &[]), &CancellationToken::new(), None).await.err().unwrap();
+    let failure = choose(&none, &here.windows, &build(&here.home.path, &[]), &[], &CancellationToken::new(), None).await.err().unwrap();
     assert_eq!(failure.code, "cliUnavailable");
 }
 

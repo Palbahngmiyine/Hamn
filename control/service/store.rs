@@ -84,6 +84,11 @@ pub struct Holdings {
     /// By number: the container of the definition and that of a replacement
     /// record. An entry goes with its container.
     pub containers: BTreeMap<String, Made>,
+    /// The IDs of the images that have the tag of this service and that nobody but
+    /// Hamn made: they go with it (requirement 12.17). Nothing in an image tells
+    /// that, since one that is built from it inherits its labels.
+    #[serde(default)]
+    pub built_images: BTreeSet<String>,
     /// Written before a lost container is made again; milliseconds since 1970.
     /// The next registration clears it (requirement 13.10).
     pub root_disk_lost_ms: Option<i64>,
@@ -182,11 +187,17 @@ pub struct Outcome {
     pub reason: Option<String>,
     pub time_ms: i64,
     pub message: Option<String>,
+    /// The engine's.
     pub exit_code: Option<i64>,
+    /// What the code can stand for: the engine tells of no signal.
     pub signal: Option<i32>,
+    /// `true`, or not known: an engine does not see every kill for want of memory.
     pub out_of_memory: Option<bool>,
     pub listening_ports: Option<Vec<u16>>,
     pub refusal: Option<serde_json::Value>,
+    /// When the memory was last measured for a wake that was then admitted or
+    /// refused, also an earlier one.
+    pub judged_ms: Option<i64>,
     pub failures: u32,
     pub last_failure_ms: Option<i64>,
     /// `Start::token` that this answers.
@@ -227,6 +238,16 @@ pub struct Operation {
     pub time_ms: i64,
     /// When the user last wanted it off. Every other writer keeps it.
     pub stopped_ms: Option<i64>,
+    /// `None` while it runs, and in a record of before this member.
+    #[serde(default)]
+    pub end: Option<End>,
+}
+/// As on macOS: 0 and no text, 130 after a cancellation, else 1.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct End {
+    pub exit_code: i32,
+    pub error: String,
 }
 
 impl LockName {
@@ -475,7 +496,9 @@ fn failed(doing: &str, path: &Path, error: io::Error) -> Failure {
 }
 fn why(error: &policy::Error) -> String {
     match error {
-        policy::Error::Invalid(reason) | policy::Error::NotStorable(reason) => reason.clone(),
+        policy::Error::Invalid(reason) | policy::Error::NotStorable(reason) | policy::Error::DockerVm(reason) => {
+            reason.clone()
+        }
         policy::Error::NoMemory => "out of memory".into(),
     }
 }
@@ -905,6 +928,7 @@ impl TestHome {
             volume: None,
             network_id: None,
             containers: BTreeMap::new(),
+            built_images: Default::default(),
             root_disk_lost_ms: None,
             shared_kernel: None,
             isolation: None,

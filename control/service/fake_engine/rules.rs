@@ -1194,7 +1194,19 @@ async fn images_have_names(on: On) {
     assert_eq!(on.post(&named(&format!("changes={label}"))).await.0, 200);
     let empty = on.get(&format!("/images/{kept}/json")).await.1;
     assert_eq!((&empty["Config"]["Labels"], empty["Id"] == one), (&json!({"dev.hamn.build": "1"}), false));
+    // Asked for a label, it has those without a name too.
+    let empty = empty["Id"].as_str().unwrap().to_owned();
+    let labelled = async || {
+        let filter = escaped(&json!({"label": ["dev.hamn.build=1"]}).to_string());
+        let found = on.get(&format!("/images/json?all=true&filters={filter}")).await.1;
+        found.as_array().unwrap().iter().find(|image| image["Id"] == *empty).map(|image| texts(&image["RepoTags"]))
+    };
+    assert_eq!(labelled().await, Some(vec![kept.clone()]));
+    assert_eq!(tag(&one, "1").await.0, 201);
+    assert_eq!(labelled().await, Some(Vec::new()));
+    assert_eq!(tag(&empty, "1").await.0, 201);
     assert_eq!(on.delete(&format!("/images/{kept}")).await.0, 200);
+    assert_eq!(labelled().await, None);
     refused(on.get(&format!("/images/{kept}/json")).await, 404, "No such image");
     assert_eq!(id(&one).await.unwrap(), one);
     assert_eq!(on.delete(&format!("/images/{one}")).await.0, 200);

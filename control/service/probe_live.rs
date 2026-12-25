@@ -156,6 +156,7 @@ impl Services {
             volume: None,
             network_id: None,
             containers: Default::default(),
+            built_images: Default::default(),
             root_disk_lost_ms: None,
             shared_kernel: None,
             isolation: None,

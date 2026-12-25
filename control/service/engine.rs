@@ -16,7 +16,6 @@
 use super::{
     policy::{
         engine::{Info, Unusable, Version, local_address, read_info, read_version},
-        identity::LABEL_HOME,
         resources::{Limits, Reported},
         system::System,
     },
@@ -300,6 +299,10 @@ pub struct Attached {
 }
 
 impl Engine {
+    /// What a user writes in place of `docker` to reach it.
+    pub fn by_hand(&self) -> String {
+        self.place.as_ref().map_or_else(|| "docker".into(), Place::docker)
+    }
     /// Connects to nothing yet.
     pub fn new(reach: Reach) -> crate::model::Result<Self> {
         let docker = transport::client(&reach).map_err(|error| Failure::new("operationFailed", error))?;
@@ -543,26 +546,6 @@ impl Engine {
     pub async fn image(&self, name: &str) -> Answer<Option<Image>> {
         self.find(name, self.docker.inspect_image(name)).await?.map(|found| self.image_of(found)).transpose()
     }
-    /// Gets it from its registry as the engine does without a login, and nothing
-    /// but this one tag or digest. `progress` hears of each step. No limit of
-    /// its own: a pull that is dropped ends, and what came of it stays in the
-    /// engine for the next one.
-    pub async fn pull(&self, name: &str, mut progress: impl FnMut(&str)) -> Answer<()> {
-        let (repository, tag) = name.split_once('@').or_else(|| self.parts(name).ok()).unwrap_or((name, "latest"));
-        let options =
-            CreateImageOptions { from_image: Some(repository.into()), tag: Some(tag.into()), ..Default::default() };
-        let mut steps = pin!(self.docker.create_image(Some(options), None, None));
-        while let Some(step) = steps.next().await {
-            let step = step.map_err(|error| self.fault(&error, Call::Change))?;
-            // The bytes of a layer come many times a second, with a member of
-            // their own; the rest is what happened.
-            if let Some(status) = step.status.filter(|_| step.progress_detail.is_none_or(|detail| detail.current.is_none()))
-            {
-                progress(&shown(&step.id.map_or(status.clone(), |id| format!("{id}: {status}"))));
-            }
-        }
-        Ok(())
-    }
     pub async fn tag(&self, image_id: &str, tag: &str) -> Answer<()> {
         let (repository, tag) = self.parts(tag)?;
         let options = TagImageOptions { repo: Some(repository.into()), tag: Some(tag.into()) };
@@ -574,6 +557,14 @@ impl Engine {
         let options = ListImagesOptions { filters: Some(filters), ..Default::default() };
         let images = self.ask(Call::Read, self.docker.list_images(Some(options))).await?;
         Ok(images.into_iter().flat_map(|image| image.repo_tags).collect())
+    }
+    /// Every image with the label of a build, also one without a name, with its
+    /// tags.
+    pub async fn labelled_images(&self) -> Answer<Vec<(String, Vec<String>)>> {
+        let options =
+            ListImagesOptions { all: true, filters: labelled(&format!("{LABEL}={BUILT}")), ..Default::default() };
+        let images = self.ask(Call::Read, self.docker.list_images(Some(options))).await?;
+        Ok(images.into_iter().map(|image| (image.id, image.repo_tags)).collect())
     }
     /// Gives `tag` to an empty image of Hamn. The one that had it stays in the
     /// engine, also when this was its last name.
@@ -588,6 +579,22 @@ impl Engine {
         };
         let steps = self.docker.create_image(Some(options), Some(body_full(Default::default())), None);
         self.ask(Call::Change, steps.try_for_each(|_| async { Ok(()) })).await
+    }
+    /// Removes a tag that Hamn gave, and the image with it only when it is `ours`,
+    /// by its ID. This can be the last name of an image of the user (requirement
+    /// 12.17): one that was registered by its ID, or whose own tag a later build
+    /// took. It stays without a name then. `Some`: why the tag stays.
+    pub async fn drop_tag(&self, tag: &str, ours: impl Fn(&str) -> bool) -> Answer<Option<String>> {
+        let Some(image) = self.image(tag).await? else { return Ok(None) };
+        if !ours(&image.id) {
+            match self.displace(tag).await {
+                Ok(()) if self.image(tag).await?.is_none_or(|there| there.id != image.id) => {}
+                Ok(()) => return Ok(Some("the engine did not give it to another image".into())),
+                Err(Fault::Refused { message, .. }) => return Ok(Some(message)),
+                Err(fault) => return Err(fault),
+            }
+        }
+        self.untag(tag).await.map(|()| None)
     }
     /// Removes only the tag, never an image by ID. Absent is success. The
     /// engine removes an image with its last tag, and refuses that while a
@@ -778,9 +785,7 @@ impl Engine {
         let config = found.config.unwrap_or_default();
         let has_command = [config.entrypoint, config.cmd].into_iter().flatten().any(|words| !words.is_empty());
         let (volumes, user) = (config.volumes.unwrap_or_default(), config.user.unwrap_or_default());
-        let labels = config.labels.unwrap_or_default();
-        let is_built = labels.get(LABEL).is_some_and(|value| value == BUILT) && !labels.contains_key(LABEL_HOME);
-        Ok(Image { id, architecture, volumes, user, has_command, is_built })
+        Ok(Image { id, architecture, volumes, user, has_command })
     }
 }
 
@@ -792,9 +797,6 @@ pub struct Image {
     pub user: String,
     /// Its own `ENTRYPOINT` or `CMD`.
     pub has_command: bool,
-    /// By Hamn, by its label. `docker commit` copies that from the container of
-    /// a service, whose own labels come with it.
-    pub is_built: bool,
 }
 
 fn labelled(label: &str) -> Option<HashMap<String, Vec<String>>> {

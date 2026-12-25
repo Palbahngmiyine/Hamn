@@ -71,6 +71,13 @@ impl Bench {
         let engines = engine.engines();
         Self::of(label, ready_ms, engine, engines)
     }
+    /// Two homes of one engine.
+    pub async fn two_homes(label: &str) -> (Self, Self) {
+        let engine = FakeEngine::start().await;
+        let (engines, same) = (engine.engines(), engine.same());
+        let one = Self::of(label, driver::LIMITS.ready_ms, engine, engines.clone());
+        (one, Self::of(&format!("{label}-b"), driver::LIMITS.ready_ms, same, engines))
+    }
     /// With a second engine, for `add_beside`.
     pub async fn beside(label: &str, second: &FakeEngine) -> Self {
         let engine = FakeEngine::start().await;

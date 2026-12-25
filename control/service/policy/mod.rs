@@ -61,11 +61,14 @@ pub enum Error {
     NoMemory,
     /// The settings do not fit in config.yaml, or are not UTF-8.
     NotStorable(String),
+    /// `kind: Profile`, which is no service.
+    DockerVm(String),
 }
 
 const OK: i32 = 0;
 const NO_MEMORY: i32 = 2;
 const NOT_STORABLE: i32 = 3;
+const DOCKER_VM: i32 = 4;
 const REASON_CAP: usize = 2048;
 /// The largest definition in bytes, as a file and as config.yaml.
 pub const TEXT_CAP: usize = 65536;
@@ -91,6 +94,7 @@ impl Reason {
             OK => Ok(()),
             NO_MEMORY => Err(Error::NoMemory),
             NOT_STORABLE => Err(Error::NotStorable(text())),
+            DOCKER_VM => Err(Error::DockerVm(text())),
             _ => Err(Error::Invalid(text())),
         }
     }

@@ -225,7 +225,13 @@ fn a_refusal_names_the_rule_and_a_failure_its_kind() {
         Err(Error::Invalid(reason)) => reason,
         _ => panic!("not refused"),
     };
-    assert_eq!(refused(Definition::parse(Host::Posix, b"kind: Profile\n")), "kind must be Service");
+    let kind = "kind must be Service";
+    assert_eq!(refused(Definition::parse(Host::Posix, b"kind: profile\n")), kind);
+    for name in ["Profile", "'Profile'"] {
+        let answer = Definition::parse(Host::Posix, format!("kind: {name}\n").as_bytes());
+        assert_eq!(answer.err(), Some(Error::DockerVm(kind.into())), "{name}");
+    }
+    assert!(matches!(Definition::parse_stored(Host::Posix, "web", b"kind: Profile\n"), Err(Error::Invalid(_))));
     assert_eq!(refused(Definition::parse_stored(Host::Posix, "a/b", b"")), "invalid profile name");
     // A name that goes on behind a NUL is no name.
     assert_eq!(refused(Definition::parse_stored(Host::Posix, "a\0b", b"")), "invalid profile name");
@@ -246,7 +252,7 @@ fn a_reason_quotes_names_and_no_value() {
     const VALUE: &str = "hidden-value";
     let reason = |result: Result<Definition, Error>| match result {
         Ok(_) | Err(Error::NoMemory) => String::new(),
-        Err(Error::Invalid(reason) | Error::NotStorable(reason)) => reason,
+        Err(Error::Invalid(reason) | Error::NotStorable(reason) | Error::DockerVm(reason)) => reason,
     };
     let twice = small_text("web", "  connects: [db, db]\n");
     assert_eq!(reason(Definition::parse(Host::Posix, &twice)), "spec.connects: db is there twice");

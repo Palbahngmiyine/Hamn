@@ -10,7 +10,7 @@ async fn helper_is_loaded_again() {
     let (bench, web) = Bench::on("w-pruned").await;
     bench.stop("web").await.unwrap();
     let there = bench.engine.snapshot().tags;
-    let helper = there.iter().find(|tag| tag.starts_with("hamn/helper")).unwrap();
+    let helper = there.iter().find(|tag| tag.starts_with("hamn-helper/")).unwrap();
     bench.docker("web").await.untag(helper).await.unwrap();
     bench.open("web").await;
     client(web).await.unwrap();

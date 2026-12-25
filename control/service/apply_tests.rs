@@ -376,7 +376,7 @@ async fn a_dry_run_makes_and_writes_nothing() {
     assert_eq!(bench.engine.snapshot(), before);
     assert!(!bench.store.root.join("web").exists());
 
-    // Of one that runs, with an image that would have to be pulled.
+    // Of one that runs, with an image that is not there.
     started(&bench, &open_file(address, DATA)).await.unwrap();
     let service = bench.store.service("web").unwrap();
     let record = |file: &str| std::fs::read(service.dir().join(file)).unwrap();
@@ -385,23 +385,112 @@ async fn a_dry_run_makes_and_writes_nothing() {
     let far = open_file(address, DATA).replace("reference: app", "reference: far");
     let told = looked(&bench, &far).await.unwrap();
     assert_eq!((&told["action"], &told["rootDisk"]), (&json!("configure"), &json!("unknown")));
-    assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(false)));
+    assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(true)));
     // Which image it will be is not known, and so not told as a change.
     assert_eq!(told["changes"], json!([{"key": "image.reference", "from": "app", "to": "far"}]));
     assert_eq!(told["version"], json!(service.version().unwrap()));
-    says(&warnings(&told), &["is running", "up to 242 s", "the data volume is not rolled back", "if this is another image"]);
+    says(&warnings(&told), &["is running", "up to 242 s", "the data volume is not rolled back", "if this is another image",
+        "vm apply would be refused: the Docker Engine has no image far", "docker pull far"]);
     assert_eq!((bench.engine.snapshot(), records()), (there, written));
     let changing: Vec<_> = bench.engine.requests()[asked..].iter().filter(|text| !text.starts_with("GET ")).cloned().collect();
     assert_eq!(changing, Vec::<String>::new());
     client(address).await.unwrap();
 
-    // And the change itself gets it.
-    bench.engine.registry("far", FakeImage::default());
+    // And so it is.
+    let failure = started(&bench, &far).await.unwrap_err();
+    assert_eq!((failure.code.as_str(), &failure.details.unwrap()["stage"]), ("notFound", &json!("build")));
+    client(address).await.unwrap();
+    bench.engine.image("far", FakeImage::default());
     let answer = started(&bench, &far).await.unwrap();
     assert_eq!(answer["changes"].as_array().unwrap().len(), 2, "{answer}");
     says(&warnings(&answer), &["the image changed, so the container is a new one"]);
     assert_ne!(service.spec().unwrap().unwrap().image_id, bench.app);
     client(address).await.unwrap();
+}
+
+/// Requirement 12.4: also a mere question would start an engine whose socket
+/// systemd holds.
+#[tokio::test]
+async fn an_engine_that_is_off_is_not_started() {
+    let bench = Bench::new("a-asleep").await;
+    let mut context = bench.context("web");
+    context.engines.waiting = vec![chosen(System::Linux).unwrap()];
+    let asked = bench.engine.requests().len();
+    for dry_run in [true, false] {
+        let request = Request { dry_run, ..request(&file("")) };
+        let failure = apply(&context, &bench.openers, request, &CancellationToken::new(), None).await.unwrap_err();
+        assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
+        says(&failure.message, &["is off"]);
+    }
+    assert_eq!(bench.engine.requests()[asked..], Vec::<String>::new());
+    assert!(!context.service().dir().exists());
+}
+
+/// Requirement 12.10.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_example_can_be_registered_as_it_is() {
+    let bench = Bench::new("a-example").await;
+    bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+    let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap().join("example");
+    std::fs::create_dir_all(&folder).unwrap();
+    let schema = commands::schema(Host::Posix).unwrap();
+    let text = |member: &str| schema["example"][member].as_str().unwrap().to_owned();
+    std::fs::write(folder.join("Dockerfile"), text("dockerfile")).unwrap();
+    std::fs::write(folder.join("docker"), BUILDS).unwrap();
+    std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut context = bench.context("web");
+    context.engines.program = folder.join("docker").into();
+    let request = Request { folder, ..request(&text("definition")) };
+    let answer = apply(&context, &bench.openers, request, &CancellationToken::new(), None).await.unwrap();
+    assert_eq!(answer["action"], "create");
+    assert!(context.service().is_registered().unwrap());
+}
+
+/// Requirement 7.10: everything that makes a new container loses them, and so
+/// says also the dry run.
+#[tokio::test]
+async fn what_the_image_keeps_outside_of_data_is_told_with_every_change_that_loses_it() {
+    let bench = Bench::new("a-volumes").await;
+    bench.engine.image("app", FakeImage { volumes: vec!["/data/sub".into(), "/var/cache".into()], ..Default::default() });
+    let more = |lines: &str| file(&format!("{DATA}{lines}"));
+    for (text, is_new) in [
+        (more(""), true),
+        (more("").replace("memoryMiB: 128", "memoryMiB: 256"), false),
+        (more("  env: {A: c}\n"), true),
+    ] {
+        for answer in [looked(&bench, &text).await, applied(&bench, &text).await] {
+            let told = warnings(&answer.unwrap());
+            assert_eq!(told.contains("/var/cache (VOLUME)"), is_new, "{told}");
+            assert!(!told.contains("/data/sub"), "{told}");
+            if is_new {
+                says(&told, &["image, rootGiB, env, secretEnv, command, args, connects", "vm reset and vm delete"]);
+            }
+        }
+    }
+}
+
+/// Requirement 11.4: also without `listen`, and only where it is so.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn who_reaches_the_container_by_its_address_is_told() {
+    let boot = crate::service::clock::boot().unwrap();
+    let elsewhere = "00000000-0000-4000-8000-000000000002";
+    for (label, boot, rootless, is_reached) in [
+        ("a-ip", boot.as_str(), None, true),
+        ("a-ip-vm", elsewhere, None, false),
+        // Its networks are not those of the computer.
+        ("a-ip-less", boot.as_str(), Some(false), false),
+    ] {
+        let bench = Bench::new(label).await;
+        bench.engine.says("machine", &format!("boot_id {boot}\nmem_available_kib 1048576\n"), Some(0));
+        if let Some(reached) = rootless {
+            bench.engine.rootless(reached);
+            bench.engine.info("SecurityOptions", json!(["name=rootless"]));
+        }
+        let told = warnings(&applied(&bench, &file("")).await.unwrap());
+        assert_eq!(told.contains("connect to the container of service web by its IP address"), is_reached, "{label}: {told}");
+    }
 }
 
 /// Without the build nobody knows whether anything changes. Its check fails here
@@ -532,23 +621,120 @@ async fn an_image_of_the_user_outlives_its_last_name() {
     }
 }
 
-/// One that Hamn built has no other name, and nobody else wants it. When a tag
-/// cannot be given to another image it stays, and is told.
+/// Every image that is built from one of Hamn's has its label, and so has one of
+/// `docker commit`.
 #[tokio::test]
-async fn an_image_goes_only_when_hamn_built_it() {
-    let built = std::collections::BTreeMap::from([("dev.hamn.build".to_owned(), "1".to_owned())]);
-    let mut committed = built.clone();
-    committed.insert("dev.hamn.home".into(), "any".into());
-    for (label, labels, goes) in [("built", built, true), ("committed", committed, false)] {
-        let bench = Bench::new(&format!("a-image-{label}")).await;
-        let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
-        let id = bench.engine.image("app", FakeImage { labels, ..Default::default() });
-        applied(&bench, &file("")).await.unwrap();
-        engine.untag("app:latest").await.unwrap();
-        let answer = deleted(&bench, false).await.unwrap();
-        assert_eq!((answer, engine.image(&id).await.unwrap().is_none()), (json!({"deleted": true}), goes), "{label}");
-    }
+async fn a_label_of_hamn_makes_no_image_hamns() {
+    let bench = Bench::new("a-image-label").await;
+    let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+    let id = bench.engine.image("app", FakeImage { labels: label_of_a_build(), ..Default::default() });
+    applied(&bench, &file("")).await.unwrap();
+    engine.untag("app:latest").await.unwrap();
+    assert_eq!(deleted(&bench, false).await.unwrap(), json!({"deleted": true}));
+    assert!(engine.image(&id).await.unwrap().is_some() && bench.engine.snapshot().tags.is_empty());
+}
+fn label_of_a_build() -> std::collections::BTreeMap<String, String> {
+    [("dev.hamn.build".to_owned(), "1".to_owned())].into()
+}
 
+/// In place of the Docker CLI. A build gives `made` of the registry its tag and no
+/// other name; like a real one it has the same ID each time.
+#[cfg(unix)]
+const BUILDS: &str = r#"#!/bin/bash
+[ "$2" = version ] && exit 0
+while [ "$1" != --tag ]; do shift; done
+tag=$2
+ask() {
+    exec 3<>"/dev/tcp/127.0.0.1/${DOCKER_HOST##*:}"
+    printf '%s /v1.44/images/%s HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$2" >&3
+    cat <&3 >/dev/null
+}
+ask POST 'create?fromImage=made&tag=latest'
+ask POST "made/tag?repo=${tag%:*}&tag=${tag##*:}"
+ask DELETE made:latest
+"#;
+
+/// Requirement 12.17. An image that Hamn built goes with the service. One that was
+/// there before the build is the user's, though it is the same image: Docker knows
+/// them by their contents, and the label is inherited.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_built_image_goes_unless_somebody_had_it() {
+    for (way, goes) in [
+        ("built", true), ("again", true), ("fails", true), ("theirs", false), ("theirs fails", false),
+        ("pruned", false), ("by id", false), ("killed by id", false), ("held", true), ("held by id", false),
+    ] {
+        let bench = Bench::new(&format!("a-built-{}", way.replace(' ', "-"))).await;
+        bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+        let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(folder.join("docker"), BUILDS).unwrap();
+        std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut context = bench.context("web");
+        context.engines.program = folder.join("docker").into();
+        let build = async || {
+            let text = file("").replace("reference: app", "build: {context: src}");
+            let request = Request { folder: folder.clone(), ..request(&text) };
+            apply(&context, &bench.openers, request, &CancellationToken::new(), None).await
+        };
+        let engine = context.engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+        // `docker build` of the same files without a name.
+        let theirs = async || {
+            bench.engine.image("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+            engine.displace("made:latest").await.unwrap();
+            engine.untag("made:latest").await.unwrap();
+        };
+        if way.starts_with("theirs") {
+            theirs().await;
+        }
+        if way.ends_with("fails") {
+            bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no space left"));
+            let failure = build().await.unwrap_err();
+            says(&failure.message, &["no space left"]);
+        } else {
+            build().await.unwrap_or_else(|failure| panic!("{way}: {}", failure.message));
+        }
+        let made = bench.engine.made();
+        match way {
+            "again" => assert_eq!(build().await.unwrap()["action"], "none"),
+            // The engine refuses to take the last name while a container needs the image.
+            "held" | "held by id" => {
+                let body = serde_json::from_value(json!({"Image": made})).unwrap();
+                let theirs = engine.create("theirs", body).await.unwrap().0;
+                applied(&bench, &file("")).await.unwrap();
+                engine.remove(&theirs).await.unwrap();
+            }
+            // Killed before the definition was written, when only the tag names it.
+            "killed by id" => std::fs::remove_file(context.service().dir().join("config.yaml")).unwrap(),
+            "pruned" => {
+                engine.remove(&containers(&bench)[0]).await.unwrap();
+                let tag = context.service().names().image_tag(&made).unwrap();
+                engine.untag(&tag).await.unwrap();
+                assert!(engine.image(&made).await.unwrap().is_none());
+                theirs().await;
+                build().await.unwrap();
+            }
+            _ => {}
+        }
+        if way.ends_with("by id") {
+            let text = file("").replace("reference: app", &format!("reference: \"{made}\""));
+            applied(&bench, &text).await.unwrap_or_else(|failure| panic!("{way}: {}", failure.message));
+        }
+        if !way.ends_with("fails") {
+            assert_eq!(deleted(&bench, false).await.unwrap(), json!({"deleted": true}), "{way}");
+        }
+        assert_eq!(engine.image(&made).await.unwrap().is_none(), goes, "{way}");
+        let mut tags = bench.engine.snapshot().tags;
+        // A first registration that failed leaves the helper.
+        tags.retain(|tag| !tag.contains("helper"));
+        assert_eq!(tags, ["app:latest"], "{way}");
+    }
+}
+
+/// When a tag cannot be given to another image it stays, and is told.
+#[tokio::test]
+async fn a_tag_that_cannot_be_moved_stays() {
     let bench = Bench::new("a-image-stays").await;
     let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
     applied(&bench, &file("")).await.unwrap();
@@ -736,6 +922,10 @@ async fn secret_is_kept_or_named() {
     says(&warnings(&answer), &["docker inspect"]);
     let env = json!(["A=b", "HAMN_TEST_IS_NOT_SET=kept-value"]);
     assert!(bench.engine.create_bodies().iter().any(|body| body["Env"] == env));
+    // Requirement 12.13: nor when the engine repeats it in a failure.
+    bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no kept-value here"));
+    let failure = applied(&bench, &file(&format!("  {secrets}\n  env: {{A: c}}\n"))).await.unwrap_err();
+    says(&failure.message, &["no [redacted] here"]);
 }
 
 /// Requirements 6.7 and 12.18.
@@ -895,20 +1085,24 @@ async fn a_delete_keeps_the_volume_and_a_purge_takes_it() {
     }
 }
 
-/// Another home may be between a look at the image and the start of a helper.
+/// Requirement 5.5. Another home may be between a look at the image and the start
+/// of its first helper, and has nothing else in the engine then.
 #[tokio::test]
-async fn the_last_delete_takes_the_helper_image_unless_another_home_is_there() {
-    let bench = with_data("a-helper").await;
-    let has_helper = || bench.engine.snapshot().tags.iter().any(|tag| tag.starts_with("hamn/helper:"));
-    let engine = bench.docker("web").await;
-    let labels = [("dev.hamn.home".to_owned(), "0123456789abcdef".to_owned())].into();
-    let body = ContainerCreateBody { image: Some("app:latest".into()), labels: Some(labels), ..Default::default() };
-    let (theirs, _) = engine.create("theirs", body).await.unwrap();
+async fn the_last_delete_leaves_the_helper_image_of_another_home() {
+    let (bench, other) = Bench::two_homes("a-helper").await;
+    let helpers = || bench.engine.snapshot().tags.into_iter().filter(|tag| tag.contains("helper")).count();
+    applied(&bench, &file("")).await.unwrap();
+    other.register("web", &other.app, "").await;
+    let context = other.context("web");
+    let site = wake::site(&context).await.unwrap();
+    assert!(bench.engine.snapshot().containers.len() == 1, "only the service of the first home");
     deleted(&bench, false).await.unwrap();
-    assert!(has_helper());
-    engine.remove(&theirs).await.unwrap();
-    deleted(&bench, false).await.unwrap();
-    assert!(!has_helper());
+    assert_eq!(helpers(), 1);
+    let body = ContainerCreateBody { image: Some(site.helper), ..Default::default() };
+    let (id, _) = site.engine.create("theirs", body).await.unwrap();
+    site.engine.remove(&id).await.unwrap();
+    commands::delete(&context, &other.openers, false, &CancellationToken::new()).await.unwrap();
+    assert_eq!(helpers(), 0);
 }
 
 /// Requirement 13.16: an empty volume in place of a lost one only after a
@@ -1192,6 +1386,18 @@ async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
     assert!(data(&bench.engine, &bench).is_some());
 }
 
+/// As on macOS, whose scripts are to work here: it is there only with a service
+/// that `connects` names.
+#[tokio::test]
+async fn started_targets_are_told_when_there_are_some() {
+    let bench = Bench::new("a-targets").await;
+    let answer = started(&bench, &open_file(free_address(), "")).await.unwrap();
+    assert!(answer["started"] == true && answer.get("startedTargets").is_none(), "{answer}");
+    bench.add("db", &bench.app, "").await;
+    let answer = started(&bench, &open_file(free_address(), "  connects: [db]\n")).await.unwrap();
+    assert_eq!(answer["startedTargets"], json!([{"name": "db", "result": "ready", "message": null}]));
+}
+
 /// Once, and only when there is something that an earlier version can miss.
 #[tokio::test]
 async fn a_replacement_says_that_the_data_stay() {
@@ -1225,7 +1431,7 @@ async fn a_failure_leaves_nothing_but_the_volume_that_it_names() {
     let run = async |nth: usize| {
         let bench = Bench::new(&format!("a-{nth}")).await;
         let service = bench.store.service("web").unwrap();
-        let tags = |tags: Vec<String>| tags.into_iter().filter(|tag| !tag.contains("hamn/helper")).collect::<Vec<_>>();
+        let tags = |tags: Vec<String>| tags.into_iter().filter(|tag| !tag.contains("hamn-helper/")).collect::<Vec<_>>();
         let before = bench.engine.snapshot();
         if nth > 0 {
             bench.engine.fail("", nth, When::After, How::Status(500, "no"));

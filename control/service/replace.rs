@@ -90,12 +90,8 @@ pub async fn replace(
                 if let Some(details) = &mut failure.details {
                     details["output"] = output.into();
                     details["dataDiskNotRolledBack"] = next.spec.data_mount.is_some().into();
-                    if let Some(notice) = way.data_notice(service, &next.spec, false) {
-                        let mut warnings = details["warnings"].as_array().cloned().unwrap_or_default();
-                        warnings.push(notice.into());
-                        details["warnings"] = warnings.into();
-                    }
                 }
+                switch::warn(&mut failure, way.data_notice(service, &next.spec, false));
                 (failure, "start")
             })
         }
@@ -112,10 +108,13 @@ pub async fn replace(
     };
     // The container and the tag that nothing names any more. Left to the next
     // command when the engine fails here.
-    match (objects::sweep(&site.engine, service).await, &mut went) {
-        (Ok(left), Went::Forward(started)) => started.warnings.extend(left),
-        (Ok(left), Went::Back { .. }) => left.into_iter().for_each(crate::query_process::report),
-        (Err(failure), _) => crate::query_process::report(failure.message),
+    let mut left = Vec::new();
+    if let Err(failure) = objects::sweep(&site.engine, service, None, &mut left).await {
+        crate::query_process::report(failure.message);
+    }
+    match &mut went {
+        Went::Forward(started) => started.warnings.extend(left),
+        Went::Back { failure, .. } => switch::warn(failure, left),
     }
     Ok(went)
 }
