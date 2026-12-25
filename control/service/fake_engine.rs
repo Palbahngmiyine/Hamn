@@ -107,6 +107,8 @@ pub struct Image {
     pub labels: BTreeMap<String, String>,
     /// Absolute paths; folders above them are root's.
     pub files: Vec<(String, Node)>,
+    /// It has the layer and the comment of a `docker import` of no bytes.
+    pub is_import_of_nothing: bool,
 }
 impl Default for Image {
     fn default() -> Self {
@@ -118,6 +120,7 @@ impl Default for Image {
             volumes: Vec::new(),
             labels: BTreeMap::new(),
             files: Vec::new(),
+            is_import_of_nothing: false,
         }
     }
 }
@@ -1279,9 +1282,12 @@ impl Stored {
     }
     fn json(&self) -> Value {
         let volumes: serde_json::Map<_, _> = self.image.volumes.iter().map(|path| (path.clone(), json!({}))).collect();
+        let layer = format!("sha256:{}", digest(if self.image.is_import_of_nothing { "" } else { &self.id }));
         json!({
             "Id": self.id, "RepoTags": self.names, "RepoDigests": [], "Created": "1970-01-01T00:00:00Z",
             "Architecture": self.image.architecture, "Os": "linux", "Size": 1,
+            "Comment": if self.image.is_import_of_nothing { "Imported from -" } else { "" },
+            "RootFS": {"Type": "layers", "Layers": [layer]},
             "Config": {
                 "User": self.image.user, "Env": null, "Cmd": null,
                 "Labels": if self.image.labels.is_empty() { Value::Null } else { json!(self.image.labels) },
@@ -1883,16 +1889,16 @@ impl State {
         let body = steps.iter().map(|step| format!("{step}\r\n")).collect::<String>().into_bytes();
         Ok(Reply { body, ..told(200, json!(null)) })
     }
-    /// `docker import -c "LABEL name=value" - <repo>:<tag>`; the files are left out.
+    /// `docker import -c "LABEL name=value" - <repo>:<tag>` of no bytes. Each has an
+    /// ID of its own, since the time is in it.
     fn import(&mut self, request: &Request) -> Answer {
         let tag = with_tag(&format!("{}:{}", request.text("repo"), request.text("tag")));
         let label = request.text("changes").strip_prefix("LABEL ").and_then(|label| label.split_once('='));
         let (name, value) = label.ok_or_else(|| no(400, "the fake engine knows only one LABEL"))?;
-        let id = format!("sha256:{}", digest(&format!("import {tag}")));
+        let id = format!("sha256:{}", self.id("import"));
         self.images.iter_mut().for_each(|image| image.names.retain(|there| *there != tag));
-        self.images.retain(|image| image.id != id);
         let labels = BTreeMap::from([(name.into(), value.into())]);
-        let image = Image { has_command: false, labels, ..Image::default() };
+        let image = Image { has_command: false, labels, is_import_of_nothing: true, ..Image::default() };
         self.images.push(Stored { id: id.clone(), names: vec![tag], image, helper: false });
         Ok(told(200, json!({"status": id})))
     }

@@ -32,7 +32,7 @@ use bollard::{
     errors::Error,
     models::{
         ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointIpamConfig,
-        EndpointSettings, ImageInspect, Ipam, NetworkConnectRequest, NetworkCreateRequest, RestartPolicy, RestartPolicyNameEnum,
+        EndpointSettings, ImageConfig, ImageInspect, Ipam, NetworkConnectRequest, NetworkCreateRequest, RestartPolicy, RestartPolicyNameEnum,
         VolumeCreateRequest,
     },
     query_parameters::{
@@ -586,10 +586,12 @@ impl Engine {
     /// Removes a tag that Hamn gave, and the image with it only when it is `ours`,
     /// by its ID. This can be the last name of an image of the user (requirement
     /// 12.17): one that was registered by its ID, or whose own tag a later build
-    /// took. It stays without a name then. `Some`: why the tag stays.
+    /// took. It stays without a name then. `Some`: why the tag stays. What a kill
+    /// between the two steps leaves, an empty image with the tag, goes with it at
+    /// the next call.
     pub async fn drop_tag(&self, tag: &str, ours: impl Fn(&str) -> bool) -> Answer<Option<String>> {
         let Some(image) = self.image(tag).await? else { return Ok(None) };
-        if !ours(&image.id) {
+        if !image.is_empty_of_hamn && !ours(&image.id) {
             match self.displace(tag).await {
                 Ok(()) if self.image(tag).await?.is_none_or(|there| there.id != image.id) => {}
                 Ok(()) => return Ok(Some("the engine did not give it to another image".into())),
@@ -784,12 +786,13 @@ impl Engine {
         })
     }
     fn image_of(&self, found: ImageInspect) -> Answer<Image> {
+        let is_empty_of_hamn = is_empty_of_hamn(&found);
         let (id, architecture) =
             found.id.zip(found.architecture).ok_or_else(|| self.broken("leaves out what every image has"))?;
         let config = found.config.unwrap_or_default();
         let has_command = [config.entrypoint, config.cmd].into_iter().flatten().any(|words| !words.is_empty());
         let (volumes, user) = (config.volumes.unwrap_or_default(), config.user.unwrap_or_default());
-        Ok(Image { id, architecture, volumes, user, has_command })
+        Ok(Image { id, architecture, volumes, user, has_command, is_empty_of_hamn })
     }
 }
 
@@ -801,6 +804,30 @@ pub struct Image {
     pub user: String,
     /// Its own `ENTRYPOINT` or `CMD`.
     pub has_command: bool,
+    /// What `displace` makes, and nothing that an image of the user can be.
+    pub is_empty_of_hamn: bool,
+}
+/// By what is in it, since nothing records its ID and each has another one. Engines
+/// with either image store show it the same. Its only layer is the SHA-256 of no
+/// bytes: a tar, even one without files, is longer, and so is a layer of a build.
+/// What somebody builds or commits from it has that layer too, but not the comment
+/// of an import.
+fn is_empty_of_hamn(image: &ImageInspect) -> bool {
+    const OF_NOTHING: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let layers = image.root_fs.as_ref().and_then(|root| root.layers.as_deref()).unwrap_or_default();
+    let mut config = image.config.clone().unwrap_or_default();
+    let labels = config.labels.take().unwrap_or_default();
+    // The engine writes these as empty, or bollard makes that of its `null`.
+    for text in [&mut config.user, &mut config.working_dir] {
+        text.take_if(|text| text.is_empty());
+    }
+    for list in [&mut config.volumes, &mut config.exposed_ports] {
+        list.take_if(|list| list.is_empty());
+    }
+    layers == [OF_NOTHING]
+        && image.comment.as_deref() == Some("Imported from -")
+        && labels == HashMap::from([(LABEL.to_owned(), BUILT.to_owned())])
+        && config == ImageConfig::default()
 }
 
 fn labelled(label: &str) -> Option<HashMap<String, Vec<String>>> {

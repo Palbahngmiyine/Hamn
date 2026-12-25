@@ -226,9 +226,14 @@ fn reset_is_killed(lab: &Lab, lane: &mut Lane) {
 fn delete_is_killed(lab: &Lab, lane: &mut Lane, operation: &str) {
     let home = with_data(lab, if operation == "delete" { "delete" } else { "purge" });
     let hash = home.hash().expect("a registered service");
+    let mut empty = home.engine.nameless_empty_images();
     lane.go(|nth, at| {
         let line = kill_command(&home, operation, nth, at)?;
         home.done(operation);
+        let left = home.engine.nameless_empty_images();
+        let new: Vec<_> = left.difference(&empty).collect();
+        assert!(new.is_empty(), "{line}: images without a name or a file are left, of this lane or of one beside it: {new:?}");
+        empty = left;
         home.refused(&line);
         assert!(home.engine.containers(&hash).is_empty() && home.engine.tags(&hash).is_empty(), "{line}");
         assert!(home.engine.labelled("/networks?", &hash).is_empty(), "{line}");

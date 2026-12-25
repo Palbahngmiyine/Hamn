@@ -621,6 +621,67 @@ async fn an_image_of_the_user_outlives_its_last_name() {
     }
 }
 
+/// Ends `command` as a kill does, once the engine has given a tag to an empty image.
+async fn killed_at_an_empty_image(bench: &Bench, command: impl Future<Output = Result<Value>>) {
+    bench.engine.fail("POST /images/create?fromSrc", 1, When::After, How::Hold);
+    let engine = bench.docker("web").await;
+    let is_given = async || !engine.labelled_images().await.unwrap().is_empty();
+    tokio::select! {
+        answer = command => panic!("it was not held: {answer:?}"),
+        () = until("the tag is given to an empty image", is_given) => {}
+    }
+}
+/// Nobody else removes an empty image that has lost its name.
+#[tokio::test]
+async fn a_kill_between_the_two_steps_of_a_tag_leaves_no_empty_image() {
+    for way in ["delete", "purge", "apply", "change", "back"] {
+        let bench = Bench::new(&format!("a-kill-{way}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        let other = file("").replace("reference: app", "reference: other");
+        applied(&bench, &file("")).await.unwrap();
+        let engine = bench.docker("web").await;
+        match way {
+            "delete" | "purge" | "apply" => killed_at_an_empty_image(&bench, deleted(&bench, way == "purge")).await,
+            _ => killed_at_an_empty_image(&bench, applied(&bench, &other)).await,
+        }
+        match way {
+            "delete" | "purge" => drop(deleted(&bench, way == "purge").await.unwrap()),
+            "change" => drop(applied(&bench, &other).await.unwrap()),
+            // This gives the tag back to the first image.
+            _ => drop(applied(&bench, &file("")).await.unwrap()),
+        }
+        assert_eq!(engine.labelled_images().await.unwrap(), [], "{way}");
+        if way != "delete" && way != "purge" {
+            deleted(&bench, false).await.unwrap();
+        }
+        assert_eq!(engine.labelled_images().await.unwrap(), [], "{way}, then deleted");
+        assert!(engine.image(&bench.app).await.unwrap().is_some(), "{way}: the image of the user is gone");
+    }
+}
+/// Requirement 12.17: what is almost the empty image of Hamn is an image of the user.
+#[tokio::test]
+async fn only_the_empty_image_of_hamn_goes_with_a_tag() {
+    let bench = Bench::new("a-image-almost").await;
+    applied(&bench, &file("")).await.unwrap();
+    let engine = bench.docker("web").await;
+    let more = [label_of_a_build(), [("a".to_owned(), "b".to_owned())].into()].into_iter().flatten().collect();
+    let empty = FakeImage { has_command: false, labels: label_of_a_build(), is_import_of_nothing: true, ..Default::default() };
+    for (what, image, goes) in [
+        ("empty", empty.clone(), true),
+        ("files", FakeImage { is_import_of_nothing: false, ..empty.clone() }, false),
+        ("a command", FakeImage { has_command: true, ..empty.clone() }, false),
+        ("a user", FakeImage { user: "7".into(), ..empty.clone() }, false),
+        ("a volume", FakeImage { volumes: vec!["/a".into()], ..empty.clone() }, false),
+        ("another label", FakeImage { labels: more, ..empty.clone() }, false),
+        ("no label", FakeImage { labels: Default::default(), ..empty.clone() }, false),
+    ] {
+        let id = bench.engine.image("almost", image);
+        assert_eq!(engine.drop_tag("almost:latest", |_| false).await, Ok(None), "{what}");
+        assert!(engine.image("almost:latest").await.unwrap().is_none(), "{what}");
+        assert_eq!(engine.image(&id).await.unwrap().is_none(), goes, "{what}");
+    }
+}
+
 /// Every image that is built from one of Hamn's has its label, and so has one of
 /// `docker commit`.
 #[tokio::test]
@@ -1633,6 +1694,55 @@ async fn a_registration_that_replaced_nothing_yet_removes_nothing_that_a_forget_
         runs.extend((tag - 1..=removal).map(|nth| (image, nth, When::Before)));
         runs.extend((tag - 1..removal).map(|nth| (image, nth, When::After)));
     }
+    stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
+}
+/// From the removal of the old container on: its files are gone, which nobody else
+/// says, and the next registration finds nothing in its way.
+#[tokio::test]
+async fn a_registration_that_fails_after_the_old_container_says_that_it_is_gone() {
+    let run = async |(nth, when): (usize, When)| {
+        let bench = Bench::new(&format!("a-gone-{nth}-{when:?}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        applied(&bench, &file(DATA)).await.unwrap();
+        let (engine, name) = (bench.docker("web").await, containers(&bench).remove(0));
+        // The next one can have the same name.
+        let old = engine.container(&name).await.unwrap().unwrap().id;
+        forgotten(&bench).await.unwrap();
+        let next = file(DATA).replace("reference: app", "reference: other");
+        let asked = bench.engine.requests().len();
+        if nth > 0 {
+            bench.engine.fail("", nth, when, How::Status(500, "no space left"));
+        }
+        let answer = applied(&bench, &next).await;
+        let requests = bench.engine.requests()[asked..].to_vec();
+        bench.engine.mend();
+        if nth > 0 {
+            let what = format!("{nth} {when:?} {}", requests[nth - 1]);
+            assert!(engine.container(&old).await.unwrap().is_none(), "{what}");
+            // A refusal to give the old tag to another image stops nothing.
+            assert_eq!(answer.is_ok(), what.contains("POST /images/create"), "{what}");
+            if let Err(failure) = answer {
+                let told = warnings(&failure.details.unwrap_or_default());
+                says(&told, &[name.trim_start_matches('/'), "is removed"]);
+                applied(&bench, &next).await.unwrap_or_else(|failure| panic!("{what}: {}", failure.message));
+            }
+            let left = bench.engine.snapshot();
+            assert_eq!((containers(&bench).len(), left.networks.len(), left.volumes.len()), (1, 1, 1), "{what}");
+            assert_eq!(engine.labelled_images().await.unwrap(), [], "{what}");
+            assert!(deleted(&bench, true).await.is_ok(), "{what}");
+            let left = bench.engine.snapshot();
+            assert_eq!((left.containers.len(), left.networks.len(), left.volumes.len()), (0, 0, 0), "{what}");
+            assert!(!left.tags.iter().any(|tag| tag.starts_with("hamn-service/")), "{what}: {:?}", left.tags);
+        }
+        requests
+    };
+    let requests = run((0, When::Before)).await;
+    // Those before the tag are of helpers.
+    let tag = requests.iter().position(|one| one.contains("/tag?repo=hamn-service")).unwrap();
+    let removal = tag + 1 + requests[tag..].iter().position(|one| one.starts_with("DELETE /containers/")).unwrap();
+    let last = 1 + requests.iter().rposition(|one| one.starts_with("DELETE /images/hamn-service")).unwrap();
+    assert!(last > removal, "{requests:#?}");
+    let runs = (removal..=last).flat_map(|nth| [(nth, When::Before), (nth, When::After)]).skip(1);
     stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
 }
 /// It can have written data.
