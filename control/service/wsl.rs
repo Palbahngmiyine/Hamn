@@ -15,6 +15,7 @@ use super::{
     transport,
 };
 use crate::{
+    docker_build::{DOCKER_SETTINGS, Secret},
     model::{Failure, Result},
     platform::{
         self, Platform,
@@ -143,7 +144,14 @@ impl Windows {
             let path = plain(path).unwrap_or_default();
             Failure::new("invalidRequest", format!("the distribution {distribution} cannot read {path}: {why}"))
         };
-        let inside = match converted(distribution, path).map_err(refused)? {
+        let found = converted(distribution, path);
+        // The files of a test are on this computer.
+        #[cfg(all(test, unix))]
+        let found = match path.to_str().filter(|path| path.starts_with('/')) {
+            Some(path) => Ok(Converted::Drive(path.into())),
+            None => found,
+        };
+        let inside = match found.map_err(refused)? {
             Converted::Inside(path) => path,
             Converted::Drive(path) => {
                 let output = self.inside(distribution, &["wslpath", "-a", "-u", &path]).await?;
@@ -240,27 +248,30 @@ pub fn beside(distribution: &Distro) -> String {
     )
 }
 
-/// `docker` in the distribution with this engine. The variables keep buildx from
-/// running git in the context.
-pub fn docker(distribution: &str, socket: &str, arguments: &[&str]) -> tokio::process::Command {
-    let host = format!("unix://{socket}");
-    let mut all = vec!["--distribution", distribution, "--exec", "env", "BUILDX_GIT_INFO=0", "BUILDX_GIT_LABELS=0"];
-    all.extend(["docker", "--host", &host]);
-    all.extend(arguments);
-    wsl_parse::wsl_command("wsl.exe", &all)
+/// What `wsl.exe` needs before the arguments of `docker` in this distribution, to
+/// set for it there what `docker_build::Cli` sets here; `endpoint` as DOCKER_HOST
+/// has it.
+pub fn docker(distribution: &str, endpoint: &str) -> Vec<String> {
+    let mut before = vec!["--distribution", distribution, "--exec", "env"];
+    // The profile of the user is not read for a command, but `WSLENV` can hand
+    // over a variable of Windows.
+    before.extend(DOCKER_SETTINGS.iter().flat_map(|name| ["-u", name]));
+    let host = format!("DOCKER_HOST={endpoint}");
+    before.extend(["BUILDX_GIT_INFO=0", "BUILDX_GIT_LABELS=0", &host, "docker"]);
+    before.into_iter().map(str::to_owned).collect()
 }
 /// Writes each value into a file of `folder`, which only this user can read, and
-/// gives the `--secret` arguments of `docker buildx build`. A command line can be
-/// read by others, and `WSLENV` hands a variable to every process of the
-/// distribution that is started with it. The folder must not be that of a
-/// service, and its owner removes it with the values after the build.
+/// gives the path that the distribution has for it. A command line can be read by
+/// others, and `WSLENV` hands a variable to every process of the distribution
+/// that is started with it. The folder must not be that of a service, and its
+/// owner removes it with the values after the build, also after a failure here.
 pub async fn secrets(
     windows: &Windows,
     distribution: &str,
     folder: &Path,
     secrets: &[(String, OsString)],
-) -> Result<Vec<String>> {
-    let mut arguments = Vec::new();
+) -> Result<Vec<(String, Secret)>> {
+    let mut files = Vec::new();
     for (index, (name, value)) in secrets.iter().enumerate() {
         let file = folder.join(format!("secret-{index}"));
         let value = value.to_str().ok_or_else(|| Failure::new("invalidRequest", format!("the secret {name} is no text")))?;
@@ -271,9 +282,9 @@ pub async fn secrets(
         if inside.contains([',', '"']) {
             return Err(Failure::new("invalidRequest", "the folder for temporary files has a comma or a quote in its path"));
         }
-        arguments.extend(["--secret".into(), format!("id={name},src={inside}")]);
+        files.push((name.clone(), Secret::File(inside)));
     }
-    Ok(arguments)
+    Ok(files)
 }
 
 #[derive(Debug, PartialEq, Eq)]

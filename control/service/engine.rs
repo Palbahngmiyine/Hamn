@@ -22,7 +22,7 @@ use super::{
     },
     store::Place,
     transport,
-    wsl::Windows,
+    wsl::{self, Windows},
 };
 use crate::{
     docker_build::{BUILT, Cli, LABEL},
@@ -308,22 +308,23 @@ impl Engine {
     pub fn docker(&self) -> &Docker {
         &self.docker
     }
-    /// The Docker CLI, bound to this engine; `folder` is where it works.
-    pub fn cli(&self, folder: PathBuf) -> crate::model::Result<Cli> {
+    /// The Docker CLI, bound to this engine: that of its distribution, if it is in
+    /// one. `folder` is where it works.
+    pub fn cli(&self, folder: PathBuf) -> Cli {
         let endpoint = match &self.reach {
-            Reach::Place(Place::Wsl { distribution, .. }) => Err(Failure::new(
-                "unsupportedOnPlatform",
-                format!("Hamn cannot build an image in the distribution {distribution} yet"),
-            )),
-            Reach::Place(place) => Ok(place.to_string()),
+            Reach::Place(Place::Wsl { socket, .. }) => format!("unix://{socket}"),
+            Reach::Place(place) => place.to_string(),
             #[cfg(test)]
-            Reach::Tcp(address) => Ok(format!("tcp://{address}")),
+            Reach::Tcp(address) => format!("tcp://{address}"),
         };
+        let (program, before) = match &self.place {
+            Some(Place::Wsl { distribution, .. }) => ("wsl.exe", wsl::docker(distribution, &endpoint)),
+            _ => ("docker", Vec::new()),
+        };
+        let program = program.into();
         #[cfg(test)]
-        let program = self.program.clone();
-        #[cfg(not(test))]
-        let program = "docker".into();
-        Ok(Cli { program, endpoint: endpoint?, folder })
+        let program = if self.program.is_empty() { program } else { self.program.clone() };
+        Cli { program, before, endpoint, folder }
     }
 
     /// Until something listens there, for an engine whose distribution was just

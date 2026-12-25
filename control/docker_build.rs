@@ -30,7 +30,7 @@ pub const BUILT: &str = "1";
 
 /// Variables that decide where the Docker CLI works, or how. They are left
 /// out of its environment.
-const DOCKER_SETTINGS: [&str; 11] = [
+pub const DOCKER_SETTINGS: [&str; 11] = [
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION",
     "DOCKER_DEFAULT_PLATFORM", "DOCKER_CUSTOM_HEADERS", "DOCKER_BUILDKIT", "BUILDX_BUILDER", "BUILDKIT_PROGRESS",
 ];
@@ -40,8 +40,11 @@ const DOCKER_FOLDERS: [&str; 2] = ["DOCKER_CONFIG", "BUILDX_CONFIG"];
 
 /// The Docker CLI, bound to one engine.
 pub struct Cli {
-    /// `docker`, which PATH finds.
+    /// `docker`, which PATH finds, or a program that leads to one elsewhere.
     pub program: OsString,
+    /// What that program needs before the arguments of `docker`; it has to set
+    /// there what `command` sets here. Empty for `docker` itself.
+    pub before: Vec<String>,
     /// Of the engine, as DOCKER_HOST has it.
     pub endpoint: String,
     /// Empty, so that neither a relative entry of PATH nor the `cwd://` of a
@@ -65,7 +68,12 @@ impl Cli {
         }
         // buildx looks for git unless both say no.
         command.env("BUILDX_GIT_INFO", "0").env("BUILDX_GIT_LABELS", "0");
-        command.current_dir(&self.folder).env("DOCKER_HOST", &self.endpoint).args(arguments);
+        command.current_dir(&self.folder).env("DOCKER_HOST", &self.endpoint);
+        if !self.before.is_empty() {
+            // As `wsl_parse::wsl_command`: for what wsl.exe itself has to say.
+            command.env("WSL_UTF8", "1");
+        }
+        command.args(&self.before).args(arguments);
         command
     }
 
@@ -78,6 +86,16 @@ impl Cli {
     }
 }
 
+/// How a build gets the value of a secret. Never on the command line, which other
+/// users of this computer can see.
+pub enum Secret {
+    /// In the environment of the Docker CLI.
+    Value(OsString),
+    /// The path of a file that holds it, as the Docker CLI finds it. The caller
+    /// removes it.
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code, reason = "for a distribution of WSL"))]
+    File(String),
+}
 /// The value of each name in the environment of this process.
 pub fn secrets<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<(String, OsString)>> {
     let mut secrets = Vec::new();
@@ -109,7 +127,7 @@ pub struct Build {
     pub context: String,
     pub dockerfile: String,
     pub args: Vec<(String, String)>,
-    pub secrets: Vec<(String, OsString)>,
+    pub secrets: Vec<(String, Secret)>,
 }
 impl Build {
     /// `docker buildx build`, but for the context. "default" is the builder of
@@ -133,11 +151,15 @@ impl Build {
     pub async fn run(&self, tag: &str, limit: &Limit<'_>, log: &mut Log) -> Result<()> {
         let mut command = self.buildx();
         command.args(["--load", "--provenance=false", "--sbom=false", "--label", &format!("{LABEL}={BUILT}"), "--tag", tag]);
-        // Other users of this computer can see a command line, but not the
-        // environment. The variable has a name of Hamn's own, as above.
-        for (index, (name, value)) in self.secrets.iter().enumerate() {
+        // The variable has a name of Hamn's own, as above.
+        for (index, (name, secret)) in self.secrets.iter().enumerate() {
             let variable = format!("HAMN_BUILD_SECRET_{index}");
-            command.args(["--secret", &format!("id={name},env={variable}")]).env(variable, value);
+            match secret {
+                Secret::Value(value) => {
+                    command.args(["--secret", &format!("id={name},env={variable}")]).env(variable, value)
+                }
+                Secret::File(path) => command.args(["--secret", &format!("id={name},src={path}")]),
+            };
         }
         command.args(["--", &self.context]);
         let (status, _) = run(command, log, limit).await?;

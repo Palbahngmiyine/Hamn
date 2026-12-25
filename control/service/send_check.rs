@@ -24,8 +24,8 @@ fn a_registration(x: &wake::Context, o: &address::Openers, r: apply::Request, c:
     spawns(apply::apply(x, o, r, c, None));
 }
 
-fn an_image(e: &engine::Engine, i: &spec::Source, c: &CancellationToken) {
-    spawns(image::choose(e, i, c, None));
+fn an_image(e: &engine::Engine, w: &wsl::Windows, i: &spec::Source, c: &CancellationToken) {
+    spawns(image::choose(e, w, i, c, None));
     spawns(image::look(e, i));
 }
 

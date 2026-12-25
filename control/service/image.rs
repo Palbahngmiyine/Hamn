@@ -4,11 +4,13 @@
 use super::{
     engine::{Engine, Image},
     spec::{Build, Source},
+    store::Place,
     switch, wake,
+    wsl::{self, Windows},
 };
 use crate::{
     build_text::{Limit, Log, patterns},
-    docker_build,
+    docker_build::{self, Secret},
     model::{Failure, Result},
     stream::Events,
 };
@@ -36,6 +38,7 @@ pub struct Chosen {
 /// within 5 s. `events`: progress; without them it goes to standard error.
 pub async fn choose(
     engine: &Engine,
+    windows: &Windows,
     source: &Source,
     cancel: &CancellationToken,
     events: Option<&Events>,
@@ -43,7 +46,7 @@ pub async fn choose(
     let hidden = source.build.as_ref().map(|build| values(&build.hidden)).unwrap_or_default();
     let mut log = Log { shown: Some((events.is_none(), events.cloned())), ..Log::new(patterns(hidden)) };
     let chosen = match (&source.build, &source.reference) {
-        (Some(build), _) => built(engine, build, cancel, &mut log).await,
+        (Some(build), _) => built(engine, windows, build, cancel, &mut log).await,
         (None, Some(reference)) => {
             found(engine, reference, cancel, &log).await.map(|image| Chosen { image, temporary: None })
         }
@@ -65,14 +68,20 @@ pub async fn look(engine: &Engine, source: &Source) -> Result<Option<Image>> {
 }
 /// For --dry-run: what Docker's own check says of the build, in the members of
 /// macOS; also why it could not be made. Within `time`.
-pub async fn check(engine: &Engine, build: &Build, time: Duration, cancel: &CancellationToken) -> Value {
+pub async fn check(
+    engine: &Engine,
+    windows: &Windows,
+    build: &Build,
+    time: Duration,
+    cancel: &CancellationToken,
+) -> Value {
     // Docker puts the value of an argument into what it says of a line.
     let args = build.args.iter().map(|(_, value)| value.clone().into_bytes());
     let mut log = Log::new(patterns(values(&build.hidden).into_iter().chain(args).collect()));
     let time = time.saturating_sub(CHECK_GRACE);
     let limit = Limit { cancel, end: Instant::now() + time, seconds: time.as_secs(), grace: CHECK_GRACE };
-    match prepared(engine, build, &limit, &mut log).await {
-        Ok((command, _folder)) => command.check(&limit, &mut log).await,
+    match prepared(engine, windows, build, false, &limit, &mut log).await {
+        Ok((command, _folders)) => command.check(&limit, &mut log).await,
         Err(failure) => limit.not_checked(failure),
     }
 }
@@ -116,13 +125,14 @@ async fn found(engine: &Engine, reference: &str, cancel: &CancellationToken, log
 
 async fn built(
     engine: &Engine,
+    windows: &Windows,
     build: &Build,
     cancel: &CancellationToken,
     log: &mut Log,
 ) -> Result<Chosen> {
     let limit =
         Limit { cancel, end: Instant::now() + Duration::from_secs(24 * 3600), seconds: 24 * 3600, grace: GRACE };
-    let (command, _folder) = prepared(engine, build, &limit, log).await?;
+    let (command, _folders) = prepared(engine, windows, build, true, &limit, log).await?;
     let temporary = docker_build::temporary_tag(wake::random()?);
     log.show("Building the image").await;
     let made = async {
@@ -150,29 +160,55 @@ pub async fn forget(engine: &Engine, temporary: &str) -> Option<String> {
         format!("the temporary tag {temporary} stays in the Docker Engine: {why}")
     })
 }
-/// The command, and the empty folder that it works in.
+/// The command, and the folders that go with it: the empty one that it works in,
+/// and one with the secrets of a build in a distribution. `builds`: for a build,
+/// since a check needs no value of a secret.
 async fn prepared(
     engine: &Engine,
+    windows: &Windows,
     build: &Build,
+    builds: bool,
     limit: &Limit<'_>,
     log: &mut Log,
-) -> Result<(docker_build::Build, Folder)> {
+) -> Result<(docker_build::Build, (Folder, Option<Private>))> {
     let secrets = docker_build::secrets(build.secrets.iter().map(String::as_str))?;
-    let path = |path: &std::path::Path| {
-        let text = path.to_str().ok_or_else(|| Failure::new("invalidRequest", "a path of image.build is no UTF-8"))?;
-        Ok(text.to_owned())
+    let no_folder = |error| Failure::new("operationFailed", format!("no folder to build in: {error}"));
+    let folder = Folder::new().map_err(no_folder)?;
+    let cli = engine.cli(folder.0.clone());
+    let mut private = None;
+    let found = async {
+        let Some(Place::Wsl { distribution, .. }) = &engine.place else {
+            let path = |path: &std::path::Path| {
+                wsl::plain(path).ok_or_else(|| Failure::new("invalidRequest", "a path of image.build is no UTF-8"))
+            };
+            let secrets = secrets.into_iter().map(|(name, value)| (name, Secret::Value(value))).collect();
+            return Ok((path(&build.context)?, path(&build.dockerfile)?, secrets));
+        };
+        let context = windows.path(distribution, &build.context).await?;
+        let dockerfile = windows.path(distribution, &build.dockerfile).await?;
+        if !builds || secrets.is_empty() {
+            return Ok((context, dockerfile, Vec::new()));
+        }
+        let folder = &private.insert(Private(Folder::new().map_err(no_folder)?)).0.0;
+        Ok((context, dockerfile, wsl::secrets(windows, distribution, folder, &secrets).await?))
     };
-    let folder = Folder::new().map_err(|error| Failure::new("operationFailed", format!("no folder to build in: {error}")))?;
-    let command = docker_build::Build {
-        cli: engine.cli(folder.0.clone())?,
-        platform: None,
-        context: path(&build.context)?,
-        dockerfile: path(&build.dockerfile)?,
-        args: build.args.clone(),
-        secrets,
+    let (context, dockerfile, secrets) = tokio::select! {
+        found = found => found?,
+        failure = limit.over() => return Err(failure),
     };
+    let command = docker_build::Build { cli, platform: None, context, dockerfile, args: build.args.clone(), secrets };
     command.cli.has_buildx(log, limit).await?;
-    Ok((command, folder))
+    Ok((command, (folder, private)))
+}
+/// A folder whose files hold secrets, and go with it, also after a cancel and when
+/// not all of them were written.
+struct Private(Folder);
+impl Drop for Private {
+    fn drop(&mut self) {
+        for file in std::fs::read_dir(&self.0.0).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
 }
 /// New, empty, private to this user, and gone with this value.
 struct Folder(PathBuf);

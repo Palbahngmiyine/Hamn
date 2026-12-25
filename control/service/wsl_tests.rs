@@ -42,7 +42,7 @@ impl Installed {
     pub fn fails(&self, does: bool) {
         *self.broken.lock().unwrap() = does;
     }
-    fn says(&self, command: &str, reply: std::result::Result<&str, &str>) {
+    pub fn says(&self, command: &str, reply: std::result::Result<&str, &str>) {
         self.replies.lock().unwrap().insert(0, (command.into(), reply.map(str::to_owned).map_err(str::to_owned)));
     }
     fn answer(&self, arguments: &[&str]) -> std::result::Result<String, String> {
@@ -71,8 +71,15 @@ impl Installed {
         on.insert(name.to_string());
         let command = command.join(" ");
         let replies = self.replies.lock().unwrap();
-        let reply = replies.iter().find(|(begins, _)| command.starts_with(begins.as_str()));
-        reply.unwrap_or_else(|| panic!("{command}")).1.clone()
+        if let Some((_, reply)) = replies.iter().find(|(begins, _)| command.starts_with(begins.as_str())) {
+            return reply.clone();
+        }
+        // Those of this computer are at the same place there.
+        match command.strip_prefix("wslpath -a -u ") {
+            Some(path) if path.starts_with('/') => Ok(format!("{path}\n")),
+            _ if command.starts_with("test ") => Ok(String::new()),
+            _ => panic!("{command}"),
+        }
     }
 }
 const CONTEXT: &str = "docker context inspect --format {{.Endpoints.docker.Host}}";
@@ -207,33 +214,32 @@ async fn a_secret_goes_into_a_file_and_not_into_an_argument() {
     let (installed, windows) = Installed::new(&[("Ubuntu", 2)]);
     let folder = std::env::temp_dir().join(format!("hamn-wsl-secret-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
-    // The path of a drive, which only `wslpath` has to understand.
+    installed.says("wslpath", Ok("/mnt/c/Temp/private/secret-0\n"));
     let given = [("TOKEN".to_owned(), OsString::from("very secret"))];
     let made = secrets(&windows, "Ubuntu", &folder.join("private"), &given).await;
+    installed.says("wslpath", Ok("/mnt/c/Temp, too/secret-0\n"));
+    let comma = secrets(&windows, "Ubuntu", &folder.join("private"), &given).await;
     let written = std::fs::read(folder.join("private/secret-0")).unwrap();
     #[cfg(unix)]
     let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(folder.join("private/secret-0")).unwrap().permissions());
     std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!(written, b"very secret");
     #[cfg(unix)]
-    {
-        assert_eq!(mode & 0o777, 0o600);
-        // A path of this Mac is none of Windows.
-        assert_eq!(made.unwrap_err().code, "invalidRequest");
-    }
-    #[cfg(windows)]
-    drop(made);
+    assert_eq!(mode & 0o777, 0o600);
+    let made = made.unwrap_or_else(|failure| panic!("{}", failure.message));
+    let [(name, Secret::File(path))] = &made[..] else { panic!("{}", made.len()) };
+    assert_eq!((name.as_str(), path.as_str()), ("TOKEN", "/mnt/c/Temp/private/secret-0"));
+    // buildx would read it as two members.
+    assert!(comma.err().unwrap().message.contains("a comma or a quote"));
     assert!(!installed.asked.lock().unwrap().iter().any(|asked| asked.contains("very secret")));
 }
 
 #[test]
 fn docker_in_a_distribution_gets_the_recorded_engine_and_no_shell() {
-    let command = docker("Ubuntu 24.04", "/run/docker.sock", &["buildx", "build", "--build-arg", "A=$(b) c"]);
-    let arguments: Vec<_> = command.as_std().get_args().map(|argument| argument.to_str().unwrap()).collect();
-    assert_eq!(command.as_std().get_program(), "wsl.exe");
-    assert_eq!(arguments[..4], ["--distribution", "Ubuntu 24.04", "--exec", "env"]);
-    assert_eq!(arguments[6..9], ["docker", "--host", "unix:///run/docker.sock"]);
-    assert_eq!(arguments[9..], ["buildx", "build", "--build-arg", "A=$(b) c"]);
+    let before = docker("Ubuntu 24.04", "unix:///run/docker.sock");
+    assert_eq!(before[..4], ["--distribution", "Ubuntu 24.04", "--exec", "env"]);
+    assert!(before.windows(2).any(|pair| pair == ["-u", "BUILDX_BUILDER"]), "{before:?}");
+    assert_eq!(before[before.len() - 2..], ["DOCKER_HOST=unix:///run/docker.sock", "docker"]);
 }
 
 /// Hosted runners have no distribution, and `wsl.exe` says so or is missing:

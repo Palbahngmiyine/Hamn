@@ -133,7 +133,7 @@ async fn applied(
     hidden.extend([Some(&next), present.definition.as_ref()].into_iter().flatten().flat_map(secrets).map(Into::into));
     let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
 
-    let chosen = image::choose(&engine, &source, cancel, events).await?;
+    let chosen = image::choose(&engine, &context.engines.windows, &source, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
     let first = first_holdings(store, place, described.id.clone());
     let changed = match usable(&chosen.image, &described, &next) {

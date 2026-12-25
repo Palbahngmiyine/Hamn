@@ -45,7 +45,7 @@
 use crate::{
     build_text::{GRACE, Limit, Log, patterns, run},
     core,
-    docker_build::{self, Cli},
+    docker_build::{self, Cli, Secret},
     model::{BuiltImage, Failure, Request, Result, is_service, no_docker},
     stream::Events,
 };
@@ -312,12 +312,12 @@ impl Build {
         // them, but only by this user, who can build anything anyway: the
         // check is against mistakes and no security border.
         let docker = docker_build::Build {
-            cli: Cli { program: "docker".into(), endpoint, folder: EMPTY.into() },
+            cli: Cli { program: "docker".into(), before: Vec::new(), endpoint, folder: EMPTY.into() },
             platform: Some("linux/arm64"),
             context: text(&settings["context"])?,
             dockerfile: text(&settings["dockerfile"])?,
             args,
-            secrets,
+            secrets: secrets.into_iter().map(|(name, value)| (name, Secret::Value(value))).collect(),
         };
         docker.cli.has_buildx(log, limit).await?;
         Ok(Self { profile, docker })
