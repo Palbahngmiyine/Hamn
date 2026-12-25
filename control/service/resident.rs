@@ -70,11 +70,19 @@ pub enum Poke {
 /// address, and only what has `atLogin` is opened again by a login (requirement
 /// 13.21). A definition that cannot be read closes nothing.
 pub fn listed(store: &Store) -> Result<OpenList> {
+    counted(store, false)
+}
+/// `begins`: for the process that has just taken `LockName::Host`.
+fn counted(store: &Store, begins: bool) -> Result<OpenList> {
     let mut list = store.open_list()?;
     let boot = clock::boot()
         .map_err(|error| Failure::new("operationFailed", format!("cannot tell when this computer started: {error}")))?;
     if !clock::same_boot(&list.boot, &boot) {
-        list.open.retain(|name, _| opens_at_login(store, name));
+        // While a process holds the addresses, this computer did not restart: on
+        // Windows it is the clock that was set.
+        if begins || store.try_lock(LockName::Host)?.is_some() {
+            list.open.retain(|name, _| opens_at_login(store, name));
+        }
         list.boot = boot;
     }
     Ok(list)
@@ -84,8 +92,15 @@ fn opens_at_login(store: &Store, name: &str) -> bool {
 }
 /// The only way to write it.
 pub async fn change_list(store: &Store, change: impl FnOnce(&mut BTreeMap<String, Opened>)) -> Result<OpenList> {
+    changed(store, false, change).await
+}
+async fn changed(
+    store: &Store,
+    begins: bool,
+    change: impl FnOnce(&mut BTreeMap<String, Opened>),
+) -> Result<OpenList> {
     let held = store.lock(LockName::OpenList, Duration::from_secs(5), &CancellationToken::new()).await?;
-    let mut list = listed(store)?;
+    let mut list = counted(store, begins)?;
     logged_in_again(store, &mut list, clock::session())?;
     change(&mut list.open);
     #[cfg(windows)]
@@ -327,8 +342,8 @@ impl Host {
                 door => break door.map_err(failed)?,
             }
         };
-        let list = change_list(&self.store, |open| open.retain(|name, _| !login || opens_at_login(&self.store, name)));
-        for name in list.await?.open.into_keys() {
+        let opens = |name: &String| !login || opens_at_login(&self.store, name);
+        for name in changed(&self.store, true, |open| open.retain(|name, _| opens(name))).await?.open.into_keys() {
             self.open_again(name).await;
         }
         let shut = CancellationToken::new();

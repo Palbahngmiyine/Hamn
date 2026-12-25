@@ -39,6 +39,66 @@ async fn a_restart_of_the_computer_leaves_what_a_login_opens() {
     assert_eq!(list.open.into_keys().collect::<Vec<_>>(), ["broken", "db", "login"]);
 }
 
+/// On Windows the text of a boot moves with the clock, and nothing has ended.
+#[tokio::test]
+async fn a_clock_that_is_set_closes_nothing() {
+    let home = TestHome::new("r-clock");
+    let store = &home.store;
+    home.add("login", &TestHome::CONFIG.replace("cpus: 1\n", "cpus: 1\natLogin: true\n"));
+    let all = |open: &mut BTreeMap<String, Opened>| {
+        open.extend(["web", "login"].map(|name| (named(name), Opened::default())));
+    };
+    change_list(store, all).await.unwrap();
+    let moved = || {
+        let list = OpenList { boot: "another".into(), ..store.open_list().unwrap() };
+        store.set_open_list(&list, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
+    };
+    moved();
+    let process = store.try_lock(LockName::Host).unwrap().unwrap();
+    assert_eq!(open_ones(store), ["login", "web"]);
+    // The next command does not write it down as a restart either.
+    change_list(store, |_| ()).await.unwrap();
+    drop(process);
+    assert_eq!(open_ones(store), ["login", "web"]);
+
+    // The process begins after a restart, and holds the lock already.
+    moved();
+    let stop = CancellationToken::new();
+    let host = Host::new(store.clone(), Engines::default(), driver::LIMITS);
+    let process = tokio::spawn(host.serve(false, stop.clone()));
+    until("it has begun", async || store.open_list().unwrap().boot != "another").await;
+    assert_eq!(open_ones(store), ["login"]);
+    stop.cancel();
+    assert!(process.await.unwrap().unwrap());
+}
+
+/// Requirement 15.3: each question to the engine is a program in the
+/// distribution, which keeps it on.
+#[tokio::test]
+async fn a_distribution_is_not_kept_on_to_look_for_its_engine() {
+    let (bench, wsl) = Bench::in_wsl("r-dockerd").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.start("web").await.unwrap();
+    drop(client(web).await.unwrap());
+    // `systemctl stop docker`, while the distribution goes on.
+    bench.engine.off(false);
+    until("given up", async || bench.is_asleep("web").await).await;
+    sleep(Duration::from_secs(1)).await;
+    until("asleep", async || bench.is_asleep("web").await).await;
+    let asked = || wsl.asked.lock().unwrap().len();
+    let before = asked();
+    sleep(AGAIN + Duration::from_secs(1)).await;
+    assert_eq!(asked(), before);
+
+    let row = crate::service::view::status(&bench.context("web"), &bench.openers, None).await.unwrap();
+    assert_eq!(row["left"]["error"], "notChecked", "{row}");
+    assert!(row["warnings"].to_string().contains("hamn does not ask an engine on Windows for this"), "{row}");
+    // What comes next ends what was left.
+    bench.engine.on();
+    client(web).await.unwrap();
+    assert_eq!(bench.container("web").1.len(), 2);
+}
+
 /// Requirement 13.21: Windows ends the process with the session of the user.
 #[tokio::test]
 async fn a_new_login_leaves_what_a_login_opens() {
