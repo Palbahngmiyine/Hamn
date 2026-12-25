@@ -654,12 +654,14 @@ impl Work<'_> {
             self.fits(&site, &next.spec).await?;
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
+        let mut has_room = false;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
             self.make(&site, next, told).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
                 return Err(Failure::new("cancelled", "nothing was registered"));
             }
+            has_room = true;
             service.set_config(&next.text)?;
             service.set_deleted(false)
         }
@@ -683,7 +685,16 @@ impl Work<'_> {
             objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
                 .await
                 .map_err(|fault| fault.failure("stop what was made"))?;
-            objects::remove_all(engine, service, false, &mut told.left).await
+            if has_room {
+                return objects::remove_all(engine, service, false, &mut told.left).await;
+            }
+            // Nothing was made. What is there is of an earlier registration, and
+            // its files outside the data volume are only there.
+            told.left.extend(objects::own(engine, service).await?.into_iter().map(|(container, _)| {
+                let name = container.name.trim_start_matches('/');
+                format!("container {name}, which an earlier registration of service {} left, is stopped and stays", service.name)
+            }));
+            Ok(())
         }
         .await;
         if undone.is_ok() && failure.code == "admissionRefused" {

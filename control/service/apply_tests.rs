@@ -1573,6 +1573,29 @@ async fn a_first_start_that_loses_its_room_takes_back_what_it_made() {
     assert_eq!(there(&bench), before);
     assert!(!bench.store.service("web").unwrap().dir().exists() && bench.container("db").0);
 }
+/// Nothing was made yet, so nothing goes: neither the container that `vm delete
+/// --forget` left, with the files that are only in it, nor the data.
+#[tokio::test]
+async fn a_first_start_without_room_removes_nothing_that_a_forget_left() {
+    let bench = beside_db("a-room-forgot").await;
+    started(&bench, &file(DATA)).await.unwrap();
+    forgotten(&bench).await.unwrap();
+    let before = there(&bench);
+    no_room(&bench);
+    let failure = started(&bench, &file(DATA)).await.unwrap_err();
+    assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+    says(&failure.message, &["service web was not registered or started"]);
+    assert_eq!(there(&bench), before);
+    assert!(!bench.store.service("web").unwrap().dir().exists());
+    // It is not on any more, and nobody else says so.
+    let web = containers(&bench).into_iter().find(|name| name.contains(".web.service.")).unwrap();
+    says(&warnings(&failure.details.unwrap()), &["is stopped and stays", web.trim_start_matches('/')]);
+    // The next one takes its place.
+    bench.engine.info("MemTotal", (4096_u64 << 20).into());
+    started(&bench, &file(DATA)).await.unwrap();
+    assert_eq!(data(&bench.engine, &bench).unwrap().len(), 2);
+    assert!(!containers(&bench).contains(&web));
+}
 /// It can have written data.
 #[tokio::test]
 async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {
