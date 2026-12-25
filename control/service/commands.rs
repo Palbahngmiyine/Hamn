@@ -174,7 +174,7 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
         }
         let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
         if service.settle()?.is_none() {
-            objects::sweep(&wake::reach(context).await?.0, service).await?;
+            objects::sweep(&wake::reach(context).await?.0, service).await?.into_iter().for_each(crate::query_process::report);
         }
         Result::Ok(())
     };
@@ -218,6 +218,7 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
         ));
     }
     let present = service.spec()?.ok_or_else(|| switch::missing(&context.name))?;
+    let mut left = Vec::new();
     // One that is not reached is told by `switch::end`, with the address closed.
     if let Ok((engine, _)) = wake::reach(context).await {
         can_be_made(&engine, service, &present).await?;
@@ -225,7 +226,7 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     switch::note(service, "vm reset", "stopping")?;
     let done = async {
         let _lifecycle = switch::end(context, openers, cancel).await?;
-        let made = made_anew(context, &present, cancel).await;
+        let made = made_anew(context, &present, &mut left, cancel).await;
         // The lock is not given back before: a probe has the name of the next one.
         let _ = tokio::time::timeout(Duration::from_secs(20), wake::made(context)).await;
         made
@@ -233,10 +234,19 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     .await;
     switch::ended(service, &done);
     done?;
-    super::view::status(context, openers, None).await
+    let mut row = super::view::status(context, openers, None).await?;
+    if let Some(warnings) = row["warnings"].as_array_mut() {
+        warnings.extend(left.into_iter().map(Value::from));
+    }
+    Ok(row)
 }
-/// Lifecycle lock held and nothing on.
-async fn made_anew(context: &Context, present: &Spec, cancel: &CancellationToken) -> Result<()> {
+/// Lifecycle lock held and nothing on. `left`: as from `objects::sweep`.
+async fn made_anew(
+    context: &Context,
+    present: &Spec,
+    left: &mut Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let service = context.service();
     let site = wake::site(context).await?;
     can_be_made(&site.engine, service, present).await?;
@@ -252,7 +262,7 @@ async fn made_anew(context: &Context, present: &Spec, cancel: &CancellationToken
     service.set_config(&text)?;
     let made = async {
         switch::note(service, "vm reset", "root-disk-replaced")?;
-        objects::sweep(&site.engine, service).await?;
+        left.extend(objects::sweep(&site.engine, service).await?);
         objects::create(&site, service, &Spec { number, ..present.clone() }).await
     };
     made.await.map(drop).map_err(|failure| {
@@ -309,6 +319,7 @@ pub async fn delete(
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
         crate::query_process::report(failure.message);
     }
+    let mut left = Vec::new();
     let done = async {
         let lifecycle = switch::end(context, openers, cancel).await.map_err(|failure| {
             if failure.code == "cancelled" {
@@ -320,7 +331,7 @@ pub async fn delete(
         service.set_deleted(true)?;
         if service.holdings()?.is_some() {
             let (engine, _) = wake::reach(context).await?;
-            objects::remove_all(&engine, service, purge).await?;
+            left = objects::remove_all(&engine, service, purge).await?;
             wake::forget_helper(context, &engine).await;
         }
         service.forget_run()?;
@@ -330,12 +341,14 @@ pub async fn delete(
         Ok(lifecycle)
     }
     .await;
-    // It would make the folder again.
-    if !(purge && done.is_ok()) {
-        switch::ended(service, &done);
-    }
+    switch::ended(service, &done);
     done?;
-    Ok(if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) })
+    let mut answer =
+        if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
+    if !left.is_empty() {
+        answer["warnings"] = json!(left);
+    }
+    Ok(answer)
 }
 /// `vm delete --purge` of a service without a folder. After a `vm delete
 /// --forget` its container and its data are still in an engine, and only the one

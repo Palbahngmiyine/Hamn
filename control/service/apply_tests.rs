@@ -469,6 +469,99 @@ async fn volume_without_record() {
     assert!(data(&bench.engine, &bench).is_some() && containers(&bench).is_empty());
 }
 
+/// Requirement 12.17: whatever ends the use of an image by a service, the engine
+/// keeps an image that Hamn did not build. The name that Hamn gave it can be the
+/// last one that it has.
+#[tokio::test]
+async fn an_image_of_the_user_outlives_its_last_name() {
+    for (way, by_id) in [("delete", true), ("purge", false), ("change", false), ("fails", true), ("moves", false)] {
+        let bench = Bench::new(&format!("a-image-{way}")).await;
+        let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+        let other = bench.engine.image("other", FakeImage::default());
+        let text = if by_id { file("").replace("reference: app", &format!("reference: \"{}\"", bench.app)) } else { file("") };
+        if by_id {
+            engine.tag(&other, "app:latest").await.unwrap();
+        }
+        if way == "fails" {
+            bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no space left"));
+            applied(&bench, &text).await.unwrap_err();
+        } else {
+            applied(&bench, &text).await.unwrap();
+        }
+        if !by_id {
+            // `docker build --tag app` of a later version.
+            engine.tag(&other, "app:latest").await.unwrap();
+        }
+        match way {
+            "delete" | "purge" => drop(deleted(&bench, way == "purge").await.unwrap()),
+            "change" => drop(applied(&bench, &text).await.unwrap()),
+            "moves" => drop(started(&bench, &text).await.unwrap()),
+            _ => {}
+        }
+        assert!(engine.image(&bench.app).await.unwrap().is_some(), "{way}: the image of the user is gone");
+        let tags = bench.engine.snapshot().tags;
+        let kept = usize::from(way == "change" || way == "moves");
+        assert_eq!(tags.iter().filter(|tag| tag.starts_with("hamn-service/")).count(), kept, "{way}: {tags:?}");
+    }
+}
+
+/// One that Hamn built has no other name, and nobody else wants it. When a tag
+/// cannot be given to another image it stays, and is told.
+#[tokio::test]
+async fn an_image_goes_only_when_hamn_built_it() {
+    let built = std::collections::BTreeMap::from([("dev.hamn.build".to_owned(), "1".to_owned())]);
+    let mut committed = built.clone();
+    committed.insert("dev.hamn.home".into(), "any".into());
+    for (label, labels, goes) in [("built", built, true), ("committed", committed, false)] {
+        let bench = Bench::new(&format!("a-image-{label}")).await;
+        let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+        let id = bench.engine.image("app", FakeImage { labels, ..Default::default() });
+        applied(&bench, &file("")).await.unwrap();
+        engine.untag("app:latest").await.unwrap();
+        let answer = deleted(&bench, false).await.unwrap();
+        assert_eq!((answer, engine.image(&id).await.unwrap().is_none()), (json!({"deleted": true}), goes), "{label}");
+    }
+
+    let bench = Bench::new("a-image-stays").await;
+    let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+    applied(&bench, &file("")).await.unwrap();
+    engine.untag("app:latest").await.unwrap();
+    bench.engine.fail("POST /images/create", 1, When::Before, How::Status(500, "no space left"));
+    let answer = deleted(&bench, false).await.unwrap();
+    says(&warnings(&answer), &["the tag hamn-service/", "stays", "no space left"]);
+    assert!(engine.image(&bench.app).await.unwrap().is_some());
+}
+
+/// Requirement 13.13: a container of the user can keep a volume without a name
+/// that belonged to the container of the service.
+#[tokio::test]
+async fn a_volume_that_a_container_of_the_user_has_stops_nothing() {
+    for way in ["reset", "delete", "purge", "change"] {
+        let bench = Bench::new(&format!("a-theirs-{way}")).await;
+        bench.engine.image("app", FakeImage { volumes: vec!["/cache".into()], ..Default::default() });
+        applied(&bench, &file(DATA)).await.unwrap();
+        let service = bench.store.service("web").unwrap();
+        let made = || service.holdings().unwrap().map(|holdings| holdings.containers).unwrap_or_default();
+        let nameless = made().into_values().next().unwrap().anonymous_volumes.remove(0);
+        let mount = json!({"Image": "app:latest", "HostConfig": {"Mounts": [{"Type": "volume", "Source": nameless, "Target": "/x"}]}});
+        let body: ContainerCreateBody = serde_json::from_value(mount).unwrap();
+        bench.docker("web").await.create("theirs", body).await.unwrap();
+        let answer = match way {
+            "reset" => reset(&bench).await,
+            "change" => applied(&bench, &file(&format!("{DATA}  env: {{A: b}}\n"))).await,
+            _ => deleted(&bench, way == "purge").await,
+        };
+        let answer = answer.unwrap_or_else(|failure| panic!("{way}: {}", failure.message));
+        says(&format!("{way}: {}", warnings(&answer)), &[&nameless, "is used by another container"]);
+        let left = bench.engine.snapshot();
+        assert!(left.volumes.contains_key(&nameless) && left.containers.contains_key("theirs"), "{way}");
+        assert!(made().values().all(|made| !made.anonymous_volumes.contains(&nameless)), "{way}");
+        // It is the user's now, and nothing tells it a second time.
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        assert!(!warnings(&answer).contains(&nameless), "{way}: {answer}");
+    }
+}
+
 /// Requirement 1.7: also when a definition without data came between.
 #[tokio::test]
 async fn size_of_a_left_volume() {

@@ -760,6 +760,16 @@ async fn removal_takes_anonymous_volumes_only(on: On) {
         assert_eq!(on.get(&format!("/volumes/{own}")).await.0, if all { 404 } else { 200 });
         on.delete(&format!("/volumes/{own}")).await;
     }
+    // One that another container has stays, and neither request is an error.
+    let (name, other) = (on.name("a"), on.name("b"));
+    on.service(&name, &App::default(), json!({"Volumes": {"/own": {}}})).await;
+    let own = on.inspect(&name).await["Mounts"][0]["Name"].as_str().unwrap().to_owned();
+    let theirs = json!({"HostConfig": {"Mounts": [{"Type": "volume", "Source": own, "Target": "/theirs"}]}});
+    on.service(&other, &App::default(), theirs).await;
+    assert_eq!(on.delete(&format!("/containers/{name}?v=1")).await.0, 204);
+    refused(on.delete(&format!("/volumes/{own}")).await, 409, "volume is in use");
+    assert_eq!(on.delete(&format!("/containers/{other}?v=1")).await.0, 204);
+    assert_eq!(on.delete(&format!("/volumes/{own}")).await.0, 204);
 }
 
 async fn a_change_goes_on_without_its_client(on: On) {
@@ -1175,6 +1185,19 @@ async fn images_have_names(on: On) {
     refused(on.delete(&format!("/images/{kept}")).await, 404, "No such image");
     refused(tag(&on.name("none"), "1").await, 404, "No such image");
     assert_eq!(id(&second).await.unwrap(), two);
+    // An import takes a name away and leaves the image without one, and it is
+    // found by its ID.
+    let named = |path: &str| format!("/images/create?fromSrc=-&repo={}&tag=1&{path}", on.name("kept"));
+    assert_eq!(tag(&one, "1").await.0, 201);
+    assert_eq!(on.delete(&format!("/images/{first}")).await.0, 200);
+    let label = escaped("LABEL dev.hamn.build=1");
+    assert_eq!(on.post(&named(&format!("changes={label}"))).await.0, 200);
+    let empty = on.get(&format!("/images/{kept}/json")).await.1;
+    assert_eq!((&empty["Config"]["Labels"], empty["Id"] == one), (&json!({"dev.hamn.build": "1"}), false));
+    assert_eq!(on.delete(&format!("/images/{kept}")).await.0, 200);
+    refused(on.get(&format!("/images/{kept}/json")).await, 404, "No such image");
+    assert_eq!(id(&one).await.unwrap(), one);
+    assert_eq!(on.delete(&format!("/images/{one}")).await.0, 200);
     // The last name takes the image with it.
     let (status, said) = on.delete(&format!("/images/{second}")).await;
     assert!(status == 200 && said.as_array().unwrap().iter().any(|one| one.get("Deleted").is_some()), "{said}");

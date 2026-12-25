@@ -207,7 +207,7 @@ async fn again(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Contain
         ));
     }
     service.update_holdings(|holdings| holdings.root_disk_lost_ms = Some(clock::wall_ms()))?;
-    forget(engine, service, &spec.number.to_string()).await?;
+    forget(engine, service, &spec.number.to_string()).await?.into_iter().for_each(crate::query_process::report);
     make(site, service, spec).await
 }
 /// Makes the container `spec.number` without starting it: limits, network with
@@ -621,8 +621,9 @@ pub struct Found {
 /// Removes the service containers and tags that neither the definition nor the
 /// replacement record names, with the recorded anonymous volumes. Refuses
 /// while one of the two cannot be read. Registration lock held: a registration
-/// tags its image under it, before anything names that.
-pub async fn sweep(engine: &Engine, service: Service<'_>) -> Result<()> {
+/// tags its image under it, before anything names that. A sentence for each
+/// thing that stays in the engine, and that is not looked for again.
+pub async fn sweep(engine: &Engine, service: Service<'_>) -> Result<Vec<String>> {
     let mut named: Vec<Spec> = service.spec()?.into_iter().collect();
     if let Some(record) = service.read::<Replacement>(Record::Replacement)? {
         named.push(wake::previous(service, &record)?);
@@ -632,21 +633,22 @@ pub async fn sweep(engine: &Engine, service: Service<'_>) -> Result<()> {
 /// For delete: all containers, the network and the tags. `purge`: then also the
 /// data volume, when it is the recorded one. Another one of its name stays:
 /// `conflict` when it has the labels of this service, since it can be the data
-/// of an earlier one; what is not ours is nobody's data here.
-pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool) -> Result<()> {
+/// of an earlier one; what is not ours is nobody's data here. Sentences as those
+/// of `sweep`.
+pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool) -> Result<Vec<String>> {
     let removing = |fault: Fault| fault.failure("remove the network");
-    discard(engine, service, &[]).await?;
+    let left = discard(engine, service, &[]).await?;
     for network in engine.networks(Some(&service.store.home.label())).await.map_err(removing)? {
         if is(service, &Object::Network, &network.name, &network.labels, false) {
             engine.remove_network(&network.id).await.map_err(removing)?;
         }
     }
-    let Some(holdings) = service.holdings()? else { return Ok(()) };
+    let Some(holdings) = service.holdings()? else { return Ok(left) };
     if holdings.network_id.is_some() {
         service.update_holdings(|holdings| holdings.network_id = None)?;
     }
     if !purge {
-        return Ok(());
+        return Ok(left);
     }
     let name = service.names().name(&Object::Volume);
     if let Some(labels) = data_labels(engine, service).await? {
@@ -663,7 +665,7 @@ pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool) -> R
     if holdings.volume.is_some() {
         service.update_holdings(|holdings| holdings.volume = None)?;
     }
-    Ok(())
+    Ok(left)
 }
 /// What the engine has of a service without a folder: `vm delete --forget` leaves
 /// it. Each with the command that removes it, in the order in which that works;
@@ -699,8 +701,8 @@ pub async fn own(engine: &Engine, service: Service<'_>) -> Result<Vec<(Container
 }
 /// The service containers with a number of none in `keep`, and then the tags: the
 /// engine refuses to take the last one from an image in use.
-async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec]) -> Result<()> {
-    let names = service.names();
+async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec]) -> Result<Vec<String>> {
+    let (names, mut left) = (service.names(), Vec::new());
     let recorded: BTreeMap<String, Made> = service.holdings()?.map(|holdings| holdings.containers).unwrap_or_default();
     for (container, number) in own(engine, service).await? {
         if keep.iter().any(|spec| spec.number == number) {
@@ -709,7 +711,7 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec]) -> Result
         engine.remove(&container.id).await.map_err(|fault| fault.failure("remove a container"))?;
     }
     for number in recorded.keys().filter(|number| keep.iter().all(|spec| spec.number.to_string() != **number)) {
-        forget(engine, service, number).await?;
+        left.extend(forget(engine, service, number).await?);
     }
     // Not those of the containers above: one that somebody removed had a tag too.
     let removing = |fault: Fault| fault.failure("remove the tag of an image");
@@ -718,27 +720,50 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec]) -> Result
         if !names.owns_image_tag(&tag) || kept_tags.contains(&tag) {
             continue;
         }
-        match engine.untag(&tag).await {
-            // A container of the user needs the image, which loses its name with
-            // that one.
-            Ok(()) | Err(Fault::Refused { status: 409, .. }) => {}
-            Err(fault) => return Err(removing(fault)),
+        left.extend(remove_tag(engine, &tag).await.map_err(removing)?);
+    }
+    Ok(left)
+}
+/// Never the image of a user with it (requirement 12.17), whose last name this
+/// can be: one that was registered by its ID, or whose own tag a later build
+/// took.
+async fn remove_tag(engine: &Engine, tag: &str) -> Answer<Option<String>> {
+    let is_built = async || Ok(engine.image(tag).await?.is_none_or(|image| image.is_built));
+    if !is_built().await? {
+        let why = match engine.displace(tag).await {
+            Ok(()) if is_built().await? => None,
+            Ok(()) => Some("the engine did not give it to another image".into()),
+            Err(Fault::Refused { message, .. }) => Some(message),
+            Err(fault) => return Err(fault),
+        };
+        if let Some(why) = why {
+            return Ok(Some(format!("the tag {tag} stays, since the image may have no other name: {why}")));
         }
     }
-    Ok(())
+    match engine.untag(tag).await {
+        // A container of the user needs the image, which loses its name with
+        // that one.
+        Ok(()) | Err(Fault::Refused { status: 409, .. }) => Ok(None),
+        Err(fault) => Err(fault),
+    }
 }
 /// The record of a container that is gone, and the volumes without a name that
-/// it may have left: `docker container prune` does not take them.
-async fn forget(engine: &Engine, service: Service<'_>, number: &str) -> Result<()> {
+/// it may have left: `docker container prune` does not take them. One that a
+/// container of the user has is the user's from now on.
+async fn forget(engine: &Engine, service: Service<'_>, number: &str) -> Result<Vec<String>> {
     let made = service.holdings()?.and_then(|mut holdings| holdings.containers.remove(number));
-    let Some(made) = made else { return Ok(()) };
+    let (Some(made), mut left) = (made, Vec::new()) else { return Ok(Vec::new()) };
     for volume in &made.anonymous_volumes {
         match engine.remove_volume(volume).await {
             Ok(()) | Err(Fault::Missing(_)) => {}
+            Err(Fault::Refused { status: 409, .. }) => left.push(format!(
+                "the volume {volume} of the removed container is used by another container and stays; when nothing needs it: docker volume rm {volume}"
+            )),
             Err(fault) => return Err(fault.failure("remove a volume of the container")),
         }
     }
-    service.update_holdings(|holdings| drop(holdings.containers.remove(number))).map(drop)
+    service.update_holdings(|holdings| drop(holdings.containers.remove(number)))?;
+    Ok(left)
 }
 
 #[cfg(test)]

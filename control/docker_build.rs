@@ -25,7 +25,8 @@ use tokio::process::Command;
 /// built of the same files, and gave no name, would be the same image and go
 /// with the temporary tag. It is always the same, so that an unchanged build
 /// has an unchanged ID.
-const LABEL: &str = "dev.hamn.build=1";
+pub const LABEL: &str = "dev.hamn.build";
+pub const BUILT: &str = "1";
 
 /// Variables that decide where the Docker CLI works, or how. They are left
 /// out of its environment.
@@ -131,7 +132,7 @@ impl Build {
     /// unchanged build has an unchanged ID.
     pub async fn run(&self, tag: &str, limit: &Limit<'_>, log: &mut Log) -> Result<()> {
         let mut command = self.buildx();
-        command.args(["--load", "--provenance=false", "--sbom=false", "--label", LABEL, "--tag", tag]);
+        command.args(["--load", "--provenance=false", "--sbom=false", "--label", &format!("{LABEL}={BUILT}"), "--tag", tag]);
         // Other users of this computer can see a command line, but not the
         // environment. The variable has a name of Hamn's own, as above.
         for (index, (name, value)) in self.secrets.iter().enumerate() {

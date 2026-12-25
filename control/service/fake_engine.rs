@@ -104,6 +104,7 @@ pub struct Image {
     pub user: String,
     pub has_command: bool,
     pub volumes: Vec<String>,
+    pub labels: BTreeMap<String, String>,
     /// Absolute paths; folders above them are root's.
     pub files: Vec<(String, Node)>,
 }
@@ -115,6 +116,7 @@ impl Default for Image {
             user: String::new(),
             has_command: true,
             volumes: Vec::new(),
+            labels: BTreeMap::new(),
             files: Vec::new(),
         }
     }
@@ -720,6 +722,7 @@ impl Core {
             },
             ("DELETE", ["volumes", name]) => state.remove_volume(name),
             ("GET", ["images", "json"]) => state.list_images(request),
+            ("POST", ["images", "create"]) if request.text("fromSrc") == "-" => state.import(request),
             ("POST", ["images", "create"]) => state.pull(&format!("{}:{}", request.text("fromImage"), request.text("tag"))),
             ("POST", ["images", "load"]) => state.load(&request.body),
             ("GET", ["images", name @ .., "json"]) => {
@@ -1270,7 +1273,8 @@ impl Stored {
             "Id": self.id, "RepoTags": self.names, "RepoDigests": [], "Created": "1970-01-01T00:00:00Z",
             "Architecture": self.image.architecture, "Os": "linux", "Size": 1,
             "Config": {
-                "User": self.image.user, "Env": null, "Labels": null, "Cmd": null,
+                "User": self.image.user, "Env": null, "Cmd": null,
+                "Labels": if self.image.labels.is_empty() { Value::Null } else { json!(self.image.labels) },
                 "Entrypoint": if self.image.has_command { self.entrypoint() } else { Value::Null },
                 "Volumes": if volumes.is_empty() { Value::Null } else { Value::Object(volumes) },
             },
@@ -1350,7 +1354,8 @@ impl State {
     }
     fn forget(&mut self, at: usize, volumes: bool) {
         for mount in self.containers.remove(at).mounts {
-            if volumes && mount.anonymous {
+            let is_used = self.containers.iter().any(|one| one.mounts.iter().any(|there| there.volume == mount.volume));
+            if volumes && mount.anonymous && !is_used {
                 self.volumes.remove(&mount.volume);
             }
         }
@@ -1858,6 +1863,19 @@ impl State {
         let steps = [json!({"status": format!("Pulling from {name}")}), layer, json!({"status": format!("Digest: {id}")})];
         let body = steps.iter().map(|step| format!("{step}\r\n")).collect::<String>().into_bytes();
         Ok(Reply { body, ..told(200, json!(null)) })
+    }
+    /// `docker import -c "LABEL name=value" - <repo>:<tag>`; the files are left out.
+    fn import(&mut self, request: &Request) -> Answer {
+        let tag = with_tag(&format!("{}:{}", request.text("repo"), request.text("tag")));
+        let label = request.text("changes").strip_prefix("LABEL ").and_then(|label| label.split_once('='));
+        let (name, value) = label.ok_or_else(|| no(400, "the fake engine knows only one LABEL"))?;
+        let id = format!("sha256:{}", digest(&format!("import {tag}")));
+        self.images.iter_mut().for_each(|image| image.names.retain(|there| *there != tag));
+        self.images.retain(|image| image.id != id);
+        let labels = BTreeMap::from([(name.into(), value.into())]);
+        let image = Image { has_command: false, labels, ..Image::default() };
+        self.images.push(Stored { id: id.clone(), names: vec![tag], image, helper: false });
+        Ok(told(200, json!({"status": id})))
     }
     fn tag(&mut self, name: &str, request: &Request) -> Answer {
         let at = self.image(name)?;

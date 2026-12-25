@@ -507,13 +507,13 @@ impl Work<'_> {
         }
         if let Some(settings) = self.settings.as_ref().filter(|_| started.is_none()) {
             let up = switch::bring_up(self.context, self.openers, Purpose::Start, settings, self.cancel).await;
-            self.settled().await;
+            warnings.extend(self.settled().await);
             started = Some(up.map_err(|failure| {
                 let failure = at("start", failure);
                 if action == "none" { failure } else { stays(service.name, failure, next.size_gib.is_some()) }
             })?);
         } else {
-            self.settled().await;
+            warnings.extend(self.settled().await);
         }
         self.tell_lost(lost_ms, &mut warnings)?;
         let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
@@ -574,7 +574,7 @@ impl Work<'_> {
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
             // A network, which `same_engine` does not look for.
-            objects::remove_all(&wake::reach(context).await?.0, service, false).await?;
+            warnings.extend(objects::remove_all(&wake::reach(context).await?.0, service, false).await?);
         }
         let before = service.holdings()?;
         if was.is_none() || elsewhere.is_some() {
@@ -586,7 +586,7 @@ impl Work<'_> {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
-            objects::sweep(engine, service).await?;
+            warnings.extend(objects::sweep(engine, service).await?);
             self.tag(&next.tag, &next.spec.image_id).await?;
             let site = self.make(next, warnings).await?;
             wake::isolated(service, &site).await?;
@@ -628,7 +628,10 @@ impl Work<'_> {
             service.remove_all()?;
         }
         Err(match undone {
-            Ok(()) => failure,
+            Ok(left) => {
+                left.into_iter().for_each(query_process::report);
+                failure
+            }
             Err(left) => {
                 Failure { message: format!("{}; what was made is still there: {}", failure.message, left.message), ..failure }
             }
@@ -650,7 +653,7 @@ impl Work<'_> {
         let (context, engine, service) = (self.context, self.engine, self.service());
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
-        objects::sweep(engine, service).await?;
+        warnings.extend(objects::sweep(engine, service).await?);
         self.tag(&next.tag, &next.spec.image_id).await?;
         if next.change == Change::Same && !replaces {
             return Ok(None);
@@ -685,8 +688,9 @@ impl Work<'_> {
         .await;
         // The old container after a change, the new one after a failure: what
         // neither config.yaml nor a replacement names.
-        if let Err(left) = objects::sweep(engine, service).await {
-            query_process::report(left.message);
+        match objects::sweep(engine, service).await {
+            Ok(left) => warnings.extend(left),
+            Err(failure) => query_process::report(failure.message),
         }
         changed
     }
@@ -764,17 +768,15 @@ impl Work<'_> {
     /// named, also a container that a killed `vm apply` had asked for and the
     /// engine makes late. Under the lock that is held; `commands::start` would
     /// wait for it.
-    async fn settled(&self) {
+    async fn settled(&self) -> Vec<String> {
         let service = self.service();
         let left = async {
-            if service.settle()?.is_none() {
-                objects::sweep(self.engine, service).await?;
-            }
-            Result::Ok(())
+            if service.settle()?.is_none() { objects::sweep(self.engine, service).await } else { Ok(Vec::new()) }
         };
-        if let Err(failure) = left.await {
+        left.await.unwrap_or_else(|failure| {
             query_process::report(failure.message);
-        }
+            Vec::new()
+        })
     }
     /// A loss of before is told until this registration; one of its own start
     /// is told now and stays in `vm status`.

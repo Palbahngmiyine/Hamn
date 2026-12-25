@@ -16,13 +16,17 @@
 use super::{
     policy::{
         engine::{Info, Unusable, Version, local_address, read_info, read_version},
+        identity::LABEL_HOME,
         resources::{Limits, Reported},
         system::System,
     },
     store::Place,
     transport,
 };
-use crate::{docker_build::Cli, model::Failure};
+use crate::{
+    docker_build::{BUILT, Cli, LABEL},
+    model::Failure,
+};
 use bollard::{
     Docker, body_full,
     errors::Error,
@@ -502,12 +506,7 @@ impl Engine {
             CreateImageOptions { from_image: Some(repository.into()), tag: Some(tag.into()), ..Default::default() };
         let mut steps = pin!(self.docker.create_image(Some(options), None, None));
         while let Some(step) = steps.next().await {
-            let step = step.map_err(|error| match error {
-                Error::DockerStreamError { error } => {
-                    Fault::Refused { status: 500, message: format!("{} answers: {}", self.reach, shown(&error)) }
-                }
-                error => self.fault(&error, Call::Change),
-            })?;
+            let step = step.map_err(|error| self.fault(&error, Call::Change))?;
             // The bytes of a layer come many times a second, with a member of
             // their own; the rest is what happened.
             if let Some(status) = step.status.filter(|_| step.progress_detail.is_none_or(|detail| detail.current.is_none()))
@@ -528,6 +527,20 @@ impl Engine {
         let options = ListImagesOptions { filters: Some(filters), ..Default::default() };
         let images = self.ask(Call::Read, self.docker.list_images(Some(options))).await?;
         Ok(images.into_iter().flat_map(|image| image.repo_tags).collect())
+    }
+    /// Gives `tag` to an empty image of Hamn. The one that had it stays in the
+    /// engine, also when this was its last name.
+    pub async fn displace(&self, tag: &str) -> Answer<()> {
+        let (repository, tag) = self.parts(tag)?;
+        let options = CreateImageOptions {
+            from_src: Some("-".into()),
+            repo: Some(repository.into()),
+            tag: Some(tag.into()),
+            changes: vec![format!("LABEL {LABEL}={BUILT}")],
+            ..Default::default()
+        };
+        let steps = self.docker.create_image(Some(options), Some(body_full(Default::default())), None);
+        self.ask(Call::Change, steps.try_for_each(|_| async { Ok(()) })).await
     }
     /// Removes only the tag, never an image by ID. Absent is success. The
     /// engine removes an image with its last tag, and refuses that while a
@@ -603,6 +616,10 @@ impl Engine {
             return Fault::Unreached(format!("cannot reach {engine}: {cause}"));
         }
         let unreadable = match error {
+            // It comes after the head, which has said 200.
+            Error::DockerStreamError { error } => {
+                return Fault::Refused { status: 500, message: format!("{engine} answers: {}", shown(error)) };
+            }
             Error::DockerResponseServerError { status_code: 404, message } => {
                 return Fault::Missing(format!("{engine} answers: {}", shown(message)));
             }
@@ -711,7 +728,9 @@ impl Engine {
         let config = found.config.unwrap_or_default();
         let has_command = [config.entrypoint, config.cmd].into_iter().flatten().any(|words| !words.is_empty());
         let (volumes, user) = (config.volumes.unwrap_or_default(), config.user.unwrap_or_default());
-        Ok(Image { id, architecture, volumes, user, has_command })
+        let labels = config.labels.unwrap_or_default();
+        let is_built = labels.get(LABEL).is_some_and(|value| value == BUILT) && !labels.contains_key(LABEL_HOME);
+        Ok(Image { id, architecture, volumes, user, has_command, is_built })
     }
 }
 
@@ -723,6 +742,9 @@ pub struct Image {
     pub user: String,
     /// Its own `ENTRYPOINT` or `CMD`.
     pub has_command: bool,
+    /// By Hamn, by its label. `docker commit` copies that from the container of
+    /// a service, whose own labels come with it.
+    pub is_built: bool,
 }
 
 fn labelled(label: &str) -> Option<HashMap<String, Vec<String>>> {
