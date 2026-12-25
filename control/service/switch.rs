@@ -670,12 +670,7 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome, begin: &std::io
         _ => "it did not start",
     };
     let mut message = format!("service {} did not answer: {why}", service.name);
-    match (outcome.exit_code, outcome.signal) {
-        (None, _) => {}
-        _ if outcome.out_of_memory == Some(true) => message += " (out of memory)",
-        (_, Some(signal)) => message += &format!(" (signal {signal})"),
-        (Some(code), None) => message += &format!(" (exit {code})"),
-    }
+    message += &how_it_ended(outcome);
     if let Some(detail) = &outcome.message {
         message += &format!(": {detail}");
     }
@@ -700,10 +695,25 @@ fn refused(service: Service<'_>, spec: &Spec, outcome: &Outcome, begin: &std::io
     details["output"] = output.into();
     details["waitedForPort"] = (reason == Some("notReady")).then_some(spec.port).into();
     details["listening"] = listening.into();
-    details["exitCode"] = outcome.exit_code.filter(|_| outcome.signal.is_none()).into();
+    details["exitCode"] = outcome.exit_code.into();
     details["exitSignal"] = outcome.signal.into();
-    details["oom"] = (outcome.out_of_memory == Some(true)).into();
+    details["oom"] = outcome.out_of_memory.into();
     Failure { details: Some(details), ..Failure::new("operationFailed", message) }
+}
+/// To add to a sentence; nothing for a service that did not end by itself. What
+/// the engine tells, and what that can mean (requirement 6.4).
+pub fn how_it_ended(outcome: &Outcome) -> String {
+    let Some(code) = outcome.exit_code else { return String::new() };
+    let mut text = format!(", with exit code {code}");
+    match outcome.signal {
+        _ if code == 137 => text += " (ended by force, perhaps for lack of memory)",
+        Some(signal) => text += &format!(" (perhaps by signal {signal})"),
+        None => {}
+    }
+    if outcome.out_of_memory == Some(true) {
+        text += "; while it ran, a process in its container was ended for lack of memory";
+    }
+    text
 }
 /// Since `begin`, for a result; nothing when it cannot be read.
 pub fn printed(service: Service<'_>, begin: &std::io::Result<output::Mark>, secrets: Vec<Vec<u8>>) -> Vec<String> {
@@ -723,7 +733,7 @@ pub fn details(stage: &str) -> Value {
         "listening": [],
         "exitCode": null,
         "exitSignal": null,
-        "oom": false,
+        "oom": null,
         "dataDiskNotRolledBack": false,
     })
 }

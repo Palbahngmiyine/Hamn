@@ -67,7 +67,7 @@ pub struct Prepared {
 pub struct Ended {
     pub code: i64,
     pub signal: Option<i32>,
-    pub out_of_memory: bool,
+    pub out_of_memory: Option<bool>,
 }
 #[derive(Debug)]
 pub enum Watched {
@@ -339,7 +339,7 @@ async fn watch(engine: &Engine, id: &str) -> Watched {
         Ok(Some(end)) => Watched::Ended(Ended {
             code: end.exit_code,
             signal: (end.exit_code > 128).then(|| (end.exit_code - 128) as i32),
-            out_of_memory: end.out_of_memory,
+            out_of_memory: end.out_of_memory.then_some(true),
         }),
         Ok(None) => Watched::Lost("someone removed the container".into()),
         Err(fault) => lost(fault),

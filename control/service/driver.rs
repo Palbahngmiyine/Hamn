@@ -465,7 +465,7 @@ impl Driver<'_> {
             Happened::Watched(_, Watched::Ended(end)) => {
                 self.outcome.exit_code = Some(end.code);
                 self.outcome.signal = end.signal;
-                self.outcome.out_of_memory = Some(end.out_of_memory);
+                self.outcome.out_of_memory = end.out_of_memory;
                 EventType::GuestExited.into()
             }
         };

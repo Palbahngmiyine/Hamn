@@ -406,9 +406,9 @@ fn last_result(service: Service<'_>, port: u16, detailed: bool) -> Value {
         "reason": outcome.reason.as_deref().unwrap_or("none"),
         "timeMs": outcome.time_ms,
         "message": sentence(&outcome, port),
-        "exitCode": outcome.exit_code.filter(|_| outcome.signal.is_none()),
+        "exitCode": outcome.exit_code,
         "signal": outcome.signal,
-        "outOfMemory": outcome.out_of_memory.unwrap_or(false),
+        "outOfMemory": outcome.out_of_memory,
         "listeningPorts": outcome.listening_ports.as_deref().unwrap_or_default(),
         "failures": outcome.failures,
         "lastFailureMs": outcome.last_failure_ms.filter(|_| outcome.failures > 0),
@@ -444,14 +444,7 @@ fn sentence(outcome: &Outcome, port: u16) -> String {
         Some("exited") => "the service ended by itself".into(),
         _ => "ended without a reason".into(),
     };
-    match (outcome.signal, outcome.exit_code) {
-        (Some(signal), _) => text += &format!(", by signal {signal}"),
-        (None, Some(code)) => text += &format!(", with exit code {code}"),
-        (None, None) => {}
-    }
-    if outcome.out_of_memory == Some(true) {
-        text += ", after it ran out of memory";
-    }
+    text += &switch::how_it_ended(outcome);
     if let Some(detail) = outcome.message.as_deref().filter(|detail| !ready && !detail.is_empty()) {
         text += &format!(": {detail}");
     }
@@ -578,7 +571,7 @@ mod tests {
         let last = json!({
             "result": "failed", "reason": "exited", "timeMs": 5, "exitCode": 3, "signal": null,
             "message": "the service ended by itself, with exit code 3: why", "detail": "why",
-            "outOfMemory": false, "listeningPorts": [], "refusal": null, "failures": 1, "lastFailureMs": 5,
+            "outOfMemory": null, "listeningPorts": [], "refusal": null, "failures": 1, "lastFailureMs": 5,
         });
         assert_eq!(row["lastResult"], last);
         assert_eq!(row["lastOperation"]["operation"], "vm stop");
@@ -880,16 +873,25 @@ mod tests {
         let ports = |ports: &[u16]| Outcome { listening_ports: Some(ports.into()), ..outcome("failed", Some("notReady")) };
         assert_eq!(sentence(&ports(&[3000]), 80), "waited for port 80, but 3000 is open: why");
         assert_eq!(sentence(&ports(&[3000, 9000]), 80), "waited for port 80, but 3000, 9000 are open: why");
-        let exited = |code, signal, out_of_memory| Outcome {
-            exit_code: Some(code),
-            signal,
-            out_of_memory: Some(out_of_memory),
-            message: None,
-            ..outcome("failed", Some("exited"))
-        };
-        assert_eq!(sentence(&exited(3, None, false), 80), "the service ended by itself, with exit code 3");
-        let killed = "the service ended by itself, by signal 9, after it ran out of memory";
-        assert_eq!(sentence(&exited(137, Some(9), true), 80), killed);
+        // Requirement 6.4: the engine tells the code. A signal is a guess, and
+        // what it does not say of the memory proves nothing.
+        let lack = "while it ran, a process in its container was ended for lack of memory";
+        for (code, signal, out_of_memory, expected) in [
+            (3, None, None, "with exit code 3".to_owned()),
+            (143, Some(15), None, "with exit code 143 (perhaps by signal 15)".into()),
+            (137, Some(9), None, "with exit code 137 (ended by force, perhaps for lack of memory)".into()),
+            (137, Some(9), Some(true), format!("with exit code 137 (ended by force, perhaps for lack of memory); {lack}")),
+            (3, None, Some(true), format!("with exit code 3; {lack}")),
+        ] {
+            let exited = Outcome {
+                exit_code: Some(code),
+                signal,
+                out_of_memory,
+                message: None,
+                ..outcome("failed", Some("exited"))
+            };
+            assert_eq!(sentence(&exited, 80), format!("the service ended by itself, {expected}"));
+        }
     }
 
     /// `vm stop` answers with the status, so damage is told in it.

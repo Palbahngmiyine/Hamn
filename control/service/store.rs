@@ -187,8 +187,11 @@ pub struct Outcome {
     pub reason: Option<String>,
     pub time_ms: i64,
     pub message: Option<String>,
+    /// The engine's.
     pub exit_code: Option<i64>,
+    /// What the code can stand for: the engine tells of no signal.
     pub signal: Option<i32>,
+    /// `true`, or not known: an engine does not see every kill for want of memory.
     pub out_of_memory: Option<bool>,
     pub listening_ports: Option<Vec<u16>>,
     pub refusal: Option<serde_json::Value>,

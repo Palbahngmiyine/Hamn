@@ -590,6 +590,33 @@ fn a_failure_before_the_program_ran_has_no_output() {
     assert_eq!((&details["output"], &details["waitedForPort"]), (&json!([]), &Value::Null));
 }
 
+/// Requirement 6.4.
+#[test]
+fn how_it_ended_is_told_as_far_as_the_engine_knows() {
+    let force = "(ended by force, perhaps for lack of memory)";
+    for (code, signal, out_of_memory, words) in [
+        (3, None, None, "with exit code 3"),
+        (143, Some(15), None, "with exit code 143 (perhaps by signal 15)"),
+        (137, Some(9), None, &format!("with exit code 137 {force}")),
+        (137, Some(9), Some(true), &format!("with exit code 137 {force}; while it ran, a process in its container")),
+    ] {
+        let failure = failure(&format!("s-end-{code}"), Outcome {
+            result: "failed".into(),
+            reason: Some("exited".into()),
+            exit_code: Some(code),
+            signal,
+            out_of_memory,
+            ..Outcome::default()
+        });
+        let begins = format!("service web did not answer: it ended by itself, {words}");
+        assert!(failure.message.starts_with(&begins), "{}", failure.message);
+        let details = failure.details.unwrap();
+        assert_eq!((&details["exitCode"], &details["exitSignal"]), (&json!(code), &json!(signal)));
+        // Never `false`: a kill for want of memory is not always seen.
+        assert_eq!(details["oom"], json!(out_of_memory));
+    }
+}
+
 #[test]
 fn an_address_is_written_as_in_the_definition() {
     assert_eq!(address(&Listen { ipv6: false, port: 80 }), "127.0.0.1:80");
