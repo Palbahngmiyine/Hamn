@@ -202,7 +202,8 @@ async fn a_secret_that_cannot_be_removed_is_told() {
         let from = fs::read_to_string(here.home.path.join("from")).unwrap();
         let folder = Path::new(from.trim()).parent().unwrap();
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::remove_dir_all(folder).unwrap();
+        // The build of another test may have come first.
+        let _ = fs::remove_dir_all(folder);
         let told = match chosen {
             Ok(chosen) => chosen.stays.unwrap(),
             Err(failure) => failure.details.unwrap()["warnings"][0].as_str().unwrap().to_owned(),
