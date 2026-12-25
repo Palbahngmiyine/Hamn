@@ -820,6 +820,21 @@ mod tests {
         assert_eq!(result.unwrap()["cleanup"], "completed");
     }
 
+    /// Nobody cancels here: only the time limit can send the signal that makes
+    /// this worker report its cleanup.
+    #[tokio::test]
+    async fn the_time_limit_waits_for_the_workers_cleanup_result_as_a_cancel_does() {
+        let fixture = worker_lifetime_tests::Fixture::new("limit-cleanup", "CANCEL_CLEANUP");
+        let never = tokio_util::sync::CancellationToken::new();
+        let request = Request {
+            timeout: 1,
+            ..Default::default()
+        };
+        let call = call_executable(&request, fixture.worker.as_os_str(), Some(&never), None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), call).await.unwrap();
+        assert_eq!(result.unwrap()["cleanup"], "completed");
+    }
+
     #[test]
     fn a_failed_apply_is_classified_by_what_it_left() {
         // 1 and every value without a meaning of its own leave config.yaml

@@ -1049,16 +1049,43 @@ static void expect_outcome(enum service_result result,
     service_outcome_free(&found);
 }
 
-/* A new process serves a client that waits, whatever the last one left. */
-static void expect_next_wake_serves(int client)
+/* Who connects to web: a client of its address, or the service api, over the
+ * internal socket. define_other has to say that api may. */
+enum caller { A_CLIENT, A_SERVICE };
+
+static int arrive(enum caller caller)
+{
+    if (caller == A_CLIENT)
+        return request();
+    int peer = connect_unix(at("mesh.sock"));
+    say(peer, "{\"from\":\"api\"}\n");
+    return peer;
+}
+
+/* As serve. A service hears first that it is connected. */
+static void serve_caller(int fd, int peer, enum caller caller, const char *text)
+{
+    if (caller == A_SERVICE) {
+        expect_line(peer, "{\"ok\":true}");
+        say(peer, "GET / HTTP/1.1\r\n\r\n");
+    }
+    serve(fd, peer, text);
+}
+
+/* A new process serves whoever waits, whatever the last one left. */
+static void expect_next_wake_serves_caller(int peer, enum caller caller)
 {
     launch(0, DEFAULT_LIMITS);
     int control = boot_ready();
-    serve(take_dial(), client,
-          "HTTP/1.1 200 OK\r\n\r\nfine");
+    serve_caller(take_dial(), peer, caller, "HTTP/1.1 200 OK\r\n\r\nfine");
     power_off(control);
     await_exit(0);
     expect_clean();
+}
+
+static void expect_next_wake_serves(int client)
+{
+    expect_next_wake_serves_caller(client, A_CLIENT);
 }
 
 /* ---- Cases ---- */
@@ -1176,37 +1203,47 @@ static void a_connection_wakes_and_quiet_ends(void)
           strcmp(process.seen, "PAICSDNR") == 0);
 }
 
-static void a_connection_during_the_sleep_is_not_lost(void)
+static void define_other(const char *name, const char *extra);
+
+static void a_connection_during_the_sleep(enum caller caller)
 {
-    begin("a connection after the guest was told to stop");
+    begin(caller == A_CLIENT ? "a connection after the guest was told to stop" :
+          "another service connects after the guest was told to stop");
+    define_other("api", "connects: [web]\n");
     int client = request();
     launch(0, DEFAULT_LIMITS);
     int control = boot_ready();
     serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nfirst");
     expect_line(control, "{\"type\":\"stop\"}");
-    client = request();
+    client = arrive(caller);
     say(control,
         "{\"type\":\"exited\",\"code\":0,\"signal\":15,\"oom\":false}\n");
     command('o', 0, -1);
     close(control);
     await_exit(0);
     CHECK(seen('D') == 1); /* left in the backlog, for the next process */
+    /* It hears nothing until then, neither a refusal nor an end. */
+    struct pollfd waiting = { .fd = client, .events = POLLIN };
+    CHECK(poll(&waiting, 1, 0) == 0);
     expect_clean();
-    expect_next_wake_serves(client);
+    expect_next_wake_serves_caller(client, caller);
 
-    begin("connections around the end of the idle time");
-    client = request();
+    begin(caller == A_CLIENT ? "connections around the end of the idle time" :
+          "another service connects around the end of the idle time");
+    define_other("api", "connects: [web]\n");
+    client = arrive(caller);
     launch(0, DEFAULT_LIMITS);
     control = boot_ready();
     int served = 0;
     for (;; served++) {
-        serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nagain");
+        serve_caller(take_dial(), client, caller,
+                     "HTTP/1.1 200 OK\r\n\r\nagain");
         client = -1;
         if (served == 30)
             break;
         usleep(190000 + random_below(20000)); /* asleep after 200 ms */
         struct pollfd told = { .fd = control, .events = POLLIN };
-        client = request();
+        client = arrive(caller);
         while (poll(&told, 1, 0) == 0 && !process.dial_count) {
             struct pollfd dialled = { .fd = process.channel,
                                       .events = POLLIN };
@@ -1220,7 +1257,19 @@ static void a_connection_during_the_sleep_is_not_lost(void)
     await_exit(0);
     CHECK(seen('D') == served + 1); /* the last round did not count itself */
     if (client >= 0)
-        expect_next_wake_serves(client);
+        expect_next_wake_serves_caller(client, caller);
+}
+
+static void a_connection_during_the_sleep_is_not_lost(void)
+{
+    a_connection_during_the_sleep(A_CLIENT);
+}
+
+/* The internal socket has a backlog of its own. What waits there keeps the
+ * service awake, or is for the next process. */
+static void a_service_that_connects_during_the_sleep_is_not_lost(void)
+{
+    a_connection_during_the_sleep(A_SERVICE);
 }
 
 static void one_that_never_sleeps_wakes_by_itself(void)
@@ -2296,6 +2345,7 @@ static const struct {
     CASE(a_process_without_work_ends),
     CASE(a_connection_wakes_and_quiet_ends),
     CASE(a_connection_during_the_sleep_is_not_lost),
+    CASE(a_service_that_connects_during_the_sleep_is_not_lost),
     CASE(one_that_never_sleeps_wakes_by_itself),
     CASE(failures_are_told_and_leave_nothing),
     CASE(what_is_wrong_on_disk_is_told),
