@@ -302,8 +302,10 @@ impl Folder {
         let path = std::env::temp_dir().join(format!("{FOLDER}{name}"));
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&path)?;
+        // With this user as its owner, as `try_lock` wants it: what an elevated
+        // process makes belongs to the group Administrators otherwise.
         #[cfg(windows)]
-        std::fs::create_dir(&path)?;
+        private_files::windows_files::private_directory(&path, &private_files::windows_files::current_user()?)?;
         Ok(Self(path))
     }
 }
