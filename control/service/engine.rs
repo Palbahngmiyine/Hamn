@@ -533,22 +533,40 @@ impl Engine {
         self.ask(Call::Change, steps.try_for_each(|_| async { Ok(()) })).await
     }
     /// Removes a tag that Hamn gave, and the image with it only when it is `ours`,
-    /// by its ID. This can be the last name of an image of the user (requirement
+    /// by its ID, or Hamn's empty one. This can be the last name of an image of the user (requirement
     /// 12.17): one that was registered by its ID, or whose own tag a later build
     /// took. It stays without a name then. `Some`: why the tag stays. What a kill
     /// between the two steps leaves, an empty image with the tag, goes with it at
     /// the next call.
     pub async fn drop_tag(&self, tag: &str, ours: impl Fn(&str) -> bool) -> Answer<Option<String>> {
-        let Some(image) = self.image(tag).await? else { return Ok(None) };
+        let Some(mut image) = self.image(tag).await? else { return Ok(None) };
         if !image.is_empty_of_hamn && !ours(&image.id) {
             match self.displace(tag).await {
-                Ok(()) if self.image(tag).await?.is_none_or(|there| there.id != image.id) => {}
-                Ok(()) => return Ok(Some("the engine did not give it to another image".into())),
+                Ok(()) => {}
                 Err(Fault::Refused { message, .. }) => return Ok(Some(message)),
                 Err(fault) => return Err(fault),
             }
+            let Some(there) = self.image(tag).await? else { return Ok(None) };
+            if there.id == image.id {
+                return Ok(Some("the engine did not give it to another image".into()));
+            }
+            image = there;
+        }
+        if image.is_empty_of_hamn {
+            return self.remove_empty(&image).await.map(|()| None);
         }
         self.untag(tag).await.map(|()| None)
+    }
+    /// Removes an empty image of Hamn with its tag, by its ID: the engine can still
+    /// do this after a kill, when the next command has given the tag to an image of
+    /// the user. Absent is success. The engine refuses it with 409 while a container
+    /// needs the image or it has another name too.
+    pub async fn remove_empty(&self, image: &Image) -> Answer<()> {
+        if !image.is_empty_of_hamn {
+            return Err(Fault::Broken(format!("{} is not an empty image of Hamn", image.id)));
+        }
+        let removed = self.docker.remove_image(&image.id, None::<RemoveImageOptions>, None);
+        absent_is_done(self.ask(Call::Change, removed).await.map(drop))
     }
     /// Removes only the tag, never an image by ID. Absent is success. The
     /// engine removes an image with its last tag, and refuses that while a

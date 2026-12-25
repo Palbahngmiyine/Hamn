@@ -1218,9 +1218,14 @@ async fn images_have_names(on: On) {
     assert_ne!(id(&kept).await.unwrap(), empty);
     assert_eq!(labelled().await, Some(Vec::new()));
     assert_eq!(on.delete(&format!("/images/{kept}")).await.0, 200);
-    assert_eq!(tag(&empty, "1").await.0, 201);
-    assert_eq!(on.delete(&format!("/images/{kept}")).await.0, 200);
+    // By its ID it goes with its only name, and not with one of several.
+    assert_eq!((tag(&empty, "1").await.0, tag(&empty, "2").await.0), (201, 201));
+    refused(on.delete(&format!("/images/{empty}")).await, 409, "image is referenced in multiple repositories");
+    assert_eq!(labelled().await.map(|names| names.len()), Some(2));
+    assert_eq!(on.delete(&format!("/images/{}:2", on.name("kept"))).await.0, 200);
+    assert_eq!(on.delete(&format!("/images/{empty}")).await.0, 200);
     assert_eq!(labelled().await, None);
+    refused(on.delete(&format!("/images/{empty}")).await, 404, "No such image");
     refused(on.get(&format!("/images/{kept}/json")).await, 404, "No such image");
     assert_eq!(id(&one).await.unwrap(), one);
     assert_eq!(on.delete(&format!("/images/{one}")).await.0, 200);
