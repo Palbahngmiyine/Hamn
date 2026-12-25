@@ -3,8 +3,10 @@
 //! 15.4), and a distribution of the same name is left to `wsl.exe`.
 use super::{
     address::Openers,
+    clock,
     policy::{Definition, Host, system::System},
-    store::{Place, Store},
+    resident,
+    store::{On, Place, Record, Service, Store},
     wsl::{self, Windows},
 };
 use crate::{
@@ -91,19 +93,41 @@ const ENDS: Duration = Duration::from_secs(20);
 
 /// Before `vm stop` turns a distribution off (requirement 15.9): the services
 /// that run there are stopped, and none of them turns it on again before a
-/// connection or a `vm start`. Gives the names of those that were on. After a
-/// failure the distribution must stay on: a service without idleSeconds would
-/// start it again.
-pub async fn rest(store: &Arc<Store>, openers: &Openers, distribution: &str) -> Result<Vec<String>> {
-    let mut names = store.services()?;
-    names.retain(|name| {
-        let holdings = store.service(name).and_then(|service| service.holdings());
-        let is_there = |place: &Place| matches!(place, Place::Wsl { distribution: of, .. } if of.eq_ignore_ascii_case(distribution));
-        holdings.is_ok_and(|holdings| holdings.is_some_and(|holdings| is_there(&holdings.place)))
-    });
-    openers.rest(store, names, ENDS).await.map_err(|failure| {
-        Failure::new(&failure.code, format!("the distribution {distribution} was not stopped: {}", failure.message))
-    })
+/// connection or a `vm start`. Gives the names of those that were on; `is_on`:
+/// the distribution is, so that something can run there which no process holds
+/// any more. After a failure the distribution must stay on: a service without
+/// idleSeconds would start it again.
+pub async fn rest(store: &Arc<Store>, openers: &Openers, distribution: &str, is_on: bool) -> Result<Vec<String>> {
+    let not_stopped = |code: &str, why: String| {
+        Failure::new(code, format!("the distribution {distribution} was not stopped: {why}"))
+    };
+    let open = resident::listed(store)?.open;
+    let boot = clock::boot().ok();
+    let (mut names, mut left) = (Vec::new(), Vec::new());
+    for name in store.services()? {
+        let service = Service { store, name: &name };
+        match service.place() {
+            Ok(Some(Place::Wsl { distribution: of, .. })) if of.eq_ignore_ascii_case(distribution) => {}
+            Err(failure) if open.contains_key(&name) => {
+                let why = format!("whether service {name} runs in it cannot be told: {}", failure.message);
+                return Err(not_stopped(&failure.code, why));
+            }
+            _ => continue,
+        }
+        // Until its container has ended, also when the process was killed.
+        let on = service.read::<On>(Record::On);
+        let is_promised = on.is_ok_and(|on| {
+            on.is_some_and(|on| boot.as_ref().is_some_and(|boot| clock::same_boot(&on.host_boot, boot)))
+        });
+        if is_on && is_promised {
+            left.push(name.clone());
+        }
+        names.push(name);
+    }
+    let rested = openers.rest(store, names.clone(), ENDS).await;
+    let rested = rested.map_err(|failure| not_stopped(&failure.code, failure.message))?;
+    names.retain(|name| rested.contains(name) || left.contains(name));
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -115,7 +139,7 @@ mod tests {
             commands,
             address::{Door, Opener, answers},
             fake_engine::App,
-            resident::{self, change_list, listed},
+            resident::{change_list, listed},
             store::{LockName, TestHome},
             view,
             wake::bench::{Bench, client, until},
@@ -220,7 +244,7 @@ mod tests {
             on("always").await && on("web").await && on("elsewhere").await
         })
         .await;
-        let mut on = rest(&bench.store, &bench.openers, "ubuntu").await.unwrap();
+        let mut on = rest(&bench.store, &bench.openers, "ubuntu", true).await.unwrap();
         on.sort();
         assert_eq!(on, ["always", "web"]);
         for name in ["always", "web", "sleeps"] {
@@ -291,7 +315,7 @@ mod tests {
         bench.add("web", &bench.app, "").await;
         change_list(&bench.store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
         let _held = bench.store.try_lock(LockName::OpenList).unwrap().unwrap();
-        assert_eq!(rest(&bench.store, &bench.openers, "Ubuntu").await.unwrap_err().code, "conflict");
+        assert_eq!(rest(&bench.store, &bench.openers, "Ubuntu", true).await.unwrap_err().code, "conflict");
     }
 
     /// What is written does not reach a run that tries again by itself.
@@ -303,10 +327,10 @@ mod tests {
         let client = Opener::Resident(resident::Client::new(bench.store.clone()));
         let openers = Openers { instead: Some(client) };
         // None is there, and none is started for this.
-        assert_eq!(rest(&bench.store, &openers, "Ubuntu").await.unwrap(), Vec::<String>::new());
+        assert_eq!(rest(&bench.store, &openers, "Ubuntu", true).await.unwrap(), Vec::<String>::new());
 
         let _runs = bench.store.try_lock(LockName::Host).unwrap().unwrap();
-        let unreached = rest(&bench.store, &openers, "Ubuntu").await.unwrap_err();
+        let unreached = rest(&bench.store, &openers, "Ubuntu", true).await.unwrap_err();
         assert!(unreached.message.starts_with("the distribution Ubuntu was not stopped: "), "{}", unreached.message);
         let door = Door::open(&resident::channel(&bench.store)).unwrap();
         let hangs = tokio::spawn(answers(door, 64, CancellationToken::new(), |_| std::future::pending()));
@@ -314,6 +338,59 @@ mod tests {
         assert!(silent.unwrap_err().message.contains("did not answer"));
         hangs.abort();
         assert!(wsl.asked.lock().unwrap().iter().all(|asked| asked.starts_with("--list")));
+    }
+
+    fn damage(bench: &Bench, name: &str, record: &str) {
+        std::fs::write(bench.store.service(name).unwrap().dir().join(record), b"{").unwrap();
+    }
+    async fn opened(bench: &Bench, name: &str, lines: &str) {
+        bench.add(name, &bench.app, lines).await;
+        change_list(&bench.store, |open| { open.insert(name.into(), Default::default()); }).await.unwrap();
+        bench.host.command(resident::Command::Sync { service: name.into() }).await.unwrap();
+    }
+
+    /// Its run knows its engine, and would start the distribution for a stop.
+    #[tokio::test]
+    async fn a_service_whose_engine_record_is_damaged_is_stopped_as_well() {
+        let (bench, wsl) = Bench::in_wsl("d-damaged").await;
+        opened(&bench, "web", "").await;
+        until("on", async || bench.report("web").await.unwrap().state == "running").await;
+        damage(&bench, "web", "service-engine.json");
+        assert_eq!(rest(&bench.store, &bench.openers, "Ubuntu", true).await.unwrap(), ["web"]);
+        assert!(listed(&bench.store).unwrap().open["web"].do_not_wake);
+        wsl.turn("Ubuntu", false);
+        bench.engine.off(true);
+        bench.engine.on();
+        let before = bench.engine.requests().len();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(bench.engine.requests()[before..], [String::new(); 0]);
+    }
+
+    #[tokio::test]
+    async fn a_distribution_stays_on_for_an_open_service_of_which_nothing_tells_where_it_runs() {
+        let (bench, _wsl) = Bench::in_wsl("d-nowhere").await;
+        opened(&bench, "web", "idleSeconds: 60").await;
+        damage(&bench, "web", "service-engine.json");
+        let failure = rest(&bench.store, &bench.openers, "Ubuntu", true).await.unwrap_err();
+        let expected = "the distribution Ubuntu was not stopped: whether service web runs in it cannot be told: ";
+        assert!(failure.message.starts_with(expected), "{}", failure.message);
+        // Closed: nothing begins by itself, and nothing goes on.
+        change_list(&bench.store, |open| { open.remove("web"); }).await.unwrap();
+        assert!(rest(&bench.store, &bench.openers, "Ubuntu", true).await.unwrap().is_empty());
+    }
+
+    /// Requirement 15.9 after the process was killed: the end of the distribution
+    /// ends what it left.
+    #[tokio::test]
+    async fn a_service_that_nobody_holds_any_more_is_named() {
+        let (mut bench, _wsl) = Bench::in_wsl("d-killed").await;
+        bench.add("web", &bench.app, "idleSeconds: 60").await;
+        bench.start("web").await.unwrap();
+        bench.openers = Openers { instead: Some(Opener::Resident(resident::Client::new(bench.store.clone()))) };
+        assert!(bench.container("web").0);
+        assert_eq!(rest(&bench.store, &bench.openers, "Ubuntu", true).await.unwrap(), ["web"]);
+        // Nothing runs in one that is off, whatever is written down.
+        assert!(rest(&bench.store, &bench.openers, "Ubuntu", false).await.unwrap().is_empty());
     }
 
     /// Row 18-11 and requirement 15.8.
@@ -324,7 +401,7 @@ mod tests {
         let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
         bench.start("web").await.unwrap();
         client(web).await.unwrap();
-        rest(&bench.store, &bench.openers, "Ubuntu").await.unwrap();
+        rest(&bench.store, &bench.openers, "Ubuntu", true).await.unwrap();
         wsl.turn("Ubuntu", false);
         wsl.asked.lock().unwrap().clear();
         let before = bench.engine.requests().len();

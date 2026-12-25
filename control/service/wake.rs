@@ -390,7 +390,7 @@ pub async fn connect(context: &Context, prepared: &Prepared, relay: &Relay) -> R
         Ok(())
     }
     .await;
-    if connected.is_ok() || distribution_is_off(context).await {
+    if connected.is_ok() || is_off(context, prepared.site.engine.place.as_ref()).await {
         return connected;
     }
     match prepared.site.engine.container(&prepared.container).await {
@@ -416,7 +416,7 @@ pub async fn stop(
 ) -> Option<Vec<u16>> {
     let ports = if ask { relay.ports().await } else { Vec::new() };
     // Asking the engine of a distribution that was turned off would start it.
-    if !distribution_is_off(context).await {
+    if !is_off(context, prepared.site.engine.place.as_ref()).await {
         let _ = prepared.site.engine.stop(&prepared.container, GRACE).await;
     }
     relay.finish(Duration::from_secs(3)).await;
@@ -427,8 +427,11 @@ pub async fn stop(
 /// cannot be asked whether it is: a request to the engine would start it.
 pub async fn distribution_is_off(context: &Context) -> bool {
     let place = context.service().holdings().ok().flatten().map(|holdings| holdings.place);
+    is_off(context, place.as_ref()).await
+}
+async fn is_off(context: &Context, place: Option<&Place>) -> bool {
     match place {
-        Some(place @ Place::Wsl { .. }) => context.engines.is_off(&place).await.unwrap_or(true),
+        Some(place @ Place::Wsl { .. }) => context.engines.is_off(place).await.unwrap_or(true),
         _ => false,
     }
 }

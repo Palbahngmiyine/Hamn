@@ -157,7 +157,8 @@ impl Engines {
         if let Some(address) =
             self.besides.iter().find(|(other, _)| other == place).map(|(_, address)| *address).or(self.instead)
         {
-            return Ok(Engine { program: self.program.clone(), ..Engine::new(Reach::Tcp(address))? });
+            let place = Some(place.clone());
+            return Ok(Engine { program: self.program.clone(), place, ..Engine::new(Reach::Tcp(address))? });
         }
         let engine = Engine::new(Reach::Place(place.clone()))?;
         #[cfg(test)]
@@ -192,6 +193,9 @@ impl Engines {
 pub struct Engine {
     docker: Docker,
     reach: Reach,
+    /// Where it was recorded, also when a fake engine is there. `None`: one of a
+    /// test that has no place.
+    pub place: Option<Place>,
     patience: Patience,
     /// What goes on in this engine when its caller is dropped. That of
     /// `wake::Context` for an engine from `wake::reach`.
@@ -286,9 +290,15 @@ impl Engine {
     /// Connects to nothing yet.
     pub fn new(reach: Reach) -> crate::model::Result<Self> {
         let docker = transport::client(&reach).map_err(|error| Failure::new("operationFailed", error))?;
+        let place = match &reach {
+            Reach::Place(place) => Some(place.clone()),
+            #[cfg(test)]
+            Reach::Tcp(_) => None,
+        };
         Ok(Self {
             docker,
             reach,
+            place,
             patience: PATIENCE,
             making: TaskTracker::new(),
             #[cfg(test)]

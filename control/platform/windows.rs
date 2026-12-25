@@ -205,7 +205,7 @@ async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) 
         if !has_home() {
             return Ok(Vec::new());
         }
-        distributions::rest(&Arc::new(Store::open()?), &Openers::default(), name).await
+        distributions::rest(&Arc::new(Store::open()?), &Openers::default(), name, !distro.stopped()).await
     };
     let services = tokio::select! {
         services = services => services?,
