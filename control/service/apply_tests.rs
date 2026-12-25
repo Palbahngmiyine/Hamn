@@ -1696,6 +1696,55 @@ async fn a_registration_that_replaced_nothing_yet_removes_nothing_that_a_forget_
     }
     stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
 }
+/// From the removal of the old container on: its files are gone, which nobody else
+/// says, and the next registration finds nothing in its way.
+#[tokio::test]
+async fn a_registration_that_fails_after_the_old_container_says_that_it_is_gone() {
+    let run = async |(nth, when): (usize, When)| {
+        let bench = Bench::new(&format!("a-gone-{nth}-{when:?}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        applied(&bench, &file(DATA)).await.unwrap();
+        let (engine, name) = (bench.docker("web").await, containers(&bench).remove(0));
+        // The next one can have the same name.
+        let old = engine.container(&name).await.unwrap().unwrap().id;
+        forgotten(&bench).await.unwrap();
+        let next = file(DATA).replace("reference: app", "reference: other");
+        let asked = bench.engine.requests().len();
+        if nth > 0 {
+            bench.engine.fail("", nth, when, How::Status(500, "no space left"));
+        }
+        let answer = applied(&bench, &next).await;
+        let requests = bench.engine.requests()[asked..].to_vec();
+        bench.engine.mend();
+        if nth > 0 {
+            let what = format!("{nth} {when:?} {}", requests[nth - 1]);
+            assert!(engine.container(&old).await.unwrap().is_none(), "{what}");
+            // A refusal to give the old tag to another image stops nothing.
+            assert_eq!(answer.is_ok(), what.contains("POST /images/create"), "{what}");
+            if let Err(failure) = answer {
+                let told = warnings(&failure.details.unwrap_or_default());
+                says(&told, &[name.trim_start_matches('/'), "is removed"]);
+                applied(&bench, &next).await.unwrap_or_else(|failure| panic!("{what}: {}", failure.message));
+            }
+            let left = bench.engine.snapshot();
+            assert_eq!((containers(&bench).len(), left.networks.len(), left.volumes.len()), (1, 1, 1), "{what}");
+            assert_eq!(engine.labelled_images().await.unwrap(), [], "{what}");
+            assert!(deleted(&bench, true).await.is_ok(), "{what}");
+            let left = bench.engine.snapshot();
+            assert_eq!((left.containers.len(), left.networks.len(), left.volumes.len()), (0, 0, 0), "{what}");
+            assert!(!left.tags.iter().any(|tag| tag.starts_with("hamn-service/")), "{what}: {:?}", left.tags);
+        }
+        requests
+    };
+    let requests = run((0, When::Before)).await;
+    // Those before the tag are of helpers.
+    let tag = requests.iter().position(|one| one.contains("/tag?repo=hamn-service")).unwrap();
+    let removal = tag + 1 + requests[tag..].iter().position(|one| one.starts_with("DELETE /containers/")).unwrap();
+    let last = 1 + requests.iter().rposition(|one| one.starts_with("DELETE /images/hamn-service")).unwrap();
+    assert!(last > removal, "{requests:#?}");
+    let runs = (removal..=last).flat_map(|nth| [(nth, When::Before), (nth, When::After)]).skip(1);
+    stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
+}
 /// It can have written data.
 #[tokio::test]
 async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {
