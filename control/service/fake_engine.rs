@@ -186,6 +186,7 @@ impl FakeEngine {
         id
     }
     /// An image that the engine does not have and a pull gets.
+    #[cfg(unix)]
     pub fn registry(&self, name: &str, image: Image) {
         self.core.state().registry.push((with_tag(name), image));
     }

@@ -12,6 +12,7 @@ use crate::{
     build_text::{Limit, Log, patterns},
     docker_build::{self, Secret},
     model::{Failure, Result},
+    private_files::{self, Lock},
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -32,6 +33,8 @@ pub struct Chosen {
     /// The name that the build gave it: for `forget`, once the image has the tag of
     /// the service or nobody wants it.
     pub temporary: Option<String>,
+    /// What the user has to remove.
+    pub stays: Option<String>,
 }
 /// An image that Hamn built for a service, and the tag that keeps it.
 pub struct Ours {
@@ -57,15 +60,18 @@ pub async fn choose(
     let chosen = match (&source.build, &source.reference) {
         (Some(build), _) => built(engine, windows, build, recorded, cancel, &mut log).await,
         (None, Some(reference)) => {
-            found(engine, reference).await.map(|image| Chosen { image, is_ours: false, temporary: None })
+            found(engine, reference).await.map(|image| Chosen { image, is_ours: false, temporary: None, stays: None })
         }
         (None, None) => Err(Failure::new("configurationInvalid", "the definition has no image")),
     };
     chosen.map_err(|failure| failed(failure, &log.tail))
 }
-fn failed(failure: Failure, output: &VecDeque<String>) -> Failure {
+fn failed(mut failure: Failure, output: &VecDeque<String>) -> Failure {
     let mut details = switch::details("build");
     details["output"] = json!(output);
+    if let Some(warnings) = failure.details.as_mut().map(|told| told["warnings"].take()).filter(Value::is_array) {
+        details["warnings"] = warnings;
+    }
     Failure { details: Some(details), ..failure }
 }
 /// For --dry-run: what `choose` would find, without a build.
@@ -90,7 +96,7 @@ pub async fn check(
     let time = time.saturating_sub(CHECK_GRACE);
     let limit = Limit { cancel, end: Instant::now() + time, seconds: time.as_secs(), grace: CHECK_GRACE };
     match prepared(engine, windows, build, false, &limit, &mut log).await {
-        Ok((command, _folders)) => command.check(&limit, &mut log).await,
+        Ok((command, _folder, _)) => command.check(&limit, &mut log).await,
         Err(failure) => limit.not_checked(failure),
     }
 }
@@ -124,23 +130,28 @@ async fn built(
 ) -> Result<Chosen> {
     let limit =
         Limit { cancel, end: Instant::now() + Duration::from_secs(24 * 3600), seconds: 24 * 3600, grace: GRACE };
-    let (command, _folders) = prepared(engine, windows, build, true, &limit, log).await?;
     // A build can come to an image that the user has, see `docker_build::LABEL`.
     let there = engine.labelled_images().await.map_err(|fault| fault.failure("look for images of earlier builds"))?;
     let is_recorded = |id: &str, tags: &[String]| recorded.iter().any(|ours| ours.id == id && tags.contains(&ours.tag));
     let theirs: Vec<_> = there.into_iter().filter(|(id, tags)| !is_recorded(id, tags)).map(|(id, _)| id).collect();
     let is_ours = |id: &str| !theirs.iter().any(|theirs| theirs == id);
+    let (command, _folder, private) = prepared(engine, windows, build, true, &limit, log).await?;
     let temporary = docker_build::temporary_tag(wake::random()?);
     log.show("Building the image").await;
+    let ran = command.run(&temporary, &limit, log).await;
+    // Now, since the engine can take longer to answer than Windows lets this process
+    // live after its console was closed.
+    let stays = removed(private).await;
     let made = async {
-        command.run(&temporary, &limit, log).await?;
+        ran?;
         let image = engine.image(&temporary).await.map_err(|fault| fault.failure("find the image that was built"))?;
         image.ok_or_else(|| Failure::new("operationFailed", "the Docker Engine does not know the image that it built"))
     }
     .await;
     match made {
-        Ok(image) => Ok(Chosen { is_ours: is_ours(&image.id), image, temporary: Some(temporary) }),
-        Err(failure) => {
+        Ok(image) => Ok(Chosen { is_ours: is_ours(&image.id), image, temporary: Some(temporary), stays }),
+        Err(mut failure) => {
+            switch::warn(&mut failure, stays);
             // Also after a cancel: the build may have come to its tag.
             if let Some(left) = forget(engine, &temporary, is_ours).await {
                 log.show(&left).await;
@@ -156,9 +167,9 @@ pub async fn forget(engine: &Engine, temporary: &str, ours: impl Fn(&str) -> boo
     let why = left.unwrap_or_else(|fault| Some(fault.failure("remove it").message))?;
     Some(format!("the temporary tag {temporary} stays in the Docker Engine: {why}"))
 }
-/// The command, and the folders that go with it: the empty one that it works in,
-/// and one with the secrets of a build in a distribution. `builds`: for a build,
-/// since a check needs no value of a secret.
+/// The command, the empty folder that it works in, and that with the secrets of a
+/// build in a distribution. `builds`: for a build, since a check needs no value of
+/// a secret.
 async fn prepared(
     engine: &Engine,
     windows: &Windows,
@@ -166,7 +177,7 @@ async fn prepared(
     builds: bool,
     limit: &Limit<'_>,
     log: &mut Log,
-) -> Result<(docker_build::Build, (Folder, Option<Private>))> {
+) -> Result<(docker_build::Build, Folder, Option<Private>)> {
     let secrets = docker_build::secrets(build.secrets.iter().map(String::as_str))?;
     let no_folder = |error| Failure::new("operationFailed", format!("no folder to build in: {error}"));
     let folder = Folder::new().map_err(no_folder)?;
@@ -180,39 +191,115 @@ async fn prepared(
             let secrets = secrets.into_iter().map(|(name, value)| (name, Secret::Value(value))).collect();
             return Ok((path(&build.context)?, path(&build.dockerfile)?, secrets));
         };
+        if builds {
+            for left in Private::left() {
+                if let Some(stays) = removed(Some(left)).await {
+                    log.show(&stays).await;
+                }
+            }
+        }
         let context = windows.path(distribution, &build.context).await?;
         let dockerfile = windows.path(distribution, &build.dockerfile).await?;
         if !builds || secrets.is_empty() {
             return Ok((context, dockerfile, Vec::new()));
         }
-        let folder = &private.insert(Private(Folder::new().map_err(no_folder)?)).0.0;
+        let folder = &private.insert(Private::new().map_err(no_folder)?).folder.0;
         Ok((context, dockerfile, wsl::secrets(windows, distribution, folder, &secrets).await?))
     };
-    let (context, dockerfile, secrets) = tokio::select! {
-        found = found => found?,
-        failure = limit.over() => return Err(failure),
+    let found = tokio::select! {
+        found = found => found,
+        failure = limit.over() => Err(failure),
     };
-    let command = docker_build::Build { cli, platform: None, context, dockerfile, args: build.args.clone(), secrets };
-    command.cli.has_buildx(log, limit).await?;
-    Ok((command, (folder, private)))
-}
-/// A folder whose files hold secrets, and go with it, also after a cancel and when
-/// not all of them were written.
-struct Private(Folder);
-impl Drop for Private {
-    fn drop(&mut self) {
-        for file in std::fs::read_dir(&self.0.0).into_iter().flatten().flatten() {
-            let _ = std::fs::remove_file(file.path());
+    let command = async {
+        let (context, dockerfile, secrets) = found?;
+        let command = docker_build::Build { cli, platform: None, context, dockerfile, args: build.args.clone(), secrets };
+        command.cli.has_buildx(log, limit).await?;
+        Ok(command)
+    };
+    match command.await {
+        Ok(command) => Ok((command, folder, private)),
+        Err(mut failure) => {
+            switch::warn(&mut failure, removed(private).await);
+            Err(failure)
         }
     }
 }
+/// A sentence when a secret stays: Windows refuses to delete a file that another
+/// program, such as a scanner, has open.
+async fn removed(private: Option<Private>) -> Option<String> {
+    let mut private = private?;
+    for _ in 0..9 {
+        if private.clear().is_ok() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let error = private.clear().err()?;
+    Some(format!("a secret of the build stays in {}, which should be removed: {error}", private.folder.0.display()))
+}
+/// A folder whose files hold secrets, for `removed`. One that is only dropped
+/// tries the same once. Without its lock its process has ended.
+struct Private {
+    folder: Folder,
+    lock: Option<Lock>,
+}
+const LOCK: &str = "lock";
+impl Private {
+    fn new() -> io::Result<Self> {
+        loop {
+            let folder = Folder::new()?;
+            let path = folder.0.join(LOCK);
+            // `left` of another build can have found it before it was locked.
+            if let Some(lock) = private_files::try_lock(&path)?.filter(|_| path.exists()) {
+                return Ok(Self { folder, lock: Some(lock) });
+            }
+        }
+    }
+    /// Those of processes that were killed.
+    fn left() -> Vec<Self> {
+        let all = std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten();
+        let ours = all.filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with(FOLDER) && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        });
+        ours.filter_map(|entry| {
+            let path = entry.path().join(LOCK);
+            // Taking the lock would make the file.
+            std::fs::symlink_metadata(&path).ok()?;
+            let lock = private_files::try_lock(&path).ok()??;
+            Some(Self { folder: Folder(entry.path()), lock: Some(lock) })
+        })
+        .collect()
+    }
+    /// `Err`: a secret is still there.
+    fn clear(&mut self) -> io::Result<()> {
+        let files = match std::fs::read_dir(&self.folder.0) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            files => files?,
+        };
+        for file in files {
+            let file = file?;
+            if file.file_name() != LOCK {
+                std::fs::remove_file(file.path())?;
+            }
+        }
+        self.lock = None;
+        let _ = std::fs::remove_file(self.folder.0.join(LOCK));
+        Ok(())
+    }
+}
+impl Drop for Private {
+    fn drop(&mut self) {
+        let _ = self.clear();
+    }
+}
+const FOLDER: &str = "hamn-build-";
 /// New, empty, private to this user, and gone with this value.
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> io::Result<Self> {
         let random = wake::random::<16>().map_err(|failure| io::Error::other(failure.message))?;
         let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("hamn-build-{name}"));
+        let path = std::env::temp_dir().join(format!("{FOLDER}{name}"));
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&path)?;
         #[cfg(windows)]

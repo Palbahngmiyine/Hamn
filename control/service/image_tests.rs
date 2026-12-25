@@ -1,7 +1,7 @@
 use super::*;
 use crate::service::{
     engine::Engines,
-    fake_engine::{self, FakeEngine},
+    fake_engine::{self, FakeEngine, How, When},
     store::{Place, TestHome},
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -183,14 +183,87 @@ async fn a_build_in_a_distribution_leaves_no_secret() {
 
     // The second is never written.
     let (here, installed) = in_a_distribution("i-wsl-half", BUILDS).await;
-    let folder = Folder::new().unwrap();
-    let path = folder.0.clone();
-    let private = Private(folder);
+    let private = Private::new().unwrap();
+    let path = private.folder.0.clone();
     let values = ["A", "B"].map(|name| (name.to_owned(), std::ffi::OsString::from("value")));
     installed.says("wslpath", Err("Invalid argument"));
     assert!(wsl::secrets(&here.windows, "Ubuntu", &path, &values).await.is_err() && path.join("secret-0").exists());
     drop(private);
     assert!(!path.exists());
+}
+/// Windows refuses to delete a file that is open without FILE_SHARE_DELETE, as
+/// the folder here refuses it.
+#[tokio::test]
+async fn a_secret_that_cannot_be_removed_is_told() {
+    for (label, then) in [("i-stays", BUILDS), ("i-stays-fails", "exit 1")] {
+        let script = format!("{TAKES}case $from in /*) chmod 500 \"${{from%/*}}\";; esac\n{then}");
+        let (here, _wsl) = in_a_distribution(label, &script).await;
+        let chosen = here.choose(&build(&here.home.path, &["HOME"]), &CancellationToken::new()).await;
+        let from = fs::read_to_string(here.home.path.join("from")).unwrap();
+        let folder = Path::new(from.trim()).parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        let told = match chosen {
+            Ok(chosen) => chosen.stays.unwrap(),
+            Err(failure) => failure.details.unwrap()["warnings"][0].as_str().unwrap().to_owned(),
+        };
+        assert!(told.contains(folder.to_str().unwrap()), "{told}");
+    }
+}
+/// The process that the next test kills in the middle of its build.
+#[tokio::test]
+async fn killed_in_its_build() {
+    let Some(at) = std::env::var_os("HAMN_TEST_KILLED") else { return };
+    let script = format!("{TAKES}{{ echo \"$from\"; pwd; }} >'{}'\nkill -9 $PPID\nsleep 1", at.to_str().unwrap());
+    let (here, _wsl) = in_a_distribution("i-killed", &script).await;
+    let _ = here.choose(&build(&here.home.path, &["HOME"]), &CancellationToken::new()).await;
+}
+#[tokio::test]
+async fn the_next_build_removes_the_secret_of_one_that_was_killed() {
+    let (here, _wsl) = in_a_distribution("i-kill", BUILDS).await;
+    let at = here.home.path.join("where");
+    // One of a build that goes on.
+    let other = Private::new().unwrap();
+    let theirs = other.folder.0.join("secret-0");
+    fs::write(&theirs, "value").unwrap();
+    let ended = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("killed_in_its_build")
+        .env("HAMN_TEST_KILLED", &at)
+        .output()
+        .unwrap();
+    assert!(!ended.status.success());
+    let there = fs::read_to_string(&at).unwrap();
+    let (from, work) = there.trim().split_once('\n').unwrap();
+    // Nothing is in it.
+    fs::remove_dir(work).unwrap();
+    let from = Path::new(from);
+    here.choose(&build(&here.home.path, &["HOME"]), &CancellationToken::new()).await.unwrap();
+    let is_left = from.exists();
+    let _ = fs::remove_dir_all(from.parent().unwrap());
+    assert!(!is_left && theirs.exists());
+}
+/// Windows ends a process about 5 s after its console was closed, whatever it
+/// still does.
+#[tokio::test]
+async fn a_secret_goes_before_the_engine_is_asked() {
+    let (here, _wsl) = in_a_distribution("i-close", &format!("{TAKES}sleep 60")).await;
+    let look = "GET /images/hamn.invalid/build:";
+    here.fake.fail(look, 1, When::Before, How::Hold);
+    let (cancel, source) = (CancellationToken::new(), build(&here.home.path, &["HOME"]));
+    let ((), _) = tokio::join!(
+        async {
+            let got = here.home.path.join("got");
+            crate::service::wake::bench::until("the build runs", async || fs::read(&got).is_ok_and(|got| !got.is_empty())).await;
+            cancel.cancel();
+            crate::service::wake::bench::until("the engine is asked", async || {
+                here.fake.requests().iter().any(|asked| asked.starts_with(look))
+            })
+            .await;
+            is_gone(&here);
+            here.fake.release();
+        },
+        here.choose(&source, &cancel)
+    );
 }
 
 #[tokio::test]

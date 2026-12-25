@@ -179,6 +179,7 @@ async fn applied(
         Err(failure) => Err(at("convert", failure)),
     };
     let Told { mut warnings, mut left } = told;
+    left.extend(chosen.stays.clone());
     if let Some(temporary) = &chosen.temporary {
         left.extend(image::forget(&engine, temporary, |_| chosen.is_ours).await);
     }
