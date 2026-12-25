@@ -9,6 +9,7 @@ use super::{
     address::Openers,
     admission::{self, Settings},
     engine::{Described, Engine, Image, Reach},
+    image::{Chosen, Ours},
     folders, image,
     objects::{self, GRACE, Probes, Volume},
     plan,
@@ -133,15 +134,16 @@ async fn applied(
     hidden.extend([Some(&next), present.definition.as_ref()].into_iter().flatten().flat_map(secrets).map(Into::into));
     let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
 
-    let chosen = image::choose(&engine, &source, cancel, events).await?;
+    let recorded = built_images(store, &context.name, &described.id)?;
+    let chosen = image::choose(&engine, &source, &recorded, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
     let first = first_holdings(store, place, described.id.clone());
     let changed = match usable(&chosen.image, &described, &next) {
-        Ok(()) => work.change(present, next, &chosen.image, first, moves).await,
+        Ok(()) => work.change(present, next, &chosen, first, moves).await,
         Err(failure) => Err(at("convert", failure)),
     };
     let left = match &chosen.temporary {
-        Some(temporary) => image::forget(&engine, temporary).await,
+        Some(temporary) => image::forget(&engine, temporary, |_| chosen.is_ours).await,
         None => None,
     };
     match changed {
@@ -390,6 +392,22 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
     }
     Ok(false)
 }
+/// What Hamn built for the services of this home in this engine. Records that
+/// cannot be read tell of none, and then the image stays.
+fn built_images(store: &Store, name: &str, engine_id: &str) -> Result<Vec<Ours>> {
+    let mut names = store.services()?;
+    // After an interrupted registration it is none of them.
+    names.extend((!names.iter().any(|there| there == name)).then(|| name.to_owned()));
+    let mut built = Vec::new();
+    for name in &names {
+        let service = store.service(name)?;
+        let holdings = service.recorded().ok().flatten().filter(|holdings| holdings.engine_id == engine_id);
+        for id in holdings.map(|holdings| holdings.built_images).unwrap_or_default() {
+            built.extend(service.names().image_tag(&id).map(|tag| Ours { id, tag }));
+        }
+    }
+    Ok(built)
+}
 fn first_holdings(store: &Store, place: Place, engine_id: String) -> Holdings {
     Holdings {
         schema_version: 1,
@@ -400,6 +418,7 @@ fn first_holdings(store: &Store, place: Place, engine_id: String) -> Holdings {
         volume: None,
         network_id: None,
         containers: Default::default(),
+        built_images: Default::default(),
         root_disk_lost_ms: None,
         shared_kernel: None,
         isolation: None,
@@ -413,6 +432,8 @@ struct Next {
     text: String,
     spec: Spec,
     tag: String,
+    /// `Chosen::is_ours`.
+    is_ours: bool,
     size_gib: Option<u32>,
     change: Change,
     was_deleted: bool,
@@ -441,7 +462,7 @@ impl Work<'_> {
         &self,
         seen: Present,
         mut definition: Definition,
-        image: &Image,
+        chosen: &Chosen,
         first: Holdings,
         moves: bool,
     ) -> Result<(Value, Vec<String>)> {
@@ -459,7 +480,7 @@ impl Work<'_> {
         }
         fits_beside(store, &definition)?;
         let is_left = self.settings.is_some() && replace::is_left(service)?;
-        definition.set(field("stored.imageId"), &image.id).map_err(wake::not_valid)?;
+        definition.set(field("stored.imageId"), &chosen.image.id).map_err(wake::not_valid)?;
         let is_new = present.definition.is_none();
         let (action, changes, change, keys) = match &present.definition {
             None => ("create", json!([]), Change::NewContainer, Vec::new()),
@@ -484,7 +505,7 @@ impl Work<'_> {
         // has looked for it.
         let had_data = was.as_ref().is_some_and(|holdings| holdings.volume.is_some());
         let data_is_gone = had_data && !(moves && present.is_deleted);
-        let next = Next { data_is_gone, ..self.next(&definition, image, change, present.is_deleted)? };
+        let next = Next { data_is_gone, ..self.next(&definition, chosen, change, present.is_deleted)? };
         drop((present, seen));
 
         let mut warnings = Vec::new();
@@ -540,7 +561,8 @@ impl Work<'_> {
         }
         Ok((answer, warnings))
     }
-    fn next(&self, definition: &Definition, image: &Image, change: Change, was_deleted: bool) -> Result<Next> {
+    fn next(&self, definition: &Definition, chosen: &Chosen, change: Change, was_deleted: bool) -> Result<Next> {
+        let image = &chosen.image;
         let spec = spec::spec(definition)?;
         let kept = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
         Ok(Next {
@@ -548,6 +570,7 @@ impl Work<'_> {
             tag: self.service().names().image_tag(&image.id).ok_or_else(|| {
                 Failure::new("invalidResponse", "the Docker Engine gave the image an ID that is no digest")
             })?,
+            is_ours: chosen.is_ours,
             size_gib: definition.number(field("data.sizeGiB")),
             unkept: image.volumes.iter().filter(kept).cloned().collect(),
             change,
@@ -588,7 +611,7 @@ impl Work<'_> {
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
             warnings.extend(objects::sweep(engine, service).await?);
-            self.tag(&next.tag, &next.spec.image_id).await?;
+            self.tag(next).await?;
             let site = self.make(next, warnings).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
@@ -655,7 +678,7 @@ impl Work<'_> {
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
         warnings.extend(objects::sweep(engine, service).await?);
-        self.tag(&next.tag, &next.spec.image_id).await?;
+        self.tag(next).await?;
         if next.change == Change::Same && !replaces {
             return Ok(None);
         }
@@ -695,8 +718,14 @@ impl Work<'_> {
         }
         changed
     }
-    async fn tag(&self, tag: &str, image_id: &str) -> Result<()> {
-        self.engine.tag(image_id, tag).await.map_err(|fault| fault.failure("tag the image"))
+    /// Written down first: a tag without the record would keep the image for ever.
+    async fn tag(&self, next: &Next) -> Result<()> {
+        let id = &next.spec.image_id;
+        self.service().update_holdings(|holdings| match next.is_ours {
+            true => drop(holdings.built_images.insert(id.clone())),
+            false => drop(holdings.built_images.remove(id)),
+        })?;
+        self.engine.tag(id, &next.tag).await.map_err(|fault| fault.failure("tag the image"))
     }
     /// The volume and the container of `next`, when it needs a new one. Lifecycle
     /// lock held, since what looks for a network or at the kernel has the names

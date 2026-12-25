@@ -719,7 +719,8 @@ pub async fn own(engine: &Engine, service: Service<'_>) -> Result<Vec<(Container
 /// engine refuses to take the last one from an image in use.
 async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec]) -> Result<Vec<String>> {
     let (names, mut left) = (service.names(), Vec::new());
-    let recorded: BTreeMap<String, Made> = service.holdings()?.map(|holdings| holdings.containers).unwrap_or_default();
+    let (recorded, built) =
+        service.holdings()?.map(|holdings| (holdings.containers, holdings.built_images)).unwrap_or_default();
     for (container, number) in own(engine, service).await? {
         if keep.iter().any(|spec| spec.number == number) {
             continue;
@@ -736,32 +737,21 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec]) -> Result
         if !names.owns_image_tag(&tag) || kept_tags.contains(&tag) {
             continue;
         }
-        left.extend(remove_tag(engine, &tag).await.map_err(removing)?);
-    }
-    Ok(left)
-}
-/// Never the image of a user with it (requirement 12.17), whose last name this
-/// can be: one that was registered by its ID, or whose own tag a later build
-/// took.
-async fn remove_tag(engine: &Engine, tag: &str) -> Answer<Option<String>> {
-    let is_built = async || Ok(engine.image(tag).await?.is_none_or(|image| image.is_built));
-    if !is_built().await? {
-        let why = match engine.displace(tag).await {
-            Ok(()) if is_built().await? => None,
-            Ok(()) => Some("the engine did not give it to another image".into()),
-            Err(Fault::Refused { message, .. }) => Some(message),
-            Err(fault) => return Err(fault),
-        };
-        if let Some(why) = why {
-            return Ok(Some(format!("the tag {tag} stays, since the image may have no other name: {why}")));
+        match engine.drop_tag(&tag, |id| built.contains(id)).await {
+            // The second: a container of the user needs the image, which loses its
+            // name with that one.
+            Ok(None) | Err(Fault::Refused { status: 409, .. }) => {}
+            Ok(Some(why)) => {
+                left.push(format!("the tag {tag} stays, since the image may have no other name: {why}"));
+            }
+            Err(fault) => return Err(removing(fault)),
         }
     }
-    match engine.untag(tag).await {
-        // A container of the user needs the image, which loses its name with
-        // that one.
-        Ok(()) | Err(Fault::Refused { status: 409, .. }) => Ok(None),
-        Err(fault) => Err(fault),
+    let is_kept = |id: &String| names.image_tag(id).is_some_and(|tag| kept_tags.contains(&tag));
+    if !built.iter().all(is_kept) {
+        service.update_holdings(|holdings| holdings.built_images.retain(is_kept))?;
     }
+    Ok(left)
 }
 /// The record of a container that is gone, and the volumes without a name that
 /// it may have left: `docker container prune` does not take them. One that a

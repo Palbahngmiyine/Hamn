@@ -532,23 +532,111 @@ async fn an_image_of_the_user_outlives_its_last_name() {
     }
 }
 
-/// One that Hamn built has no other name, and nobody else wants it. When a tag
-/// cannot be given to another image it stays, and is told.
+/// Every image that is built from one of Hamn's has its label, and so has one of
+/// `docker commit`.
 #[tokio::test]
-async fn an_image_goes_only_when_hamn_built_it() {
-    let built = std::collections::BTreeMap::from([("dev.hamn.build".to_owned(), "1".to_owned())]);
-    let mut committed = built.clone();
-    committed.insert("dev.hamn.home".into(), "any".into());
-    for (label, labels, goes) in [("built", built, true), ("committed", committed, false)] {
-        let bench = Bench::new(&format!("a-image-{label}")).await;
-        let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
-        let id = bench.engine.image("app", FakeImage { labels, ..Default::default() });
-        applied(&bench, &file("")).await.unwrap();
-        engine.untag("app:latest").await.unwrap();
-        let answer = deleted(&bench, false).await.unwrap();
-        assert_eq!((answer, engine.image(&id).await.unwrap().is_none()), (json!({"deleted": true}), goes), "{label}");
-    }
+async fn a_label_of_hamn_makes_no_image_hamns() {
+    let bench = Bench::new("a-image-label").await;
+    let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+    let id = bench.engine.image("app", FakeImage { labels: label_of_a_build(), ..Default::default() });
+    applied(&bench, &file("")).await.unwrap();
+    engine.untag("app:latest").await.unwrap();
+    assert_eq!(deleted(&bench, false).await.unwrap(), json!({"deleted": true}));
+    assert!(engine.image(&id).await.unwrap().is_some() && bench.engine.snapshot().tags.is_empty());
+}
+fn label_of_a_build() -> std::collections::BTreeMap<String, String> {
+    [("dev.hamn.build".to_owned(), "1".to_owned())].into()
+}
 
+/// In place of the Docker CLI. A build gives `made` of the registry its tag and no
+/// other name; like a real one it has the same ID each time.
+#[cfg(unix)]
+const BUILDS: &str = r#"#!/bin/bash
+[ "$2" = version ] && exit 0
+while [ "$1" != --tag ]; do shift; done
+tag=$2
+ask() {
+    exec 3<>"/dev/tcp/127.0.0.1/${DOCKER_HOST##*:}"
+    printf '%s /v1.44/images/%s HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$2" >&3
+    cat <&3 >/dev/null
+}
+ask POST 'create?fromImage=made&tag=latest'
+ask POST "made/tag?repo=${tag%:*}&tag=${tag##*:}"
+ask DELETE made:latest
+"#;
+
+/// Requirement 12.17. An image that Hamn built goes with the service. One that was
+/// there before the build is the user's, though it is the same image: Docker knows
+/// them by their contents, and the label is inherited.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_built_image_goes_unless_somebody_had_it() {
+    for (way, goes) in [
+        ("built", true), ("again", true), ("fails", true), ("theirs", false), ("theirs fails", false),
+        ("pruned", false), ("by id", false),
+    ] {
+        let bench = Bench::new(&format!("a-built-{}", way.replace(' ', "-"))).await;
+        bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+        let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(folder.join("docker"), BUILDS).unwrap();
+        std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut context = bench.context("web");
+        context.engines.program = folder.join("docker").into();
+        let build = async || {
+            let text = file("").replace("reference: app", "build: {context: src}");
+            let request = Request { folder: folder.clone(), ..request(&text) };
+            apply(&context, &bench.openers, request, &CancellationToken::new(), None).await
+        };
+        let engine = context.engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+        // `docker build` of the same files without a name.
+        let theirs = async || {
+            engine.pull("made", |_| {}).await.unwrap();
+            engine.displace("made:latest").await.unwrap();
+            engine.untag("made:latest").await.unwrap();
+        };
+        if way.starts_with("theirs") {
+            theirs().await;
+        }
+        if way.ends_with("fails") {
+            bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no space left"));
+            let failure = build().await.unwrap_err();
+            says(&failure.message, &["no space left"]);
+        } else {
+            build().await.unwrap_or_else(|failure| panic!("{way}: {}", failure.message));
+        }
+        let made = bench.engine.made();
+        match way {
+            "again" => assert_eq!(build().await.unwrap()["action"], "none"),
+            "by id" => {
+                let text = file("").replace("reference: app", &format!("reference: \"{made}\""));
+                assert_eq!(applied(&bench, &text).await.unwrap()["action"], "configure");
+            }
+            "pruned" => {
+                engine.remove(&containers(&bench)[0]).await.unwrap();
+                let tag = context.service().names().image_tag(&made).unwrap();
+                engine.untag(&tag).await.unwrap();
+                assert!(engine.image(&made).await.unwrap().is_none());
+                theirs().await;
+                build().await.unwrap();
+            }
+            _ => {}
+        }
+        if !way.ends_with("fails") {
+            assert_eq!(deleted(&bench, false).await.unwrap(), json!({"deleted": true}), "{way}");
+        }
+        assert_eq!(engine.image(&made).await.unwrap().is_none(), goes, "{way}");
+        let mut tags = bench.engine.snapshot().tags;
+        // A first registration that failed leaves the helper.
+        tags.retain(|tag| !tag.contains("helper"));
+        assert_eq!(tags, ["app:latest"], "{way}");
+    }
+}
+
+/// When a tag cannot be given to another image it stays, and is told.
+#[tokio::test]
+async fn a_tag_that_cannot_be_moved_stays() {
     let bench = Bench::new("a-image-stays").await;
     let engine = bench.context("web").engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
     applied(&bench, &file("")).await.unwrap();

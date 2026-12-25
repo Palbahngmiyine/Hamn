@@ -84,6 +84,11 @@ pub struct Holdings {
     /// By number: the container of the definition and that of a replacement
     /// record. An entry goes with its container.
     pub containers: BTreeMap<String, Made>,
+    /// The IDs of the images that have the tag of this service and that nobody but
+    /// Hamn made: they go with it (requirement 12.17). Nothing in an image tells
+    /// that, since one that is built from it inherits its labels.
+    #[serde(default)]
+    pub built_images: BTreeSet<String>,
     /// Written before a lost container is made again; milliseconds since 1970.
     /// The next registration clears it (requirement 13.10).
     pub root_disk_lost_ms: Option<i64>,
@@ -864,6 +869,7 @@ impl TestHome {
             volume: None,
             network_id: None,
             containers: BTreeMap::new(),
+            built_images: Default::default(),
             root_disk_lost_ms: None,
             shared_kernel: None,
             isolation: None,

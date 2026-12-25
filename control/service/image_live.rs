@@ -42,19 +42,33 @@ async fn docker_builds_what_hamn_asks_for() {
 
     // The same files give the same image, and the last tag takes it along.
     let good = source(&home.path, &format!("{mount} test -s /run/secrets/{IMAGE} && test $MODE = fast\nCMD [\"/bin/sh\"]"));
-    let first = choose(&engine, &good, &never, None).await.unwrap();
-    let again = choose(&engine, &good, &never, None).await.unwrap();
+    let first = choose(&engine, &good, &[], &never, None).await.unwrap();
+    let recorded = [Ours { id: first.image.id.clone(), tag: first.temporary.clone().unwrap() }];
+    let again = choose(&engine, &good, &recorded, &never, None).await.unwrap();
     assert_eq!(first.image.id, again.image.id);
     assert!(first.image.has_command);
     for chosen in [first, again] {
         let tag = chosen.temporary.unwrap();
-        assert!(is_there(&engine, &tag).await);
-        assert_eq!(forget(&engine, &tag).await, None);
+        assert!(chosen.is_ours && is_there(&engine, &tag).await);
+        assert_eq!(forget(&engine, &tag, |_| chosen.is_ours).await, None);
         assert!(!is_there(&engine, &tag).await);
     }
+    assert!(!is_there(&engine, &recorded[0].id).await);
+
+    // One that the user built without a name is not Hamn's, though it is the same.
+    let theirs = choose(&engine, &good, &[], &never, None).await.unwrap();
+    assert_eq!(forget(&engine, &theirs.temporary.unwrap(), |_| false).await, None);
+    let chosen = choose(&engine, &good, &[], &never, None).await.unwrap();
+    assert!(!chosen.is_ours && chosen.image.id == theirs.image.id);
+    let tag = chosen.temporary.unwrap();
+    assert_eq!(forget(&engine, &tag, |_| chosen.is_ours).await, None);
+    assert!(!is_there(&engine, &tag).await && is_there(&engine, &chosen.image.id).await);
+    engine.tag(&chosen.image.id, &tag).await.unwrap();
+    engine.untag(&tag).await.unwrap();
+    assert!(!is_there(&engine, &chosen.image.id).await);
 
     let broken = source(&home.path, &format!("{mount} echo \"used $(cat /run/secrets/{IMAGE})\"; exit 7"));
-    let failure = choose(&engine, &broken, &never, None).await.err().unwrap();
+    let failure = choose(&engine, &broken, &[], &never, None).await.err().unwrap();
     assert_eq!(failure.code, "operationFailed");
     assert!(failure.message.contains("exit code: 7"), "{}", failure.message);
     let output = failure.details.unwrap()["output"].to_string();
@@ -64,7 +78,7 @@ async fn docker_builds_what_hamn_asks_for() {
     let (cancel, (events, mut told)) = (CancellationToken::new(), tokio::sync::mpsc::channel(4096));
     let slow = source(&home.path, "RUN echo begun-$MODE; sleep 300");
     let begun = std::cell::Cell::new(Instant::now());
-    let (ended, ()) = tokio::join!(choose(&engine, &slow, &cancel, Some(&events)), async {
+    let (ended, ()) = tokio::join!(choose(&engine, &slow, &[], &cancel, Some(&events)), async {
         // The command line of the step has the name of the argument.
         while !told.recv().await.expect("a build that goes on").to_string().contains("begun-fast") {}
         begun.set(Instant::now());

@@ -30,6 +30,7 @@
 //! - The image has a tag of Hamn's own while it is needed. The tag is removed
 //!   at every end but a killed hamn, and the image with it, which a label
 //!   (`docker_build`) keeps apart from one that the user built of the same files.
+//!   Where it does not, and the user's has no name, the tag stays and is told.
 //!   Tags and images of the user, and the build cache, stay.
 //! - No name of the definition becomes a variable of the Docker CLI, which
 //!   runs on this Mac: a definition can come from elsewhere.
@@ -114,6 +115,7 @@ pub async fn apply(
         Err(failure) => return Err(not_built(failure, &log.tail)),
     };
     let tag = temporary_tag().map_err(|e| not_built(Failure::new("operationFailed", e), &log.tail))?;
+    let nameless = build.nameless(&limit).await.map_err(|failure| not_built(failure, &log.tail))?;
     let mut progress = Log { shown: Some((request.headless, events.cloned())), ..log };
     let built = build.run(&tag, &limit, &mut progress).await;
     let result = match built.and_then(|image_id| Ok((image_id, limit.remaining()?))) {
@@ -128,7 +130,7 @@ pub async fn apply(
         }
         Err(failure) => Err(not_built(failure, &progress.tail)),
     };
-    let Err(reason) = build.untag(&tag).await else { return result };
+    let Err(reason) = build.untag(&tag, &nameless).await else { return result };
     let left = format!("the temporary tag {tag} stays in the Docker VM {}: {reason}", build.profile);
     // Also where a failure has no place for it.
     progress.show(&left).await;
@@ -323,36 +325,63 @@ impl Build {
         Ok(Self { profile, docker })
     }
 
-    /// Builds the image, tags it, and returns the ID by which the daemon knows
-    /// it. What a store takes for the ID of an image differs (the digest of
-    /// its configuration or of its manifest), so the daemon is asked.
+    /// The IDs of the images without a name that have the label of a build. Such a
+    /// one is the user's, and a build can come to the same image (`docker_build`).
+    async fn nameless(&self, limit: &Limit<'_>) -> Result<Vec<String>> {
+        let label = format!("label={}={}", docker_build::LABEL, docker_build::BUILT);
+        let list = ["image", "ls", "--all", "--no-trunc", "--filter", "dangling=true", "--filter", &label, "--format", "{{.ID}}"];
+        let mut said = Log::new(Vec::new());
+        let (status, answer) = run(self.docker.cli.command(&list), &mut said, limit).await?;
+        if !status.success() {
+            return Err(Failure::new("operationFailed", format!("the Docker VM {} does not list its images: {}", self.profile, said.reason(status))));
+        }
+        Ok(String::from_utf8_lossy(&answer).lines().map(str::to_owned).collect())
+    }
+
+    /// Builds the image, tags it, and returns its ID.
     async fn run(&self, tag: &str, limit: &Limit<'_>, log: &mut Log) -> Result<String> {
         log.show(&format!("Building the image in the Docker VM {}", self.profile)).await;
         self.docker.run(tag, limit, log).await?;
+        self.id(tag, limit).await?
+            .map_err(|reason| Failure::new("operationFailed", format!("the Docker VM {} does not know the image that it built: {reason}", self.profile)))
+    }
+
+    /// The ID by which the daemon knows the image, or why it tells none. What a
+    /// store takes for the ID of an image differs (the digest of its configuration
+    /// or of its manifest), so the daemon is asked.
+    async fn id(&self, tag: &str, limit: &Limit<'_>) -> Result<std::result::Result<String, String>> {
         let mut said = Log::new(Vec::new());
         let (status, answer) = run(self.docker.cli.command(&["image", "inspect", "--format", "{{.Id}}", tag]), &mut said, limit).await?;
         let id = String::from_utf8_lossy(&answer).trim().to_owned();
         let digits = id.strip_prefix("sha256:").unwrap_or_default();
-        if !status.success() || digits.len() != 64 || !digits.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(Failure::new("operationFailed", format!("the Docker VM {} does not know the image that it built: {}", self.profile, said.reason(status))));
-        }
-        Ok(id)
+        let is_id = digits.len() == 64 && digits.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+        Ok(if status.success() && is_id { Ok(id) } else { Err(said.reason(status)) })
     }
 
-    /// Removes the tag, and with it the image if nothing else names it: it is
-    /// never the user's, see `docker_build`. A build that did not get to its tag has
-    /// none.
-    async fn untag(&self, tag: &str) -> std::result::Result<(), String> {
+    /// Removes the tag, and with it the image if nothing else names it. Then it has
+    /// to be Hamn's: the tag stays on one that was there without a name before. A
+    /// build that did not get to its tag has none.
+    async fn untag(&self, tag: &str, nameless: &[String]) -> std::result::Result<(), String> {
         let never = CancellationToken::new();
         let limit = Limit { cancel: &never, end: Instant::now() + UNTAG, seconds: UNTAG.as_secs(), grace: GRACE };
         let mut log = Log::new(Vec::new());
-        match run(self.docker.cli.command(&["image", "rm", tag]), &mut log, &limit).await {
-            Ok((status, _)) if status.success() => Ok(()),
-            Ok((status, _)) => match log.reason(status) {
-                reason if reason.contains("No such image") => Ok(()),
-                reason => Err(reason),
-            },
-            Err(failure) if failure.code == "timeout" => Err(format!("docker did not answer for {} s", limit.seconds)),
+        let removed = async {
+            if !nameless.is_empty() {
+                match self.id(tag, &limit).await? {
+                    Ok(id) if nameless.contains(&id) => {
+                        return Ok(Err("the same image was there before without a name and would go with it".to_owned()));
+                    }
+                    Ok(_) => {}
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            }
+            let (status, _) = run(self.docker.cli.command(&["image", "rm", tag]), &mut log, &limit).await?;
+            Ok(if status.success() { Ok(()) } else { Err(log.reason(status)) })
+        };
+        match removed.await {
+            Ok(Err(reason)) if !reason.contains("No such image") => Err(reason),
+            Ok(_) => Ok(()),
+            Err(Failure { code, .. }) if code == "timeout" => Err(format!("docker did not answer for {} s", limit.seconds)),
             Err(failure) => Err(failure.message),
         }
     }

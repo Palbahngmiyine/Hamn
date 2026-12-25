@@ -37,7 +37,7 @@ impl Here {
         Self { home, fake, engine }
     }
     async fn choose(&self, source: &Source, cancel: &CancellationToken) -> Result<Chosen> {
-        choose(&self.engine, source, cancel, None).await
+        choose(&self.engine, source, &[], cancel, None).await
     }
     fn said(&self) -> String {
         fs::read_to_string(self.home.path.join("said")).unwrap_or_default()
@@ -125,7 +125,7 @@ async fn a_build_works_in_this_engine_alone_and_leaves_only_its_tag() {
     let chosen = here.choose(&source, &CancellationToken::new()).await.unwrap();
     let temporary = chosen.temporary.unwrap();
     assert_eq!(here.engine.image(&temporary).await.unwrap().unwrap().id, chosen.image.id);
-    assert_eq!(forget(&here.engine, &temporary).await, None);
+    assert_eq!(forget(&here.engine, &temporary, |_| true).await, None);
     assert_eq!(here.tags(), ["app:latest"]);
     let said = here.said();
     let lines: Vec<_> = said.lines().collect();
@@ -159,7 +159,7 @@ async fn a_failed_build_shows_its_end_without_a_secret() {
     assert!(failure.message.ends_with("has no HAMN_NO_SUCH") && here.said().is_empty(), "{}", failure.message);
     let engines = Engines { program: "/no/such/docker".into(), ..here.fake.engines() };
     let none = engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
-    let failure = choose(&none, &build(&here.home.path, &[]), &CancellationToken::new(), None).await.err().unwrap();
+    let failure = choose(&none, &build(&here.home.path, &[]), &[], &CancellationToken::new(), None).await.err().unwrap();
     assert_eq!(failure.code, "cliUnavailable");
 }
 
