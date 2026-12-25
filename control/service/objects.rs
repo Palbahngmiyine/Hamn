@@ -774,8 +774,9 @@ pub async fn untag(engine: &Engine, service: Service<'_>, tag: &str, left: &mut 
     }
     Ok(())
 }
-/// `true`: a container of the user needs the image, whose last name it is. The
-/// record stays with it then, so that a later sweep can take both.
+/// `true`: a container of the user needs the image, whose last name it is, or the
+/// user needs an empty one of Hamn, see `Engine::remove_empty`. The record stays
+/// with it then, so that a later sweep can take both.
 async fn drop_tag(engine: &Engine, tag: &str, built: &BTreeSet<String>, left: &mut Vec<String>) -> Result<bool> {
     match engine.drop_tag(tag, |id| built.contains(id)).await {
         Ok(None) => Ok(false),

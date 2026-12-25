@@ -1913,7 +1913,11 @@ impl State {
         let at = self.image(name)?;
         let (tag, image) = (with_tag(name), &self.images[at]);
         let mut said = Vec::new();
-        if image.names.contains(&tag) && image.names.len() > 1 {
+        if !image.names.contains(&tag) && image.names.len() > 1 {
+            let text = "(must be forced) - image is referenced in multiple repositories";
+            return Err(no(409, format!("conflict: unable to delete {} {text}", &image.id[7..19])));
+        }
+        if image.names.len() > 1 {
             self.images[at].names.retain(|there| *there != tag);
             said.push(json!({"Untagged": tag}));
             return Ok(told(200, Value::Array(said)));

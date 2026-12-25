@@ -953,9 +953,9 @@ impl Work<'_> {
         let tagging = |fault: Fault| fault.failure("tag the image");
         // Left by a sweep that was killed. It goes with its tag, and without one
         // nobody would remove it.
-        if there.is_some_and(|there| there.is_empty_of_hamn && there.id != *id) {
-            match self.engine.untag(&next.tag).await {
-                // A container of the user needs it.
+        if let Some(empty) = there.filter(|there| there.is_empty_of_hamn && there.id != *id) {
+            match self.engine.remove_empty(&empty).await {
+                // The user needs it, for a container or by another name.
                 Ok(()) | Err(Fault::Refused { status: 409, .. }) => {}
                 Err(fault) => return Err(tagging(fault)),
             }
