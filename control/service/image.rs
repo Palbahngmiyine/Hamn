@@ -118,9 +118,17 @@ async fn built(
     // A build can come to an image that the user has, see `docker_build::LABEL`.
     let there = engine.labelled_images().await.map_err(|fault| fault.failure("look for images of earlier builds"))?;
     let is_recorded = |id: &str, tags: &[String]| recorded.iter().any(|ours| ours.id == id && tags.contains(&ours.tag));
+    let temporary = docker_build::temporary_tag(wake::random()?);
+    // What a build that was killed in `forget` left. The same step of another one
+    // that goes on has nothing to do then.
+    let repository = temporary.trim_end_matches(|letter| letter != ':');
+    for (id, _) in there.iter().filter(|(_, tags)| tags.iter().any(|tag| tag.starts_with(repository))) {
+        if let Ok(Some(empty)) = engine.image(id).await && empty.is_empty_of_hamn {
+            let _ = engine.remove_empty(&empty).await;
+        }
+    }
     let theirs: Vec<_> = there.into_iter().filter(|(id, tags)| !is_recorded(id, tags)).map(|(id, _)| id).collect();
     let is_ours = |id: &str| !theirs.iter().any(|theirs| theirs == id);
-    let temporary = docker_build::temporary_tag(wake::random()?);
     log.show("Building the image").await;
     let made = async {
         command.run(&temporary, &limit, log).await?;

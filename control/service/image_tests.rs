@@ -1,7 +1,7 @@
 use super::*;
 use crate::service::{
     engine::Engines,
-    fake_engine::{self, FakeEngine},
+    fake_engine::{self, FakeEngine, How, When},
     store::{Place, TestHome},
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -111,6 +111,31 @@ async fn a_build_works_in_this_engine_alone_and_leaves_only_its_tag() {
     assert_eq!(lines[1].replace(token, "TOKEN"), expected);
     // Where it worked: empty, and gone.
     assert!(lines.len() == 3 && !Path::new(lines[2]).exists(), "{lines:?}");
+}
+
+/// `forget` gives the temporary tag to an empty image before it removes that. Another
+/// build can have come to its tag, and somebody can have named an image so.
+#[tokio::test]
+async fn the_next_build_removes_the_empty_image_of_one_that_was_killed() {
+    let here = Here::new("i-empty", BUILDS).await;
+    let (source, never) = (build(&here.home.path, &[]), CancellationToken::new());
+    let labels = [("dev.hamn.build".to_owned(), "1".to_owned())];
+    let theirs = fake_engine::Image { labels: labels.into(), ..Default::default() };
+    here.fake.image("hamn.invalid/build:theirs", theirs);
+    let killed = here.choose(&source, &never).await.unwrap().temporary.unwrap();
+    here.fake.fail("POST /images/create?fromSrc", 1, When::After, How::Hold);
+    let is_empty = async || here.engine.image(&killed).await.unwrap().is_some_and(|image| image.is_empty_of_hamn);
+    tokio::select! {
+        left = forget(&here.engine, &killed, |_| false) => panic!("it was not held: {left:?}"),
+        () = crate::service::wake::bench::until("the tag is on an empty image", is_empty) => {}
+    }
+    let next = here.choose(&source, &never).await.unwrap().temporary.unwrap();
+    let mut tags = here.tags();
+    tags.sort();
+    let mut expected = ["app:latest", "hamn.invalid/build:theirs", &next];
+    expected.sort();
+    assert_eq!(tags, expected);
+    assert_eq!(here.engine.labelled_images().await.unwrap().len(), 1, "an empty image without a name");
 }
 
 /// Requirements 12.11, 12.13 and 12.14.
