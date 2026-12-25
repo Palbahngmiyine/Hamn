@@ -31,7 +31,7 @@ use super::{
     wsl,
 };
 use crate::{
-    build_text::{self, patterns, redacted},
+    build_text::{patterns, redacted},
     docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
@@ -228,7 +228,7 @@ pub fn at(stage: &str, mut failure: Failure) -> Failure {
 /// What the service printed may hold what it was given, and so may what the engine
 /// says.
 fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
-    failure.message = String::from_utf8_lossy(&build_text::hidden(failure.message.as_bytes(), hidden, usize::MAX)).into_owned();
+    failure.message = switch::hidden_in(&failure.message, hidden);
     let output = failure.details.as_mut().and_then(|details| details["output"].as_array_mut());
     for line in output.into_iter().flatten() {
         *line = redacted(line.as_str().unwrap_or_default().as_bytes(), hidden, usize::MAX).into();
@@ -490,6 +490,13 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
             return Err(refused(format!("the distribution {distribution} is off, so that nobody can look for its container and data")));
         }
     }
+    // Requirement 12.4, as for the engine that is chosen.
+    if context.engines.would_start(&holdings.place).await.map_err(|failure| refused(failure.message))? {
+        return Err(refused(format!(
+            "the first one is off, and vm apply does not start it to look for its container and data; start it first, for example with docker --host {} version",
+            holdings.place
+        )));
+    }
     let (engine, _) = wake::reach(context).await.map_err(|failure| refused(failure.message))?;
     let volume = engine.volume(&service.names().name(&Object::Volume)).await;
     let volume = volume.map_err(|fault| refused(fault.failure("find the data volume").message))?;
@@ -722,6 +729,7 @@ impl Work<'_> {
         let _lifecycle =
             context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), self.cancel).await?;
         let elsewhere = was.filter(|_| moves);
+        let is_replaced = elsewhere.is_some_and(|other| other.place == first.place);
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
             // A network, which `same_engine` does not look for.
@@ -733,12 +741,14 @@ impl Work<'_> {
         } else {
             service.update_holdings(|holdings| holdings.place = first.place)?;
         }
+        let mut has_room = false;
         let made = async {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
+            has_room = true;
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
@@ -758,13 +768,17 @@ impl Work<'_> {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
                 let (name, volume) = (service.name, service.names().name(&Object::Volume));
                 let place = Reach::Place(elsewhere.place.clone());
-                told.warnings.push(match context.engines.windows.is_gone(&elsewhere.place).await {
-                    Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, and the service begins without them"),
-                    Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
-                    Err(failure) => format!(
-                        "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
-                        failure.message
-                    ),
+                told.warnings.push(if is_replaced {
+                    format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one")
+                } else {
+                    match context.engines.windows.is_gone(&elsewhere.place).await {
+                        Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, and the service begins without them"),
+                        Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
+                        Err(failure) => format!(
+                            "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
+                            failure.message
+                        ),
+                    }
                 });
             }
             return Ok(());
@@ -774,7 +788,16 @@ impl Work<'_> {
             objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
                 .await
                 .map_err(|fault| fault.failure("stop what was made"))?;
-            objects::remove_all(engine, service, false, &mut told.left).await
+            if has_room {
+                return objects::remove_all(engine, service, false, &mut told.left).await;
+            }
+            // Nothing was made. What is there is of an earlier registration, and
+            // its files outside the data volume are only there.
+            told.left.extend(objects::own(engine, service).await?.into_iter().map(|(container, _)| {
+                let name = container.name.trim_start_matches('/');
+                format!("container {name}, which an earlier registration of service {} left, is stopped and stays", service.name)
+            }));
+            Ok(())
         }
         .await;
         if undone.is_ok() && failure.code == "admissionRefused" {

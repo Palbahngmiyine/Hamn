@@ -1573,6 +1573,29 @@ async fn a_first_start_that_loses_its_room_takes_back_what_it_made() {
     assert_eq!(there(&bench), before);
     assert!(!bench.store.service("web").unwrap().dir().exists() && bench.container("db").0);
 }
+/// Nothing was made yet, so nothing goes: neither the container that `vm delete
+/// --forget` left, with the files that are only in it, nor the data.
+#[tokio::test]
+async fn a_first_start_without_room_removes_nothing_that_a_forget_left() {
+    let bench = beside_db("a-room-forgot").await;
+    started(&bench, &file(DATA)).await.unwrap();
+    forgotten(&bench).await.unwrap();
+    let before = there(&bench);
+    no_room(&bench);
+    let failure = started(&bench, &file(DATA)).await.unwrap_err();
+    assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+    says(&failure.message, &["service web was not registered or started"]);
+    assert_eq!(there(&bench), before);
+    assert!(!bench.store.service("web").unwrap().dir().exists());
+    // It is not on any more, and nobody else says so.
+    let web = containers(&bench).into_iter().find(|name| name.contains(".web.service.")).unwrap();
+    says(&warnings(&failure.details.unwrap()), &["is stopped and stays", web.trim_start_matches('/')]);
+    // The next one takes its place.
+    bench.engine.info("MemTotal", (4096_u64 << 20).into());
+    started(&bench, &file(DATA)).await.unwrap();
+    assert_eq!(data(&bench.engine, &bench).unwrap().len(), 2);
+    assert!(!containers(&bench).contains(&web));
+}
 /// It can have written data.
 #[tokio::test]
 async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {
@@ -1679,6 +1702,44 @@ async fn every_request_may_fail() {
         assert!(is_done && requests > 5, "{operation}");
         stream::iter(1..=requests).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
     }
+}
+
+/// Requirement 12.4 for the engine of the record, while another one is chosen now.
+#[tokio::test]
+async fn a_recorded_engine_that_is_off_is_not_started_for_a_move() {
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    let bench = Bench::beside("a-off", &second).await;
+    let app = second.image("app", FakeImage::default());
+    bench.add_beside("web", &app, "data: {mountPoint: /data, sizeGiB: 1}").await;
+    let mut context = bench.context("web");
+    context.engines.waiting = vec![Place::Unix("/second/docker.sock".into())];
+    let asked = second.requests().len();
+    for dry_run in [true, false] {
+        let request = Request { dry_run, ..request(&file(DATA)) };
+        let failure = apply(&context, &bench.openers, request, &CancellationToken::new(), None).await.unwrap_err();
+        assert_eq!(second.requests()[asked..], [""; 0], "dry_run {dry_run}: {}", failure.message);
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["unix:///second/docker.sock", "is off", "docker --host unix:///second/docker.sock version"]);
+    }
+}
+
+/// Docker was installed again since the `vm delete`: another engine is at the
+/// address, and nobody knows whether the first one is still somewhere.
+#[tokio::test]
+async fn data_of_an_engine_that_was_replaced_are_not_said_to_be_in_the_next_one() {
+    let bench = Bench::new("a-again").await;
+    applied(&bench, &file(DATA)).await.unwrap();
+    deleted(&bench, false).await.unwrap();
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    second.image("app", FakeImage::default());
+    let mut context = bench.context("web");
+    let place = context.service().holdings().unwrap().unwrap().place;
+    context.engines.besides.push((place, second.address()));
+    let answer = apply(&context, &bench.openers, request(&file(DATA)), &CancellationToken::new(), None).await.unwrap();
+    says(&warnings(&answer), &["the data volume ", " is new", "is another engine than before", "does not have the earlier data"]);
+    assert!(!warnings(&answer).contains("stays in"), "{answer}");
 }
 
 /// On Windows, with a definition for the engine in the distribution `Ubuntu`.
