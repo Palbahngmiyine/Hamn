@@ -420,7 +420,7 @@ impl<'a> Account<'a> {
     fn does(&self, script: &str) -> Value {
         let output = self.login(script).wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
-        let answer = text.lines().last().and_then(|line| serde_json::from_str::<Value>(line).ok());
+        let answer = serde_json::from_str::<Value>(&text).ok();
         let mut answer = answer.unwrap_or_else(|| panic!("no answer: {text:?}"));
         assert_eq!(answer["ok"], true, "{answer}");
         answer["data"].take()

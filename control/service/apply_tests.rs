@@ -654,6 +654,49 @@ ask POST "made/tag?repo=${tag%:*}&tag=${tag##*:}"
 ask DELETE made:latest
 "#;
 
+/// What a headless command reports as an event goes to standard output, which then
+/// is not one JSON document as on macOS.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_headless_build_reports_no_event() {
+    for (label, end, is_built) in [("a-headless", "", true), ("a-headless-no", "exit 1\n", false)] {
+        let bench = Bench::new(label).await;
+        bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+        let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/Dockerfile"), "FROM scratch\n").unwrap();
+        let builds = BUILDS.replacen("exit 0\n", &format!("exit 0\necho '#1 a line of the build'\n{end}"), 1);
+        std::fs::write(folder.join("docker"), builds).unwrap();
+        std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(folder.join("web.yaml"), file("").replace("reference: app", "build: {context: src}")).unwrap();
+        let mut context = bench.context("web");
+        context.engines.program = folder.join("docker").into();
+        for headless in [true, false] {
+            let request = crate::model::Request {
+                words: vec!["vm".into(), "apply".into()],
+                file: Some(folder.join("web.yaml").to_str().unwrap().into()),
+                profile: Some("web".into()),
+                yes: true,
+                timeout: 600,
+                headless,
+                ..Default::default()
+            };
+            let (events, mut told) = tokio::sync::mpsc::channel(100);
+            let cancel = CancellationToken::new();
+            let answer =
+                commands::answer(bench.store.clone(), &context.engines, &bench.openers, &request, &cancel, Some(events));
+            let answer = Box::pin(answer).await;
+            assert_eq!(answer.is_ok(), is_built, "{answer:?}");
+            let mut lines = Vec::new();
+            while let Some(event) = told.recv().await {
+                lines.push(event.to_string());
+            }
+            // The TUI shows them.
+            assert_eq!(lines.is_empty(), headless, "{lines:?}");
+        }
+    }
+}
+
 /// Requirement 12.17. An image that Hamn built goes with the service. One that was
 /// there before the build is the user's, though it is the same image: Docker knows
 /// them by their contents, and the label is inherited.
