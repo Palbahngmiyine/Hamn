@@ -268,6 +268,6 @@ async fn the_output_of_a_start_that_failed_is_not_written_by_the_next() {
     bench.start("web").await.unwrap();
     drop(client(web).await.unwrap());
     bench.stop("web").await.unwrap();
-    let (lines, _) = output::tail(&service.dir().join("logs"), 50).unwrap();
+    let (lines, _) = output::tail(&service.dir().join("logs"), 50, &[]).unwrap();
     assert_eq!(lines, ["hello"]);
 }

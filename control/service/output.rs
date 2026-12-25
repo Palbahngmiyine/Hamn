@@ -1,7 +1,7 @@
 //! logs/service.log: what the service prints, at most 10 MiB and one previous
 //! file of that size, and the last lines of it for `vm logs`.
 use super::engine::Attached;
-use crate::build_text::redacted;
+use crate::build_text::{hidden, redacted};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -192,10 +192,12 @@ fn plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
 /// last line that is larger by itself the end is kept, and an unfinished one
 /// counts. Without files there are none. A NUL and each byte that is not UTF-8
 /// become U+FFFD; other control characters stay, so whoever shows a line on a
-/// terminal removes them.
-pub fn tail(logs: &Path, lines: usize) -> io::Result<(Vec<String>, bool)> {
+/// terminal removes them. What belongs to one of `secrets` is hidden as by `since`.
+pub fn tail(logs: &Path, lines: usize, secrets: &[Vec<u8>]) -> io::Result<(Vec<String>, bool)> {
     let (bytes, cut) = end_of(logs, TAIL_MAX)?;
-    Ok(last_lines(&bytes, cut, lines, TAIL_MAX))
+    // The end of a secret that began before the text looks like other text.
+    let longest = secrets.iter().map(Vec::len).max().filter(|_| cut).unwrap_or(0);
+    Ok(last_lines(&hidden(after(&bytes, secrets, longest), secrets, usize::MAX), cut, lines, TAIL_MAX))
 }
 /// How far the files have come. Taken while the service does not run, it
 /// separates what the next run prints from what earlier ones did.

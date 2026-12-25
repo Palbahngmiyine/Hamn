@@ -40,7 +40,7 @@ async fn gap_is_noted() {
     let container = service.holdings().unwrap().unwrap().containers["7"].id.clone();
     let run_alone = async || bench.docker("web").await.start(&container).await.unwrap();
     let notes = || {
-        let (lines, _) = output::tail(&service.dir().join("logs"), 50).unwrap();
+        let (lines, _) = output::tail(&service.dir().join("logs"), 50, &[]).unwrap();
         lines.iter().filter(|line| line.contains("output was not received")).count()
     };
     run_alone().await;

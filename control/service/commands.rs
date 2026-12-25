@@ -12,12 +12,13 @@ use super::{
         identity::{Number, Object},
     },
     replace,
-    spec::Spec,
+    spec::{Spec, secrets},
     store::{LockName, Record, Replacement, Service, Store},
     switch::{self, Purpose},
     wake::{self, Context},
 };
 use crate::{
+    build_text::patterns,
     model::{Failure, Request, Result},
     stream::Events,
 };
@@ -121,14 +122,22 @@ async fn obey(
         "vm reset" => reset(&context, openers, cancel).await,
         "vm delete" if request.forget => forget(&context, openers, cancel).await,
         "vm delete" => delete(&context, openers, request.purge, cancel).await,
-        "vm logs" => {
-            let logs = service.dir().join("logs");
-            let (lines, truncated) = output::tail(&logs, request.tail as usize)
-                .map_err(|error| Failure::new("operationFailed", format!("cannot read {}: {error}", logs.display())))?;
-            Ok(json!({"profile": name, "lines": lines, "truncated": truncated}))
-        }
+        "vm logs" => logs(service, request.tail as usize),
         _ => Err(Failure::new("unsupportedOperation", format!("{operation} is not for a service in a container engine"))),
     }
+}
+/// Without the values of `secretEnv` (requirement 12.13), so that they have to be
+/// known.
+fn logs(service: Service<'_>, lines: usize) -> Result<Value> {
+    let logs = service.dir().join("logs");
+    let failed = |why: String| Failure::new("operationFailed", why);
+    let definition = service.definition().and_then(|definition| definition.ok_or_else(|| switch::missing(service.name)));
+    let definition = definition.map_err(|failure| {
+        failed(format!("cannot tell what is a secret in {}, which is therefore not shown: {}", logs.display(), failure.message))
+    })?;
+    let (lines, truncated) = output::tail(&logs, lines, &patterns(secrets(&definition)))
+        .map_err(|error| failed(format!("cannot read {}: {error}", logs.display())))?;
+    Ok(json!({"profile": service.name, "lines": lines, "truncated": truncated}))
 }
 /// The definition file of `vm apply` and the service that it names.
 fn registration(request: &Request, until: Instant) -> Result<(apply::Request, String)> {

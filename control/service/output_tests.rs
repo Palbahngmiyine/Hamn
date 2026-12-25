@@ -127,7 +127,7 @@ fn a_link_is_neither_written_nor_read() {
     fs::write(&other, "other\n").unwrap();
     std::os::unix::fs::symlink(&other, logs.join("service.log")).unwrap();
     note(&logs, "x");
-    assert!(tail(&logs, 1).is_err());
+    assert!(tail(&logs, 1, &[]).is_err());
     assert_eq!(fs::read(&other).unwrap(), b"other\n");
 }
 
@@ -198,7 +198,7 @@ fn what_is_shown_is_bounded_and_has_no_secret() {
 #[test]
 fn the_last_lines_of_both_files() {
     let (_home, logs) = logs("o-tail");
-    let tail = |lines| super::tail(&logs, lines).unwrap();
+    let tail = |lines| super::tail(&logs, lines, &[]).unwrap();
     let texts = |lines: &[&str]| lines.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert_eq!(tail(5), (vec![], false), "no files");
     fs::create_dir(&logs).unwrap();
@@ -213,6 +213,27 @@ fn the_last_lines_of_both_files() {
     fs::write(logs.join("service.log"), b"\n\0a\xe2\x82b\xc3\xa9\n").unwrap();
     assert_eq!(tail(1), (texts(&["\u{fffd}a\u{fffd}\u{fffd}b\u{e9}"]), false));
     assert_eq!(tail(2).0[0], "thr");
+}
+
+/// Also one that the answer begins in the middle of, or that has a line break.
+#[test]
+fn the_last_lines_without_a_secret() {
+    let (_home, logs) = logs("o-tail-secret");
+    fs::create_dir(&logs).unwrap();
+    let write = |file: &str, text: &[u8]| fs::write(logs.join(file), text).unwrap();
+    let secrets = crate::build_text::patterns(vec![b"hunter2".to_vec(), b"one\ntwo".to_vec()]);
+    let tail = |lines| super::tail(&logs, lines, &secrets).unwrap();
+    write("service.previous.log", b"\tkey=hun");
+    write("service.log", b"ter2\x1b[0m\0\nhunter\none\ntwo\n");
+    let texts = ["\tkey=[redacted]\u{1b}[0m\u{fffd}", "hunter", "[redacted]"].map(str::to_owned).to_vec();
+    assert_eq!(tail(9), (texts, false));
+
+    write("service.previous.log", b"");
+    let mut text = b"hunter2".to_vec();
+    text.resize(TAIL_MAX + 4, b'x');
+    write("service.log", &text);
+    let (lines, truncated) = tail(9);
+    assert!(truncated && lines.len() == 1 && lines[0].starts_with('x'), "{}", &lines[0][..20]);
 }
 
 #[test]
@@ -236,7 +257,7 @@ fn the_size_counts_as_json_writes_it() {
     fs::create_dir(&logs).unwrap();
     fs::write(logs.join("service.previous.log"), vec![b'p'; TAIL_MAX]).unwrap();
     fs::write(logs.join("service.log"), "end\n").unwrap();
-    let (lines, truncated) = tail(&logs, 9).unwrap();
+    let (lines, truncated) = tail(&logs, 9, &[]).unwrap();
     assert!(truncated && lines.len() == 1 && lines[0].ends_with("ppend"));
     assert_eq!(serde_json::to_string(&lines[0]).unwrap().len() + 1, TAIL_MAX);
 }
@@ -259,7 +280,7 @@ fn it_is_read_while_it_is_written() {
         });
         let (mut read, deadline) = (0, std::time::Instant::now() + Duration::from_secs(20));
         while read < 300 && std::time::Instant::now() < deadline {
-            let Ok((lines, _)) = tail(&logs, 300) else { continue };
+            let Ok((lines, _)) = tail(&logs, 300, &[]) else { continue };
             // The last may be there in part, the first begins in a file that went.
             let numbers: Vec<u32> = lines.iter().skip(1).filter_map(|line| line.parse().ok()).collect();
             let whole = &numbers[..numbers.len().saturating_sub(1)];

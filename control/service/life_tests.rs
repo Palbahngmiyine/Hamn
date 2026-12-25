@@ -160,3 +160,21 @@ async fn an_apply_that_wrote_nothing_does_not_say_that_it_may_have() {
         assert_eq!((life.service().config().unwrap(), life.bench.engine.snapshot()), (config.clone(), there.clone()));
     }
 }
+
+/// Requirement 12.13. What the service prints is its own, and a value that was
+/// given to it as a secret can be in it.
+#[tokio::test]
+async fn the_logs_do_not_show_a_secret() {
+    let life = Life::new("l-logs", false).await;
+    let text = life.service().config().unwrap().unwrap();
+    let text = text.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]").replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk");
+    life.service().set_config(&text).unwrap();
+    std::fs::create_dir_all(life.service().dir().join("logs")).unwrap();
+    std::fs::write(life.service().dir().join("logs/service.log"), "begins\nkey=hunter2;\tok \u{1b}[1m\n").unwrap();
+    let told = life.run("logs").await.unwrap();
+    assert_eq!(told["lines"], json!(["begins", "key=[redacted];\tok \u{1b}[1m"]));
+    // Without its definition nobody can tell what has to be hidden.
+    std::fs::write(life.service().dir().join("config.yaml"), "{").unwrap();
+    let failure = life.run("logs").await.unwrap_err();
+    assert!(!failure.message.contains("hunter2") && failure.message.contains("logs"), "{}", failure.message);
+}

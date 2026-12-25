@@ -112,6 +112,11 @@ pub fn patterns(values: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 /// `secrets` is replaced, and no control character is left. A secret that
 /// starts within the limit has to be in `text` as a whole.
 pub fn redacted(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> String {
+    String::from_utf8_lossy(&hidden(text, secrets, limit)).chars().map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control()).collect()
+}
+/// The same with every other byte as it is.
+pub fn hidden(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> Vec<u8> {
     let mut hidden = vec![false; text.len()];
     for secret in secrets {
         for start in 0..(text.len() + 1).saturating_sub(secret.len()) {
@@ -128,8 +133,7 @@ pub fn redacted(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> String {
             shown.extend_from_slice(b"[redacted]");
         }
     }
-    String::from_utf8_lossy(&shown).chars().map(|c| if c == '\t' { ' ' } else { c })
-        .filter(|c| !c.is_control()).collect()
+    shown
 }
 
 /// The stderr of the Docker CLI.

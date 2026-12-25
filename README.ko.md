@@ -227,7 +227,7 @@ macOS와 다른 점:
   `command`, `args`, `connects`, `data`의 위치가 바뀌면 사라집니다. `vm reset`,
   `vm delete`, `docker container prune`, `docker system prune`을 실행해도 사라집니다.
 - `env`와 `secretEnv`의 값은 엔진을 쓸 수 있는 사람이면 누구나 `docker inspect`로 볼 수
-  있습니다.
+  있습니다. `vm logs`는 지금 설정된 `secretEnv`의 값을 서비스가 직접 출력했더라도 가립니다.
 - `rootGiB`와 `data.sizeGiB`는 적용되지 않습니다. Docker가 그 크기를 제한하지 않습니다.
   `cpus`는 엔진의 CPU 수를 넘을 수 없습니다. 적용되지 않는 설정은 `vm status`의
   `notApplied`에 나옵니다.
