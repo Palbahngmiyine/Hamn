@@ -321,16 +321,18 @@ async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&st
     });
     join_all(looks).await.into_iter().collect()
 }
-/// The recorded engines that are off, of those that may run something. Asks none.
+/// The recorded engines that are off, by all places that lead to them. Asks none.
 async fn off(engines: &Engines, known: &Known) -> BTreeMap<String, Look> {
-    let on = known.services.iter().filter(|service| !matches!(service.on, Ok(None)));
-    let holdings: BTreeMap<_, _> = on
-        .filter_map(|service| service.holdings.as_ref())
-        .map(|holdings| (&holdings.engine_id, &holdings.place))
-        .collect();
-    let looks = holdings.into_iter().map(|(id, place)| async move {
-        let is_off = tokio::time::timeout(OTHER, engines.is_off(place)).await;
-        matches!(is_off, Ok(Ok(true))).then(|| (id.clone(), Look::Off))
+    let looks = known.engines().into_iter().map(|(id, places)| async move {
+        let look = async {
+            for place in places {
+                if !matches!(engines.is_off(place).await, Ok(true)) {
+                    return None;
+                }
+            }
+            Some((id.to_owned(), Look::Off))
+        };
+        tokio::time::timeout(OTHER, look).await.ok().flatten()
     });
     join_all(looks).await.into_iter().flatten().collect()
 }
@@ -599,6 +601,10 @@ pub async fn foretell(
     spec: &Spec,
     limits: &policy::Limits,
 ) -> Option<std::result::Result<(), Value>> {
+    // As in `outlook`: no engine there has the kernel of this computer.
+    if service.store.system == System::Windows {
+        return None;
+    }
     let known = Known::read(service.store).ok()?;
     let looks = ask(engines, service.store, &known, None).await;
     would(service, spec, limits, &known, &looks, available()?)

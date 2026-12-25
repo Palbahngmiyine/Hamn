@@ -721,6 +721,7 @@ async fn an_outlook_on_windows_asks_nobody() {
     let (bench, wsl) = Bench::in_wsl("m-asks").await;
     bench.add("web", &bench.app, IDLE).await;
     let (requests, asked) = (bench.engine.requests().len(), wsl.asked.lock().unwrap().len());
-    assert!(outlook(&bench.engines, &bench.store, &["web".into()]).await.is_empty());
+    let told = outlook(&bench.engines, &bench.store, &["web".into()]).await;
+    assert!(told.wakes.is_empty() && told.running["web"].is_empty(), "no on-record: nothing runs");
     assert_eq!((bench.engine.requests().len(), wsl.asked.lock().unwrap().len()), (requests, asked));
 }

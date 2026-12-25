@@ -96,7 +96,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     if is_open && row["openedBy"] == json!(Kind::Resident) {
         warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start".into());
     }
-    warnings.extend(beside.as_deref());
+    warnings.extend(beside);
     if let Some(started) = started {
         let targets = started.targets.iter();
         let targets = targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message}));
