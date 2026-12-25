@@ -654,17 +654,19 @@ impl Work<'_> {
         } else {
             service.update_holdings(|holdings| holdings.place = first.place)?;
         }
-        let mut has_room = false;
+        let (mut replaces, mut tags) = (false, false);
         let made = async {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
-            has_room = true;
+            let there = engine.image(&next.tag).await.map_err(|fault| fault.failure("look for the tag of the image"))?;
+            tags = there.is_none_or(|there| there.id != next.spec.image_id);
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
+            replaces = true;
             self.make(&site, next, told).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
@@ -694,11 +696,14 @@ impl Work<'_> {
             objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
                 .await
                 .map_err(|fault| fault.failure("stop what was made"))?;
-            if has_room {
+            if replaces {
                 return objects::remove_all(engine, service, false, &mut told.left).await;
             }
-            // Nothing was made. What is there is of an earlier registration, and
-            // its files outside the data volume are only there.
+            // At most the tag was made. What else is there is of an earlier
+            // registration, and its files outside the data volume are only there.
+            if tags {
+                objects::untag(engine, service, &next.tag, &mut told.left).await?;
+            }
             told.left.extend(objects::own(engine, service).await?.into_iter().map(|(container, _)| {
                 let name = container.name.trim_start_matches('/');
                 format!("container {name}, which an earlier registration of service {} left, is stopped and stays", service.name)

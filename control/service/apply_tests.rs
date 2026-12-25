@@ -1596,6 +1596,45 @@ async fn a_first_start_without_room_removes_nothing_that_a_forget_left() {
     assert_eq!(data(&bench.engine, &bench).unwrap().len(), 2);
     assert!(!containers(&bench).contains(&web));
 }
+/// Whatever fails from the tag of the next image to the removal of the old
+/// container: only that tag was made, and it goes unless it was there before.
+#[tokio::test]
+async fn a_registration_that_replaced_nothing_yet_removes_nothing_that_a_forget_left() {
+    let run = async |(image, nth, when): (&str, usize, When)| {
+        let what = format!("{image} {nth} {when:?}");
+        let bench = Bench::new(&format!("a-left-{image}-{nth}-{when:?}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        applied(&bench, &file(DATA)).await.unwrap();
+        forgotten(&bench).await.unwrap();
+        let next = file(DATA).replace("reference: app", &format!("reference: {image}"));
+        let (before, asked) = (there(&bench), bench.engine.requests().len());
+        if nth > 0 {
+            bench.engine.fail("", nth, when, How::Status(500, "no space left"));
+        }
+        let answer = applied(&bench, &next).await;
+        let requests = bench.engine.requests()[asked..].to_vec();
+        bench.engine.mend();
+        if nth > 0 {
+            let (request, failure) = (&requests[nth - 1], answer.unwrap_err());
+            assert_eq!(there(&bench), before, "{what}: {request}: {}", failure.message);
+            assert!(!bench.store.service("web").unwrap().dir().exists(), "{what}");
+            applied(&bench, &next).await.unwrap();
+        }
+        requests
+    };
+    let mut runs = Vec::new();
+    for image in ["app", "other"] {
+        let requests = run((image, 0, When::Before)).await;
+        let position = |from: usize, part: &str| {
+            from + 1 + requests[from..].iter().position(|one| one.contains(part)).unwrap_or_else(|| panic!("{part}: {requests:#?}"))
+        };
+        let tag = position(0, "/tag?repo=hamn-service");
+        let removal = position(tag, "DELETE /containers/");
+        runs.extend((tag - 1..=removal).map(|nth| (image, nth, When::Before)));
+        runs.extend((tag - 1..removal).map(|nth| (image, nth, When::After)));
+    }
+    stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
+}
 /// It can have written data.
 #[tokio::test]
 async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {

@@ -29,7 +29,7 @@ use bollard::models::{
 };
 use futures_util::future::join_all;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::Ipv4Addr,
     time::Duration,
 };
@@ -747,18 +747,8 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec], left: &mu
     let removing = |fault: Fault| fault.failure("remove the tag of an image");
     let mut kept_tags: Vec<_> = keep.iter().filter_map(|spec| names.image_tag(&spec.image_id)).collect();
     for tag in engine.tags(&names.image_repository()).await.map_err(removing)? {
-        if !names.owns_image_tag(&tag) || kept_tags.contains(&tag) {
-            continue;
-        }
-        match engine.drop_tag(&tag, |id| built.contains(id)).await {
-            Ok(None) => {}
-            // A container of the user needs the image, whose last name it is. The
-            // record stays with it, so that a later sweep can take both.
-            Err(Fault::Refused { status: 409, .. }) => kept_tags.push(tag),
-            Ok(Some(why)) => {
-                left.push(format!("the tag {tag} stays, since the image may have no other name: {why}"));
-            }
-            Err(fault) => return Err(removing(fault)),
+        if names.owns_image_tag(&tag) && !kept_tags.contains(&tag) && drop_tag(engine, &tag, &built, left).await? {
+            kept_tags.push(tag);
         }
     }
     let is_kept = |id: &String| names.image_tag(id).is_some_and(|tag| kept_tags.contains(&tag));
@@ -766,6 +756,28 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec], left: &mu
         service.update_holdings(|holdings| holdings.built_images.retain(is_kept))?;
     }
     Ok(())
+}
+/// Takes back one tag and the record of its image.
+pub async fn untag(engine: &Engine, service: Service<'_>, tag: &str, left: &mut Vec<String>) -> Result<()> {
+    let built = service.holdings()?.map(|holdings| holdings.built_images).unwrap_or_default();
+    let is_its = |id: &String| service.names().image_tag(id).is_some_and(|its| its == tag);
+    if !drop_tag(engine, tag, &built, left).await? && built.iter().any(is_its) {
+        service.update_holdings(|holdings| holdings.built_images.retain(|id| !is_its(id)))?;
+    }
+    Ok(())
+}
+/// `true`: a container of the user needs the image, whose last name it is. The
+/// record stays with it then, so that a later sweep can take both.
+async fn drop_tag(engine: &Engine, tag: &str, built: &BTreeSet<String>, left: &mut Vec<String>) -> Result<bool> {
+    match engine.drop_tag(tag, |id| built.contains(id)).await {
+        Ok(None) => Ok(false),
+        Err(Fault::Refused { status: 409, .. }) => Ok(true),
+        Ok(Some(why)) => {
+            left.push(format!("the tag {tag} stays, since the image may have no other name: {why}"));
+            Ok(false)
+        }
+        Err(fault) => Err(fault.failure("remove the tag of an image")),
+    }
 }
 /// The record of a container that is gone, and the volumes without a name that
 /// it may have left: `docker container prune` does not take them. One that a
