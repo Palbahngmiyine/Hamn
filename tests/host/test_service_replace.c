@@ -915,13 +915,18 @@ static void every_step_of(int (*command)(const char *), enum fault fault)
         "service_definition_save", "operation.json", WORLD_SWEEP, NULL };
     alarm(600);
     ending = command;
-    int stride = getenv("HAMN_TEST_ALL_STEPS") ? 1 : 4;
-    int chosen = 1 + (int)choose((unsigned)stride);
-    while (end_once(chosen, fault, (enum state)choose(STATES))) {
+    /* All of the steps come in all of the states: some leave nothing to see
+     * when the service was stopped before. */
+    int all = getenv("HAMN_TEST_ALL_STEPS") != NULL, stride = all ? 1 : 4;
+    for (int state = 0; state < (all ? STATES : 1); state++) {
+        int chosen = 1 + (int)choose((unsigned)stride);
+        while (end_once(chosen, fault,
+                        (enum state)(all ? state : (int)choose(STATES)))) {
+            remove_service();
+            chosen += stride;
+        }
         remove_service();
-        chosen += stride;
     }
-    remove_service();
     /* Without a fault a command goes through everything that design 6.5 names,
      * so none of that was left out before. */
     REQUIRE(end_once(INT_MAX, fault, STATE_AWAKE) == 0);
