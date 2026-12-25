@@ -80,8 +80,10 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
         }),
     };
     let mut warnings = still_running(&context.name, &row);
-    // Requirement 14.2.
-    if row["openedBy"] == json!(Kind::Resident) {
+    // Requirement 14.2. Of an address that is not open the record names who
+    // opened it last.
+    let is_open = row["state"] != "stopped" && row["state"] != "closed";
+    if is_open && row["openedBy"] == json!(Kind::Resident) {
         warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start".into());
     }
     if let Some(started) = started {

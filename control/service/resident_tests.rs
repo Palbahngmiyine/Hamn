@@ -357,6 +357,7 @@ mod process {
             assert_eq!(row["state"], "closed");
             let told = if engine_is_on { name.as_str() } else { "was not checked" };
             assert!(row["warnings"].to_string().contains(told), "{row}");
+            assert!(!row["warnings"].to_string().contains("keeps this address open"), "{row}");
         }
     }
 
