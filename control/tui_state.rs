@@ -504,7 +504,13 @@ impl State {
     }
     pub fn save_browser(&mut self) {
         if self.native.is_some() {
-            self.browser = Some(self.snapshot());
+            let mut browser = self.snapshot();
+            // No Docker environment has a profile there: it is the name of the
+            // service that was opened last, and nothing would be restored.
+            if CURRENT != Platform::MacVm {
+                browser.request.profile = None;
+            }
+            self.browser = Some(browser);
         }
     }
     fn snapshot(&self) -> Browser {
@@ -2781,6 +2787,26 @@ mod tests {
                     assert!(state.request.profile.is_none() && !state.vm_panel());
                     assert_eq!(state.native.unwrap().args, before);
                 }
+            }
+
+            /// Enter in the panel leaves the service's name in the request. A
+            /// Docker query that is typed after that comes back all the same.
+            #[test]
+            fn a_query_typed_after_a_service_was_opened_comes_back_from_the_panel() {
+                let mut state = panel(json!([container_row("web", json!({}))]));
+                state.enter().unwrap();
+                state.native = Some(crate::native::parse("ps --filter label=app", &state).unwrap());
+                let typed = state.native.clone().unwrap().args;
+                state.accept(Ok(json!([{"ID": "a"}, {"ID": "b"}])));
+                state.detail = None;
+                state.selected = Some(1);
+                state.save_browser();
+                state.native = None;
+                state.view("vm").unwrap();
+                state.return_to_browser();
+                assert_eq!(state.native.unwrap().args, typed);
+                assert_eq!(state.selected, Some(1));
+                assert!(state.request.profile.is_none());
             }
 
             #[test]
