@@ -465,8 +465,9 @@ pub fn host(store: &Store) -> Host {
 /// other.
 pub fn not_valid(error: policy::Error) -> Failure {
     match error {
-        policy::Error::Invalid(reason) => Failure::new("configurationInvalid", reason),
-        policy::Error::NotStorable(reason) => Failure::new("configurationInvalid", reason),
+        policy::Error::Invalid(reason) | policy::Error::NotStorable(reason) | policy::Error::DockerVm(reason) => {
+            Failure::new("configurationInvalid", reason)
+        }
         policy::Error::NoMemory => Failure::new("operationFailed", "out of memory"),
     }
 }

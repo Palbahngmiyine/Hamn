@@ -134,7 +134,9 @@ static int parse(struct service_definition *definition)
     has_no_value(reason);
     if (rc != 0) {
         static const struct service_definition empty;
-        REQUIRE(rc == -1 && error == EINVAL && reason[0]);
+        int is_docker = strstr(document.text, "\nkind: Profile\n") != NULL;
+        REQUIRE(rc == -1 && error == (is_docker ? ENOTSUP : EINVAL) &&
+                reason[0]);
         REQUIRE(memcmp(definition, &empty, sizeof(empty)) == 0);
         for (const char *cursor = reason; *cursor; cursor++)
             REQUIRE(*cursor >= 0x20 && *cursor < 0x7f);

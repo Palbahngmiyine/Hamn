@@ -124,6 +124,29 @@ async fn target_is_reached_while_starting() {
     until("the answer of db", async || bench.container("web").1.iter().any(|line| line.starts_with("db said"))).await;
 }
 
+/// Requirement 11.2: each one wakes the next. `end` connects to nothing.
+#[tokio::test]
+async fn a_target_wakes_its_own_target() {
+    let bench = Bench::new("d-chain").await;
+    let to = |name: &str| Image {
+        app: App { connects: vec![(name.into(), b"select".to_vec())], ..App::default() },
+        ..Image::default()
+    };
+    let (web, db) = (bench.engine.image("web", to("db")), bench.engine.image("db", to("end")));
+    bench.add("end", &bench.app, "idleSeconds: 60").await;
+    bench.add("db", &db, "idleSeconds: 60\nconnects: [end]").await;
+    let web = bench.add("web", &web, "idleSeconds: 60\nconnects: [db]").await;
+    for name in ["end", "db", "web"] {
+        bench.open(name).await;
+    }
+    assert!(bench.busy().is_empty());
+    let _client = client(web).await.unwrap();
+    for (name, said) in [("web", "db said"), ("db", "end said")] {
+        until(said, async || bench.container(name).1.iter().any(|line| line.starts_with(said))).await;
+    }
+    assert!(["end", "db", "web"].iter().all(|name| bench.container(name).0));
+}
+
 /// The wait for db is longer than what is left of the deadline of web.
 #[tokio::test]
 async fn target_wait_stops_the_deadline() {

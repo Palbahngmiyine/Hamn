@@ -162,7 +162,8 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     }
     let name = match Definition::parse(HOST, &definition) {
         Ok(definition) => definition.name().to_owned(),
-        Err(Error::Invalid(_)) if is_docker_vm(&definition) => {
+        // Requirement 13.15.
+        Err(Error::DockerVm(_)) => {
             return Err(Failure::new(
                 "unsupportedOnPlatform",
                 format!("{file} has kind: Profile, a Docker VM, which Hamn makes only on macOS; a service has kind: Service"),
@@ -176,12 +177,6 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     }
     let folder = path.parent().unwrap_or(&path).to_owned();
     Ok((apply::Request { definition, folder, dry_run: request.dry_run, start: request.start, until }, name))
-}
-
-/// Requirement 13.15. The parser of definitions refuses every other kind alike.
-fn is_docker_vm(definition: &[u8]) -> bool {
-    let root = serde_yaml::from_slice::<serde_yaml::Value>(definition);
-    root.is_ok_and(|root| root.get("kind").and_then(|kind| kind.as_str()) == Some("Profile"))
 }
 
 pub async fn start(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {

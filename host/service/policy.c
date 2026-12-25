@@ -66,6 +66,8 @@ static hamn_policy_status status_of(int error)
         return HAMN_POLICY_NO_MEMORY;
     if (error == EILSEQ || error == EOVERFLOW)
         return HAMN_POLICY_NOT_STORABLE;
+    if (error == ENOTSUP)
+        return HAMN_POLICY_DOCKER_VM;
     return HAMN_POLICY_INVALID;
 }
 

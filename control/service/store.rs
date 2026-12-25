@@ -470,7 +470,9 @@ fn failed(doing: &str, path: &Path, error: io::Error) -> Failure {
 }
 fn why(error: &policy::Error) -> String {
     match error {
-        policy::Error::Invalid(reason) | policy::Error::NotStorable(reason) => reason.clone(),
+        policy::Error::Invalid(reason) | policy::Error::NotStorable(reason) | policy::Error::DockerVm(reason) => {
+            reason.clone()
+        }
         policy::Error::NoMemory => "out of memory".into(),
     }
 }
