@@ -232,6 +232,16 @@ pub struct Operation {
     pub time_ms: i64,
     /// When the user last wanted it off. Every other writer keeps it.
     pub stopped_ms: Option<i64>,
+    /// `None` while it runs, and in a record of before this member.
+    #[serde(default)]
+    pub end: Option<End>,
+}
+/// As on macOS: 0 and no text, 130 after a cancellation, else 1.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct End {
+    pub exit_code: i32,
+    pub error: String,
 }
 
 impl LockName {

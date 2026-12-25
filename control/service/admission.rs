@@ -34,6 +34,15 @@ use tokio_util::sync::CancellationToken;
 /// How long an engine has that nobody needs for this start.
 const OTHER: Duration = Duration::from_secs(2);
 
+/// Whether a service may start, and else the refusal.
+pub type Verdict = std::result::Result<Memory, Value>;
+/// What it was judged by, as in a refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub total_mib: Option<u64>,
+    pub running_mib: Option<u64>,
+}
+
 /// The lock is held until this is dropped: when the engine says that the
 /// container runs, or the start has failed. Dropped before `keep`, it also
 /// removes the on-record: nothing was started.
@@ -92,7 +101,7 @@ pub async fn look(
     site: &Site,
     spec: &Spec,
     limits: &policy::Limits,
-) -> Result<std::result::Result<(), Value>> {
+) -> Result<Verdict> {
     let _alone = if site.kernel.here {
         None
     } else {
@@ -115,7 +124,7 @@ async fn judge(
     site: &Site,
     spec: &Spec,
     limits: &policy::Limits,
-) -> Result<std::result::Result<(), Value>> {
+) -> Result<Verdict> {
     let known = Known::read(service.store)?;
     let id = site.described.id.as_str();
     let (own, others) =
@@ -321,7 +330,7 @@ fn weigh(
     known: &Known,
     ground: &Ground<'_>,
     others: &BTreeMap<String, Look>,
-) -> Result<std::result::Result<(), Value>> {
+) -> Result<Verdict> {
     let own: Vec<_> = ground.running.iter().map(Runs::counted).collect();
     let mut rows: Vec<_> = own.iter().filter(|runs| !(runs.owned && runs.service == service.name)).map(row).collect();
 
@@ -391,7 +400,7 @@ fn decide(
     limits: &policy::Limits,
     measured: &Measured,
     running: &[Row],
-) -> std::result::Result<(), Value> {
+) -> Verdict {
     let pressure = measured.pressure.map(|pressure| match pressure {
         accounting::Pressure::Normal => (policy::Pressure::Normal, "normal"),
         accounting::Pressure::Critical => (policy::Pressure::Critical, "critical"),
@@ -407,7 +416,7 @@ fn decide(
     };
     let reasons = limits.refusals(&snapshot, spec.wanted.memory_mib);
     if reasons.is_empty() {
-        return Ok(());
+        return Ok(Memory { total_mib: measured.total_mib, running_mib: measured.running_mib });
     }
     let values = json!({
         "memoryPressure": pressure.map(|(_, word)| word),
@@ -481,7 +490,7 @@ pub fn sentence(refusal: &Value) -> String {
 pub struct Outlook {
     /// What a wake would be told now. Absent: that cannot be judged without a
     /// helper.
-    pub wakes: BTreeMap<String, std::result::Result<(), Value>>,
+    pub wakes: BTreeMap<String, Verdict>,
     /// The containers that run all the same, mostly none (requirement 13.11).
     /// Absent: something may run, and its engine did not tell.
     pub running: Names,
@@ -519,7 +528,7 @@ pub async fn foretell(
     service: Service<'_>,
     spec: &Spec,
     limits: &policy::Limits,
-) -> Option<std::result::Result<(), Value>> {
+) -> Option<Verdict> {
     let known = Known::read(service.store).ok()?;
     let looks = ask(engines, service.store, &known, None).await;
     would(service, spec, limits, &known, &looks, available()?)
@@ -531,7 +540,7 @@ fn would(
     known: &Known,
     looks: &BTreeMap<String, Look>,
     available_bytes: u64,
-) -> Option<std::result::Result<(), Value>> {
+) -> Option<Verdict> {
     let holdings = service.holdings().ok()??;
     // Another kernel can only be asked from inside of its engine.
     holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;

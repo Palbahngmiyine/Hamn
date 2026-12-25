@@ -135,7 +135,8 @@ async fn two_engines(live: Arc<Live>, places: [Place; 2], second: PathBuf, away:
         let seen = outlook(&Engines::default(), &live.home.store, &names).await.wakes;
         println!("outlook of {} in {:?}", seen.len(), begun.elapsed());
         assert_eq!(rows(seen["db"].as_ref().unwrap_err()), rows(&refusal));
-        assert_eq!((seen.get("near"), seen.get("far")), (Some(&Ok(())), (!silent).then_some(&Ok(()))));
+        let admitted = |name: &str| seen.get(name).map(Verdict::is_ok);
+        assert_eq!((admitted("near"), admitted("far")), (Some(true), (!silent).then_some(true)));
         assert!(live.service("db").read::<On>(Record::On).unwrap().is_none());
     }
 }

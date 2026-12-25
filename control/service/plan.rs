@@ -154,7 +154,7 @@ pub async fn plan(
         Err(wrong) => refused(wrong.message),
         Ok(_) if about.moves => None,
         Ok(settings) => match admission::foretell(&context.engines, service, &spec, &settings.limits).await {
-            Some(Ok(())) => Some(String::new()),
+            Some(Ok(_)) => Some(String::new()),
             Some(Err(refusal)) => refused(admission::sentence(&refusal)),
             None => None,
         },

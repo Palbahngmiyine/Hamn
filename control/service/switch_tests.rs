@@ -31,6 +31,28 @@ async fn looks_again_under_the_lock() {
     assert_eq!(bench.container("web").1.len(), 1);
 }
 
+/// The codes and texts of `operation_finish` in host/core/operation.c.
+#[test]
+fn an_operation_that_ended_has_its_exit_code() {
+    let home = TestHome::new("s-end");
+    home.add("web", TestHome::CONFIG);
+    let service = home.store.service("web").unwrap();
+    let end = |result: Result<()>| {
+        note(service, "vm stop", "waiting").unwrap();
+        assert!(service.operation().end.is_none(), "it runs");
+        ended(service, &result);
+        let operation = service.operation();
+        let end = operation.end.unwrap();
+        (operation.status, end.exit_code, end.error)
+    };
+    let failed = |code: &str| Err(Failure::new(code, "why"));
+    let told = |status: &str, code, error: &str| (status.to_owned(), code, error.to_owned());
+    assert_eq!(end(Ok(())), told("completed", 0, ""));
+    assert_eq!(end(failed("cancelled")), told("cancelled", 130, "why"));
+    assert_eq!(end(failed("outcomeUnknown")), told("outcomeUnknown", 1, "why"));
+    assert_eq!(end(failed("operationFailed")), told("failed", 1, "why"));
+}
+
 #[tokio::test]
 async fn stop_wins() {
     let bench = Bench::new("s-stop").await;

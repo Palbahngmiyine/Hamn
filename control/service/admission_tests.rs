@@ -77,7 +77,7 @@ fn a_service_without_a_record_has_the_defaults() {
 const NOTHING: Measured =
     Measured { total_mib: None, running_mib: None, pressure: None, left_mib: None, windows_left_mib: None };
 
-fn judged(label: &str, measured: Measured) -> std::result::Result<(), Value> {
+fn judged(label: &str, measured: Measured) -> Verdict {
     let home = TestHome::new(label);
     home.add("web", TestHome::CONFIG);
     let spec = home.store.service("web").unwrap().spec().unwrap().unwrap();
@@ -475,7 +475,7 @@ async fn one_that_goes_to_sleep_meanwhile_refuses_nobody() {
         bench.engine.release();
     };
     let (judged, ()) = tokio::join!(asked(&bench, "db"), sleeps);
-    assert_eq!(judged.unwrap(), Ok(()));
+    assert!(judged.unwrap().is_ok());
 }
 
 /// The helper that reads the memory has one name for each service, and a wake
@@ -502,7 +502,7 @@ async fn a_look_does_not_disturb_a_wake() {
         meanwhile
     };
     let (judged, meanwhile) = tokio::join!(look(&context.engines, service, &site, &spec, &limits), ends);
-    assert_eq!(judged.unwrap(), Ok(()));
+    assert!(judged.unwrap().is_ok());
     assert_eq!((meanwhile, helpers()), (before, before + 1));
 }
 
@@ -607,9 +607,14 @@ async fn an_outlook_changes_nothing() {
         return;
     }
     assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "far", "other"]);
-    assert_eq!((&seen["db"], &seen["far"]), (&Ok(()), &Ok(())));
+    assert!(seen["db"].is_ok() && seen["far"].is_ok(), "{seen:?}");
     let refusal = seen["other"].as_ref().unwrap_err();
     assert_eq!((&refusal["reasons"], &refusal["runningProfiles"]), (&json!(["memory"]), &json!([row("web", 128, true)])));
+
+    // As on macOS the numbers are there also when nothing speaks against a wake.
+    let rows = crate::service::view::list(&bench.store, &engines, &bench.openers).await.unwrap();
+    let wake = rows.as_array().unwrap().iter().find(|row| row["name"] == "db").unwrap()["wake"].clone();
+    assert_eq!(wake, json!({"admitted": true, "reasons": [], "runningMemoryMiB": 128, "totalMemoryMiB": 256}));
 
     // One that does not answer costs only its own services.
     second.fail("GET /version", 1, When::Before, How::Hold);

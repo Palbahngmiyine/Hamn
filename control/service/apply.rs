@@ -552,11 +552,7 @@ impl Work<'_> {
         if let Some(started) = started {
             answer["started"] = (started.launched || action != "none").into();
             answer["address"] = json!(started.address);
-            answer["startedTargets"] = started
-                .targets
-                .iter()
-                .map(|(name, result, message)| json!({"name": name, "result": result, "message": message}))
-                .collect();
+            started.tell_targets(&mut answer);
             warnings.extend(started.warnings);
         }
         Ok((answer, warnings))

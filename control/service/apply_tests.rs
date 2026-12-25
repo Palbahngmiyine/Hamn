@@ -1284,6 +1284,18 @@ async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
     assert!(data(&bench.engine, &bench).is_some());
 }
 
+/// As on macOS, whose scripts are to work here: it is there only with a service
+/// that `connects` names.
+#[tokio::test]
+async fn started_targets_are_told_when_there_are_some() {
+    let bench = Bench::new("a-targets").await;
+    let answer = started(&bench, &open_file(free_address(), "")).await.unwrap();
+    assert!(answer["started"] == true && answer.get("startedTargets").is_none(), "{answer}");
+    bench.add("db", &bench.app, "").await;
+    let answer = started(&bench, &open_file(free_address(), "  connects: [db]\n")).await.unwrap();
+    assert_eq!(answer["startedTargets"], json!([{"name": "db", "result": "ready", "message": null}]));
+}
+
 /// Once, and only when there is something that an earlier version can miss.
 #[tokio::test]
 async fn a_replacement_says_that_the_data_stay() {

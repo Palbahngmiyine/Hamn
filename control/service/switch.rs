@@ -13,7 +13,7 @@ use super::{
     output,
     policy::Listen,
     spec::{self, Spec},
-    store::{LockName, Outcome, Record, Service, Start},
+    store::{End, LockName, Outcome, Record, Service, Start},
     wake::{self, Context},
 };
 use crate::{
@@ -57,15 +57,24 @@ pub struct Started {
 }
 
 impl Started {
+    /// Adds `startedTargets` to an answer, as on macOS only when `connects` names
+    /// a service.
+    pub fn tell_targets(&self, answer: &mut Value) {
+        let targets = self.targets.iter();
+        let targets: Vec<_> =
+            targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message})).collect();
+        if !targets.is_empty() {
+            answer["startedTargets"] = targets.into();
+        }
+    }
     /// A failure as macOS has it: beside its own details what became of the
     /// targets, and the warnings.
     fn beside(self, mut failure: Failure) -> Failure {
-        let targets = self.targets.into_iter();
-        let targets: Vec<_> =
-            targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message})).collect();
-        for (member, told) in [("startedTargets", targets), ("warnings", self.warnings.into_iter().map(Value::from).collect())] {
-            if !told.is_empty() {
-                failure.details.get_or_insert_with(|| json!({}))[member] = told.into();
+        if !self.targets.is_empty() || !self.warnings.is_empty() {
+            let details = failure.details.get_or_insert_with(|| json!({}));
+            self.tell_targets(details);
+            if !self.warnings.is_empty() {
+                details["warnings"] = self.warnings.into();
             }
         }
         failure
@@ -576,6 +585,7 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
     service.update_operation(|record| {
         (record.schema_version, record.operation, record.phase, record.status) =
             (1, operation.into(), phase.into(), "running".into());
+        record.end = None;
         if is_a_stop(operation) {
             record.stopped_ms = Some(super::clock::wall_ms());
         }
@@ -583,15 +593,16 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
 }
 /// The end of it. Only a report, so a full disk does not change the answer.
 pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
-    let status = match result {
-        Ok(_) => "completed",
-        Err(failure) => match failure.code.as_str() {
-            "cancelled" => "cancelled",
-            "outcomeUnknown" => "outcomeUnknown",
-            _ => "failed",
-        },
+    let (status, exit_code) = match result.as_ref().map_err(|failure| failure.code.as_str()) {
+        Ok(_) => ("completed", 0),
+        Err("cancelled") => ("cancelled", 130),
+        Err("outcomeUnknown") => ("outcomeUnknown", 1),
+        Err(_) => ("failed", 1),
     };
-    if let Err(failure) = service.update_operation(|record| record.status = status.into()) {
+    let error = result.as_ref().err().map(|failure| failure.message.clone()).unwrap_or_default();
+    if let Err(failure) =
+        service.update_operation(|record| (record.status, record.end) = (status.into(), Some(End { exit_code, error })))
+    {
         crate::query_process::report(failure.message);
     }
 }
