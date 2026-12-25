@@ -305,7 +305,12 @@ impl<'a> Home<'a> {
         numbers.filter_map(of_hamn).collect()
     }
     pub fn signal(&self, mode: &str, signal: i32) -> usize {
-        let of_mode = |process: &&(i32, String)| process.1 == mode;
+        self.signal_each(&[mode], signal)
+    }
+    /// From one look at the processes: the end of a run starts a clean-up, which
+    /// is not there yet for this.
+    pub fn signal_each(&self, modes: &[&str], signal: i32) -> usize {
+        let of_mode = |process: &&(i32, String)| modes.contains(&process.1.as_str());
         let processes = self.processes();
         processes
             .iter()

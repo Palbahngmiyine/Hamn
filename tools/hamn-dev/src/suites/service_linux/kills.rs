@@ -141,7 +141,7 @@ fn sleep_is_killed(lab: &Lab, lane: &mut Lane) {
         let hold = home.proxy().hold(nth, at, "");
         let line = hold.reached(|| home.is_asleep())?;
         // The last ones are of the clean-up that systemd runs after every end.
-        let killed = home.signal("service-run", libc::SIGKILL) + home.signal("service-clean", libc::SIGKILL);
+        let killed = home.signal_each(&["service-run", "service-clean"], libc::SIGKILL);
         assert_eq!(killed, 1, "{line}");
         thread::sleep(LATE);
         drop(hold);
