@@ -238,6 +238,11 @@ impl FakeEngine {
         self.info("DockerRootDir", json!(format!("/var/lib/docker/{first}.{first}")));
         self.core.state().first_id = first;
     }
+    /// As an engine of another version might: `Engine` knows no empty image of Hamn
+    /// that is made from now on.
+    pub fn shows_empty_images_otherwise(&self) {
+        self.core.state().hides_empty_images = true;
+    }
     /// A member of `/version`.
     pub fn version(&self, member: &str, value: Value) {
         self.core.state().version[member] = value;
@@ -461,6 +466,8 @@ struct State {
     /// Who root of a container is on the computer. All owners here are those
     /// that the computer sees, as in the answers of the engine.
     first_id: u64,
+    /// `FakeEngine::shows_empty_images_otherwise`.
+    hides_empty_images: bool,
     /// ID to how often a container has ended, and how the last time; also of
     /// one that is gone.
     ends: BTreeMap<String, (usize, i64)>,
@@ -1347,6 +1354,7 @@ impl State {
             networks: vec![network("bridge", "172.17.0.0/16"), network("host", ""), network("none", "")],
             volumes: BTreeMap::new(),
             first_id: 0,
+            hides_empty_images: false,
             ends: BTreeMap::new(),
             says: BTreeMap::new(),
             apart: true,
@@ -1898,7 +1906,8 @@ impl State {
         let id = format!("sha256:{}", self.id("import"));
         self.images.iter_mut().for_each(|image| image.names.retain(|there| *there != tag));
         let labels = BTreeMap::from([(name.into(), value.into())]);
-        let image = Image { has_command: false, labels, is_import_of_nothing: true, ..Image::default() };
+        let is_import_of_nothing = !self.hides_empty_images;
+        let image = Image { has_command: false, labels, is_import_of_nothing, ..Image::default() };
         self.images.push(Stored { id: id.clone(), names: vec![tag], image, helper: false });
         Ok(told(200, json!({"status": id})))
     }

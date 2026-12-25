@@ -462,6 +462,10 @@ mod process {
         sleep(Duration::from_millis(300)).await;
         bench.engine.on();
         ends_without_a_connection(&bench).await;
+        // The last that the process writes. The folder can go then.
+        let log = bench.store.service("web").unwrap().dir().join("logs/service.log");
+        let is_told = async || std::fs::read_to_string(&log).is_ok_and(|log| log.contains("output was not received"));
+        until("its log says so", is_told).await;
     }
 
     /// `answered` gives up on a service that sleeps, from 5 s on.

@@ -8,7 +8,7 @@
 use super::{
     address::Openers,
     admission::{self, Settings},
-    engine::{Described, Engine, Fault, Image, Reach},
+    engine::{Container, Described, Engine, Fault, Image, Reach},
     image::{Chosen, Ours},
     folders, image,
     objects::{self, GRACE, Probes, Volume},
@@ -550,6 +550,11 @@ fn built_images(store: &Store, name: &str, engine_id: &str) -> Result<Vec<Ours>>
     }
     Ok(built)
 }
+/// For `Told::left`: nobody else says it, whatever becomes of the registration.
+fn gone(service: Service<'_>, container: &Container, what: &str) -> String {
+    let name = container.name.trim_start_matches('/');
+    format!("container {name}, which an earlier registration of service {} left, {what}, with the files that were only in it", service.name)
+}
 fn first_holdings(store: &Store, place: Place, engine_id: String) -> Holdings {
     Holdings {
         schema_version: 1,
@@ -760,8 +765,15 @@ impl Work<'_> {
         let is_replaced = elsewhere.is_some_and(|other| other.place == first.place);
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
-            // A network, which `same_engine` does not look for.
-            objects::remove_all(&wake::reach(context).await?.0, service, false, &mut told.left).await?;
+            let other = wake::reach(context).await?.0;
+            // What was made since `same_engine` has looked, and a network, which that
+            // does not look for.
+            let made = objects::own(&other, service).await?;
+            let removed = objects::remove_all(&other, service, false, &mut told.left).await;
+            let what = if removed.is_ok() { "is removed" } else { "may be removed" };
+            let ran = made.iter().filter(|(container, _)| container.was_started);
+            told.left.extend(ran.map(|(container, _)| gone(service, container, what)));
+            removed?;
         }
         let before = service.holdings()?;
         if was.is_none() || elsewhere.is_some() {
@@ -797,6 +809,9 @@ impl Work<'_> {
         // before.
         let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
         let Err(failure) = made else {
+            // Nothing is lost with one that never ran, as after a killed `vm apply`.
+            let ran = earlier.iter().filter(|(one, number)| one.was_started && *number != next.spec.number);
+            told.left.extend(ran.map(|(container, _)| gone(service, container, "is removed")));
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
                 let (name, volume) = (service.name, service.names().name(&Object::Volume));
                 let place = Reach::Place(elsewhere.place.clone());
@@ -839,11 +854,8 @@ impl Work<'_> {
                 Ok(there) => (there.iter().map(|(container, _)| container.id.as_str()).collect(), "is removed"),
                 Err(_) => (Vec::new(), "may be removed"),
             };
-            let gone = earlier.iter().filter(|(container, _)| sweeps && !is_there.contains(&container.id.as_str()));
-            told.left.extend(gone.map(|(container, _)| {
-                let name = container.name.trim_start_matches('/');
-                format!("container {name}, which an earlier registration of service {} left, {removed}, with the files that were only in it", service.name)
-            }));
+            let lost = earlier.iter().filter(|(container, _)| sweeps && !is_there.contains(&container.id.as_str()));
+            told.left.extend(lost.map(|(container, _)| gone(service, container, removed)));
             let there = there?;
             if replaces {
                 return objects::remove_all(engine, service, false, &mut told.left).await;

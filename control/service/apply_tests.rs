@@ -661,12 +661,15 @@ async fn a_kill_between_the_two_steps_of_a_tag_leaves_no_empty_image() {
 }
 /// Requirement 12.17: the engine can do late what a killed command asked for. The
 /// next one has given the tag back to the image of the user by then, and it is the
-/// only name that this has.
+/// only name that this has. Also with an engine whose empty image Hamn does not know.
 #[tokio::test]
 async fn a_late_removal_of_an_empty_image_takes_no_image_of_the_user() {
     const REMOVAL: &str = "DELETE /images/";
-    for way in ["delete", "apply"] {
-        let bench = Bench::new(&format!("a-late-{way}")).await;
+    for (way, is_known) in [("delete", true), ("apply", true), ("delete", false)] {
+        let bench = Bench::new(&format!("a-late-{way}-{is_known}")).await;
+        if !is_known {
+            bench.engine.shows_empty_images_otherwise();
+        }
         let other = bench.engine.image("other", FakeImage::default());
         let text = file("").replace("reference: app", &format!("reference: \"{}\"", bench.app));
         applied(&bench, &text).await.unwrap();
@@ -1821,6 +1824,110 @@ async fn a_registration_that_fails_after_the_old_container_says_that_it_is_gone(
     assert!(last > removal, "{requests:#?}");
     let runs = (removal..=last).flat_map(|nth| [(nth, When::Before), (nth, When::After)]).skip(1);
     stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
+}
+/// The container of `web`, as a sentence names it.
+fn own_container(bench: &Bench) -> String {
+    let name = containers(bench).into_iter().find(|name| name.contains(".web.service.")).unwrap();
+    name.trim_start_matches('/').to_owned()
+}
+fn says_that_it_is_gone(told: &str, name: &str) {
+    let sentence = format!(
+        "container {name}, which an earlier registration of service web left, is removed, with the files that were only in it"
+    );
+    assert_eq!(told.matches(&sentence).count(), 1, "{sentence:?} is not once in: {told}");
+}
+/// The same when nothing fails. A container that never ran has no such files.
+#[tokio::test]
+async fn a_registration_says_that_the_old_container_is_gone() {
+    for has_run in [true, false] {
+        let bench = Bench::new(&format!("a-replaced-{has_run}")).await;
+        let first = if has_run { started(&bench, &file(DATA)).await } else { applied(&bench, &file(DATA)).await };
+        first.unwrap();
+        let name = own_container(&bench);
+        forgotten(&bench).await.unwrap();
+        let told = warnings(&applied(&bench, &file(DATA)).await.unwrap());
+        assert_ne!(own_container(&bench), name);
+        if has_run {
+            says_that_it_is_gone(&told, &name);
+        } else {
+            assert!(!told.contains(&name), "{told}");
+        }
+    }
+}
+/// The registration was taken back, and the old container stays gone.
+#[tokio::test]
+async fn a_first_start_that_loses_its_room_says_that_the_old_container_is_gone() {
+    let bench = beside_db("a-room-gone").await;
+    started(&bench, &file(DATA)).await.unwrap();
+    let name = own_container(&bench);
+    forgotten(&bench).await.unwrap();
+    let failure = without_room(&bench, true).await;
+    says(&failure.message, &["service web was not registered, and what was made for it is removed"]);
+    assert!(!containers(&bench).iter().any(|name| name.contains(".web.service.")));
+    says_that_it_is_gone(&warnings(&failure.details.unwrap()), &name);
+}
+/// The service comes back to an engine where `vm delete --forget` left a container,
+/// and does not start there.
+#[tokio::test]
+async fn a_move_whose_start_fails_says_that_the_old_container_is_gone() {
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    let bench = Bench::beside("a-move-gone", &second).await;
+    started(&bench, &file("")).await.unwrap();
+    let name = own_container(&bench);
+    forgotten(&bench).await.unwrap();
+    let app = second.image("app", FakeImage::default());
+    bench.add_beside("web", &app, "").await;
+    for there in second.snapshot().containers.keys() {
+        bench.docker("web").await.remove(there).await.unwrap();
+    }
+    bench.engine.info("MemTotal", (64_u64 << 20).into());
+    let failure = started(&bench, &file("")).await.unwrap_err();
+    says(&failure.message, &["service web stays registered and stopped"]);
+    says_that_it_is_gone(&warnings(&failure.details.unwrap()), &name);
+}
+/// A service without data moves, and was started and stopped in the old engine after
+/// that was looked at. Whatever becomes of the move, its container there goes first.
+#[tokio::test]
+async fn a_move_says_that_a_container_made_meanwhile_is_gone() {
+    for fault in ["", "POST /containers/create", "DELETE /networks/"] {
+        let second = FakeEngine::start().await;
+        second.info("ID", "second".into());
+        let bench = Bench::beside(&format!("a-move-made-{}", fault.len()), &second).await;
+        let app = second.image("app", FakeImage::default());
+        bench.add_beside("web", &app, "").await;
+        let old = bench.docker("web").await;
+        for there in second.snapshot().containers.keys() {
+            old.remove(there).await.unwrap();
+        }
+        let look = "GET /images/app/json";
+        bench.engine.fail(look, 1, When::Before, How::Hold);
+        let text = file("");
+        let (answer, name) = tokio::join!(applied(&bench, &text), async {
+            until("it looks for the image", async || bench.engine.requests().iter().any(|one| one.starts_with(look))).await;
+            bench.start("web").await.unwrap();
+            bench.stop("web").await.unwrap();
+            let there = second.snapshot().containers.into_keys().find(|name| name.contains(".web.service.")).unwrap();
+            let refusal = || How::Status(500, "no space left");
+            match fault {
+                "" => {}
+                "POST /containers/create" => bench.engine.fail(&creates(&bench), 1, When::Before, refusal()),
+                fault => second.fail(fault, 1, When::Before, refusal()),
+            }
+            bench.engine.release();
+            there.trim_start_matches('/').to_owned()
+        });
+        assert!(!second.snapshot().containers.keys().any(|there| there.contains(&name)), "{fault}");
+        let told = match answer {
+            Ok(answer) if fault.is_empty() => warnings(&answer),
+            answer => warnings(&answer.unwrap_err().details.unwrap()),
+        };
+        if fault == "DELETE /networks/" {
+            says(&told, &[&format!("container {name}"), "may be removed, with the files that were only in it"]);
+        } else {
+            says_that_it_is_gone(&told, &name);
+        }
+    }
 }
 /// The engine fails again when what is left is looked for: then nobody knows whether
 /// the old container is there, once its removal can have begun.
