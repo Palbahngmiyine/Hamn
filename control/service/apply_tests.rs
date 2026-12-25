@@ -1596,6 +1596,45 @@ async fn a_first_start_without_room_removes_nothing_that_a_forget_left() {
     assert_eq!(data(&bench.engine, &bench).unwrap().len(), 2);
     assert!(!containers(&bench).contains(&web));
 }
+/// Whatever fails from the tag of the next image to the removal of the old
+/// container: only that tag was made, and it goes unless it was there before.
+#[tokio::test]
+async fn a_registration_that_replaced_nothing_yet_removes_nothing_that_a_forget_left() {
+    let run = async |(image, nth, when): (&str, usize, When)| {
+        let what = format!("{image} {nth} {when:?}");
+        let bench = Bench::new(&format!("a-left-{image}-{nth}-{when:?}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        applied(&bench, &file(DATA)).await.unwrap();
+        forgotten(&bench).await.unwrap();
+        let next = file(DATA).replace("reference: app", &format!("reference: {image}"));
+        let (before, asked) = (there(&bench), bench.engine.requests().len());
+        if nth > 0 {
+            bench.engine.fail("", nth, when, How::Status(500, "no space left"));
+        }
+        let answer = applied(&bench, &next).await;
+        let requests = bench.engine.requests()[asked..].to_vec();
+        bench.engine.mend();
+        if nth > 0 {
+            let (request, failure) = (&requests[nth - 1], answer.unwrap_err());
+            assert_eq!(there(&bench), before, "{what}: {request}: {}", failure.message);
+            assert!(!bench.store.service("web").unwrap().dir().exists(), "{what}");
+            applied(&bench, &next).await.unwrap();
+        }
+        requests
+    };
+    let mut runs = Vec::new();
+    for image in ["app", "other"] {
+        let requests = run((image, 0, When::Before)).await;
+        let position = |from: usize, part: &str| {
+            from + 1 + requests[from..].iter().position(|one| one.contains(part)).unwrap_or_else(|| panic!("{part}: {requests:#?}"))
+        };
+        let tag = position(0, "/tag?repo=hamn-service");
+        let removal = position(tag, "DELETE /containers/");
+        runs.extend((tag - 1..=removal).map(|nth| (image, nth, When::Before)));
+        runs.extend((tag - 1..removal).map(|nth| (image, nth, When::After)));
+    }
+    stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
+}
 /// It can have written data.
 #[tokio::test]
 async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {
@@ -1740,6 +1779,28 @@ async fn data_of_an_engine_that_was_replaced_are_not_said_to_be_in_the_next_one(
     let answer = apply(&context, &bench.openers, request(&file(DATA)), &CancellationToken::new(), None).await.unwrap();
     says(&warnings(&answer), &["the data volume ", " is new", "is another engine than before", "does not have the earlier data"]);
     assert!(!warnings(&answer).contains("stays in"), "{answer}");
+}
+/// The ID of an engine can change while its volumes stay, as when its `engine-id`
+/// is lost or its folder comes from a backup.
+#[tokio::test]
+async fn data_that_an_engine_with_another_id_has_are_not_said_to_be_missing() {
+    for has_data in [false, true] {
+        let bench = Bench::new(&format!("a-new-id-{has_data}")).await;
+        started(&bench, &file(DATA)).await.unwrap();
+        bench.stop("web").await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        bench.engine.info("ID", "another".into());
+        let answer = started(&bench, &file(if has_data { DATA } else { "" })).await.unwrap();
+        let told = warnings(&answer);
+        if has_data {
+            says(&told, &["its contents are used"]);
+            assert!(!told.contains("is another engine"), "{told}");
+        } else {
+            says(&told, &["is another engine than before", "was not looked for", &volume(&bench)]);
+        }
+        assert!(!told.contains("does not have the earlier data") && !told.contains("stays in"), "{told}");
+        assert_eq!(data(&bench.engine, &bench).unwrap().len(), if has_data { 2 } else { 1 }, "{told}");
+    }
 }
 
 /// On Windows, with a definition for the engine in the distribution `Ubuntu`.

@@ -769,17 +769,19 @@ impl Work<'_> {
         } else {
             service.update_holdings(|holdings| holdings.place = first.place)?;
         }
-        let mut has_room = false;
+        let (mut replaces, mut tags) = (false, false);
         let made = async {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
-            has_room = true;
+            let there = engine.image(&next.tag).await.map_err(|fault| fault.failure("look for the tag of the image"))?;
+            tags = there.is_none_or(|there| there.id != next.spec.image_id);
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
+            replaces = true;
             self.make(&site, next, told).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
@@ -796,17 +798,22 @@ impl Work<'_> {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
                 let (name, volume) = (service.name, service.names().name(&Object::Volume));
                 let place = Reach::Place(elsewhere.place.clone());
-                told.warnings.push(if is_replaced {
-                    format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one")
-                } else {
-                    match context.engines.windows.is_gone(&elsewhere.place).await {
+                told.warnings.extend(if !is_replaced {
+                    Some(match context.engines.windows.is_gone(&elsewhere.place).await {
                         Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, unless that has another name now, and the service begins without them"),
                         Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
                         Err(failure) => format!(
                             "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
                             failure.message
                         ),
-                    }
+                    })
+                } else if next.size_gib.is_none() {
+                    Some(format!("{place} is another engine than before vm delete: the earlier data of service {name} were in volume {volume} of the first one, and whether this one has it was not looked for, since the definition has no data"))
+                } else if told.has_new_volume {
+                    Some(format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one"))
+                } else {
+                    // `make` has said that the volume was there: only the ID differs.
+                    None
                 });
             }
             return Ok(());
@@ -816,11 +823,14 @@ impl Work<'_> {
             objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
                 .await
                 .map_err(|fault| fault.failure("stop what was made"))?;
-            if has_room {
+            if replaces {
                 return objects::remove_all(engine, service, false, &mut told.left).await;
             }
-            // Nothing was made. What is there is of an earlier registration, and
-            // its files outside the data volume are only there.
+            // At most the tag was made. What else is there is of an earlier
+            // registration, and its files outside the data volume are only there.
+            if tags {
+                objects::untag(engine, service, &next.tag, &mut told.left).await?;
+            }
             told.left.extend(objects::own(engine, service).await?.into_iter().map(|(container, _)| {
                 let name = container.name.trim_start_matches('/');
                 format!("container {name}, which an earlier registration of service {} left, is stopped and stays", service.name)
