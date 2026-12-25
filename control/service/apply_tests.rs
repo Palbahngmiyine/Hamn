@@ -1780,3 +1780,25 @@ async fn data_of_an_engine_that_was_replaced_are_not_said_to_be_in_the_next_one(
     says(&warnings(&answer), &["the data volume ", " is new", "is another engine than before", "does not have the earlier data"]);
     assert!(!warnings(&answer).contains("stays in"), "{answer}");
 }
+/// The ID of an engine can change while its volumes stay, as when its `engine-id`
+/// is lost or its folder comes from a backup.
+#[tokio::test]
+async fn data_that_an_engine_with_another_id_has_are_not_said_to_be_missing() {
+    for has_data in [false, true] {
+        let bench = Bench::new(&format!("a-new-id-{has_data}")).await;
+        started(&bench, &file(DATA)).await.unwrap();
+        bench.stop("web").await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        bench.engine.info("ID", "another".into());
+        let answer = started(&bench, &file(if has_data { DATA } else { "" })).await.unwrap();
+        let told = warnings(&answer);
+        if has_data {
+            says(&told, &["its contents are used"]);
+            assert!(!told.contains("is another engine"), "{told}");
+        } else {
+            says(&told, &["is another engine than before", "was not looked for", &volume(&bench)]);
+        }
+        assert!(!told.contains("does not have the earlier data") && !told.contains("stays in"), "{told}");
+        assert_eq!(data(&bench.engine, &bench).unwrap().len(), if has_data { 2 } else { 1 }, "{told}");
+    }
+}
