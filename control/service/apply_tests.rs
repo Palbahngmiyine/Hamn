@@ -1749,7 +1749,7 @@ mod in_wsl {
         assert_eq!(failure.code, "admissionRefused");
         says(&failure.message, &["nothing was changed: ", "Windows has less than the 128 MiB of this service available"]);
         let details = failure.details.unwrap();
-        assert_eq!((&details["reasons"], &details["stage"]), (&json!(["memoryPressure"]), &json!("definition")));
+        assert_eq!((&details["reasons"], &details["stage"]), (&json!(["memoryPressure"]), &json!("stop")));
         assert!(!is_on(&bench, "Ubuntu").await && bench.engine.requests().is_empty() && !bench.store.root.exists());
         // Without a start it needs none.
         applied(&bench, &wsl_file("")).await.unwrap();

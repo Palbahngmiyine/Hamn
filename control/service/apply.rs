@@ -130,10 +130,10 @@ async fn applied(
     // Of one that runs `admission::look` counts what it gives back.
     if settings.is_some() && !request.dry_run && matches!(service.read::<On>(Record::On), Ok(None)) {
         let judged = admission::first_look(&context.engines.windows, service, &spec::spec(&next)?, Some(0))?;
-        judged.map_err(|refusal| Failure {
-            message: format!("service {} was not started, and nothing was changed: {}", context.name, admission::sentence(&refusal)),
-            details: Some(refusal),
-            code: "admissionRefused".into(),
+        judged.map_err(|refusal| {
+            let message =
+                format!("service {} was not started, and nothing was changed: {}", context.name, admission::sentence(&refusal));
+            at("stop", Failure { details: Some(refusal), ..Failure::new("admissionRefused", message) })
         })?;
     }
     let profile = next.string(field("image.profile")).unwrap_or("default").to_owned();
