@@ -180,6 +180,10 @@ static const char *in_home(const char *file)
 /* For a test that lets something go wrong at every step of a command: called
  * with the name of each one in the images below, 1 to let it fail. */
 static int (*world_step)(const char *what);
+/* These two are not in the images: the wait for the end of a VM, and the
+ * cleaning of what no service uses. */
+#define WORLD_VM_GONE "the end of the VM"
+#define WORLD_SWEEP "the sweep"
 static int step_fails(const char *what)
 {
     return world_step && world_step(what);
@@ -238,6 +242,10 @@ const char *fake_vm_live_state(const struct profile *profile, char *buf,
 int fake_vm_process_wait_gone(const struct profile *profile,
                               const struct vm_wait *wait)
 {
+    if (step_fails(WORLD_VM_GONE)) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
     for (int waited = 0;; waited += 10) {
         if (fake_vm_process_probe(profile, NULL) == VM_PROCESS_STALE)
             return 0;
@@ -717,7 +725,9 @@ enum service_image_status service_image_sweep(
     char *error, size_t cap)
 {
     char text[4096] = "";
-    (void)deadline_ms, (void)error, (void)cap;
+    (void)deadline_ms;
+    if (step_fails(WORLD_SWEEP))
+        return injected(error, cap);
     for (size_t i = 0; i < count; i++) {
         char line[256];
         snprintf(line, sizeof(line), "%s %c %s\n", used[i].service,
