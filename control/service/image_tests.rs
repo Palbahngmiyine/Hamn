@@ -227,12 +227,17 @@ async fn the_next_build_removes_the_secret_of_one_that_was_killed() {
     let other = Private::new().unwrap();
     let theirs = other.folder.0.join("secret-0");
     fs::write(&theirs, "value").unwrap();
-    let ended = std::process::Command::new(std::env::current_exe().unwrap())
+    let killed = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("killed_in_its_build")
         .env("HAMN_TEST_KILLED", &at)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(!ended.status.success());
+    let home = std::env::temp_dir().join(format!("h-i-killed-{}", killed.id()));
+    assert!(!killed.wait_with_output().unwrap().status.success());
+    // Its `TestHome` had no time for that.
+    fs::remove_dir_all(home).unwrap();
     let there = fs::read_to_string(&at).unwrap();
     let (from, work) = there.trim().split_once('\n').unwrap();
     // Nothing is in it.
