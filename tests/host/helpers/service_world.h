@@ -252,9 +252,19 @@ int fake_vm_process_wait_gone(const struct profile *profile,
 /* ---- launchd ---- */
 
 /* FAKE/foreign is for how many more looks a process that launchd has just
- * started belongs to root, as it does for some ms on a real Mac. */
+ * started belongs to root, as it does for some ms on a real Mac. FAKE/looks goes
+ * after that many looks at a process, whatever they find: a command that waits
+ * for the result of one looks again and again. */
 int fake_proc_start_identity(pid_t pid, uint64_t *sec, uint64_t *usec)
 {
+    int looks = atoi(text_of(at("looks")));
+    if (looks > 1) {
+        char count[16];
+        snprintf(count, sizeof(count), "%d", looks - 1);
+        put(at("looks"), count);
+    } else if (looks == 1) {
+        (void)unlink(at("looks"));
+    }
     int left = atoi(text_of(at("foreign")));
     if (left <= 0)
         return proc_start_identity(pid, sec, usec);
