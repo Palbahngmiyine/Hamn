@@ -573,7 +573,7 @@ ask DELETE made:latest
 async fn a_built_image_goes_unless_somebody_had_it() {
     for (way, goes) in [
         ("built", true), ("again", true), ("fails", true), ("theirs", false), ("theirs fails", false),
-        ("pruned", false), ("by id", false),
+        ("pruned", false), ("by id", false), ("killed by id", false), ("held", true), ("held by id", false),
     ] {
         let bench = Bench::new(&format!("a-built-{}", way.replace(' ', "-"))).await;
         bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
@@ -609,10 +609,15 @@ async fn a_built_image_goes_unless_somebody_had_it() {
         let made = bench.engine.made();
         match way {
             "again" => assert_eq!(build().await.unwrap()["action"], "none"),
-            "by id" => {
-                let text = file("").replace("reference: app", &format!("reference: \"{made}\""));
-                assert_eq!(applied(&bench, &text).await.unwrap()["action"], "configure");
+            // The engine refuses to take the last name while a container needs the image.
+            "held" | "held by id" => {
+                let body = serde_json::from_value(json!({"Image": made})).unwrap();
+                let theirs = engine.create("theirs", body).await.unwrap().0;
+                applied(&bench, &file("")).await.unwrap();
+                engine.remove(&theirs).await.unwrap();
             }
+            // Killed before the definition was written, when only the tag names it.
+            "killed by id" => std::fs::remove_file(context.service().dir().join("config.yaml")).unwrap(),
             "pruned" => {
                 engine.remove(&containers(&bench)[0]).await.unwrap();
                 let tag = context.service().names().image_tag(&made).unwrap();
@@ -622,6 +627,10 @@ async fn a_built_image_goes_unless_somebody_had_it() {
                 build().await.unwrap();
             }
             _ => {}
+        }
+        if way.ends_with("by id") {
+            let text = file("").replace("reference: app", &format!("reference: \"{made}\""));
+            applied(&bench, &text).await.unwrap_or_else(|failure| panic!("{way}: {}", failure.message));
         }
         if !way.ends_with("fails") {
             assert_eq!(deleted(&bench, false).await.unwrap(), json!({"deleted": true}), "{way}");

@@ -190,7 +190,10 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
         }
         let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
         if service.settle()?.is_none() {
-            objects::sweep(&wake::reach(context).await?.0, service).await?.into_iter().for_each(crate::query_process::report);
+            let mut left = Vec::new();
+            let swept = objects::sweep(&wake::reach(context).await?.0, service, None, &mut left).await;
+            left.into_iter().for_each(crate::query_process::report);
+            swept?;
         }
         Result::Ok(())
     };
@@ -249,7 +252,10 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     }
     .await;
     switch::ended(service, &done);
-    done?;
+    if let Err(mut failure) = done {
+        switch::warn(&mut failure, left);
+        return Err(failure);
+    }
     let mut row = super::view::status(context, openers, None).await?;
     if let Some(warnings) = row["warnings"].as_array_mut() {
         warnings.extend(left.into_iter().map(Value::from));
@@ -278,7 +284,7 @@ async fn made_anew(
     service.set_config(&text)?;
     let made = async {
         switch::note(service, "vm reset", "root-disk-replaced")?;
-        left.extend(objects::sweep(&site.engine, service).await?);
+        objects::sweep(&site.engine, service, None, left).await?;
         objects::create(&site, service, &Spec { number, ..present.clone() }).await
     };
     made.await.map(drop).map_err(|failure| {
@@ -338,7 +344,7 @@ pub async fn delete(
         service.set_deleted(true)?;
         if service.holdings()?.is_some() {
             let (engine, _) = wake::reach(context).await?;
-            left = objects::remove_all(&engine, service, purge).await?;
+            objects::remove_all(&engine, service, purge, &mut left).await?;
             wake::forget_helper(context, &engine).await;
         }
         service.forget_run()?;
@@ -349,7 +355,10 @@ pub async fn delete(
     }
     .await;
     switch::ended(service, &done);
-    done?;
+    if let Err(mut failure) = done {
+        switch::warn(&mut failure, left);
+        return Err(failure);
+    }
     let mut answer =
         if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
     if !left.is_empty() {

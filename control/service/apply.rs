@@ -138,24 +138,25 @@ async fn applied(
     let chosen = image::choose(&engine, &source, &recorded, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
     let first = first_holdings(store, place, described.id.clone());
+    let mut told = Told::default();
     let changed = match usable(&chosen.image, &described, &next) {
-        Ok(()) => work.change(present, next, &chosen, first, moves).await,
+        Ok(()) => work.change(present, next, &chosen, first, moves, &mut told).await,
         Err(failure) => Err(at("convert", failure)),
     };
-    let left = match &chosen.temporary {
-        Some(temporary) => image::forget(&engine, temporary, |_| chosen.is_ours).await,
-        None => None,
-    };
+    let Told { mut warnings, mut left } = told;
+    if let Some(temporary) = &chosen.temporary {
+        left.extend(image::forget(&engine, temporary, |_| chosen.is_ours).await);
+    }
     match changed {
-        Ok((mut answer, mut warnings)) => {
+        Ok(mut answer) => {
             warnings.extend(left);
             if !warnings.is_empty() {
                 answer["warnings"] = json!(warnings);
             }
             Ok(answer)
         }
-        Err(failure) => {
-            left.into_iter().for_each(query_process::report);
+        Err(mut failure) => {
+            switch::warn(&mut failure, left);
             Err(without_secrets(failure, &hidden))
         }
     }
@@ -445,6 +446,14 @@ struct Next {
     /// `VOLUME`s of the image outside of the data volume.
     unkept: Vec<String>,
 }
+/// What a change has to say besides its answer.
+#[derive(Default)]
+struct Told {
+    warnings: Vec<String>,
+    /// What stays true, and is told, also when the change fails: above all what is
+    /// left in the engine and not looked for again.
+    left: Vec<String>,
+}
 /// What the change under the registration lock needs all the way.
 struct Work<'a> {
     context: &'a Context,
@@ -459,7 +468,7 @@ impl Work<'_> {
     fn service(&self) -> Service<'_> {
         self.context.service()
     }
-    /// The answer and its warnings. `seen`: what the checks were about.
+    /// `seen`: what the checks were about.
     async fn change(
         &self,
         seen: Present,
@@ -467,7 +476,8 @@ impl Work<'_> {
         chosen: &Chosen,
         first: Holdings,
         moves: bool,
-    ) -> Result<(Value, Vec<String>)> {
+        told: &mut Told,
+    ) -> Result<Value> {
         let (store, service) = (&self.context.store, self.service());
         if service.is_being_replaced()? {
             return Err(Failure::new("conflict", "another vm apply --start replaces this service"));
@@ -510,14 +520,13 @@ impl Work<'_> {
         let next = Next { data_is_gone, ..self.next(&definition, chosen, change, present.is_deleted)? };
         drop((present, seen));
 
-        let mut warnings = Vec::new();
         let lost_ms = was.as_ref().and_then(|holdings| holdings.root_disk_lost_ms);
         let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || is_left);
         let mut started = None;
         let changed = if is_new || moves {
-            self.register(first, was.as_ref(), &next, &mut warnings).await.map(|()| None)
+            self.register(first, was.as_ref(), &next, told).await.map(|()| None)
         } else {
-            let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, &mut warnings).await;
+            let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, told).await;
             changed.map_err(|failure| self.with_volume(failure, was.as_ref()))
         };
         match changed.map_err(|failure| at("convert", failure))? {
@@ -526,20 +535,26 @@ impl Work<'_> {
             Some(Went::Back { failure, .. }) => return Err(self.with_volume(failure, was.as_ref())),
         }
         if change == Change::NewContainer && !is_new && !moves {
-            warnings.push(format!("{} changed, so the container is a new one: {LOST}", keys.join(", ")));
+            told.warnings.push(format!("{} changed, so the container is a new one: {LOST}", keys.join(", ")));
         }
         if let Some(settings) = self.settings.as_ref().filter(|_| started.is_none()) {
             let up = switch::bring_up(self.context, self.openers, Purpose::Start, settings, self.cancel).await;
-            warnings.extend(self.settled().await);
+            self.settled(&mut told.left).await;
             started = Some(up.map_err(|failure| {
                 let failure = at("start", failure);
-                if action == "none" { failure } else { stays(service.name, failure, next.size_gib.is_some()) }
+                if action == "none" {
+                    return failure;
+                }
+                // It is registered all the same.
+                told.left.append(&mut told.warnings);
+                told.left.extend(shown_by_inspect(&next.spec));
+                stays(service.name, failure, next.size_gib.is_some())
             })?);
         } else {
-            warnings.extend(self.settled().await);
+            self.settled(&mut told.left).await;
         }
-        self.tell_lost(lost_ms, &mut warnings)?;
-        warnings.extend(shown_by_inspect(&next.spec));
+        self.tell_lost(lost_ms, &mut told.warnings)?;
+        told.warnings.extend(shown_by_inspect(&next.spec));
         let holdings = service.holdings()?.ok_or_else(|| service.no_holdings())?;
         let mut answer = json!({
             "profile": service.name,
@@ -555,9 +570,9 @@ impl Work<'_> {
             answer["started"] = (started.launched || action != "none").into();
             answer["address"] = json!(started.address);
             started.tell_targets(&mut answer);
-            warnings.extend(started.warnings);
+            told.warnings.extend(started.warnings);
         }
-        Ok((answer, warnings))
+        Ok(answer)
     }
     fn next(&self, definition: &Definition, chosen: &Chosen, change: Change, was_deleted: bool) -> Result<Next> {
         let image = &chosen.image;
@@ -586,7 +601,7 @@ impl Work<'_> {
         first: Holdings,
         was: Option<&Holdings>,
         next: &Next,
-        warnings: &mut Vec<String>,
+        told: &mut Told,
     ) -> Result<()> {
         let (context, engine, service) = (self.context, self.engine, self.service());
         let had_folder = service.dir().is_dir();
@@ -596,7 +611,7 @@ impl Work<'_> {
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
             // A network, which `same_engine` does not look for.
-            warnings.extend(objects::remove_all(&wake::reach(context).await?.0, service, false).await?);
+            objects::remove_all(&wake::reach(context).await?.0, service, false, &mut told.left).await?;
         }
         let before = service.holdings()?;
         if was.is_none() || elsewhere.is_some() {
@@ -608,9 +623,10 @@ impl Work<'_> {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
-            warnings.extend(objects::sweep(engine, service).await?);
+            // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
-            let site = self.make(next, warnings).await?;
+            objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
+            let site = self.make(next, &mut told.warnings).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
                 return Err(Failure::new("cancelled", "nothing was registered"));
@@ -624,7 +640,7 @@ impl Work<'_> {
         let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
         let Err(failure) = made else {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
-                warnings.push(format!(
+                told.warnings.push(format!(
                     "the data of service {} was not moved: volume {} stays in {}, and vm delete --purge does not remove it there",
                     service.name,
                     service.names().name(&Object::Volume),
@@ -638,7 +654,7 @@ impl Work<'_> {
             objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
                 .await
                 .map_err(|fault| fault.failure("stop what was made"))?;
-            objects::remove_all(engine, service, false).await
+            objects::remove_all(engine, service, false, &mut told.left).await
         }
         .await;
         let failure = self.with_volume(failure, was);
@@ -650,10 +666,7 @@ impl Work<'_> {
             service.remove_all()?;
         }
         Err(match undone {
-            Ok(left) => {
-                left.into_iter().for_each(query_process::report);
-                failure
-            }
+            Ok(()) => failure,
             Err(left) => {
                 Failure { message: format!("{}; what was made is still there: {}", failure.message, left.message), ..failure }
             }
@@ -670,13 +683,14 @@ impl Work<'_> {
         definition: Definition,
         replaces: bool,
         registration: &crate::private_files::Lock,
-        warnings: &mut Vec<String>,
+        told: &mut Told,
     ) -> Result<Option<Went>> {
         let (context, engine, service) = (self.context, self.engine, self.service());
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
-        warnings.extend(objects::sweep(engine, service).await?);
+        // Before the sweep: an earlier tag can be the last name of this image.
         self.tag(next).await?;
+        objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
         if next.change == Change::Same && !replaces {
             return Ok(None);
         }
@@ -692,7 +706,7 @@ impl Work<'_> {
                     return Err(not_stopped(service.name));
                 }
             }
-            let site = self.make(next, warnings).await;
+            let site = self.make(next, &mut told.warnings).await;
             let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
             let site = site?;
             if self.cancel.is_cancelled() {
@@ -710,9 +724,8 @@ impl Work<'_> {
         .await;
         // The old container after a change, the new one after a failure: what
         // neither config.yaml nor a replacement names.
-        match objects::sweep(engine, service).await {
-            Ok(left) => warnings.extend(left),
-            Err(failure) => query_process::report(failure.message),
+        if let Err(failure) = objects::sweep(engine, service, None, &mut told.left).await {
+            query_process::report(failure.message);
         }
         changed
     }
@@ -793,15 +806,14 @@ impl Work<'_> {
     /// named, also a container that a killed `vm apply` had asked for and the
     /// engine makes late. Under the lock that is held; `commands::start` would
     /// wait for it.
-    async fn settled(&self) -> Vec<String> {
+    async fn settled(&self, left: &mut Vec<String>) {
         let service = self.service();
-        let left = async {
-            if service.settle()?.is_none() { objects::sweep(self.engine, service).await } else { Ok(Vec::new()) }
+        let work = async {
+            if service.settle()?.is_none() { objects::sweep(self.engine, service, None, left).await } else { Ok(()) }
         };
-        left.await.unwrap_or_else(|failure| {
+        if let Err(failure) = work.await {
             query_process::report(failure.message);
-            Vec::new()
-        })
+        }
     }
     /// A loss of before is told until this registration; one of its own start
     /// is told now and stays in `vm status`.

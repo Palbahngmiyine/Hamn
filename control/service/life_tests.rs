@@ -4,7 +4,7 @@ use super::*;
 use crate::service::{
     engine::Fault,
     fake_engine::{App, How, Image, When},
-    store::TestHome,
+    store::{Place, TestHome},
     wake::bench::{Bench, client, free_address, until},
 };
 use std::{
@@ -210,7 +210,7 @@ async fn a_purge_after_a_forget_tells_what_is_left() {
     let forgotten = life.run("forget").await.unwrap();
     assert_eq!(forgotten["forgotten"], true);
     let there = life.bench.engine.snapshot();
-    let engine = life.bench.context("web").engines.engine(&super::super::store::Place::Unix("/docker.sock".into())).unwrap();
+    let engine = life.bench.context("web").engines.engine(&Place::Unix("/docker.sock".into())).unwrap();
     for _ in 0..2 {
         let failure = life.run("purge").await.unwrap_err();
         assert_eq!(failure.code, "conflict", "{}", failure.message);
@@ -395,6 +395,74 @@ async fn a_failed_start_does_not_show_a_secret() {
     let error = life.service().operation().end.unwrap().error;
     for told in [&failure.message, &error] {
         assert!(told.contains("no such KEY=[redacted] here"), "{told}");
+    }
+}
+
+fn docker(life: &Life) -> Engine {
+    life.bench.context("web").engines.engine(&Place::Unix("/docker.sock".into())).unwrap()
+}
+/// Everything that an answer says, or a failure with its details.
+fn text(answer: &Result<Value>) -> String {
+    match answer {
+        Ok(answer) => answer.to_string(),
+        Err(failure) => format!("{} {} {:?}", failure.code, failure.message, failure.details),
+    }
+}
+/// Nothing is registered yet.
+async fn unregistered(label: &str) -> Life {
+    let (bench, files) = (Bench::new(label).await, TestHome::new(&format!("{label}-f")));
+    Life { bench, files, web: free_address(), count: AtomicUsize::new(0) }
+}
+/// Stopped, of an image with a VOLUME outside of `data`, and the name of that volume.
+async fn with_cache(label: &str) -> (Life, String) {
+    let life = unregistered(label).await;
+    life.bench.engine.image("app", Image { volumes: vec!["/cache".into()], ..Default::default() });
+    life.run("replace").await.unwrap();
+    life.run("stop").await.unwrap();
+    let holdings = life.service().holdings().unwrap().unwrap();
+    let cache = holdings.containers.into_values().next().unwrap().anonymous_volumes.remove(0);
+    (life, cache)
+}
+/// `docker create` of a container `theirs` of the user with these volumes.
+async fn theirs(life: &Life, volumes: &[&str]) {
+    let mounts = volumes.iter().enumerate();
+    let mounts: Vec<_> =
+        mounts.map(|(at, volume)| json!({"Type": "volume", "Source": volume, "Target": format!("/x{at}")})).collect();
+    let body = serde_json::from_value(json!({"Image": "app:latest", "HostConfig": {"Mounts": mounts}})).unwrap();
+    docker(life).create("theirs", body).await.unwrap();
+}
+
+/// Requirement 13.13. It stays for a container of the user, and Hamn does not
+/// look for it again, so the failure of a later step may not swallow it.
+#[tokio::test]
+async fn a_volume_that_stays_is_named_although_a_later_step_fails() {
+    for (operation, fails) in [
+        ("purge", "DELETE /volumes/hamn"),
+        ("delete", "DELETE /networks/"),
+        ("reset", "POST /containers/create"),
+        ("replace", "POST /containers/create"),
+    ] {
+        let (life, cache) = with_cache(&format!("l-kept-{operation}")).await;
+        theirs(&life, &[&cache]).await;
+        life.bench.engine.fail(fails, 1, When::Before, How::Status(500, "no"));
+        let (first, second) = (life.run(operation).await, life.run(operation).await);
+        assert!(first.is_err(), "{operation}: {}", text(&first));
+        assert!(life.bench.engine.snapshot().volumes.contains_key(&cache), "{operation}");
+        let told = [text(&first), text(&second)].join("\n");
+        assert!(told.contains(&cache), "{operation}: it stays and is not named: {told}");
+    }
+}
+
+/// Requirement 6.7: its container is there with the values, although nothing ran.
+#[tokio::test]
+async fn a_registration_whose_start_fails_tells_what_inspect_shows() {
+    let life = unregistered("l-inspect").await;
+    let _taken = std::net::TcpListener::bind(life.web).unwrap();
+    let failure = life.run("replace").await.unwrap_err();
+    assert!(life.service().is_registered().unwrap());
+    let told = failure.details.unwrap()["warnings"].to_string();
+    for part in ["docker inspect", "the data volume hamn."] {
+        assert!(told.contains(part), "{part:?} is not in: {told}");
     }
 }
 

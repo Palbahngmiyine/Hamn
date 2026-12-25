@@ -70,13 +70,10 @@ impl Started {
     /// A failure as macOS has it: beside its own details what became of the
     /// targets, and the warnings.
     fn beside(self, mut failure: Failure) -> Failure {
-        if !self.targets.is_empty() || !self.warnings.is_empty() {
-            let details = failure.details.get_or_insert_with(|| json!({}));
-            self.tell_targets(details);
-            if !self.warnings.is_empty() {
-                details["warnings"] = self.warnings.into();
-            }
+        if !self.targets.is_empty() {
+            self.tell_targets(failure.details.get_or_insert_with(|| json!({})));
         }
+        warn(&mut failure, self.warnings);
         failure
     }
 }
@@ -729,6 +726,17 @@ pub fn details(stage: &str) -> Value {
         "oom": false,
         "dataDiskNotRolledBack": false,
     })
+}
+/// What a command has to say besides its answer goes with its failure instead,
+/// where the answer has it.
+pub fn warn(failure: &mut Failure, warnings: impl IntoIterator<Item = String>) {
+    let mut warnings = warnings.into_iter().map(Value::from).peekable();
+    if warnings.peek().is_some() {
+        let details = failure.details.get_or_insert_with(|| json!({}));
+        let mut told = details["warnings"].as_array().cloned().unwrap_or_default();
+        told.extend(warnings);
+        details["warnings"] = told.into();
+    }
 }
 fn token() -> Result<String> {
     Ok(wake::random::<16>()?.iter().map(|byte| format!("{byte:02x}")).collect())

@@ -249,7 +249,7 @@ async fn life(live: &Live) {
     assert!(failure.code == "conflict" && failure.message.contains(&name), "{}", failure.message);
     let numbers = [spec.number.clone()];
     quiet(engine, web, &numbers, Probes::Remove, GRACE, Duration::from_secs(20)).await.unwrap();
-    remove_all(engine, web, false).await.unwrap();
+    remove_all(engine, web, false, &mut Vec::new()).await.unwrap();
     assert!(engine.container(&copy).await.unwrap().unwrap().running);
     assert!(engine.container(&second.id).await.unwrap().is_none());
     engine.remove(&copy).await.unwrap();
@@ -344,7 +344,7 @@ async fn owners(live: &Live) {
             assert_eq!(live.ends(&container.id).await, 0, "{name}, {ended}, again");
             assert_eq!(links(&container.id).await, before, "{name}: a link of the image is another one");
             println!("{name}, {ended}: ok");
-            remove_all(engine, service, true).await.unwrap();
+            remove_all(engine, service, true, &mut Vec::new()).await.unwrap();
         }
     }
 

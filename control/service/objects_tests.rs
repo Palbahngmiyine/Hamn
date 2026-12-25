@@ -427,10 +427,10 @@ async fn anonymous_volumes() {
     web.ensure().await.unwrap();
     assert_eq!(nameless(&web), web.holdings().containers["7"].anonymous_volumes);
     assert_ne!(nameless(&web), first.anonymous_volumes);
-    remove_all(web.engine(), web.service(), false).await.unwrap();
+    remove_all(web.engine(), web.service(), false, &mut Vec::new()).await.unwrap();
     assert_eq!(nameless(&web), Vec::<String>::new());
     assert!(web.holdings().volume.is_some() && web.holdings().containers.is_empty());
-    remove_all(web.engine(), web.service(), true).await.unwrap();
+    remove_all(web.engine(), web.service(), true, &mut Vec::new()).await.unwrap();
     assert!(web.bench.engine.snapshot().volumes.is_empty() && web.holdings().volume.is_none());
 }
 
@@ -447,7 +447,7 @@ async fn copy_is_left_alone() {
     web.engine().remove(&ours.id).await.unwrap();
     web.service().update_holdings(|holdings| holdings.containers.clear()).unwrap();
     assert_ne!(web.ensure().await.unwrap().id, copy);
-    remove_all(web.engine(), web.service(), true).await.unwrap();
+    remove_all(web.engine(), web.service(), true, &mut Vec::new()).await.unwrap();
     assert!(web.runs(&copy).await);
 }
 
@@ -476,7 +476,7 @@ async fn renamed_is_found() {
     web.engine().start(&id).await.unwrap();
     web.quiet().await.unwrap();
     assert!(!web.runs("mine").await);
-    remove_all(web.engine(), web.service(), false).await.unwrap();
+    remove_all(web.engine(), web.service(), false, &mut Vec::new()).await.unwrap();
     assert!(web.bench.engine.snapshot().containers.is_empty());
 }
 
@@ -501,7 +501,7 @@ async fn other_home_is_not_touched() {
     assert!(!found.await.unwrap().service_ran);
     // One that this home recorded by mistake is still not its own.
     service.update_holdings(|holdings| holdings.containers.get_mut("7").unwrap().id = ours.id.clone()).unwrap();
-    remove_all(web.engine(), service, true).await.unwrap();
+    remove_all(web.engine(), service, true, &mut Vec::new()).await.unwrap();
     assert!(web.runs(&ours.id).await);
     assert_eq!(web.bench.engine.snapshot(), before);
 }
@@ -636,6 +636,6 @@ async fn a_container_of_somebody_else_is_not_touched() {
     let within = Duration::from_secs(5);
     let quiet = quiet(&site.engine, service, &[spec.number], Probes::Remove, GRACE, within).await;
     assert!(matches!(quiet, Err(Fault::Broken(_))));
-    remove_all(&site.engine, service, true).await.unwrap();
+    remove_all(&site.engine, service, true, &mut Vec::new()).await.unwrap();
     assert!(site.engine.container(&theirs).await.unwrap().unwrap().running);
 }
