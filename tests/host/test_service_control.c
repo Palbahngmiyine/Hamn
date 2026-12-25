@@ -399,6 +399,88 @@ static void targets_are_opened_first_and_stay(void)
             strstr(said, "\"startedTargets\":[{"));
 }
 
+static pid_t process_of(const char *name)
+{
+    return atoi(text_of(at("pid-%s", job(name).label)));
+}
+
+/* Design 5.6: a target gets its own answer from admission, and one that the Mac
+ * has no room for is told, but the service that was asked for starts. */
+static void a_target_that_is_refused_does_not_stop_the_start(void)
+{
+    apply("db", "");
+    apply("store", "");
+    apply("web", SLEEPS "  connects: [db, store]\n");
+    put(at("plan-db"), "refused");
+    EXPECT(run_whole_start, "web", OK, NULL);
+    REQUIRE(strstr(said, "\"kind\":\"Service\"") &&
+            strstr(said, "\"startedTargets\":[{\"name\":\"db\",\"result\":"
+                         "\"refused\",\"message\":\"service db did not answer: "
+                         "the Mac has no room for it\"},{\"name\":\"store\","
+                         "\"result\":\"ready\",\"message\":null}]"));
+    REQUIRE(there(vm_file("web")) && there(vm_file("store")));
+    /* db waits for room: it is registered, and has neither a VM nor a request
+     * that another process could take for its own. */
+    REQUIRE(registered("db") && listed("db") && !there(vm_file("db")) &&
+            !there(HAMN("db/service-start.json")));
+    put(at("plan-db"), "ready");
+    EXPECT(run_whole_start, "db", OK, NULL);
+    REQUIRE(there(vm_file("db")));
+}
+
+/* Begins vm start of web while its target db holds its own wake up, and returns
+ * once the command has looked for the result of db many times. */
+static pid_t begin_with_a_slow_target(void)
+{
+    unlink(at("go"));
+    unlink(at("holds-db"));
+    put(at("plan-db"), "hold");
+    forget_calls();
+    pid_t start = begin(run_whole_start, "web");
+    wait_for(at("holds-db"), 1);
+    put(at("looks"), "20");
+    for (int i = 0; there(at("looks")); i++) {
+        int status;
+        REQUIRE(i < 3000 && waitpid(start, &status, WNOHANG) == 0);
+        usleep(10 * 1000);
+    }
+    return start;
+}
+
+static void a_start_waits_for_a_target_that_wakes_slowly(void)
+{
+    static const char ready[] = "\"startedTargets\":[{\"name\":\"db\","
+        "\"result\":\"ready\",\"message\":null}]";
+    apply("db", "");
+    apply("web", SLEEPS "  connects: [db]\n");
+    pid_t start = begin_with_a_slow_target();
+    /* One after the other: web is not open yet, and its lock is free. */
+    struct vm_lifecycle_lock lock = take_lock("web");
+    REQUIRE(!registered("web"));
+    vm_lifecycle_lock_release(&lock);
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && strstr(said, ready));
+    REQUIRE(there(vm_file("db")) && there(vm_file("web")));
+
+    /* web runs, and only db has to wake: nobody touches web, and the command
+     * does not end before db is up. */
+    EXPECT(hamn_control_stop, "db", OK, NULL);
+    pid_t earlier = process_of("web");
+    char result[4096];
+    snprintf(result, sizeof(result), "%s",
+             text_of(HAMN("web/service-result.json")));
+    start = begin_with_a_slow_target();
+    REQUIRE(!there(vm_file("db")) && registered("db"));
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && strstr(said, ready));
+    REQUIRE(there(vm_file("db")) && there(vm_file("web")));
+    REQUIRE(process_of("web") == earlier && kill(earlier, 0) == 0 &&
+            strcmp(text_of(HAMN("web/service-result.json")), result) == 0);
+    /* The one registration and the one launch are those of db. */
+    REQUIRE(calls("bootstrap") == 1 && calls("kickstart") == 1 &&
+            calls("bootout") == 0);
+}
+
 static void memory_that_cannot_be_there_at_once_is_a_warning(void)
 {
     apply("db", SLEEPS "  memoryMiB: 1048576\n");
@@ -1078,6 +1160,8 @@ static const struct world_case cases[] = {
     CASE(a_start_that_was_taken_over_does_not_undo_the_other),
     CASE(a_start_does_not_undo_a_later_registration),
     CASE(targets_are_opened_first_and_stay),
+    CASE(a_target_that_is_refused_does_not_stop_the_start),
+    CASE(a_start_waits_for_a_target_that_wakes_slowly),
     CASE(memory_that_cannot_be_there_at_once_is_a_warning),
     CASE(an_interrupted_replacement_ends_when_the_service_answers),
     CASE(a_stop_ends_a_wake),

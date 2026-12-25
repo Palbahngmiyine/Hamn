@@ -343,7 +343,8 @@ $(SERVICE_REPLACE_TEST): SERVICE_STEPS := $(foreach step,fs_write_file_atomic \
 	operation_begin service_definition_save \
 	service_registration_lock_acquire vm_lifecycle_lock_acquire_within \
 	profile_mutation_lock service_job_register service_job_unregister \
-	service_job_registered service_job_start,-D$(step)=step_$(step))
+	service_job_registered service_job_start service_disk_wait_free, \
+	-D$(step)=step_$(step))
 $(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST): $(BUILD)/tests/%: \
 		tests/host/%.c tests/host/helpers/service_world.h \
 		$(SERVICE_CONTROL_SRCS) $(HOST_TEST_OBJS)
