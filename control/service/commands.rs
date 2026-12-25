@@ -13,7 +13,7 @@ use super::{
     },
     replace,
     spec::{Spec, secrets},
-    store::{LockName, Record, Replacement, Service, Store},
+    store::{LockName, Place, Record, Replacement, Service, Store},
     switch::{self, Purpose},
     wake::{self, Context},
 };
@@ -318,8 +318,8 @@ pub async fn delete(
     let service = context.service();
     let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
     // Another one was under way, and nothing of the folder may come back.
-    if !service.dir().is_dir() {
-        return if purge { absent(context).await } else { Ok(json!({"deleted": true})) };
+    if is_gone(service) {
+        return if purge { absent(context).await } else { gone(context).await };
     }
     is_unused(service)?;
     if purge && !is_known(service) {
@@ -366,11 +366,49 @@ pub async fn delete(
     }
     Ok(answer)
 }
+/// Whether there is no folder of it. An empty one is what a `vm delete --forget`
+/// leaves that was killed at its end, and goes. Registration lock held.
+fn is_gone(service: Service<'_>) -> bool {
+    let _ = std::fs::remove_dir(service.dir());
+    !service.dir().is_dir()
+}
 /// `vm delete --purge` of a service without a folder. After a `vm delete
 /// --forget` its container and its data are still in an engine, and only the one
 /// that is chosen here can be asked for them. Nothing is removed there: nothing
-/// records whose they are. An engine that is off is not started for this.
+/// records whose they are.
 async fn absent(context: &Context) -> Result<Value> {
+    let service = context.service();
+    match unrecorded(context).await {
+        // It can have been registered since the caller looked, and then this would
+        // name what it has now.
+        _ if service.dir().is_dir() => Err(Failure::new(
+            "conflict",
+            format!("service {} was registered in the meantime, and nothing of it was removed", service.name),
+        )),
+        Ok((place, None)) => {
+            let told = format!(
+                "nothing records service {}, and only {place} was asked, for what home {} has made; what vm delete --forget left in another Docker Engine, or before the folder, the user or the system of this home changed, is not looked for: docker volume ls --filter name=.{}.data shows it there",
+                service.name, context.store.home, service.name
+            );
+            Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true, "warnings": [told]}))
+        }
+        Ok((_, Some(left))) => Err(Failure::new("conflict", left)),
+        Err(unknown) => Ok(json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [unknown]})),
+    }
+}
+/// A `vm delete` that waited for the command that took the folder away: a
+/// `--forget` asks no engine whether anything still runs.
+async fn gone(context: &Context) -> Result<Value> {
+    let mut answer = json!({"deleted": true});
+    if let Ok((_, Some(left))) | Err(left) = unrecorded(context).await {
+        answer["warnings"] = json!([left]);
+    }
+    Ok(answer)
+}
+/// The engine that is chosen here, and what it has of a service that nothing
+/// records, with the commands that remove it; or why that was not checked. An
+/// engine that is off is not started for this.
+async fn unrecorded(context: &Context) -> std::result::Result<(Place, Option<String>), String> {
     let service = context.service();
     let looked = async {
         let place = apply::chosen(context.store.system)?;
@@ -378,25 +416,25 @@ async fn absent(context: &Context) -> Result<Value> {
             return Err(Failure::new("dockerUnreachable", format!("the Docker Engine at {place} is off")));
         }
         let commands = objects::forgotten(&context.engines.engine(&place)?, service).await?;
-        Ok((place, commands))
+        Result::Ok((place, commands))
     };
     match looked.await {
-        Ok((_, commands)) if commands.is_empty() => Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
-        Ok((place, commands)) => Err(Failure::new(
-            "conflict",
-            format!(
-                "nothing records service {} any more, and the Docker Engine at {place} still has what was made for it, which stays; to remove it with its data: {}",
-                service.name,
-                commands.join("; ")
-            ),
-        )),
+        Ok((place, commands)) => {
+            let left = (!commands.is_empty()).then(|| {
+                format!(
+                    "nothing records service {} any more, and the Docker Engine at {place} still has what was made for it, which stays; to remove it with its data: {}",
+                    service.name,
+                    commands.join("; ")
+                )
+            });
+            Ok((place, left))
+        }
         Err(failure) => {
             let name = service.names().name(&Object::Volume);
-            let told = format!(
+            Err(format!(
                 "nothing of service {} is recorded here, and whether the Docker Engine still has its data volume {name} was not checked: {}; docker volume ls --filter name={name} shows it",
                 service.name, failure.message
-            );
-            Ok(json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [told]}))
+            ))
         }
     }
 }
@@ -408,7 +446,7 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
     let service = context.service();
     let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
     is_unused(service)?;
-    if !is_known(service) {
+    if is_gone(service) || !is_known(service) {
         return Err(switch::missing(&context.name));
     }
     let left = maybe_left(context);
@@ -416,12 +454,22 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
     service.remove_all()?;
     let (place, names) = (&left["engine"], &left["filter"]);
     let place = place.as_str().map_or_else(|| "the Docker Engine, whose address is not known".into(), |place| format!("the Docker Engine at {place}"));
-    let told = format!(
+    let mut warnings = vec![format!(
         "no engine was asked: in {place} the container of service {0} may still run, and its network and data volume may be there; docker ps --all --filter {1}, docker network ls --filter {1} and docker volume ls --filter {1} show them",
         context.name,
         names.as_str().unwrap_or_default()
-    );
-    Ok(json!({"deleted": true, "forgotten": true, "mayBeLeft": left, "warnings": [told]}))
+    )];
+    // No name leads to these.
+    let more = |member: &str| -> Vec<&str> { left[member].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
+    for (member, what, remove) in [
+        ("anonymousVolumes", "volumes without a name", "docker volume rm"),
+        ("imageTags", "images", "docker image rm"),
+    ] {
+        if !more(member).is_empty() {
+            warnings.push(format!("the {what} of service {} may be there as well; to remove them: {remove} {}", context.name, more(member).join(" ")));
+        }
+    }
+    Ok(json!({"deleted": true, "forgotten": true, "mayBeLeft": left, "warnings": warnings}))
 }
 /// From what can be read of the records; the filter finds the rest.
 fn maybe_left(context: &Context) -> Value {
@@ -433,15 +481,22 @@ fn maybe_left(context: &Context) -> Value {
     let name = |object: &Object| service.names().name(object).replacen(&home, made_by, 1);
     let previous = service.read::<Replacement>(Record::Replacement).ok().flatten();
     let numbers = there.into_iter().flat_map(|holdings| holdings.containers.keys()).filter_map(|number| Number::new(number));
-    let numbers = numbers.chain(service.spec().ok().flatten().map(|spec| spec.number));
-    let numbers = numbers.chain(previous.and_then(|record| Some(wake::previous(service, &record).ok()?.number)));
+    let specs: Vec<_> = [service.spec().ok().flatten(), previous.and_then(|record| wake::previous(service, &record).ok())]
+        .into_iter().flatten().collect();
+    let numbers = numbers.chain(specs.iter().map(|spec| spec.number.clone()));
     let containers: BTreeSet<_> = numbers.map(|number| name(&Object::Service(number))).collect();
+    let nameless: Vec<_> =
+        there.into_iter().flat_map(|holdings| holdings.containers.values()).flat_map(|made| &made.anonymous_volumes).collect();
+    let images = there.into_iter().flat_map(|holdings| &holdings.built_images).chain(specs.iter().map(|spec| &spec.image_id));
+    let tags: BTreeSet<_> = images.filter_map(|id| Some(service.names().image_tag(id)?.replacen(&home, made_by, 1))).collect();
     let volume = there.is_none_or(|holdings| holdings.volume.is_some()).then(|| name(&Object::Volume));
     json!({
         "engine": there.map(|holdings| holdings.place.to_string()),
         "containers": containers,
         "network": name(&Object::Network),
         "volume": volume,
+        "anonymousVolumes": nameless,
+        "imageTags": tags,
         "filter": format!("name=hamn.{made_by}.{}.", context.name),
     })
 }
@@ -550,7 +605,8 @@ mod tests {
         let purge = Request { purge: true, profile: Some("never".into()), ..request("vm delete") };
         let engine = FakeEngine::start().await;
         let answer = answer(home.store.clone(), &engine.engines(), &openers, &purge, &CancellationToken::new(), None).await;
-        assert_eq!(answer.unwrap(), json!({"deleted": true, "purged": true, "alreadyAbsent": true}));
+        let answer = answer.unwrap();
+        assert_eq!((&answer["deleted"], &answer["purged"], &answer["alreadyAbsent"]), (&json!(true), &json!(true), &json!(true)));
         assert!(engine.requests().iter().all(|request| request.starts_with("GET ")), "{:?}", engine.requests());
         assert!(!home.store.root.join("never").exists());
     }

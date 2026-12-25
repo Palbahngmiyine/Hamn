@@ -708,6 +708,11 @@ pub async fn forgotten(engine: &Engine, service: Service<'_>) -> Result<Vec<Stri
     if data_labels(engine, service).await?.is_some_and(|labels| is(service, &Object::Volume, &name, &labels, false)) {
         commands.push(format!("docker volume rm {name}"));
     }
+    for tag in engine.tags(&service.names().image_repository()).await.map_err(looking)? {
+        if service.names().owns_image_tag(&tag) {
+            commands.push(format!("docker image rm {tag}, which removes the image as well when it has no other name"));
+        }
+    }
     Ok(commands)
 }
 /// Every service container of this service.

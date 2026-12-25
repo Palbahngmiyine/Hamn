@@ -223,7 +223,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
         if linux_service {
             add(
                 "forget",
-                json!({"type":"boolean", "default":false, "description":"For a service whose Docker Engine is gone: close its address and delete its settings and records without asking an engine. mayBeLeft names the container, the network and the data volume that may still be there. Not together with purge"}),
+                json!({"type":"boolean", "default":false, "description":"For a service whose Docker Engine is gone: close its address and delete its settings and records without asking an engine. mayBeLeft names the container, the network, the volumes and the image tags that may still be there. Not together with purge"}),
                 false,
             );
         }

@@ -3,7 +3,7 @@
 use super::*;
 use crate::service::{
     engine::Fault,
-    fake_engine::{App, How, Image, When},
+    fake_engine::{App, FakeEngine, How, Image, When},
     store::{Place, TestHome},
     wake::bench::{Bench, client, free_address, until},
 };
@@ -171,7 +171,8 @@ async fn a_command_that_ends_early_says_what_became_of_the_service() {
 #[tokio::test]
 async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
     for (second, told) in [
-        ("purge", json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+        // With where it has looked, since a `--forget` leaves no folder either.
+        ("purge", json!({"deleted": true, "purged": true, "alreadyAbsent": true, "warnings": 1})),
         ("delete", json!({"deleted": true})),
     ] {
         let life = Life::new(&format!("l-gone-{second}"), false).await;
@@ -182,7 +183,11 @@ async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
             life.run(second).await
         });
         first.unwrap();
-        assert_eq!(answer.unwrap(), told, "{second}");
+        let mut answer = answer.unwrap();
+        if let Some(warnings) = answer.get_mut("warnings") {
+            *warnings = warnings.as_array().unwrap().len().into();
+        }
+        assert_eq!(answer, told, "{second}");
         assert!(!life.service().dir().exists(), "{second}");
     }
 }
@@ -210,7 +215,7 @@ async fn a_purge_after_a_forget_tells_what_is_left() {
     let forgotten = life.run("forget").await.unwrap();
     assert_eq!(forgotten["forgotten"], true);
     let there = life.bench.engine.snapshot();
-    let engine = life.bench.context("web").engines.engine(&Place::Unix("/docker.sock".into())).unwrap();
+    let engine = docker(&life);
     for _ in 0..2 {
         let failure = life.run("purge").await.unwrap_err();
         assert_eq!(failure.code, "conflict", "{}", failure.message);
@@ -236,8 +241,10 @@ async fn a_purge_after_a_forget_tells_what_is_left() {
     engine.remove_volume(&volume).await.unwrap();
     // One of the same name that is not ours is nobody's data here.
     engine.create_volume(&volume, Default::default()).await.unwrap();
-    let absent = json!({"deleted": true, "purged": true, "alreadyAbsent": true});
-    assert_eq!(life.run("purge").await.unwrap(), absent);
+    let tag = there.tags.iter().find(|tag| tag.starts_with("hamn-service/")).unwrap();
+    engine.untag(tag).await.unwrap();
+    let answer = life.run("purge").await.unwrap();
+    assert_eq!((&answer["purged"], &answer["alreadyAbsent"]), (&json!(true), &json!(true)), "{answer}");
     assert!(!life.service().dir().exists());
     assert!(matches!(engine.volume(&volume).await, Ok::<_, Fault>(Some(_))));
 }
@@ -451,6 +458,115 @@ async fn a_volume_that_stays_is_named_although_a_later_step_fails() {
         let told = [text(&first), text(&second)].join("\n");
         assert!(told.contains(&cache), "{operation}: it stays and is not named: {told}");
     }
+}
+
+/// Requirement 12.17. Nothing records which engine and which home it was, and
+/// only one of each is asked.
+#[tokio::test]
+async fn a_purge_without_a_record_says_where_it_looked() {
+    let life = Life::new("l-elsewhere", false).await;
+    let volume = life.service().names().name(&Object::Volume);
+    life.run("forget").await.unwrap();
+    let other = FakeEngine::start().await;
+    let (engines, request, cancel) = (other.engines(), life.request("purge"), CancellationToken::new());
+    let store = life.bench.store.clone();
+    let answer = Box::pin(answer(store, &engines, &life.bench.openers, &request, &cancel, None)).await.unwrap();
+    assert!(life.bench.engine.snapshot().volumes.contains_key(&volume));
+    assert_eq!((&answer["deleted"], &answer["alreadyAbsent"]), (&json!(true), &json!(true)));
+    let told = answer["warnings"].to_string();
+    let home = life.bench.store.home.to_string();
+    for part in ["/docker.sock", home.as_str(), "vm delete --forget", "docker volume ls --filter name=.web.data"] {
+        assert!(told.contains(part), "{part:?} is not in: {answer}");
+    }
+}
+
+/// Requirement 12.17: `--forget` can still read the records, and a later
+/// `--purge` can ask the engine.
+#[tokio::test]
+async fn after_a_forget_the_tag_and_a_volume_without_a_name_are_told() {
+    let (life, cache) = with_cache("l-forgot-tag").await;
+    let (engine, image) = (docker(&life), life.bench.app.clone());
+    let tag = life.service().names().image_tag(&image).unwrap();
+    // As after `docker container prune`, which leaves the volume.
+    let container = life.bench.engine.snapshot().containers.into_keys().next().unwrap();
+    engine.remove(&container).await.unwrap();
+    let forgotten = life.run("forget").await.unwrap();
+    assert_eq!(forgotten["mayBeLeft"]["anonymousVolumes"], json!([cache]));
+    assert_eq!(forgotten["mayBeLeft"]["imageTags"], json!([tag]));
+    let there = life.bench.engine.snapshot();
+    for network in there.networks.values() {
+        engine.remove_network(network).await.unwrap();
+    }
+    for volume in there.volumes.keys() {
+        engine.remove_volume(volume).await.unwrap();
+    }
+    let failure = life.run("purge").await.unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    // It can be the last name of an image of the user.
+    for part in [format!("docker image rm {tag}"), "has no other name".into()] {
+        assert!(failure.message.contains(&part), "{part:?} is not in: {}", failure.message);
+    }
+    engine.untag(&tag).await.unwrap();
+    assert_eq!(life.run("purge").await.unwrap()["alreadyAbsent"], true);
+}
+
+/// The service runs in an engine that does not answer, and `--forget` asks none.
+#[tokio::test]
+async fn a_delete_that_waited_for_a_forget_tells_what_still_runs() {
+    let life = Life::new("l-beside", true).await;
+    life.bench.engine.off(false);
+    let (forgotten, deleted) = tokio::join!(life.run("forget"), async {
+        let is_held = async || life.bench.store.try_lock(LockName::Registration).unwrap().is_none();
+        until("the forget has the lock", is_held).await;
+        life.run("delete").await
+    });
+    forgotten.unwrap();
+    life.bench.engine.on();
+    assert!(!life.running().is_empty());
+    let deleted = deleted.unwrap();
+    assert!(deleted["warnings"].to_string().contains("was not checked"), "{deleted}");
+}
+
+/// What a `vm delete --forget` leaves that was killed between its last record and
+/// the folder.
+#[tokio::test]
+async fn an_empty_folder_is_no_service() {
+    for (operation, code) in [("delete", None), ("purge", Some("conflict")), ("forget", Some("notFound"))] {
+        let life = Life::new(&format!("l-empty-{operation}"), false).await;
+        life.run("forget").await.unwrap();
+        std::fs::create_dir(life.service().dir()).unwrap();
+        let answer = life.run(operation).await;
+        match (&answer, code) {
+            (Ok(answer), None) => assert!(answer["warnings"].to_string().contains(".web.data"), "{answer}"),
+            (Err(failure), Some(code)) => assert_eq!(failure.code, code, "{operation}: {}", failure.message),
+            _ => panic!("{operation}: {}", text(&answer)),
+        }
+        if operation == "purge" {
+            assert!(text(&answer).contains("docker volume rm"), "{}", text(&answer));
+        }
+        assert!(!life.service().dir().exists(), "{operation}");
+    }
+}
+
+/// Its commands would remove a service that has been registered since, with its
+/// data.
+#[tokio::test]
+async fn a_purge_of_nothing_does_not_name_what_is_registered_meanwhile() {
+    let life = unregistered("l-meanwhile").await;
+    life.bench.engine.fail("GET /containers/json", 1, When::Before, How::Hold);
+    let (purged, applied) = tokio::join!(life.run("purge"), async {
+        let asked = async || life.bench.engine.requests().iter().any(|text| text.starts_with("GET /containers/json"));
+        until("the purge asks", asked).await;
+        let applied = life.run("replace").await;
+        life.bench.engine.release();
+        applied
+    });
+    applied.unwrap();
+    client(life.web).await.unwrap();
+    let failure = purged.unwrap_err();
+    assert_eq!(failure.code, "conflict");
+    assert!(!failure.message.contains("docker "), "{}", failure.message);
+    assert!(failure.message.contains("was registered in the meantime"), "{}", failure.message);
 }
 
 /// Requirement 6.7: its container is there with the values, although nothing ran.

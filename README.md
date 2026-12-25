@@ -265,9 +265,10 @@ What is different from macOS:
 - `vm stop`, `vm reset` and `vm delete` need the engine and remove nothing when
   it does not answer. If the engine is gone for good, `vm delete --forget`
   closes the address and deletes the settings and records of the service without
-  asking an engine. The answer names the container, network and volume that may
-  still be there. A later `vm delete --purge` removes nothing of them; it fails
-  and names the commands that do, as long as the engine still has them.
+  asking an engine. The answer names the container, network, volumes and image
+  tag that may still be there. A later `vm delete --purge` removes nothing of
+  them; it fails and names the commands that do, as long as the engine that
+  `DOCKER_HOST` names now still has them. It looks into no other engine.
 
 The address of a sleeping service stays open in one of two ways. `openedBy` of
 `vm status` tells which:
