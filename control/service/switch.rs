@@ -155,7 +155,8 @@ async fn bring_itself_up(
 }
 /// What tells a `vm stop` that comes while a service starts from one before it.
 /// Read before the start waits for anything: a lock that it gets can be one that
-/// the stop, which goes on, still waits for.
+/// the stop, which goes on, still waits for. One that was killed never records
+/// its end either, so an unfinished one is only named beside the failure.
 #[derive(Clone, Copy)]
 struct LastStop {
     time_ms: Option<i64>,
@@ -167,7 +168,18 @@ impl LastStop {
         Self { time_ms: last.stopped_ms, is_over: !(is_a_stop(&last.operation) && last.status == "running") }
     }
     fn is_the_last(self, service: Service<'_>) -> bool {
-        self.is_over && service.operation().stopped_ms == self.time_ms
+        service.operation().stopped_ms == self.time_ms
+    }
+    /// The failure of a start that no later stop explains.
+    fn beside(self, service: Service<'_>, failure: Failure) -> Failure {
+        if self.is_over {
+            return failure;
+        }
+        let message = format!(
+            "{}; an earlier vm stop, vm reset or vm delete of service {} was still under way, or was cut off",
+            failure.message, service.name
+        );
+        Failure { message, ..failure }
     }
 }
 /// `vm reset` and `vm delete` begin with one.
@@ -269,7 +281,7 @@ impl Launch {
             // The resident process ends with the last address that a stop closes.
             let or_stopped = |failure: Failure| {
                 if self.last_stop.is_the_last(service) {
-                    return failure;
+                    return self.last_stop.beside(service, failure);
                 }
                 let stopped = stopped(service.name);
                 Failure { message: format!("{}: {}", stopped.message, failure.message), ..stopped }
@@ -441,16 +453,12 @@ async fn answered(
                 // that it ends has the lock.
                 Ok(Seen::Closed | Seen::Lost(_)) if !last_stop.is_the_last(service) => return Err(stopped(name)),
                 Ok(Seen::Closed) => {
-                    return Err(Failure::new(
-                        "stopped",
-                        format!("the address of service {name} was closed while it started"),
-                    ));
+                    let closed = format!("the address of service {name} was closed while it started");
+                    return Err(last_stop.beside(service, Failure::new("stopped", closed)));
                 }
                 Ok(Seen::Lost(reason)) => {
-                    return Err(Failure::new(
-                        "operationFailed",
-                        format!("the address of service {name} was lost while it started: {reason}"),
-                    ));
+                    let lost = format!("the address of service {name} was lost while it started: {reason}");
+                    return Err(last_stop.beside(service, Failure::new("operationFailed", lost)));
                 }
                 Ok(Seen::Open(Run::Asleep)) if woken.elapsed() >= Duration::from_secs(5) => {
                     if std::mem::replace(&mut asleep, true) {

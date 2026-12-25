@@ -275,6 +275,21 @@ async fn a_start_that_a_stop_ends_is_told_so() {
 
 /// It stays open, and so does the one whose answer was waited for.
 #[tokio::test]
+async fn a_stop_that_was_killed_is_not_blamed_for_the_failure_of_a_start() {
+    let life = Life::new("l-killed-stop", false).await;
+    let _taken = std::net::TcpListener::bind(life.web).unwrap();
+    let failure = life.run("start").await.unwrap_err();
+    // All that is left of it, and it stays until another command comes.
+    switch::note(life.service(), "vm stop", "stopping").unwrap();
+    let after = life.run("start").await.unwrap_err();
+    assert_eq!(after.code, failure.code);
+    let named = "; an earlier vm stop, vm reset or vm delete of service web was still under way, or was cut off";
+    assert_eq!(after.message, format!("{}{named}", failure.message));
+    // The start has written its own name since.
+    assert_eq!(life.run("start").await.unwrap_err().message, failure.message);
+}
+
+#[tokio::test]
 async fn a_cancelled_start_tells_the_targets_that_it_opened() {
     let bench = Bench::within("l-targets", 20_000).await;
     let silent = Image { app: App { ready_after: None, ..App::default() }, ..Default::default() };

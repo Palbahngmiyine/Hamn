@@ -232,9 +232,8 @@ async fn an_address_that_a_stop_closes_is_not_lost() {
     let open = |open: &mut std::collections::BTreeMap<_, _>| { open.insert("web".into(), Default::default()); };
     crate::service::resident::change_list(&home.store, open).await.unwrap();
     let cancel = CancellationToken::new();
-    let code = async |last_stop| {
-        answered(service, &opener, &spec, ("own", last_stop), 0, &cancel).await.err().unwrap().code
-    };
+    let failure = async |last_stop| answered(service, &opener, &spec, ("own", last_stop), 0, &cancel).await.err().unwrap();
+    let code = async |last_stop| failure(last_stop).await.code;
     let before = LastStop::of(service);
     note(service, "vm start", "launched").unwrap();
     assert_eq!(code(before).await, "operationFailed");
@@ -243,7 +242,10 @@ async fn an_address_that_a_stop_closes_is_not_lost() {
     // The start that began meanwhile has written its own name since.
     let under_way = LastStop::of(service);
     note(service, "vm start", "launched").unwrap();
-    assert_eq!((code(before).await.as_str(), code(under_way).await.as_str()), ("stopped", "stopped"));
+    assert_eq!(code(before).await, "stopped");
+    // It goes on, or it was killed: nobody can tell, so both reasons are named.
+    let message = failure(under_way).await.message;
+    assert!(message.contains("was lost while it started") && message.contains("an earlier vm stop"), "{message}");
     // The next one finds a stop that is over.
     assert_eq!(code(LastStop::of(service)).await, "operationFailed");
 }
