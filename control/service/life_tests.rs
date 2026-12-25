@@ -87,6 +87,66 @@ impl Life {
     }
 }
 
+/// The first takes the service away for good while the second waits for it.
+#[tokio::test]
+async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
+    for (second, told) in [
+        ("purge", json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+        ("delete", json!({"deleted": true})),
+    ] {
+        let life = Life::new(&format!("l-gone-{second}"), false).await;
+        life.bench.engine.fail("DELETE /volumes/", 1, When::Before, How::Slow(Duration::from_secs(1)));
+        let (first, answer) = tokio::join!(life.run("purge"), async {
+            let removes = async || life.bench.engine.requests().iter().any(|text| text.starts_with("DELETE /volumes/"));
+            until("the volume goes", removes).await;
+            life.run(second).await
+        });
+        first.unwrap();
+        assert_eq!(answer.unwrap(), told, "{second}");
+        assert!(!life.service().dir().exists(), "{second}");
+    }
+}
+
+/// Requirement 12.17: nothing is told as purged that is still there.
+#[tokio::test]
+async fn a_purge_after_a_forget_tells_what_is_left() {
+    let life = Life::new("l-forgot", false).await;
+    let volume = life.service().names().name(&Object::Volume);
+    let forgotten = life.run("forget").await.unwrap();
+    assert_eq!(forgotten["forgotten"], true);
+    let there = life.bench.engine.snapshot();
+    let engine = life.bench.context("web").engines.engine(&super::super::store::Place::Unix("/docker.sock".into())).unwrap();
+    for _ in 0..2 {
+        let failure = life.run("purge").await.unwrap_err();
+        assert_eq!(failure.code, "conflict", "{}", failure.message);
+        for part in there.containers.keys().chain(there.networks.keys()).chain([&volume]) {
+            assert!(failure.message.contains(part.as_str()), "{part} is not in: {}", failure.message);
+        }
+        assert_eq!(life.bench.engine.snapshot(), there);
+    }
+
+    life.bench.engine.off(false);
+    let answer = life.run("purge").await.unwrap();
+    assert_eq!((&answer["purged"], &answer["alreadyAbsent"]), (&json!(false), &json!(true)), "{answer}");
+    assert!(answer["warnings"][0].as_str().unwrap().contains(&volume), "{answer}");
+    life.bench.engine.on();
+
+    for container in there.containers.keys() {
+        engine.remove(container).await.unwrap();
+    }
+    for network in there.networks.values() {
+        engine.remove_network(network).await.unwrap();
+    }
+    assert_eq!(life.run("purge").await.unwrap_err().code, "conflict");
+    engine.remove_volume(&volume).await.unwrap();
+    // One of the same name that is not ours is nobody's data here.
+    engine.create_volume(&volume, Default::default()).await.unwrap();
+    let absent = json!({"deleted": true, "purged": true, "alreadyAbsent": true});
+    assert_eq!(life.run("purge").await.unwrap(), absent);
+    assert!(!life.service().dir().exists());
+    assert!(matches!(engine.volume(&volume).await, Ok::<_, Fault>(Some(_))));
+}
+
 /// Requirement 12.20: a question that has no answer has changed nothing.
 #[tokio::test]
 async fn an_apply_that_wrote_nothing_does_not_say_that_it_may_have() {

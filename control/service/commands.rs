@@ -102,7 +102,7 @@ async fn obey(
     let there = if operation == "vm delete" { service.dir().is_dir() } else { service.is_registered()? };
     if !there {
         return match operation.as_str() {
-            "vm delete" if request.purge => Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+            "vm delete" if request.purge => absent(&context).await,
             "vm reset" | "vm start" if service.is_deleted()? => Err(Failure::new(
                 "notFound",
                 format!("service {name} is deleted; vm apply with its definition brings it back, with its data volume"),
@@ -285,6 +285,10 @@ pub async fn delete(
 ) -> Result<Value> {
     let service = context.service();
     let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
+    // Another one was under way, and nothing of the folder may come back.
+    if !service.dir().is_dir() {
+        return if purge { absent(context).await } else { Ok(json!({"deleted": true})) };
+    }
     is_unused(service)?;
     if purge && !is_known(service) {
         return Err(Failure::new(
@@ -332,6 +336,40 @@ pub async fn delete(
     }
     done?;
     Ok(if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) })
+}
+/// `vm delete --purge` of a service without a folder. After a `vm delete
+/// --forget` its container and its data are still in an engine, and only the one
+/// that is chosen here can be asked for them. Nothing is removed there: nothing
+/// records whose they are. An engine that is off is not started for this.
+async fn absent(context: &Context) -> Result<Value> {
+    let service = context.service();
+    let looked = async {
+        let place = apply::chosen(context.store.system)?;
+        if context.engines.would_start(&place).await? {
+            return Err(Failure::new("dockerUnreachable", format!("the Docker Engine at {place} is off")));
+        }
+        let commands = objects::forgotten(&context.engines.engine(&place)?, service).await?;
+        Ok((place, commands))
+    };
+    match looked.await {
+        Ok((_, commands)) if commands.is_empty() => Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+        Ok((place, commands)) => Err(Failure::new(
+            "conflict",
+            format!(
+                "nothing records service {} any more, and the Docker Engine at {place} still has what was made for it, which stays; to remove it with its data: {}",
+                service.name,
+                commands.join("; ")
+            ),
+        )),
+        Err(failure) => {
+            let name = service.names().name(&Object::Volume);
+            let told = format!(
+                "nothing of service {} is recorded here, and whether the Docker Engine still has its data volume {name} was not checked: {}; docker volume ls --filter name={name} shows it",
+                service.name, failure.message
+            );
+            Ok(json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [told]}))
+        }
+    }
 }
 /// `vm delete --forget` (requirement 13.28): the address and the records go,
 /// and no engine is asked. What may be left there is told by name, since
@@ -420,6 +458,7 @@ mod tests {
     use super::{
         super::{
             address::Opener,
+            fake_engine::FakeEngine,
             store::{Holdings, Kind, TestHome},
             systemd::tests::Fake,
             wake::bench::{Bench, client},
@@ -472,8 +511,13 @@ mod tests {
             let failure = told(&home.store, &openers, &request(words)).await.unwrap_err();
             assert!(failure.code == "notFound" && failure.message.contains("vm apply"), "{words}: {}", failure.message);
         }
+        // An engine is asked whether something of it is left there.
         let purge = Request { purge: true, profile: Some("never".into()), ..request("vm delete") };
-        assert_eq!(told(&home.store, &openers, &purge).await.unwrap()["alreadyAbsent"], true);
+        let engine = FakeEngine::start().await;
+        let answer = answer(home.store.clone(), &engine.engines(), &openers, &purge, &CancellationToken::new(), None).await;
+        assert_eq!(answer.unwrap(), json!({"deleted": true, "purged": true, "alreadyAbsent": true}));
+        assert!(engine.requests().iter().all(|request| request.starts_with("GET ")), "{:?}", engine.requests());
+        assert!(!home.store.root.join("never").exists());
     }
 
     /// Requirement 12.11.

@@ -323,7 +323,7 @@ fn fits_volume(service: Service<'_>, present: &Present, size_gib: Option<u32>) -
     }
 }
 /// The engine that Docker's own command uses here.
-fn chosen(system: System) -> Result<Place> {
+pub fn chosen(system: System) -> Result<Place> {
     let platform = match system {
         System::Linux => Platform::LinuxHost,
         System::Windows => Platform::Wsl,

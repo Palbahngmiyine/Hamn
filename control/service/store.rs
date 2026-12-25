@@ -656,9 +656,13 @@ impl Service<'_> {
     pub fn operation(&self) -> Operation {
         read(&self.dir().join(OPERATION), RECORD_CAP, false).ok().flatten().unwrap_or_default()
     }
-    /// As `update_holdings`. Sets `time_ms`; replaces a damaged one.
+    /// As `update_holdings`. Sets `time_ms`; replaces a damaged one. Of a service
+    /// whose folder is gone nothing is reported, which would make it again.
     pub fn update_operation(&self, change: impl FnOnce(&mut Operation)) -> Result<()> {
         let _records = self.store.records(self.name)?;
+        if !self.dir().is_dir() {
+            return Ok(());
+        }
         let mut operation = self.operation();
         change(&mut operation);
         operation.time_ms = clock::wall_ms();

@@ -665,6 +665,25 @@ pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool) -> R
     }
     Ok(())
 }
+/// What the engine has of a service without a folder: `vm delete --forget` leaves
+/// it. Each with the command that removes it, in the order in which that works;
+/// nothing here is removed, since nothing says any more whose data they are.
+pub async fn forgotten(engine: &Engine, service: Service<'_>) -> Result<Vec<String>> {
+    let looking = |fault: Fault| fault.failure("look for what is left of the service");
+    let containers = own(engine, service).await?;
+    let mut commands: Vec<_> =
+        containers.iter().map(|(container, _)| format!("docker rm --force --volumes {}", bare(&container.name))).collect();
+    for network in engine.networks(Some(&service.store.home.label())).await.map_err(looking)? {
+        if is(service, &Object::Network, &network.name, &network.labels, false) {
+            commands.push(format!("docker network rm {}", network.name));
+        }
+    }
+    let name = service.names().name(&Object::Volume);
+    if data_labels(engine, service).await?.is_some_and(|labels| is(service, &Object::Volume, &name, &labels, false)) {
+        commands.push(format!("docker volume rm {name}"));
+    }
+    Ok(commands)
+}
 /// Every service container of this service.
 pub async fn own(engine: &Engine, service: Service<'_>) -> Result<Vec<(Container, Number)>> {
     let recorded = service.holdings()?.map(|holdings| holdings.containers).unwrap_or_default();
