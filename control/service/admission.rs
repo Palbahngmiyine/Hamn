@@ -321,9 +321,14 @@ async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&st
     });
     join_all(looks).await.into_iter().collect()
 }
-/// The recorded engines that are off, by all places that lead to them. Asks none.
+/// The recorded engines that are off, by all places that lead to them, of those
+/// that may run something. Asks none.
 async fn off(engines: &Engines, known: &Known) -> BTreeMap<String, Look> {
-    let looks = known.engines().into_iter().map(|(id, places)| async move {
+    let is_on = |id: &str| {
+        let mut on = known.services.iter().filter(|service| !matches!(service.on, Ok(None)));
+        on.any(|service| service.holdings.as_ref().is_none_or(|holdings| holdings.engine_id == id))
+    };
+    let looks = known.engines().into_iter().filter(|(id, _)| is_on(id)).map(|(id, places)| async move {
         let look = async {
             for place in places {
                 if !matches!(engines.is_off(place).await, Ok(true)) {
