@@ -278,6 +278,15 @@ async fn tags(live: std::sync::Arc<Live>) {
     engine.untag(&tag).await.unwrap();
     assert!(engine.image(&tag).await.unwrap().is_none());
     assert_eq!(engine.image(&image.id).await.unwrap().unwrap().id, image.id);
+    assert!(!image.is_empty_of_hamn, "{image:?}");
+
+    // The empty image that takes a tag away is known by what is in it.
+    engine.tag(&image.id, &tag).await.unwrap();
+    engine.displace(&tag).await.unwrap();
+    let empty = engine.image(&tag).await.unwrap().unwrap();
+    assert!(empty.is_empty_of_hamn, "{empty:?}");
+    assert_eq!(engine.drop_tag(&tag, |_| false).await.unwrap(), None);
+    assert!(engine.image(&empty.id).await.unwrap().is_none());
 
     // An image with no other tag, and a container of it that is off.
     let source = live.make("source", "true").await;

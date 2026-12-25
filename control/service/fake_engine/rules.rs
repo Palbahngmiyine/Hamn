@@ -1194,6 +1194,15 @@ async fn images_have_names(on: On) {
     assert_eq!(on.post(&named(&format!("changes={label}"))).await.0, 200);
     let empty = on.get(&format!("/images/{kept}/json")).await.1;
     assert_eq!((&empty["Config"]["Labels"], empty["Id"] == one), (&json!({"dev.hamn.build": "1"}), false));
+    // By what else is in it, nobody takes it for one with files.
+    let of_nothing = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert_eq!((&empty["RootFS"]["Layers"], &empty["Comment"]), (&json!([of_nothing]), &json!("Imported from -")));
+    for name in ["User", "Env", "Cmd", "Entrypoint", "Volumes"] {
+        let value = &empty["Config"][name];
+        assert!(value.is_null() || value == "", "{name}: {value}");
+    }
+    let other = on.get(&format!("/images/{one}/json")).await.1;
+    assert!(other["RootFS"]["Layers"] != json!([of_nothing]) && other["Comment"] != "Imported from -", "{other}");
     // Asked for a label, it has those without a name too.
     let empty = empty["Id"].as_str().unwrap().to_owned();
     let labelled = async || {
@@ -1204,6 +1213,11 @@ async fn images_have_names(on: On) {
     assert_eq!(labelled().await, Some(vec![kept.clone()]));
     assert_eq!(tag(&one, "1").await.0, 201);
     assert_eq!(labelled().await, Some(Vec::new()));
+    // The next import is another image, and this one stays.
+    assert_eq!(on.post(&named(&format!("changes={label}"))).await.0, 200);
+    assert_ne!(id(&kept).await.unwrap(), empty);
+    assert_eq!(labelled().await, Some(Vec::new()));
+    assert_eq!(on.delete(&format!("/images/{kept}")).await.0, 200);
     assert_eq!(tag(&empty, "1").await.0, 201);
     assert_eq!(on.delete(&format!("/images/{kept}")).await.0, 200);
     assert_eq!(labelled().await, None);

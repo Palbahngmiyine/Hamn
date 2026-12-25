@@ -621,6 +621,67 @@ async fn an_image_of_the_user_outlives_its_last_name() {
     }
 }
 
+/// Ends `command` as a kill does, once the engine has given a tag to an empty image.
+async fn killed_at_an_empty_image(bench: &Bench, command: impl Future<Output = Result<Value>>) {
+    bench.engine.fail("POST /images/create?fromSrc", 1, When::After, How::Hold);
+    let engine = bench.docker("web").await;
+    let is_given = async || !engine.labelled_images().await.unwrap().is_empty();
+    tokio::select! {
+        answer = command => panic!("it was not held: {answer:?}"),
+        () = until("the tag is given to an empty image", is_given) => {}
+    }
+}
+/// Nobody else removes an empty image that has lost its name.
+#[tokio::test]
+async fn a_kill_between_the_two_steps_of_a_tag_leaves_no_empty_image() {
+    for way in ["delete", "purge", "apply", "change", "back"] {
+        let bench = Bench::new(&format!("a-kill-{way}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        let other = file("").replace("reference: app", "reference: other");
+        applied(&bench, &file("")).await.unwrap();
+        let engine = bench.docker("web").await;
+        match way {
+            "delete" | "purge" | "apply" => killed_at_an_empty_image(&bench, deleted(&bench, way == "purge")).await,
+            _ => killed_at_an_empty_image(&bench, applied(&bench, &other)).await,
+        }
+        match way {
+            "delete" | "purge" => drop(deleted(&bench, way == "purge").await.unwrap()),
+            "change" => drop(applied(&bench, &other).await.unwrap()),
+            // This gives the tag back to the first image.
+            _ => drop(applied(&bench, &file("")).await.unwrap()),
+        }
+        assert_eq!(engine.labelled_images().await.unwrap(), [], "{way}");
+        if way != "delete" && way != "purge" {
+            deleted(&bench, false).await.unwrap();
+        }
+        assert_eq!(engine.labelled_images().await.unwrap(), [], "{way}, then deleted");
+        assert!(engine.image(&bench.app).await.unwrap().is_some(), "{way}: the image of the user is gone");
+    }
+}
+/// Requirement 12.17: what is almost the empty image of Hamn is an image of the user.
+#[tokio::test]
+async fn only_the_empty_image_of_hamn_goes_with_a_tag() {
+    let bench = Bench::new("a-image-almost").await;
+    applied(&bench, &file("")).await.unwrap();
+    let engine = bench.docker("web").await;
+    let more = [label_of_a_build(), [("a".to_owned(), "b".to_owned())].into()].into_iter().flatten().collect();
+    let empty = FakeImage { has_command: false, labels: label_of_a_build(), is_import_of_nothing: true, ..Default::default() };
+    for (what, image, goes) in [
+        ("empty", empty.clone(), true),
+        ("files", FakeImage { is_import_of_nothing: false, ..empty.clone() }, false),
+        ("a command", FakeImage { has_command: true, ..empty.clone() }, false),
+        ("a user", FakeImage { user: "7".into(), ..empty.clone() }, false),
+        ("a volume", FakeImage { volumes: vec!["/a".into()], ..empty.clone() }, false),
+        ("another label", FakeImage { labels: more, ..empty.clone() }, false),
+        ("no label", FakeImage { labels: Default::default(), ..empty.clone() }, false),
+    ] {
+        let id = bench.engine.image("almost", image);
+        assert_eq!(engine.drop_tag("almost:latest", |_| false).await, Ok(None), "{what}");
+        assert!(engine.image("almost:latest").await.unwrap().is_none(), "{what}");
+        assert_eq!(engine.image(&id).await.unwrap().is_none(), goes, "{what}");
+    }
+}
+
 /// Every image that is built from one of Hamn's has its label, and so has one of
 /// `docker commit`.
 #[tokio::test]

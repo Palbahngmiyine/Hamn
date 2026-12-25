@@ -8,7 +8,7 @@
 use super::{
     address::Openers,
     admission::{self, Settings},
-    engine::{Described, Engine, Image, Reach},
+    engine::{Described, Engine, Fault, Image, Reach},
     image::{Chosen, Ours},
     folders, image,
     objects::{self, GRACE, Probes, Volume},
@@ -661,10 +661,10 @@ impl Work<'_> {
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
-            let there = engine.image(&next.tag).await.map_err(|fault| fault.failure("look for the tag of the image"))?;
-            tags = there.is_none_or(|there| there.id != next.spec.image_id);
+            let there = self.tagged(next).await?;
+            tags = there.as_ref().is_none_or(|there| there.id != next.spec.image_id);
             // Before the sweep: an earlier tag can be the last name of this image.
-            self.tag(next).await?;
+            self.tag(next, there).await?;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
             replaces = true;
             self.make(&site, next, told).await?;
@@ -751,7 +751,7 @@ impl Work<'_> {
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
         // Before the sweep: an earlier tag can be the last name of this image.
-        self.tag(next).await?;
+        self.tag(next, self.tagged(next).await?).await?;
         objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
         if next.change == Change::Same && !replaces {
             return Ok(None);
@@ -795,14 +795,28 @@ impl Work<'_> {
         }
         changed
     }
+    /// The image that has the tag of `next` until now.
+    async fn tagged(&self, next: &Next) -> Result<Option<Image>> {
+        self.engine.image(&next.tag).await.map_err(|fault| fault.failure("look for the tag of the image"))
+    }
     /// Written down first: a tag without the record would keep the image for ever.
-    async fn tag(&self, next: &Next) -> Result<()> {
+    async fn tag(&self, next: &Next, there: Option<Image>) -> Result<()> {
         let id = &next.spec.image_id;
         self.service().update_holdings(|holdings| match next.is_ours {
             true => drop(holdings.built_images.insert(id.clone())),
             false => drop(holdings.built_images.remove(id)),
         })?;
-        self.engine.tag(id, &next.tag).await.map_err(|fault| fault.failure("tag the image"))
+        let tagging = |fault: Fault| fault.failure("tag the image");
+        // Left by a sweep that was killed. It goes with its tag, and without one
+        // nobody would remove it.
+        if there.is_some_and(|there| there.is_empty_of_hamn && there.id != *id) {
+            match self.engine.untag(&next.tag).await {
+                // A container of the user needs it.
+                Ok(()) | Err(Fault::Refused { status: 409, .. }) => {}
+                Err(fault) => return Err(tagging(fault)),
+            }
+        }
+        self.engine.tag(id, &next.tag).await.map_err(tagging)
     }
     /// The volume and the container of `next`, when it needs a new one. Lifecycle
     /// lock held, since what looks for a network or at the kernel has the names
