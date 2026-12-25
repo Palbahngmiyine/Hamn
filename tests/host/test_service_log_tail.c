@@ -225,11 +225,19 @@ static uint32_t draw(uint32_t below)
     return state % below;
 }
 
+/* A piece is at most this many times the cap, or a round with a small cap
+ * makes hundreds of files, and the test waits for the disk at each. */
+#define PIECES_MAX 7
+#define PIECE_CAPS 3
+
 /* What the product's writer leaves, against the text that was given to it. */
 static void random_texts_end_as_they_were_printed(uint32_t seed)
 {
     static const char alphabet[] = "ab\n\n\"\\\t\x01";
     static char all[4096], expected[8 * sizeof(all)];
+    /* What was drawn, so that a bound cannot take a boundary away unseen. */
+    size_t changes = 0, most = 0, empty = 0, below = 0, equal = 0, above = 0,
+           cut = 0;
     state = seed;
     for (int round = 0; round < 2000; round++) {
         clear();
@@ -237,9 +245,13 @@ static void random_texts_end_as_they_were_printed(uint32_t seed)
         struct capped_log *log = capped_log_open(at(CURRENT), at(PREVIOUS),
                                                  cap, "test");
         REQUIRE(log);
-        size_t length = 0, pieces = draw(8);
+        size_t length = 0, pieces = draw(PIECES_MAX + 1);
+        empty += pieces == 0;
         for (size_t piece = 0; piece < pieces; piece++) {
-            size_t size = draw(120);
+            size_t size = draw(cap < 40 ? PIECE_CAPS * (uint32_t)cap + 1 : 120);
+            below += size < cap;
+            equal += size == cap;
+            above += size >= 2 * cap;
             for (size_t index = 0; index < size; index++)
                 all[length + index] = alphabet[draw(sizeof(alphabet) - 1)];
             capped_log_write(log, all + length, size);
@@ -251,7 +263,11 @@ static void random_texts_end_as_they_were_printed(uint32_t seed)
         (void)stat(at(PREVIOUS), &second);
         size_t kept = (size_t)(first.st_size + second.st_size);
         REQUIRE(kept <= length);
+        size_t files = length ? (length - 1) / cap : 0;
+        changes += files;
+        most = files > most ? files : most;
         const char *text = all + length - kept;
+        cut += second.st_size > 0 && text[second.st_size - 1] != '\n';
         /* From the front: the lines, of which the last `wanted` count. */
         cJSON *lines = cJSON_CreateArray();
         for (size_t start = 0; start < kept;) {
@@ -273,6 +289,11 @@ static void random_texts_end_as_they_were_printed(uint32_t seed)
         cJSON_free(printed);
         cJSON_Delete(lines);
     }
+    printf("%zu changes of file, at most %zu in a round; pieces below the cap "
+           "%zu, of it %zu, of twice and more %zu; without a piece %zu; lines "
+           "cut %zu\n", changes, most, below, equal, above, empty, cut);
+    REQUIRE(most <= PIECES_MAX * PIECE_CAPS);
+    REQUIRE(empty && below && equal && above && cut);
 }
 
 int main(int argc, char **argv)
