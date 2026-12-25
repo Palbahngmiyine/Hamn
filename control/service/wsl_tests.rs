@@ -159,6 +159,8 @@ async fn an_engine_that_distributions_share_is_not_picked_by_one_of_them() {
     let by_link = refused().await;
     assert_eq!(by_link.code, "configurationInvalid");
     assert!(by_link.message.contains("use image.profile default for Docker Desktop"), "{}", by_link.message);
+    // The dockerd of the distribution itself can have its socket there.
+    assert!(by_link.message.contains("another socket outside /mnt/wsl"), "{}", by_link.message);
     installed.says(CONTEXT, Ok("unix:///mnt/wsl/shared/docker.sock\n"));
     installed.says("readlink", Err("readlink: not found"));
     assert_eq!(refused().await.message, by_link.message);

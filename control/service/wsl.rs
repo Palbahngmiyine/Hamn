@@ -141,7 +141,10 @@ impl Windows {
         let leads_to = self.inside(&distribution, &["readlink", "-f", &socket]).await;
         let leads_to = leads_to.ok().filter(|output| output.status.success()).and_then(|output| decode(&output.stdout).ok());
         if [Some(socket.as_str()), leads_to.as_deref()].into_iter().flatten().any(|path| path.starts_with("/mnt/wsl/")) {
-            return Err(not_its_own(&distribution));
+            let refused = not_its_own(&distribution);
+            let own = "its dockerd needs another socket outside /mnt/wsl, which all distributions share, and docker there a context for that one";
+            let message = format!("{}; when the engine is in {distribution} all the same, {own}", refused.message);
+            return Err(Failure { message, ..refused });
         }
         Ok(Picked { place: Place::Wsl { distribution, socket }, was_off })
     }
