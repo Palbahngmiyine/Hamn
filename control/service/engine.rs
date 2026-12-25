@@ -30,8 +30,8 @@ use bollard::{
     Docker, body_full,
     errors::Error,
     models::{
-        ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointIpamConfig, EndpointSettings,
-        ImageInspect, Ipam, NetworkConnectRequest, NetworkCreateRequest, RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointIpamConfig,
+        EndpointSettings, ImageInspect, Ipam, NetworkConnectRequest, NetworkCreateRequest, RestartPolicy, RestartPolicyNameEnum,
         VolumeCreateRequest,
     },
     query_parameters::{
@@ -243,6 +243,9 @@ pub struct Container {
     pub labels: BTreeMap<String, String>,
     /// `running`, `paused` and `restarting` of the engine.
     pub running: bool,
+    /// Also long ago. `false` only for one that the engine has made and never
+    /// started.
+    pub was_started: bool,
     pub exit_code: i64,
     pub out_of_memory: bool,
     pub error: String,
@@ -682,6 +685,7 @@ impl Engine {
                 name: found.name?.trim_start_matches('/').to_owned(),
                 labels: config.labels.unwrap_or_default().into_iter().collect(),
                 running: state.running? || state.paused == Some(true) || state.restarting == Some(true),
+                was_started: state.status != Some(ContainerStateStatusEnum::CREATED),
                 exit_code: state.exit_code?,
                 out_of_memory: state.oom_killed == Some(true),
                 error: state.error.unwrap_or_default(),

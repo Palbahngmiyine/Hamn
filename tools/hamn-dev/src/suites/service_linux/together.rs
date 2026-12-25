@@ -92,6 +92,14 @@ fn admission_refusal(lab: &Lab) {
     assert_eq!(error["details"]["runningProfiles"][0]["name"], "web", "{error}");
     assert_eq!(get(other, "/"), Got::Refused, "after a start that was refused");
     assert_eq!(home.get("/").start(), 1, "who runs is not disturbed");
+    // Requirement 3.1: one that is new is not registered either.
+    home.define("third", "serve 80", true, "");
+    takes(&home, "third", 0.58);
+    let there = (home.containers(), home.engine.tags(&home.hash().unwrap()));
+    let error = super::home::error(home.begin_vm_of("third", "apply --start").end());
+    assert_eq!((&error["code"], &error["details"]["stage"]), (&"admissionRefused".into(), &"stop".into()), "{error}");
+    assert!(!home.path.join(".hamn/third").exists());
+    assert_eq!((home.containers(), home.engine.tags(&home.hash().unwrap())), there);
 
     home.sleep_now();
     home.done_of("other", "start");

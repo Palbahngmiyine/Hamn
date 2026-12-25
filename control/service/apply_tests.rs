@@ -1483,6 +1483,136 @@ async fn a_new_service_that_does_not_answer_stays_registered_and_stopped() {
     assert!(bench.store.service("web").unwrap().is_registered().unwrap() && client(address).await.is_err());
 }
 
+/// `db` runs and leaves room for `web`; `no_room` takes it away.
+async fn beside_db(label: &str) -> Bench {
+    let bench = Bench::new(label).await;
+    bench.add("db", &bench.app, "idleSeconds: 60").await;
+    bench.start("db").await.unwrap();
+    bench
+}
+fn no_room(bench: &Bench) {
+    bench.engine.info("MemTotal", (255_u64 << 20).into());
+}
+/// All that a registration can leave in an engine.
+fn there(bench: &Bench) -> impl PartialEq + std::fmt::Debug + use<> {
+    let there = bench.engine.snapshot();
+    let containers: Vec<_> = there.containers.into_keys().collect();
+    let networks: Vec<_> = there.networks.into_iter().map(|network| format!("{network:?}")).collect();
+    (containers, networks, there.volumes, there.tags)
+}
+
+/// Requirement 3.1: a registration that has no room is none, as on macOS.
+#[tokio::test]
+async fn a_first_start_without_room_registers_nothing() {
+    let bench = beside_db("a-room").await;
+    let service = bench.store.service("web").unwrap();
+    no_room(&bench);
+    let before = there(&bench);
+    let failure = started(&bench, &open_file(free_address(), DATA)).await.unwrap_err();
+    assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+    says(&failure.message, &["service web was not registered or started", "running services: db"]);
+    let details = failure.details.unwrap();
+    assert_eq!((&details["stage"], &details["reasons"]), (&json!("stop"), &json!(["memory"])));
+    assert_eq!((details["profile"].as_str(), details["dataDiskNotRolledBack"].as_bool()), (Some("web"), Some(false)));
+    assert_eq!(there(&bench), before);
+    assert!(!service.dir().exists() && bench.container("db").0);
+    // Without a start nothing is judged, and one that was there stays as it was.
+    applied(&bench, &file(DATA)).await.unwrap();
+    let failure = started(&bench, &file(DATA)).await.unwrap_err();
+    assert_eq!((failure.code.as_str(), service.is_registered().unwrap()), ("admissionRefused", true));
+    assert!(data(&bench.engine, &bench).is_some(), "the volume of a service that was there");
+}
+
+/// Its volume and what is in it are the user's, also when the room goes late.
+#[tokio::test]
+async fn a_deleted_service_without_room_stays_deleted_with_its_data() {
+    for is_late in [false, true] {
+        let bench = beside_db(&format!("a-room-old-{is_late}")).await;
+        started(&bench, &file(DATA)).await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        let service = bench.store.service("web").unwrap();
+        let (before, lines) = (there(&bench), data(&bench.engine, &bench).unwrap());
+        assert_eq!(lines.len(), 1);
+        let failure = without_room(&bench, is_late).await;
+        says(&failure.message, &["service web was not registered"]);
+        assert_eq!((there(&bench), data(&bench.engine, &bench)), (before, Some(lines)));
+        assert!(!service.is_registered().unwrap() && service.is_deleted().unwrap());
+        // And it comes back with them.
+        bench.engine.info("MemTotal", (4096_u64 << 20).into());
+        started(&bench, &file(DATA)).await.unwrap();
+        assert_eq!(data(&bench.engine, &bench).unwrap().len(), 2);
+    }
+}
+/// `is_late`: the room goes while the container is being made.
+async fn without_room(bench: &Bench, is_late: bool) -> Failure {
+    if !is_late {
+        no_room(bench);
+        return started(bench, &file(DATA)).await.unwrap_err();
+    }
+    let creates = creates(bench);
+    bench.engine.fail(&creates, 1, When::After, How::Hold);
+    let asked = bench.engine.requests().len();
+    let text = file(DATA);
+    let (answer, ()) = tokio::join!(started(bench, &text), async {
+        let made = async || bench.engine.requests()[asked..].iter().any(|one| one.starts_with(&creates));
+        until("the container is made", made).await;
+        no_room(bench);
+        bench.engine.release();
+    });
+    let failure = answer.unwrap_err();
+    assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+    failure
+}
+#[tokio::test]
+async fn a_first_start_that_loses_its_room_takes_back_what_it_made() {
+    let bench = beside_db("a-room-late").await;
+    let before = there(&bench);
+    let failure = without_room(&bench, true).await;
+    says(&failure.message, &["service web was not registered, and what was made for it is removed"]);
+    assert_eq!(failure.details.unwrap()["dataDiskNotRolledBack"], false);
+    assert_eq!(there(&bench), before);
+    assert!(!bench.store.service("web").unwrap().dir().exists() && bench.container("db").0);
+}
+/// It can have written data.
+#[tokio::test]
+async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {
+    let bench = beside_db("a-room-ran").await;
+    let creates = creates(&bench);
+    bench.engine.fail(&creates, 1, When::After, How::Hold);
+    let text = file(DATA);
+    let (answer, ()) = tokio::join!(started(&bench, &text), async {
+        let made = async || bench.engine.requests().iter().any(|one| one.starts_with(&creates));
+        until("the container is made", made).await;
+        let engine = bench.docker("db").await;
+        let name = containers(&bench).into_iter().find(|name| name.contains("web")).unwrap();
+        engine.start(&name).await.unwrap();
+        engine.stop(&name, Duration::ZERO).await.unwrap();
+        no_room(&bench);
+        bench.engine.release();
+    });
+    let failure = answer.unwrap_err();
+    assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+    says(&failure.message, &["service web stays registered: it was started in the meantime"]);
+    assert!(bench.store.service("web").unwrap().is_registered().unwrap());
+    assert_eq!(data(&bench.engine, &bench).unwrap().len(), 1);
+}
+/// Before a build, which can take minutes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_first_start_without_room_makes_nothing_when_the_kernel_is_known() {
+    let bench = Bench::new("a-room-early").await;
+    let boot = crate::service::clock::boot().unwrap();
+    bench.engine.says("machine", &format!("boot_id {boot}\nmem_available_kib 1048576\n"), Some(0));
+    bench.add("db", &bench.app, "idleSeconds: 60").await;
+    bench.start("db").await.unwrap();
+    no_room(&bench);
+    let asked = bench.engine.requests().len();
+    let failure = started(&bench, &file("")).await.unwrap_err();
+    assert_eq!(failure.code, "admissionRefused", "{}", failure.message);
+    let changes: Vec<_> = bench.engine.requests().split_off(asked).into_iter().filter(|one| !one.starts_with("GET ")).collect();
+    assert_eq!(changes, [""; 0]);
+}
+
 /// Whatever fails, the engine has what it had, nothing is registered, and a new
 /// data volume is named.
 #[tokio::test]

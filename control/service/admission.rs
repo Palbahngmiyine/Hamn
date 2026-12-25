@@ -9,7 +9,7 @@
 //! that is off and that a question would start is not asked.
 use super::{
     clock,
-    engine::{Answer, Engine, Engines},
+    engine::{Answer, Described, Engine, Engines},
     policy::{
         self, Snapshot,
         accounting::{self, Computer, Kernel, Measured, Other, Running, measure},
@@ -108,8 +108,43 @@ pub async fn look(
         let lifecycle = LockName::Lifecycle(service.name.to_owned());
         Some(service.store.lock(lifecycle, Duration::from_secs(60), &CancellationToken::new()).await?)
     };
+    look_alone(engines, service, site, spec, limits).await
+}
+/// `look` for a caller that holds the lifecycle lock.
+pub async fn look_alone(
+    engines: &Engines,
+    service: Service<'_>,
+    site: &Site,
+    spec: &Spec,
+    limits: &policy::Limits,
+) -> Result<Verdict> {
     let _one = one_at_a_time(service.store).await?;
     judge(engines, service, site, spec, limits).await
+}
+/// The same before a first registration, as far as nothing has to be made for it:
+/// `None` when only a container could tell what memory `engine` has. Early, and
+/// only that: a build can take minutes, and `look_alone` asks again after it.
+pub async fn look_before(
+    engines: &Engines,
+    service: Service<'_>,
+    (engine, described): (&Engine, &Described),
+    spec: &Spec,
+    limits: &policy::Limits,
+) -> Result<Option<Verdict>> {
+    let known = Known::read(service.store)?;
+    let id = described.id.as_str();
+    let mut there = known.services.iter().filter_map(|other| other.holdings.as_ref());
+    if !there.any(|there| there.engine_id == id && there.shared_kernel.as_ref() == Some(&known.boot)) {
+        return Ok(None);
+    }
+    let _one = one_at_a_time(service.store).await?;
+    let (own, others) =
+        tokio::join!(running(engine, service.store, &known), ask(engines, service.store, &known, Some(id)));
+    let (own, _) = own.map_err(|fault| fault.failure("measure the memory of the running services"))?;
+    let Some(available_bytes) = available() else { return Ok(None) };
+    let total_bytes = described.total_memory_bytes;
+    let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running: &own };
+    weigh(service, spec, limits, &known, &ground, &others).map(Some)
 }
 async fn one_at_a_time(store: &Store) -> Result<Lock> {
     store.lock(LockName::Admission, Duration::from_secs(60), &CancellationToken::new()).await

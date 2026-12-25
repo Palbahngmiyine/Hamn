@@ -132,6 +132,11 @@ async fn applied(
         };
         return plan::plan(context, openers, about, present, next, &source, cancel).await;
     }
+    if let Some(settings) = settings.as_ref().filter(|_| present.definition.is_none()) {
+        let spec = spec::spec(&next)?;
+        let judged = admission::look_before(&context.engines, service, (&engine, &described), &spec, &settings.limits);
+        judged.await?.transpose().map_err(|refusal| not_registered(&context.name, refusal))?;
+    }
     // A build can take minutes, and the same is asked again after it.
     let changes = |present| Ok(moves || compare(present, &next)?.0 != Change::Same);
     if (settings.is_none() || moves) && present.definition.as_ref().map_or(Ok(false), changes)? {
@@ -150,7 +155,7 @@ async fn applied(
         Ok(()) => work.change(present, next, &chosen, first, moves, &mut told).await,
         Err(failure) => Err(at("convert", failure)),
     };
-    let Told { mut warnings, mut left } = told;
+    let Told { mut warnings, mut left, .. } = told;
     if let Some(temporary) = &chosen.temporary {
         left.extend(image::forget(&engine, temporary, |_| chosen.is_ours).await);
     }
@@ -167,6 +172,12 @@ async fn applied(
             Err(without_secrets(failure, &hidden))
         }
     }
+}
+/// A first `vm apply --start` that does not fit, before anything of it is there.
+/// macOS judges at the stage where it would stop an earlier version.
+fn not_registered(name: &str, refusal: Value) -> Failure {
+    let message = format!("service {name} was not registered or started: {}", admission::sentence(&refusal));
+    at("stop", Failure { details: Some(refusal), ..Failure::new("admissionRefused", message) })
 }
 /// `details` of macOS: the first stage that is told stays.
 pub fn at(stage: &str, mut failure: Failure) -> Failure {
@@ -457,6 +468,8 @@ struct Next {
 #[derive(Default)]
 struct Told {
     warnings: Vec<String>,
+    /// The data volume was made by this command, and not found.
+    has_new_volume: bool,
     /// What stays true, and is told, also when the change fails: above all what is
     /// left in the engine and not looked for again.
     left: Vec<String>,
@@ -520,6 +533,7 @@ impl Work<'_> {
             definition.set(field("stored.rootDisk"), &number).map_err(wake::not_valid)?;
         }
         let was = service.holdings()?;
+        let had_folder = service.dir().is_dir();
         // In another engine it is there after a `vm delete`, and else `same_engine`
         // has looked for it.
         let had_data = was.as_ref().is_some_and(|holdings| holdings.volume.is_some());
@@ -547,16 +561,23 @@ impl Work<'_> {
         if let Some(settings) = self.settings.as_ref().filter(|_| started.is_none()) {
             let up = switch::bring_up(self.context, self.openers, Purpose::Start, settings, self.cancel).await;
             self.settled(&mut told.left).await;
-            started = Some(up.map_err(|failure| {
-                let failure = at("start", failure);
-                if action == "none" {
-                    return failure;
+            started = match up.map_err(|failure| at("start", failure)) {
+                Err(failure) if is_new && !moves && failure.code == "admissionRefused" => {
+                    let failure = self.take_back(failure, had_folder, &next, told).await;
+                    return Err(self.with_volume(failure, was.as_ref()));
                 }
-                // It is registered all the same.
-                told.left.append(&mut told.warnings);
-                told.left.extend(shown_by_inspect(&next.spec));
-                stays(service.name, failure, next.size_gib.is_some())
-            })?);
+                Err(failure) if action != "none" => {
+                    // It is registered all the same.
+                    told.left.append(&mut told.warnings);
+                    told.left.extend(shown_by_inspect(&next.spec));
+                    let failure = Failure {
+                        message: format!("{}; service {} stays registered and stopped", failure.message, service.name),
+                        ..failure
+                    };
+                    return Err(with_data(failure, next.size_gib.is_some()));
+                }
+                up => Some(up?),
+            };
         } else {
             self.settled(&mut told.left).await;
         }
@@ -629,10 +650,12 @@ impl Work<'_> {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+            let site = wake::site(context).await?;
+            self.fits(&site, &next.spec).await?;
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
-            let site = self.make(next, &mut told.warnings).await?;
+            self.make(&site, next, told).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
                 return Err(Failure::new("cancelled", "nothing was registered"));
@@ -663,6 +686,9 @@ impl Work<'_> {
             objects::remove_all(engine, service, false, &mut told.left).await
         }
         .await;
+        if undone.is_ok() && failure.code == "admissionRefused" {
+            wake::forget_helper(context, engine).await;
+        }
         let failure = self.with_volume(failure, was);
         let volume = service.holdings()?.and_then(|holdings| holdings.volume);
         // Whatever became of the rest: it leads to the data of the service.
@@ -712,7 +738,11 @@ impl Work<'_> {
                     return Err(not_stopped(service.name));
                 }
             }
-            let site = self.make(next, &mut told.warnings).await;
+            let made = async {
+                let site = wake::site(context).await?;
+                self.make(&site, next, told).await.map(|()| site)
+            };
+            let site = made.await;
             let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
             let site = site?;
             if self.cancel.is_cancelled() {
@@ -747,15 +777,16 @@ impl Work<'_> {
     /// The volume and the container of `next`, when it needs a new one. Lifecycle
     /// lock held, since what looks for a network or at the kernel has the names
     /// of the helpers of a wake.
-    async fn make(&self, next: &Next, warnings: &mut Vec<String>) -> Result<Site> {
+    async fn make(&self, site: &Site, next: &Next, told: &mut Told) -> Result<()> {
         let service = self.service();
-        let site = wake::site(self.context).await?;
         if next.change != Change::NewContainer {
-            return Ok(site);
+            return Ok(());
         }
+        let warnings = &mut told.warnings;
         let name = service.names().name(&Object::Volume);
         if let Some(size_gib) = next.size_gib {
             let volume = objects::register_volume(&site.engine, service, size_gib).await?;
+            told.has_new_volume = volume == Volume::New;
             // Another size got this far only when no registration settled it.
             service.update_holdings(|holdings| {
                 if let Some(volume) = &mut holdings.volume {
@@ -778,7 +809,7 @@ impl Work<'_> {
         } else if service.holdings()?.is_some_and(|holdings| holdings.volume.is_some()) {
             warnings.push(format!("the data volume {name} stays and is not used: the definition has no data"));
         }
-        objects::create(&site, service, &next.spec).await?;
+        objects::create(site, service, &next.spec).await?;
         warnings.extend(unkept(&next.volumes, &next.spec));
         if !next.spec.connects.is_empty() {
             warnings.push(format!(
@@ -805,7 +836,63 @@ impl Work<'_> {
                 "whether the service reaches programs on 127.0.0.1 of this computer is not known: {}", failure.message
             )),
         }
-        Ok(site)
+        Ok(())
+    }
+    /// Whether a service that is not registered has room, before anything but its
+    /// records is made (requirement 3.1). Lifecycle lock held.
+    async fn fits(&self, site: &Site, spec: &Spec) -> Result<()> {
+        let service = self.service();
+        let Some(settings) = self.settings.as_ref().filter(|_| !matches!(service.is_registered(), Ok(true))) else {
+            return Ok(());
+        };
+        let judged = admission::look_alone(&self.context.engines, service, site, spec, &settings.limits).await?;
+        judged.map(drop).map_err(|refusal| not_registered(service.name, refusal))
+    }
+    /// After a first start that was refused, though `fits` had found room: takes
+    /// away what this registration made, a volume only when it made that too, and
+    /// says in the failure what became of it. Nothing goes that ever ran: a
+    /// connection or a `vm start` can have come before the address was closed, and
+    /// its data are the user's then. A service that was deleted before, or that
+    /// keeps a volume, is as after `vm delete`.
+    async fn take_back(&self, failure: Failure, had_folder: bool, next: &Next, told: &mut Told) -> Failure {
+        let (context, engine, service) = (self.context, self.engine, self.service());
+        let mut is_begun = false;
+        let done = async {
+            let never = CancellationToken::new();
+            let lifecycle = LockName::Lifecycle(context.name.clone());
+            let _lifecycle = context.store.lock(lifecycle, Duration::from_secs(60), &never).await?;
+            let is_open = replace::state(context, self.openers).await? != Before::Stopped;
+            let has_run = objects::own(engine, service).await?.iter().any(|(container, _)| container.was_started);
+            if is_open || has_run {
+                return Err(Failure::new("conflict", "it was started in the meantime"));
+            }
+            // First, so that nothing can start what is half gone.
+            service.set_deleted(true)?;
+            is_begun = true;
+            wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+            objects::remove_all(engine, service, told.has_new_volume, &mut told.left).await?;
+            service.forget_run()?;
+            if !had_folder && service.holdings()?.is_none_or(|holdings| holdings.volume.is_none()) {
+                service.remove_all()?;
+            }
+            wake::forget_helper(context, engine).await;
+            Result::Ok(())
+        };
+        let (name, done) = (service.name, done.await);
+        if done.is_err() && !is_begun {
+            told.left.append(&mut told.warnings);
+            told.left.extend(shown_by_inspect(&next.spec));
+        }
+        let is_there = done.is_err();
+        let what = match done {
+            Ok(()) => format!("service {name} was not registered, and what was made for it is removed"),
+            Err(why) if is_begun => format!(
+                "service {name} is deleted, but not all that was made for it is removed: {}; vm delete --profile {name} does the rest",
+                why.message
+            ),
+            Err(why) => format!("service {name} stays registered: {}", why.message),
+        };
+        with_data(Failure { message: format!("{}; {what}", failure.message), ..failure }, is_there && next.size_gib.is_some())
     }
 
     /// Ends a replacement whose version has answered, and removes what only that
@@ -866,9 +953,8 @@ pub fn shown_by_inspect(spec: &Spec) -> Option<String> {
 }
 pub const LOST: &str = "every file written outside the data volume is lost";
 
-/// A first start failed: there is nothing to go back to.
-fn stays(name: &str, mut failure: Failure, has_data: bool) -> Failure {
-    failure.message += &format!("; service {name} stays registered and stopped");
+/// Whether data can have been written that nothing takes back.
+fn with_data(mut failure: Failure, has_data: bool) -> Failure {
     failure.details.as_mut().expect("`at` makes them")["dataDiskNotRolledBack"] = has_data.into();
     failure
 }
