@@ -148,6 +148,7 @@ pub async fn plan(
     } else if recorded.is_some() {
         warnings.push(format!("the data volume {volume} stays and is not used: the definition has no data"));
     }
+    warnings.extend(apply::shown_by_inspect(&spec));
     let refused = |why: String| Some(format!("vm apply --start would be refused now: {why}"));
     let foretold = match admission::settings() {
         Err(wrong) => refused(wrong.message),

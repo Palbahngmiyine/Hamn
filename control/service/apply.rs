@@ -516,6 +516,7 @@ impl Work<'_> {
             warnings.extend(self.settled().await);
         }
         self.tell_lost(lost_ms, &mut warnings)?;
+        warnings.extend(shown_by_inspect(&next.spec));
         let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
         let mut answer = json!({
             "profile": service.name,
@@ -739,9 +740,6 @@ impl Work<'_> {
                 "the image keeps data in {shown} (VOLUME), which is lost with the container when the image changes, and at vm reset and vm delete; set data.mountPoint to keep it"
             ));
         }
-        if !next.spec.env.is_empty() {
-            warnings.push("everyone who can use the Docker Engine can read the values of env and secretEnv with docker inspect".into());
-        }
         if !next.spec.connects.is_empty() {
             warnings.push(format!(
                 "service {} cannot reach 169.254.169.254, where a cloud has its metadata, since it uses connects", service.name
@@ -803,6 +801,11 @@ impl Work<'_> {
             _ => failure,
         }
     }
+}
+/// Requirement 6.7, whatever the registration changes.
+pub fn shown_by_inspect(spec: &Spec) -> Option<String> {
+    let told = "everyone who can use the Docker Engine can read the values of env and secretEnv with docker inspect";
+    (!spec.env.is_empty()).then(|| told.into())
 }
 pub const LOST: &str = "every file written outside the data volume is lost";
 

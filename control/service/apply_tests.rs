@@ -749,7 +749,23 @@ async fn says_what_inspect_shows() {
     let told = warnings(&answer);
     says(&told, &["docker inspect", "169.254.169.254", "/var/cache (VOLUME)", "is new; data.sizeGiB is fixed until vm delete --purge"]);
     assert!(!told.contains("/data/sub"), "{told}");
+    // Whatever the change is, and before it is made.
+    let env = "  env: {A: b}\n";
+    let bench = Bench::new("a-inspect-all").await;
+    for (text, action) in [
+        (file(env), "create"),
+        (file(env), "none"),
+        (file(env).replace("memoryMiB: 128", "memoryMiB: 256"), "configure"),
+        (file("  env: {A: c}\n"), "configure"),
+    ] {
+        for answer in [looked(&bench, &text).await, applied(&bench, &text).await] {
+            let answer = answer.unwrap();
+            assert_eq!(answer["action"], action);
+            assert_eq!(warnings(&answer).matches("docker inspect").count(), 1, "{answer}");
+        }
+    }
     let plain = Bench::new("a-plain").await;
+    assert!(!warnings(&looked(&plain, &file("")).await.unwrap()).contains("docker inspect"));
     let told = warnings(&applied(&plain, &file("")).await.unwrap());
     assert!(["docker inspect", "169.254", "VOLUME", "volume"].iter().all(|part| !told.contains(part)), "{told}");
 }
