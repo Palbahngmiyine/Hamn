@@ -171,12 +171,16 @@ fn two_homes(lab: &Lab) {
     });
     let [one, two] = &homes;
     assert_ne!(one.hash(), two.hash());
+    let helpers = |home: &Home| home.engine.helper_tags(&home.hash().unwrap()).len();
+    assert_eq!((helpers(one), helpers(two)), (1, 1));
+    let first = one.hash().unwrap();
     one.done("reset");
     one.done("start");
     let (container, volumes) = (two.container(), two.volumes());
     assert_eq!((one.get("/stored"), two.get("/stored")), (text("one"), text("two")));
     one.done("delete --purge");
     assert_eq!((two.container(), two.volumes()), (container, volumes));
+    assert_eq!((one.engine.helper_tags(&first).len(), helpers(two)), (0, 1));
     assert_eq!((two.get("/").start(), two.get("/stored")), (1, text("two")));
     two.sleep_now();
     assert_eq!(two.get("/").start(), 2);

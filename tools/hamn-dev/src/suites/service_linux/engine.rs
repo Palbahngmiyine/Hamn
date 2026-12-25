@@ -89,17 +89,24 @@ impl Engine {
         for volume in self.labelled("/volumes?", home) {
             self.change("DELETE", &format!("/volumes/{}", volume["Name"].as_str().unwrap_or_default()));
         }
-        for tag in self.tags(home) {
+        let tags = || self.tags(home).into_iter().chain(self.helper_tags(home));
+        for tag in tags() {
             self.change("DELETE", &format!("/images/{tag}?noprune=true"));
         }
         let lists = ["/containers/json?all=true&", "/networks?", "/volumes?"].map(|list| self.labelled(list, home));
-        lists.into_iter().flatten().map(|row| row.to_string()).chain(self.tags(home)).collect()
+        lists.into_iter().flatten().map(|row| row.to_string()).chain(tags()).collect()
     }
     /// The tags that keep the images of a home's services.
     pub fn tags(&self, home: &str) -> Vec<String> {
+        self.tags_in(&format!("hamn-service/{home}:"))
+    }
+    /// The name that a home gives the image of the connection helper.
+    pub fn helper_tags(&self, home: &str) -> Vec<String> {
+        self.tags_in(&format!("hamn-helper/{home}:"))
+    }
+    fn tags_in(&self, repository: &str) -> Vec<String> {
         let images = self.get("/images/json").expect("a list");
         let tags = images.as_array().into_iter().flatten().flat_map(|image| image["RepoTags"].as_array());
-        let ours = format!("hamn-service/{home}:");
-        tags.flatten().filter_map(Value::as_str).filter(|tag| tag.starts_with(&ours)).map(str::to_owned).collect()
+        tags.flatten().filter_map(Value::as_str).filter(|tag| tag.starts_with(repository)).map(str::to_owned).collect()
     }
 }
