@@ -764,9 +764,18 @@ fn absent_is_done(answer: Answer<()>) -> Answer<()> {
     }
 }
 /// Words of the engine for a message: short, and nothing that a terminal would
-/// act on.
+/// act on. `switch::hidden_in` finds a secret in them all the same.
 fn shown(text: &str) -> String {
-    text.chars().take(1000).map(|character| if character.is_control() { ' ' } else { character }).collect()
+    match text.char_indices().nth(1000) {
+        Some((end, _)) => printable(&text[..end]) + CUT,
+        None => printable(text),
+    }
+}
+/// Where `shown` has left out the rest.
+pub const CUT: &str = "…";
+/// `text` as `shown` has it.
+pub fn printable(text: &str) -> String {
+    text.chars().map(|character| if character.is_control() { ' ' } else { character }).collect()
 }
 
 /// What a container prints, out of the frames in which Docker sends it: one

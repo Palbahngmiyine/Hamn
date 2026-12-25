@@ -30,7 +30,7 @@ use super::{
     wake::{self, Context},
 };
 use crate::{
-    build_text::{self, patterns, redacted},
+    build_text::{patterns, redacted},
     docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
@@ -192,7 +192,7 @@ pub fn at(stage: &str, mut failure: Failure) -> Failure {
 /// What the service printed may hold what it was given, and so may what the engine
 /// says.
 fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
-    failure.message = String::from_utf8_lossy(&build_text::hidden(failure.message.as_bytes(), hidden, usize::MAX)).into_owned();
+    failure.message = switch::hidden_in(&failure.message, hidden);
     let output = failure.details.as_mut().and_then(|details| details["output"].as_array_mut());
     for line in output.into_iter().flatten() {
         *line = redacted(line.as_str().unwrap_or_default().as_bytes(), hidden, usize::MAX).into();

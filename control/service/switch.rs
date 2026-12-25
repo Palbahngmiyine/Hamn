@@ -9,6 +9,7 @@ use super::{
     address::{Opener, Openers, Run, Seen},
     admission::Settings,
     driver::Report,
+    engine::{self, CUT},
     objects::{GRACE, Probes},
     output,
     policy::Listen,
@@ -594,7 +595,23 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
 pub fn without_secrets(service: Service<'_>, text: &str) -> String {
     let definition = service.definition().ok().flatten();
     let secrets = patterns(definition.map(|definition| spec::secrets(&definition)).unwrap_or_default());
-    String::from_utf8_lossy(&hidden(text.as_bytes(), &secrets, usize::MAX)).into_owned()
+    hidden_in(text, &secrets)
+}
+/// `text` without `secrets`, also where it has words of an engine: those can end in
+/// the middle of a secret, and have a blank for each control character of it.
+pub fn hidden_in(text: &str, secrets: &[Vec<u8>]) -> String {
+    let mut all = secrets.to_vec();
+    let printable = secrets.iter().map(|secret| engine::printable(&String::from_utf8_lossy(secret)));
+    all.extend(printable.filter(|secret| !secret.trim().is_empty()).map(String::into_bytes));
+    let mut begun = Vec::new();
+    for (end, _) in text.match_indices(CUT) {
+        let before = &text.as_bytes()[..end];
+        let begins = |secret: &Vec<u8>| (1..=secret.len()).rev().find(|length| before.ends_with(&secret[..*length]));
+        let longest = all.iter().filter_map(|secret| Some(&secret[..begins(secret)?])).max_by_key(|part| part.len());
+        begun.extend(longest.map(|part| [part, CUT.as_bytes()].concat()));
+    }
+    all.extend(begun);
+    String::from_utf8_lossy(&hidden(text.as_bytes(), &all, usize::MAX)).into_owned()
 }
 /// The end of it. Only a report, so a full disk does not change the answer.
 pub fn ended<T>(service: Service<'_>, result: &Result<T>) {

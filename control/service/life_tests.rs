@@ -602,6 +602,31 @@ async fn the_logs_do_not_show_a_secret_of_an_earlier_version() {
     }
 }
 
+/// Requirement 12.13. The words of an engine are cut and lose their control
+/// characters before anybody looks for a secret in them.
+#[tokio::test]
+async fn a_secret_that_an_engine_repeats_in_part_is_not_shown() {
+    let long = "hunter2".repeat(200);
+    for (label, yaml, message, clear) in [
+        ("l-long", long.as_str(), format!("no such KEY={long} here"), "hunter2"),
+        ("l-cut", "hunter2-0123456789", format!("{}KEY=hunter2-0123456789", "x".repeat(986)), "hunter2"),
+        ("l-tab", "hunter2\\tswordfish", "no such KEY=hunter2\tswordfish here".into(), "swordfish"),
+        ("l-lines", "hunter2\\nswordfish", "no such KEY=hunter2\nswordfish here".into(), "swordfish"),
+    ] {
+        let life = Life::new(label, false).await;
+        let text = life.service().config().unwrap().unwrap();
+        let text = text.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+        let text = text.replace("  rootDisk", &format!("  secrets: {{KEY: \"{yaml}\"}}\n  rootDisk"));
+        life.service().set_config(&text).unwrap();
+        let answer = How::Status(500, Box::leak(message.into_boxed_str()));
+        life.bench.engine.fail("POST /containers/", 1, When::Before, answer);
+        let failure = life.run("start").await.unwrap_err();
+        let status = life.run("status").await.unwrap().to_string();
+        assert!(failure.message.contains("KEY=[redacted]"), "{label}: {}", failure.message);
+        assert!(!failure.message.contains(clear) && !status.contains(clear), "{label}: {} {status}", failure.message);
+    }
+}
+
 /// An image that was registered by its reference can lose the name that the user
 /// gave it, and that of Hamn is its last one then.
 #[tokio::test]
