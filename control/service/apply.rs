@@ -798,9 +798,17 @@ impl Work<'_> {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
                 let (name, volume) = (service.name, service.names().name(&Object::Volume));
                 let place = Reach::Place(elsewhere.place.clone());
+                let has_found = next.size_gib.is_some() && !told.has_new_volume;
                 told.warnings.extend(if !is_replaced {
                     Some(match context.engines.windows.is_gone(&elsewhere.place).await {
-                        Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, unless that has another name now, and the service begins without them"),
+                        Ok(true) => {
+                            let gone = format!("the data of service {name} are gone with the distribution of {place}, unless that has another name now");
+                            if has_found {
+                                format!("{gone}: whether they are in the volume that the service uses now is not known")
+                            } else {
+                                format!("{gone}, and the service begins without them")
+                            }
+                        }
                         Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
                         Err(failure) => format!(
                             "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
@@ -809,11 +817,11 @@ impl Work<'_> {
                     })
                 } else if next.size_gib.is_none() {
                     Some(format!("{place} is another engine than before vm delete: the earlier data of service {name} were in volume {volume} of the first one, and whether this one has it was not looked for, since the definition has no data"))
-                } else if told.has_new_volume {
-                    Some(format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one"))
-                } else {
+                } else if has_found {
                     // `make` has said that the volume was there: only the ID differs.
                     None
+                } else {
+                    Some(format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one"))
                 });
             }
             return Ok(());

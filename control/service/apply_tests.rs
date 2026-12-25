@@ -2120,6 +2120,19 @@ mod in_wsl {
         says(&warnings(&answer), &["the data of service web are gone with the distribution of ", "Ubuntu"]);
         assert!(!warnings(&answer).contains("stays in"), "{answer}");
     }
+    /// The distribution has another name and its engine another ID.
+    #[tokio::test]
+    async fn a_service_that_uses_the_volume_it_found_is_not_said_to_begin_without_data() {
+        let (bench, wsl) = bench("w-found").await;
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        wsl.remove("Ubuntu");
+        wsl.install("Moved");
+        bench.engine.info("ID", "another".into());
+        let answer = applied(&bench, &wsl_file(DATA).replace("profile: ubuntu", "profile: Moved")).await.unwrap();
+        says(&warnings(&answer), &["its contents are used", "are gone with the distribution of ", "is not known"]);
+        assert!(!warnings(&answer).contains("begins without them"), "{answer}");
+    }
     #[tokio::test]
     async fn data_may_stay_where_wsl_does_not_tell() {
         let (mut bench, wsl) = bench("w-unknown").await;
@@ -2225,6 +2238,27 @@ mod in_wsl {
             started(&bench, &wsl_file(DATA).replace("profile: ubuntu", "profile: Moved")).await.unwrap();
             let own = containers(&bench).into_iter().filter(|name| name.contains(".service.")).count();
             assert_eq!((data(&bench.engine, &bench).unwrap().len(), own), (2, 1));
+        }
+    }
+    /// The next `vm apply` takes the data volume, but makes a container of its own.
+    #[tokio::test]
+    async fn a_delete_says_which_files_the_next_apply_in_a_renamed_distribution_removes() {
+        for lines in ["", DATA] {
+            let (bench, wsl) = bench(&format!("w-renamed-{}", lines.len())).await;
+            started(&bench, &wsl_file(lines)).await.unwrap();
+            bench.stop("web").await.unwrap();
+            let before = containers(&bench);
+            wsl.remove("Ubuntu");
+            wsl.install("Moved");
+            let told = warnings(&deleted(&bench, false).await.unwrap());
+            assert!(!told.contains("goes on with them"), "{told}");
+            says(&told, &["old container", "removes it with the files that are only in it"]);
+            assert_eq!(told.contains("goes on with the data volume"), lines == DATA, "{told}");
+            // It is as the answer says.
+            assert_eq!(containers(&bench), before);
+            applied(&bench, &wsl_file(lines).replace("profile: ubuntu", "profile: Moved")).await.unwrap();
+            assert!(!containers(&bench).contains(&before[0]), "{before:?}");
+            assert_eq!(data(&bench.engine, &bench).map(|lines| lines.len()), (lines == DATA).then_some(1));
         }
     }
     /// The service was moved to a copy of its distribution, and the copy goes: the

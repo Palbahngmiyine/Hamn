@@ -276,7 +276,7 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
         let Some(Holdings { place, .. }) = service.holdings()? else { return Ok(()) };
         if context.engines.windows.is_gone(&place).await? {
             let again = format!("use vm delete --profile {}, and then vm apply to begin again", context.name);
-            return Err(Failure::new("notFound", format!("{}; {again}", gone_with(context, &place).await.0)));
+            return Err(Failure::new("notFound", format!("{}; {again}", gone_with(context, &place, RENAMED).await.0)));
         }
         left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
         Result::Ok(())
@@ -314,10 +314,12 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     apply::warn(&mut row, left);
     Ok(row)
 }
+/// For `gone_with`, while the records are kept.
+const RENAMED: &str = "vm apply with its name as image.profile goes on with them";
 /// Requirement 15.11, and whether everything is known to be gone. A distribution
 /// that was renamed, or imported under another name, still has it, and WSL tells no
-/// more than the names.
-async fn gone_with(context: &Context, place: &Place) -> (String, bool) {
+/// more than the names. `renamed`: what becomes of it then.
+async fn gone_with(context: &Context, place: &Place, renamed: &str) -> (String, bool) {
     let place = Reach::Place(place.clone());
     let gone = format!("{place} is gone with its distribution, and so are the container and the data of service {}", context.name);
     let others = match context.engines.windows.distributions().await {
@@ -325,8 +327,7 @@ async fn gone_with(context: &Context, place: &Place) -> (String, bool) {
         Ok(others) => others.into_iter().map(|other| other.name).collect::<Vec<_>>().join(", "),
         Err(failure) => format!("not known: {}", failure.message),
     };
-    let told = "vm apply with its name as image.profile goes on with them";
-    (format!("{gone}, unless the distribution has another name now, which was not looked for: then {told} (installed: {others})"), false)
+    (format!("{gone}, unless the distribution has another name now, which was not looked for: then {renamed} (installed: {others})"), false)
 }
 /// Lifecycle lock held and nothing on. `left`: as from `objects::sweep`.
 async fn made_anew(
@@ -403,8 +404,14 @@ pub async fn delete(
             let lifecycle = switch::end(context, openers, cancel).await?;
             // A distribution that was off had nobody to ask.
             let engine = match service.holdings()? {
-                Some(Holdings { place, .. }) if context.engines.windows.is_gone(&place).await? => {
-                    let (told, is_all) = gone_with(context, &place).await;
+                Some(Holdings { place, volume, .. }) if context.engines.windows.is_gone(&place).await? => {
+                    // A registration makes a container of its own, also there.
+                    let renamed = if volume.is_some() {
+                        "vm apply with its name as image.profile goes on with the data volume, but the old container is there only until then: vm apply removes it with the files that are only in it"
+                    } else {
+                        "the old container is there until vm apply with its name as image.profile removes it with the files that are only in it"
+                    };
+                    let (told, is_all) = gone_with(context, &place, renamed).await;
                     left.push(told);
                     is_purged = is_all;
                     None
