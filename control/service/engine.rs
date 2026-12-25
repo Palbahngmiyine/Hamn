@@ -533,11 +533,11 @@ impl Engine {
         self.ask(Call::Change, steps.try_for_each(|_| async { Ok(()) })).await
     }
     /// Removes a tag that Hamn gave, and the image with it only when it is `ours`,
-    /// by its ID, or Hamn's empty one. This can be the last name of an image of the user (requirement
-    /// 12.17): one that was registered by its ID, or whose own tag a later build
-    /// took. It stays without a name then. `Some`: why the tag stays. What a kill
-    /// between the two steps leaves, an empty image with the tag, goes with it at
-    /// the next call.
+    /// by its ID, or Hamn's empty one. This can be the last name of an image of the
+    /// user (requirement 12.17): one that was registered by its ID, or whose own tag
+    /// a later build took. It stays without a name then. `Some`: why the tag stays.
+    /// What a kill between the two steps leaves, an empty image with the tag, goes
+    /// with it at the next call.
     pub async fn drop_tag(&self, tag: &str, ours: impl Fn(&str) -> bool) -> Answer<Option<String>> {
         let Some(mut image) = self.image(tag).await? else { return Ok(None) };
         if !image.is_empty_of_hamn && !ours(&image.id) {
