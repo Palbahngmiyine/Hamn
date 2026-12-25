@@ -601,3 +601,22 @@ async fn the_logs_do_not_show_a_secret_of_an_earlier_version() {
         assert_eq!(life.run("logs").await.unwrap()["lines"], json!(["key=[redacted];"]));
     }
 }
+
+/// An image that was registered by its reference can lose the name that the user
+/// gave it, and that of Hamn is its last one then.
+#[tokio::test]
+async fn a_forget_says_that_the_end_of_the_last_name_is_that_of_the_image() {
+    let life = Life::new("l-image", false).await;
+    let engine = docker(&life);
+    engine.untag("app:latest").await.unwrap();
+    let answer = life.run("forget").await.unwrap();
+    for name in life.bench.engine.snapshot().containers.keys() {
+        engine.remove(name).await.unwrap();
+    }
+    for tag in answer["mayBeLeft"]["imageTags"].as_array().unwrap() {
+        engine.untag(tag.as_str().unwrap()).await.unwrap();
+    }
+    assert!(engine.image(&life.bench.app).await.unwrap().is_none(), "what the answer tells to do removes it");
+    let told = answer["warnings"].to_string();
+    assert!(told.contains("docker image rm hamn-service/") && told.contains("removes the image as well"), "{told}");
+}

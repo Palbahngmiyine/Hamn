@@ -475,12 +475,12 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
     )];
     // No name leads to these.
     let more = |member: &str| -> Vec<&str> { left[member].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
-    for (member, what, remove) in [
-        ("anonymousVolumes", "volumes without a name", "docker volume rm"),
-        ("imageTags", "images", "docker image rm"),
+    for (member, what, remove, and) in [
+        ("anonymousVolumes", "volumes without a name", "docker volume rm", ""),
+        ("imageTags", "images", "docker image rm", ", which removes the image as well when it has no other name"),
     ] {
         if !more(member).is_empty() {
-            warnings.push(format!("the {what} of service {} may be there as well; to remove them: {remove} {}", context.name, more(member).join(" ")));
+            warnings.push(format!("the {what} of service {} may be there as well; to remove them: {remove} {}{and}", context.name, more(member).join(" ")));
         }
     }
     Ok(json!({"deleted": true, "forgotten": true, "mayBeLeft": left, "warnings": warnings}))
