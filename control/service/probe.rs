@@ -173,7 +173,7 @@ async fn reaches(
     network: &str,
     unwanted: &CancellationToken,
 ) -> Answer<bool> {
-    let silent = |which: &str| Fault::Unknown(format!("the {which} connection helper did not answer in time"));
+    let silent = |which: &str| Fault::Unanswered(format!("the {which} connection helper did not answer in time"));
     // The attachment is held to the end: the receiver ends with its input.
     let (address, _input) =
         wanted(WITHIN, unwanted, receives(engine, receiver)).await.unwrap_or_else(|| Err(silent("receiving")))?;
@@ -190,7 +190,7 @@ async fn reaches(
     if there.is_some_and(|there| there.running && there.networks.values().any(|(id, _)| id == network)) {
         return Ok(false);
     }
-    Err(Fault::Unknown("the receiving connection helper did not stay in its network".into()))
+    Err(Fault::Unanswered("the receiving connection helper did not stay in its network".into()))
 }
 /// Starts it, and gives the address where it receives.
 async fn receives(engine: &Engine, id: &str) -> Answer<(SocketAddrV4, Attached)> {
@@ -198,7 +198,7 @@ async fn receives(engine: &Engine, id: &str) -> Answer<(SocketAddrV4, Attached)>
     engine.start(id).await?;
     let mut line = Vec::new();
     let read = BufReader::new((&mut attached.output).take(LINE_MAX)).read_until(b'\n', &mut line).await;
-    read.map_err(|error| Fault::Unknown(format!("the output of the receiving connection helper: {error}")))?;
+    read.map_err(|error| Fault::Unanswered(format!("the output of the receiving connection helper: {error}")))?;
     match ready_in(&line).filter(|address| address.port() == RECEIVER_PORT) {
         Some(address) => Ok((address, attached)),
         None => {
@@ -363,7 +363,7 @@ async fn said(engine: &Engine, id: &str) -> Answer<Said> {
     engine.start(id).await?;
     let mut said = Vec::new();
     let read = output.take(ANSWER_MAX as u64 + 1).read_to_end(&mut said).await;
-    read.map_err(|error| Fault::Unknown(format!("the output of the connection helper: {error}")))?;
+    read.map_err(|error| Fault::Unanswered(format!("the output of the connection helper: {error}")))?;
     if said.len() > ANSWER_MAX {
         return Err(Fault::Broken("the connection helper does not stop writing".into()));
     }

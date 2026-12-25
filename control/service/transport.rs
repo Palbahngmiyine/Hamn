@@ -50,7 +50,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 const HEAD_SECONDS: u64 = 120;
 
 /// What `Fault::Unreached` is made of: no connection. Any other I/O error came
-/// after the request may have been sent, and is `Fault::Unknown`.
+/// after the request may have been sent, and is `Fault::Unanswered` for a
+/// question and `Fault::Unknown` for a change.
 #[derive(Debug)]
 pub struct NoConnection(pub io::Error);
 impl std::fmt::Display for NoConnection {

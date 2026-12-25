@@ -508,7 +508,8 @@ pub enum Probes {
 /// one that starts this service now: it holds the lifecycle lock, or it is the
 /// run itself (which gave the lock back at READY), or its `ExecStopPost`.
 /// `known`: numbers that may still be made. `grace` is that of the service;
-/// `within`: gives up with the last fault.
+/// `within`: gives up with the last fault, and as after a change without an
+/// answer: what it stops may still run.
 pub async fn quiet(
     engine: &Engine,
     service: Service<'_>,
@@ -533,7 +534,12 @@ pub async fn quiet(
     };
     match tokio::time::timeout(within, work).await {
         Ok(done) => done?,
-        Err(_) => return Err(last),
+        Err(_) => {
+            return Err(match last {
+                Fault::Unanswered(text) => Fault::Unknown(text),
+                last => last,
+            });
+        }
     }
     Ok(Found { service_ran: ran.unwrap_or_default() })
 }

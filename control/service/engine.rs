@@ -66,8 +66,10 @@ pub enum Fault {
     /// Another refusal; nothing was changed. Also an engine that cannot run
     /// services at all, with 400, its own answer to a version it does not have.
     Refused { status: u16, message: String },
-    /// The connection ended or the time passed after the request went out. A
-    /// change may have happened or may still happen.
+    /// The connection ended or the time passed after a question went out, which
+    /// changes nothing.
+    Unanswered(String),
+    /// The same of a change: it may have happened or may still happen.
     Unknown(String),
     /// An answer outside the API, or a name that holds something of another.
     Broken(String),
@@ -78,6 +80,7 @@ impl Fault {
     pub fn failure(self, doing: &str) -> Failure {
         match self {
             Self::Unreached(text) => Failure::new("dockerUnreachable", format!("cannot {doing}: {text}")),
+            Self::Unanswered(text) => Failure::new("operationFailed", format!("cannot {doing}: {text}")),
             Self::Missing(text) => Failure::new("notFound", format!("cannot {doing}: {text}")),
             Self::Refused { message, .. } => Failure::new("operationFailed", format!("cannot {doing}: {message}")),
             Self::Unknown(text) => {
@@ -212,6 +215,14 @@ const PATIENCE: Patience =
 enum Call {
     Read,
     Change,
+}
+impl Call {
+    fn unanswered(self, text: String) -> Fault {
+        match self {
+            Self::Read => Fault::Unanswered(text),
+            Self::Change => Fault::Unknown(text),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -399,7 +410,7 @@ impl Engine {
             Some(Err(error)) if !matches!(error, Error::DockerContainerWaitError { .. }) => {
                 Err(self.fault(&error, Call::Read))
             }
-            _ => Err(Fault::Unknown(format!("{} stopped waiting for the container", self.reach))),
+            _ => Err(Fault::Unanswered(format!("{} stopped waiting for the container", self.reach))),
         }
     }
     /// The limits, and no restart by the engine, whatever it has now.
@@ -572,7 +583,7 @@ impl Engine {
     ) -> Answer<T> {
         match tokio::time::timeout(limit, answer).await {
             Ok(answer) => answer.map_err(|error| self.fault(&error, call)),
-            Err(_) => Err(Fault::Unknown(format!("{} did not answer within {} s", self.reach, limit.as_secs()))),
+            Err(_) => Err(call.unanswered(format!("{} did not answer within {} s", self.reach, limit.as_secs()))),
         }
     }
     /// Looks for the thing `name`; 404 is an answer.
@@ -599,7 +610,7 @@ impl Engine {
                 let message = format!("{engine} answers {status_code}: {}", shown(message));
                 return Fault::Refused { status: *status_code, message };
             }
-            Error::RequestTimeoutError => return Fault::Unknown(format!("{engine} did not answer in time")),
+            Error::RequestTimeoutError => return call.unanswered(format!("{engine} did not answer in time")),
             _ if transport::too_large(error) => {
                 format!("{engine} answers with more than {} bytes", transport::ANSWER_MAX)
             }
@@ -612,7 +623,7 @@ impl Engine {
             | Error::Base64DecodeError { .. }
             | Error::HttpHeaderNotFoundError(_)
             | Error::HttpHeaderToStrError { .. } => format!("{engine} gives an answer that Hamn cannot read"),
-            _ => return Fault::Unknown(format!("the connection to {engine} broke: {}", shown(&error.to_string()))),
+            _ => return call.unanswered(format!("the connection to {engine} broke: {}", shown(&error.to_string()))),
         };
         match call {
             Call::Read => Fault::Broken(unreadable),

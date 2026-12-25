@@ -1,0 +1,102 @@
+//! Commands that overlap, end early or find a record gone or damaged, as a user
+//! meets them: through `answer`, with the resident process of the bench.
+use super::*;
+use crate::service::{
+    engine::Fault,
+    fake_engine::{App, How, Image, When},
+    store::TestHome,
+    wake::bench::{Bench, client, free_address, until},
+};
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+/// The service `web`, by its definition file.
+struct Life {
+    bench: Bench,
+    files: TestHome,
+    web: SocketAddr,
+    count: AtomicUsize,
+}
+impl Life {
+    /// `running`: registered, started and answered once; else stopped after it.
+    async fn new(label: &str, running: bool) -> Self {
+        let life = Self {
+            bench: Bench::new(label).await,
+            files: TestHome::new(&format!("{label}-f")),
+            web: free_address(),
+            count: AtomicUsize::new(0),
+        };
+        life.run("replace").await.unwrap();
+        drop(client(life.web).await.unwrap());
+        if !running {
+            life.run("stop").await.unwrap();
+        }
+        life
+    }
+    /// `replace` is a `vm apply --start` with another definition each time.
+    fn request(&self, operation: &str) -> Request {
+        let mut request =
+            Request { profile: Some("web".into()), yes: true, timeout: 600, tail: 200, ..Default::default() };
+        let words = match operation {
+            "purge" => {
+                request.purge = true;
+                "vm delete"
+            }
+            "forget" => {
+                request.forget = true;
+                "vm delete"
+            }
+            "replace" => {
+                let count = self.count.fetch_add(1, Ordering::Relaxed);
+                let file = self.files.path.join(format!("web{count}.yaml"));
+                let text = format!(
+                    "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: web}}\nspec:\n  image: {{profile: default, reference: app}}\n  \
+                     port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n  listen: \"{}\"\n  protocol: tcp\n  idleSeconds: 60\n  \
+                     env: {{A: \"{count}\"}}\n  data: {{mountPoint: /data, sizeGiB: 1}}\n",
+                    self.web
+                );
+                std::fs::write(&file, text).unwrap();
+                request.file = Some(file.to_str().unwrap().into());
+                request.start = true;
+                "vm apply"
+            }
+            _ => return Request { words: vec!["vm".into(), operation.into()], ..request },
+        };
+        request.words = words.split(' ').map(str::to_owned).collect();
+        request
+    }
+    async fn ask(&self, request: &Request, cancel: &CancellationToken) -> Result<Value> {
+        let engines = &self.bench.context("web").engines;
+        // A test thread has 2 MiB of stack, and a build without optimization fills them.
+        Box::pin(answer(self.bench.store.clone(), engines, &self.bench.openers, request, cancel, None)).await
+    }
+    async fn run(&self, operation: &str) -> Result<Value> {
+        self.ask(&self.request(operation), &CancellationToken::new()).await
+    }
+    fn service(&self) -> Service<'_> {
+        self.bench.store.service("web").unwrap()
+    }
+    fn running(&self) -> Vec<String> {
+        let all = self.bench.engine.snapshot().containers;
+        all.into_iter().filter(|(name, (runs, _))| *runs && name.contains(".service.")).map(|(name, _)| name).collect()
+    }
+    fn lose_the_engine_record(&self) {
+        std::fs::remove_file(self.service().dir().join("service-engine.json")).unwrap();
+    }
+}
+
+/// Requirement 12.20: a question that has no answer has changed nothing.
+#[tokio::test]
+async fn an_apply_that_wrote_nothing_does_not_say_that_it_may_have() {
+    let life = Life::new("l-asked", true).await;
+    let (config, there) = (life.service().config().unwrap(), life.bench.engine.snapshot());
+    for how in [How::Drop, How::Status(500, "no")] {
+        life.bench.engine.fail("GET /", 1, When::Before, how);
+        let failure = life.run("replace").await.unwrap_err();
+        assert_eq!(failure.code, "operationFailed", "{}", failure.message);
+        assert!(failure.message.starts_with("cannot "), "{}", failure.message);
+        assert_eq!((life.service().config().unwrap(), life.bench.engine.snapshot()), (config.clone(), there.clone()));
+    }
+}

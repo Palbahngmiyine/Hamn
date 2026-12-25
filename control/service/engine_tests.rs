@@ -105,11 +105,14 @@ async fn no_connection_is_not_an_unknown_end() {
     }
 
     let gone = Engine::new(serve(|_, stream| async move { drop(stream) }).await).unwrap();
-    for fault in
-        [gone.start("a").await.unwrap_err(), gone.container("a").await.unwrap_err(), gone.wait("a").await.unwrap_err()]
-    {
-        assert!(matches!(fault, Fault::Unknown(_)), "{fault:?}");
-        assert_eq!(fault.failure("do it").code, "outcomeUnknown");
+    let changed = gone.start("a").await.unwrap_err();
+    assert!(matches!(changed, Fault::Unknown(_)), "{changed:?}");
+    assert_eq!(changed.failure("do it").code, "outcomeUnknown");
+    // A question has no outcome that could be unknown.
+    for fault in [gone.container("a").await.unwrap_err(), gone.wait("a").await.unwrap_err()] {
+        assert!(matches!(fault, Fault::Unanswered(_)), "{fault:?}");
+        let failure = fault.failure("ask it");
+        assert!(failure.code == "operationFailed" && failure.message.starts_with("cannot ask it: "), "{failure:?}");
     }
 }
 
@@ -135,12 +138,14 @@ async fn a_silent_engine_is_given_up() {
         let mut engine = Engine::new(silent.await).unwrap();
         let short = Duration::from_millis(50);
         engine.patience = Patience { answer: short, kill: short, archive: short };
-        let mut faults = vec![
+        for fault in [
             engine.container("a").await.unwrap_err(),
-            engine.create("a", ContainerCreateBody::default()).await.unwrap_err(),
             engine.describe().await.unwrap_err(),
             engine.archive("a", "/", 9).await.unwrap_err(),
-        ];
+        ] {
+            assert!(matches!(&fault, Fault::Unanswered(text) if text.contains("did not answer")), "{fault:?}");
+        }
+        let mut faults = vec![engine.create("a", ContainerCreateBody::default()).await.unwrap_err()];
         if start.is_empty() {
             faults.push(engine.stop("a", Duration::ZERO).await.unwrap_err());
         }
@@ -463,7 +468,7 @@ async fn a_wait_ends_with_the_container_and_not_with_the_engine() {
         ("", false),
     ] {
         let end = always(200, answer).await.wait("a").await;
-        assert!(if ended { end.is_ok() } else { matches!(end, Err(Fault::Unknown(_))) }, "{answer}: {end:?}");
+        assert!(if ended { end.is_ok() } else { matches!(end, Err(Fault::Unanswered(_))) }, "{answer}: {end:?}");
     }
 }
 

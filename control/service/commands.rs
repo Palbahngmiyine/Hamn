@@ -606,3 +606,6 @@ mod tests {
         assert!(refused(&file, None).message.contains("65536"));
     }
 }
+#[cfg(all(test, unix))]
+#[path = "life_tests.rs"]
+mod life;

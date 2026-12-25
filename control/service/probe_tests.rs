@@ -419,7 +419,7 @@ async fn a_receiver_that_does_not_stay_is_no_block() {
     let elsewhere = create(&bench.engine, &elsewhere, &unwanted).await.unwrap();
     bench.fake.says("send", "ready 172.17.0.3:40000\nresult timeout\n", Some(0));
     let reached = reaches(&bench.engine, &elsewhere, helper(&Object::ProbeSender), &network.id, &unwanted).await;
-    assert!(matches!(reached, Err(Fault::Unknown(_))), "{reached:?}");
+    assert!(matches!(reached, Err(Fault::Unanswered(_))), "{reached:?}");
 }
 
 #[tokio::test]
