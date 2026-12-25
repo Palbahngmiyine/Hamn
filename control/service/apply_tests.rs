@@ -1285,3 +1285,201 @@ async fn every_request_may_fail() {
         stream::iter(1..=requests).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
     }
 }
+
+/// On Windows, with a definition for the engine in the distribution `Ubuntu`.
+mod in_wsl {
+    use super::*;
+    use crate::service::wsl::tests::Installed;
+    use std::sync::Arc;
+
+    const SOCKET: &str = "/var/run/docker.sock";
+    fn wsl_file(lines: &str) -> String {
+        file(lines).replace("profile: default", "profile: ubuntu")
+    }
+    fn wsl_place(distribution: &str) -> Place {
+        Place::Wsl { distribution: distribution.into(), socket: SOCKET.into() }
+    }
+    async fn bench(label: &str) -> (Bench, Arc<Installed>) {
+        let (bench, wsl) = Bench::in_wsl(label).await;
+        wsl.says("docker context inspect", Ok("unix:///var/run/docker.sock\n"));
+        (bench, wsl)
+    }
+    fn available(bench: &Bench, bytes: u64) {
+        *bench.engines.windows.instead.as_ref().unwrap().available_bytes.lock().unwrap() = Some(bytes);
+    }
+    async fn is_on(bench: &Bench, distribution: &str) -> bool {
+        bench.engines.windows.is_running(distribution).await.unwrap()
+    }
+    const STARTED: &str = "the distribution Ubuntu was off and was started";
+
+    /// Requirements 15.2 and 15.8.
+    #[tokio::test]
+    async fn a_service_is_registered_in_the_engine_of_a_distribution() {
+        let (bench, wsl) = bench("w-register").await;
+        wsl.turn("Ubuntu", false);
+        let failure = looked(&bench, &wsl_file("")).await.unwrap_err();
+        assert_eq!(failure.code, "dockerUnreachable");
+        says(&failure.message, &["the distribution Ubuntu is off", "vm start --profile Ubuntu"]);
+        assert!(!is_on(&bench, "Ubuntu").await && !bench.store.root.exists());
+
+        let answer = applied(&bench, &wsl_file(DATA)).await.unwrap();
+        says(&warnings(&answer), &[STARTED]);
+        assert!(!warnings(&answer).contains("kernel of this computer"), "{answer}");
+        assert_eq!(answer["action"], "create");
+        let service = bench.store.service("web").unwrap();
+        assert_eq!(service.holdings().unwrap().unwrap().place, wsl_place("Ubuntu"));
+
+        let address = free_address();
+        let open = open_file(address, DATA).replace("profile: default", "profile: Ubuntu");
+        let answer = looked(&bench, &open).await.unwrap();
+        assert_eq!((&answer["action"], &answer["rootDisk"]), (&json!("configure"), &json!("kept")), "{answer}");
+        let answer = started(&bench, &open).await.unwrap();
+        assert!(!warnings(&answer).contains(STARTED), "{answer}");
+        client(address).await.unwrap();
+        // A version that replaces one which runs.
+        let next = open.replace("idleSeconds: 60", "idleSeconds: 60\n  env: {A: b}");
+        started(&bench, &next).await.unwrap();
+        client(address).await.unwrap();
+        assert_eq!(data(&bench.engine, &bench).unwrap().len(), 2, "the data stay");
+    }
+
+    /// Requirement 15.12: neither a distribution nor an image before the memory.
+    #[tokio::test]
+    async fn a_start_without_the_memory_of_windows_begins_nothing() {
+        let (bench, wsl) = bench("w-memory").await;
+        wsl.turn("Ubuntu", false);
+        available(&bench, (128 << 20) - 1);
+        let file = wsl_file("").replace("reference: app", "reference: far");
+        let failure = started(&bench, &file).await.unwrap_err();
+        assert_eq!(failure.code, "admissionRefused");
+        says(&failure.message, &["nothing was changed: ", "Windows has less than the 128 MiB of this service available"]);
+        let details = failure.details.unwrap();
+        assert_eq!((&details["reasons"], &details["stage"]), (&json!(["memoryPressure"]), &json!("definition")));
+        assert!(!is_on(&bench, "Ubuntu").await && bench.engine.requests().is_empty() && !bench.store.root.exists());
+        // Without a start it needs none.
+        applied(&bench, &wsl_file("")).await.unwrap();
+
+        // One that runs gives back what it uses, so its replacement is judged with
+        // that, and goes on when there is no room.
+        available(&bench, 4 << 30);
+        started(&bench, &wsl_file("")).await.unwrap();
+        available(&bench, 0);
+        let failure = started(&bench, &wsl_file("  env: {A: b}\n")).await.unwrap_err();
+        says(&failure.message, &["the new settings do not fit beside what runs"]);
+        assert!(bench.container("web").0);
+    }
+
+    /// Requirement 15.11.
+    #[tokio::test]
+    async fn a_reset_and_a_delete_start_a_distribution_and_say_so() {
+        for operation in ["reset", "delete", "purge"] {
+            let (bench, wsl) = bench(&format!("w-off-{operation}")).await;
+            started(&bench, &wsl_file(DATA)).await.unwrap();
+            bench.stop("web").await.unwrap();
+            wsl.turn("Ubuntu", false);
+            let old = containers(&bench);
+            let answer = match operation {
+                "reset" => reset(&bench).await,
+                _ => deleted(&bench, operation == "purge").await,
+            };
+            says(&warnings(&answer.unwrap()), &[STARTED]);
+            let left = containers(&bench);
+            assert_eq!((left.len(), left == old), (usize::from(operation == "reset"), false), "{operation}");
+            assert_eq!(data(&bench.engine, &bench).is_some(), operation != "purge");
+        }
+    }
+
+    /// Requirement 15.11: the container and the data went with it.
+    #[tokio::test]
+    async fn a_service_of_a_distribution_that_is_gone_can_be_deleted_and_begun_again() {
+        let (mut bench, wsl) = Bench::in_wsl("w-gone").await;
+        wsl.says("docker context inspect", Ok("unix:///var/run/docker.sock\n"));
+        let second = FakeEngine::start().await;
+        second.image("app", FakeImage::default());
+        started(&bench, &wsl_file(DATA)).await.unwrap();
+        wsl.remove("Ubuntu");
+        bench.engine.off(true);
+        let before = bench.engine.requests().len();
+
+        let failure = reset(&bench).await.unwrap_err();
+        assert_eq!(failure.code, "notFound");
+        says(&failure.message, &["in the distribution Ubuntu is gone with its distribution", "vm delete --profile web"]);
+        assert!(bench.report("web").await.is_none(), "its address is closed");
+        // The engine of Windows, which is another one.
+        bench.engines.besides.push((Place::Pipe("docker_engine".into()), second.address()));
+        let failure = applied(&bench, &file(DATA)).await.unwrap_err();
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["the distribution Ubuntu, which is gone", "vm delete --profile web first"]);
+
+        let answer = deleted(&bench, false).await.unwrap();
+        says(&warnings(&answer), &["so are the container and the data of service web"]);
+        assert_eq!(bench.engine.requests().len(), before, "nobody can answer there");
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        says(&warnings(&answer), &["is new; data.sizeGiB is fixed"]);
+        assert!(!warnings(&answer).contains("was not moved"), "{answer}");
+        bench.engines.besides.clear();
+        assert!(second.snapshot().volumes.contains_key(&volume(&bench)));
+    }
+    #[tokio::test]
+    async fn a_purge_after_the_distribution_is_gone_leaves_no_folder() {
+        let (bench, wsl) = bench("w-gone-purge").await;
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        wsl.fails(true);
+        // Nobody knows whether it is gone.
+        deleted(&bench, true).await.unwrap_err();
+        assert!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().volume.is_some());
+        wsl.fails(false);
+        wsl.remove("Ubuntu");
+        assert_eq!(deleted(&bench, true).await.unwrap()["purged"], true);
+        assert!(!bench.store.service("web").unwrap().dir().exists());
+    }
+
+    /// Only a reset or a delete may start one that is off.
+    #[tokio::test]
+    async fn a_move_starts_no_distribution_to_look_for_what_is_there() {
+        let (mut bench, wsl) = bench("w-move").await;
+        let second = FakeEngine::start().await;
+        second.image("app", FakeImage::default());
+        applied(&bench, &wsl_file("")).await.unwrap();
+        wsl.turn("Ubuntu", false);
+        bench.engines.besides.push((Place::Pipe("docker_engine".into()), second.address()));
+        for dry_run in [true, false] {
+            let failure = asked(&bench, Request { dry_run, ..request(&file("")) }).await.unwrap_err();
+            assert_eq!(failure.code, "conflict");
+            says(&failure.message, &["the distribution Ubuntu is off"]);
+        }
+        assert!(!is_on(&bench, "Ubuntu").await);
+    }
+
+    /// Requirement 13.28 on Windows, and what comes after it.
+    #[tokio::test]
+    async fn a_purge_of_what_nobody_records_names_the_distributions_that_it_did_not_ask() {
+        let (bench, wsl) = bench("w-forget").await;
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        wsl.turn("Ubuntu", false);
+        let answer = forgotten(&bench).await.unwrap();
+        says(&warnings(&answer), &["wsl -d Ubuntu docker --host unix:///var/run/docker.sock ps --all --filter "]);
+        assert_eq!(answer["mayBeLeft"]["volume"], volume(&bench));
+        assert!(!is_on(&bench, "Ubuntu").await);
+        let volume = volume(&bench);
+
+        // The engine of Windows has nothing of it.
+        let mut bench = bench;
+        let second = FakeEngine::start().await;
+        bench.engines.besides.push((Place::Pipe("docker_engine".into()), second.address()));
+        let answer = deleted(&bench, true).await.unwrap();
+        assert_eq!((&answer["purged"], &answer["alreadyAbsent"]), (&json!(false), &json!(true)));
+        says(&warnings(&answer), &["distributions Ubuntu has its data was not checked", &volume]);
+        assert!(!is_on(&bench, "Ubuntu").await && data(&bench.engine, &bench).is_some());
+        wsl.remove("Ubuntu");
+        assert_eq!(deleted(&bench, true).await.unwrap()["purged"], true);
+    }
+    #[tokio::test]
+    async fn a_purge_is_not_for_a_distribution() {
+        let (bench, _wsl) = Bench::in_wsl("w-named").await;
+        let context = bench.context("ubuntu");
+        let failure = commands::delete(&context, &bench.openers, true, &CancellationToken::new()).await.unwrap_err();
+        assert_eq!(failure.code, "notFound");
+        assert!(bench.engine.requests().is_empty());
+    }
+}

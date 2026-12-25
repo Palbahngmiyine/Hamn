@@ -4,16 +4,17 @@
 use super::{
     address::Openers,
     admission, apply, distributions,
-    engine::{Engine, Engines},
+    engine::{Engine, Engines, Reach},
     mesh::Mesh,
     objects, output,
     policy::{
         self, Definition, Error, Host, TEXT_CAP,
         identity::{Number, Object},
+        system::System,
     },
     replace,
     spec::{Spec, secrets},
-    store::{LockName, Record, Replacement, Service, Store},
+    store::{Holdings, LockName, Place, Record, Replacement, Service, Store},
     switch::{self, Purpose},
     wake::{self, Context},
     wsl,
@@ -238,13 +239,26 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     }
     let present = service.spec()?.ok_or_else(|| switch::missing(&context.name))?;
     let mut left = Vec::new();
-    // One that is not reached is told by `switch::end`, with the address closed.
-    if let Ok((engine, _)) = wake::reach(context).await {
+    let is_on = async {
+        let Some(Holdings { place, .. }) = service.holdings()? else { return Ok(()) };
+        if context.engines.windows.is_gone(&place).await? {
+            let again = format!("use vm delete --profile {}, and then vm apply to begin again", context.name);
+            return Err(Failure::new("notFound", format!("{}; {again}", gone(context, &place))));
+        }
+        left.extend(wake::turned_on(&context.engines, &place).await?);
+        Result::Ok(())
+    }
+    .await;
+    // One that is not reached is told with the address closed.
+    if is_on.is_ok()
+        && let Ok((engine, _)) = wake::reach(context).await
+    {
         can_be_made(&engine, service, &present).await?;
     }
     switch::note(service, "vm reset", "stopping")?;
     let done = async {
         let _lifecycle = switch::end(context, openers, cancel).await?;
+        is_on?;
         let made = made_anew(context, &present, &mut left, cancel).await;
         // The lock is not given back before: a probe has the name of the next one.
         let _ = tokio::time::timeout(Duration::from_secs(20), wake::made(context)).await;
@@ -252,12 +266,18 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     }
     .await;
     switch::ended(service, &done);
-    done?;
-    let mut row = super::view::status(context, openers, None).await?;
-    if let Some(warnings) = row["warnings"].as_array_mut() {
-        warnings.extend(left.into_iter().map(Value::from));
+    if let Err(failure) = done {
+        left.into_iter().for_each(crate::query_process::report);
+        return Err(failure);
     }
+    let mut row = super::view::status(context, openers, None).await?;
+    apply::warn(&mut row, left);
     Ok(row)
+}
+/// Requirement 15.11.
+fn gone(context: &Context, place: &Place) -> String {
+    let place = Reach::Place(place.clone());
+    format!("{place} is gone with its distribution, and so are the container and the data of service {}", context.name)
 }
 /// Lifecycle lock held and nothing on. `left`: as from `objects::sweep`.
 async fn made_anew(
@@ -339,10 +359,21 @@ pub async fn delete(
             Failure { message, ..failure }
         })?;
         service.set_deleted(true)?;
-        if service.holdings()?.is_some() {
-            let (engine, _) = wake::reach(context).await?;
-            left = objects::remove_all(&engine, service, purge).await?;
-            wake::forget_helper(context, &engine).await;
+        match service.holdings()? {
+            Some(Holdings { place, .. }) if context.engines.windows.is_gone(&place).await? => {
+                service.update_holdings(|holdings| {
+                    holdings.containers.clear();
+                    (holdings.network_id, holdings.volume) = (None, None);
+                })?;
+                left.push(gone(context, &place));
+            }
+            Some(Holdings { place, .. }) => {
+                left.extend(wake::turned_on(&context.engines, &place).await?);
+                let (engine, _) = wake::reach(context).await?;
+                left.extend(objects::remove_all(&engine, service, purge).await?);
+                wake::forget_helper(context, &engine).await;
+            }
+            None => {}
         }
         service.forget_run()?;
         if purge {
@@ -352,20 +383,30 @@ pub async fn delete(
     }
     .await;
     switch::ended(service, &done);
-    done?;
+    if let Err(failure) = done {
+        left.into_iter().for_each(crate::query_process::report);
+        return Err(failure);
+    }
     let mut answer =
         if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
-    if !left.is_empty() {
-        answer["warnings"] = json!(left);
-    }
+    apply::warn(&mut answer, left);
     Ok(answer)
 }
 /// `vm delete --purge` of a service without a folder. After a `vm delete
 /// --forget` its container and its data are still in an engine, and only the one
 /// that is chosen here can be asked for them. Nothing is removed there: nothing
-/// records whose they are. An engine that is off is not started for this.
+/// records whose they are. An engine that is off is not started for this, and no
+/// distribution is asked: each of them could be the one.
 async fn absent(context: &Context) -> Result<Value> {
     let service = context.service();
+    let distributions = match context.store.system {
+        System::Linux => Vec::new(),
+        // Without WSL there are none.
+        System::Windows => context.engines.windows.distributions().await.unwrap_or_default(),
+    };
+    if let Some(named) = wsl::namesake(service.name, &distributions) {
+        return Err(distributions::no_service("vm delete", &named.name));
+    }
     let looked = async {
         let place = apply::chosen(context.store.system)?;
         if context.engines.would_start(&place).await? {
@@ -375,7 +416,20 @@ async fn absent(context: &Context) -> Result<Value> {
         Ok((place, commands))
     };
     match looked.await {
-        Ok((_, commands)) if commands.is_empty() => Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true})),
+        Ok((place, commands)) if commands.is_empty() => {
+            let mut answer = json!({"deleted": true, "purged": distributions.is_empty(), "alreadyAbsent": true});
+            if !distributions.is_empty() {
+                let names: Vec<_> = distributions.iter().map(|found| found.name.as_str()).collect();
+                let name = service.names().name(&Object::Volume);
+                let told = format!(
+                    "nothing records service {} here, and the Docker Engine at {place} has nothing of it; whether one of the distributions {} has its data was not checked: docker volume ls --filter name={name} shows it there",
+                    service.name,
+                    names.join(", ")
+                );
+                apply::warn(&mut answer, vec![told]);
+            }
+            Ok(answer)
+        }
         Ok((place, commands)) => Err(Failure::new(
             "conflict",
             format!(
@@ -406,12 +460,13 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
         return Err(switch::missing(&context.name));
     }
     let left = maybe_left(context);
+    let docker = service.recorded().ok().flatten().map_or_else(|| "docker".into(), |holdings| holdings.place.docker());
     let _lifecycle = switch::close(context, openers, cancel).await?;
     service.remove_all()?;
     let (place, names) = (&left["engine"], &left["filter"]);
     let place = place.as_str().map_or_else(|| "the Docker Engine, whose address is not known".into(), |place| format!("the Docker Engine at {place}"));
     let told = format!(
-        "no engine was asked: in {place} the container of service {0} may still run, and its network and data volume may be there; docker ps --all --filter {1}, docker network ls --filter {1} and docker volume ls --filter {1} show them",
+        "no engine was asked: in {place} the container of service {0} may still run, and its network and data volume may be there; {docker} ps --all --filter {1}, {docker} network ls --filter {1} and {docker} volume ls --filter {1} show them",
         context.name,
         names.as_str().unwrap_or_default()
     );

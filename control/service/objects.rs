@@ -128,7 +128,8 @@ fn other_data(service: Service<'_>, labels: &BTreeMap<String, String>) -> Result
     let mut text = format!("volume {} is not the data of service {}", data_place(service)?, service.name);
     if labels.is_empty() {
         let name = service.names().name(&Object::Volume);
-        text += &format!("; Docker makes such a one when the volume of a container is missing; to remove it: docker volume rm {name}");
+        let docker = service.place()?.map_or_else(|| "docker".into(), |place| place.docker());
+        text += &format!("; Docker makes such a one when the volume of a container is missing; to remove it: {docker} volume rm {name}");
     }
     Ok(Failure::new("conflict", text))
 }
@@ -663,7 +664,11 @@ pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool) -> R
             let place = data_place(service)?;
             return Err(Failure::new(
                 "conflict",
-                format!("volume {place} stays: nothing records that it is the data of service {}; to remove it: docker volume rm {name}", service.name),
+                format!(
+                    "volume {place} stays: nothing records that it is the data of service {}; to remove it: {} volume rm {name}",
+                    service.name,
+                    holdings.place.docker()
+                ),
             ));
         }
     }
@@ -767,13 +772,14 @@ async fn remove_tag(engine: &Engine, tag: &str) -> Answer<Option<String>> {
 /// it may have left: `docker container prune` does not take them. One that a
 /// container of the user has is the user's from now on.
 async fn forget(engine: &Engine, service: Service<'_>, number: &str) -> Result<Vec<String>> {
-    let made = service.holdings()?.and_then(|mut holdings| holdings.containers.remove(number));
-    let (Some(made), mut left) = (made, Vec::new()) else { return Ok(Vec::new()) };
+    let Some(mut holdings) = service.holdings()? else { return Ok(Vec::new()) };
+    let (Some(made), mut left) = (holdings.containers.remove(number), Vec::new()) else { return Ok(Vec::new()) };
     for volume in &made.anonymous_volumes {
         match engine.remove_volume(volume).await {
             Ok(()) | Err(Fault::Missing(_)) => {}
             Err(Fault::Refused { status: 409, .. }) => left.push(format!(
-                "the volume {volume} of the removed container is used by another container and stays; when nothing needs it: docker volume rm {volume}"
+                "the volume {volume} of the removed container is used by another container and stays; when nothing needs it: {} volume rm {volume}",
+                holdings.place.docker()
             )),
             Err(fault) => return Err(fault.failure("remove a volume of the container")),
         }

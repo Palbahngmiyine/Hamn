@@ -80,6 +80,10 @@ fn is_for_a_service(request: &Request) -> Result<bool> {
 pub(super) fn is_service_profile(name: &str) -> bool {
     has_home() && Store::open().and_then(|store| distributions::is_service(&store, "vm status", name)).unwrap_or(false)
 }
+/// WSL allows a dot in a name, for one.
+fn is_a_name_for_a_service(request: &Request) -> Result<bool> {
+    Ok(has_home() && Store::open()?.home.service(profile(request)?).is_some())
+}
 fn has_home() -> bool {
     super::has_home(super::config_home(true, |name| std::env::var_os(name)).as_deref())
 }
@@ -95,6 +99,8 @@ pub(super) async fn call_control(
         return services(request, cancel, events).await;
     }
     match operation.as_str() {
+        // What `vm delete --forget` has left has no folder any more.
+        "vm delete" if request.purge && is_a_name_for_a_service(request)? => services(request, cancel, events).await,
         "vm delete" | "vm reset" => Err(distributions::no_service(&operation, profile(request)?)),
         "vm start" => start(request, deadline, cancel).await,
         "vm stop" => stop(request, deadline, cancel).await,

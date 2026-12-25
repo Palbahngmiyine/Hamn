@@ -113,6 +113,19 @@ impl fmt::Display for Place {
         }
     }
 }
+impl Place {
+    /// `docker` for this engine, as a person types it before its arguments.
+    pub fn docker(&self) -> String {
+        match self {
+            Self::Unix(_) | Self::Pipe(_) => "docker".into(),
+            // The context there can lead elsewhere since.
+            Self::Wsl { distribution, socket } => {
+                let quote = if distribution.contains(' ') { "\"" } else { "" };
+                format!("wsl -d {quote}{distribution}{quote} docker --host unix://{socket}")
+            }
+        }
+    }
+}
 impl fmt::Display for Reach {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the Docker Engine at ")?;
