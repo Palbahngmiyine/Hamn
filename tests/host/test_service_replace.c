@@ -770,16 +770,14 @@ static void what_is_left(enum fault fault, enum state state)
     nothing_is_lost(0);
     if (is_deleted() || !is_one())
         must_be_down();
-    if (!reached(LOGIN_PLIST)) {
-        REQUIRE(is_in_state(state) &&
-                there(HAMN("web/service.plist")) == (state != STATE_STOPPED));
-    } else if (fault == FAULT_FAILS ||
-               reached("vm_lifecycle_lock_acquire_within")) {
+    if (reached("vm_lifecycle_lock_acquire_within"))
+        must_be_down();
+    else if (fault == FAULT_FAILS && reached(LOGIN_PLIST))
         /* Also when a property list could not be removed. */
         REQUIRE(!registered("web") && !there(vm_file("web")));
-    }
-    if (reached("vm_lifecycle_lock_acquire_within"))
-        REQUIRE(!there(HAMN("web/service.plist")));
+    else
+        REQUIRE(is_in_state(state) && there(HAMN("web/service.plist")) ==
+                (state != STATE_STOPPED));
     int disks = root_disks("web");
     if (ending == hamn_control_stop)
         REQUIRE(disks == 1);
