@@ -677,11 +677,22 @@ pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool) -> R
 /// nothing here is removed, since nothing says any more whose data they are.
 pub async fn forgotten(engine: &Engine, service: Service<'_>) -> Result<Vec<String>> {
     let looking = |fault: Fault| fault.failure("look for what is left of the service");
-    let containers = own(engine, service).await?;
+    let home = &service.store.home;
+    let of_it = |name: &str, labels: &BTreeMap<String, String>| {
+        home.owned(name, labels, false).filter(|(owner, _)| owner == service.name).map(|(_, object)| object)
+    };
+    let mut containers = Vec::new();
+    for container in engine.containers(&home.label()).await.map_err(looking)? {
+        if let Some(object) = of_it(&container.name, &container.labels) {
+            // The inner helper is in the network of the service's container.
+            containers.push((matches!(object, Object::Service(_)), container.name));
+        }
+    }
+    containers.sort();
     let mut commands: Vec<_> =
-        containers.iter().map(|(container, _)| format!("docker rm --force --volumes {}", bare(&container.name))).collect();
-    for network in engine.networks(Some(&service.store.home.label())).await.map_err(looking)? {
-        if is(service, &Object::Network, &network.name, &network.labels, false) {
+        containers.iter().map(|(_, name)| format!("docker rm --force --volumes {}", bare(name))).collect();
+    for network in engine.networks(Some(&home.label())).await.map_err(looking)? {
+        if of_it(&network.name, &network.labels).is_some() {
             commands.push(format!("docker network rm {}", network.name));
         }
     }

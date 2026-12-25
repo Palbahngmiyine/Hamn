@@ -187,6 +187,21 @@ async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
     }
 }
 
+/// `--forget` is for an engine that does not answer, and what ran goes on in it.
+#[tokio::test]
+async fn a_purge_after_a_forget_names_the_helpers_first() {
+    let life = Life::new("l-forgot-on", true).await;
+    life.bench.engine.off(false);
+    life.run("forget").await.unwrap();
+    life.bench.engine.on();
+    let there = life.bench.engine.snapshot().containers;
+    assert!(there.keys().any(|name| name.ends_with(".inner")), "{there:?}");
+    let failure = life.run("purge").await.unwrap_err();
+    let place = |name: &str| failure.message.find(name).unwrap_or_else(|| panic!("{name} is not in: {}", failure.message));
+    let (services, helpers): (Vec<_>, Vec<_>) = there.keys().partition(|name| name.contains(".service."));
+    assert!(helpers.iter().all(|helper| place(helper) < place(services[0])), "{}", failure.message);
+}
+
 /// Requirement 12.17: nothing is told as purged that is still there.
 #[tokio::test]
 async fn a_purge_after_a_forget_tells_what_is_left() {
