@@ -272,16 +272,37 @@ impl Host {
     /// and what still runs of it is ended all the same.
     async fn open_again(self: &Arc<Self>, name: String) {
         let Ok(turn) = self.turn(&name).await else { return };
-        let spec = self.store.service(&name).and_then(|service| service.spec()?.ok_or_else(|| switch::missing(&name)));
-        let opened = spec.and_then(|spec| self.opened(&name, &spec, true));
-        let is_open = opened.is_ok();
-        self.open.lock().unwrap().insert(name.clone(), opened);
-        if !is_open {
-            let context = self.context(&name);
+        if !self.takes(&name) {
+            let host = self.clone();
             tokio::spawn(async move {
-                cleaned(&context).await;
+                let _ = cleaned(&host.context(&name)).await;
                 drop(turn);
+                host.take_later(&name).await;
             });
+        }
+    }
+    /// In its turn. Whether what an earlier process had open is open now.
+    fn takes(self: &Arc<Self>, name: &str) -> bool {
+        let spec = self.store.service(name).and_then(|service| service.spec()?.ok_or_else(|| switch::missing(name)));
+        let opened = spec.and_then(|spec| self.opened(name, &spec, true));
+        let is_open = opened.is_ok();
+        self.open.lock().unwrap().insert(name.to_owned(), opened);
+        is_open
+    }
+    /// The address can be busy for as long as the last connection of the process
+    /// before is, or another program has it for a while.
+    async fn take_later(self: Arc<Self>, name: &str) {
+        for _ in 0..BUSY.as_secs() {
+            tokio::select! {
+                () = self.ending.cancelled() => return,
+                () = sleep(Duration::from_secs(1)) => {}
+            }
+            let Ok(_turn) = self.turn(name).await else { return };
+            // A command has opened or closed it since.
+            let still_fails = matches!(self.open.lock().unwrap().get(name), Some(Err(_)));
+            if self.ending.is_cancelled() || !still_fails || self.takes(name) {
+                return;
+            }
         }
     }
     /// Opens what the open list has, with `login` only what has `atLogin`, and
@@ -353,6 +374,9 @@ impl Host {
 
 /// While something of an earlier run may be left, how often it is looked for.
 const AGAIN: Duration = Duration::from_secs(10);
+/// How long an address that an earlier process had is tried again. Windows can
+/// keep that of a closed connection for minutes.
+const BUSY: Duration = Duration::from_secs(240);
 
 /// The life of one open service: a run for each connection, wake or, without
 /// idleSeconds, at once. `left`: an earlier process had it open, so what may

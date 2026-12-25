@@ -370,6 +370,26 @@ mod process {
         let _process = Process::begin(&bench);
         ends_without_a_connection(&bench).await;
         assert_eq!(state(&bench, "web").await.0, "closed");
+
+        let (bench, _) = left_behind("r-unread", App::default()).await;
+        bench.store.service("web").unwrap().set_config("no definition").unwrap();
+        let _process = Process::begin(&bench);
+        until("off", async || bench.busy().is_empty() && !bench.promised("web")).await;
+    }
+
+    /// Another program, or the last connection of the process before, has it for
+    /// a while.
+    #[tokio::test]
+    async fn opens_an_address_that_was_busy() {
+        let (bench, web) = left_behind("r-busy", App::default()).await;
+        let taken = std::net::TcpListener::bind(web).unwrap();
+        let _process = Process::begin(&bench);
+        until("it was tried", async || state(&bench, "web").await.1.contains("cannot open the address")).await;
+        drop(taken);
+        until("open", async || state(&bench, "web").await.0 == "asleep").await;
+        client(web).await.unwrap();
+        bench.stop("web").await.unwrap();
+        assert!(client(web).await.is_err());
     }
 
     /// Both went off together, and the engine comes back with the container.
