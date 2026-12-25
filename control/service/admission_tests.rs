@@ -590,11 +590,18 @@ async fn an_outlook_changes_nothing() {
     let (before, containers) = (files(&bench), bench.engine.snapshot().containers);
     let asked = bench.engine.requests().len();
     let _starts = bench.store.try_lock(LockName::Admission).unwrap().unwrap();
-    let seen = outlook(&engines, &bench.store, &names).await;
+    let Outlook { wakes: seen, running } = outlook(&engines, &bench.store, &names).await;
     assert_eq!((files(&bench), bench.engine.snapshot().containers), (before, containers));
     let requests = bench.engine.requests().split_off(asked);
     assert!(requests.iter().all(|one| one.starts_with("GET ")), "{requests:?}");
     assert_eq!(requests.iter().filter(|one| one.starts_with("GET /containers/json")).count(), 1, "{requests:?}");
+    // Found with the same look, and also where the memory cannot be judged.
+    let web = bench.store.service("web").unwrap();
+    let runs = web.names().name(&Object::Service(web.spec().unwrap().unwrap().number));
+    let nothing = |name: &str| (name.to_owned(), Vec::new());
+    assert_eq!(running, BTreeMap::from([nothing("db"), nothing("far"), nothing("other")]));
+    let of_web = outlook(&engines, &bench.store, &["web".into()]).await.running.remove("web").unwrap();
+    assert!(of_web.contains(&runs), "{runs} is not in {of_web:?}");
     if !is_linux {
         assert_eq!(seen, BTreeMap::new());
         return;
@@ -606,11 +613,11 @@ async fn an_outlook_changes_nothing() {
 
     // One that does not answer costs only its own services.
     second.fail("GET /version", 1, When::Before, How::Hold);
-    let seen = outlook(&engines, &bench.store, &names).await;
+    let seen = outlook(&engines, &bench.store, &names).await.wakes;
     assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "other"]);
     second.release();
     bench.engine.off(false);
-    assert_eq!(outlook(&engines, &bench.store, &names).await.keys().collect::<Vec<_>>(), ["far"]);
+    assert_eq!(outlook(&engines, &bench.store, &names).await.wakes.keys().collect::<Vec<_>>(), ["far"]);
 }
 /// Each file of the home, with what is in it.
 fn files(bench: &Bench) -> BTreeMap<std::path::PathBuf, Vec<u8>> {

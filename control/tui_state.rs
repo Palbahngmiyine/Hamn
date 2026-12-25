@@ -1471,6 +1471,12 @@ fn service_detail(row: &Value, rows: &[Value]) -> String {
     } else if row["wake"]["error"] == "notChecked" {
         add("Wake", "whether there is room for it is looked at when it starts".into());
     }
+    let left: Vec<_> = row["left"]["containers"].as_array().into_iter().flatten().filter_map(text).collect();
+    if !left.is_empty() {
+        add("Still running", format!("{}; stop ends it", left.join(", ")));
+    } else if row["left"]["error"].is_string() {
+        add("Still running", "not checked, the Docker Engine did not tell".into());
+    }
     // Of an address that is not open the record names who opened it last.
     if let Some(holder) = text(&row["openedBy"]).filter(|_| row["state"] != "closed" && row["state"] != "stopped") {
         add("Address held by", if holder == "resident" {

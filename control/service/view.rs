@@ -5,7 +5,8 @@
 //! every await.
 use super::{
     address::{Openers, Run, Seen},
-    admission, clock,
+    admission::{self, Outlook},
+    clock,
     driver::Report,
     engine::Engines,
     policy::{Definition, Limits, Listen, identity::Object},
@@ -78,19 +79,36 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
             "timeMs": time,
         }),
     };
-    let mut warnings = Vec::new();
+    let mut warnings = still_running(&context.name, &row);
     // Requirement 14.2.
     if row["openedBy"] == json!(Kind::Resident) {
-        warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start");
+        warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start".into());
     }
     if let Some(started) = started {
         let targets = started.targets.iter();
         let targets = targets.map(|(name, result, message)| json!({"name": name, "result": result, "message": message}));
         row["startedTargets"] = targets.collect();
-        warnings.extend(started.warnings.iter().map(String::as_str));
+        warnings.extend(started.warnings.iter().cloned());
     }
     row["warnings"] = json!(warnings);
     Ok(row)
+}
+/// Requirement 13.11: `left` in words.
+fn still_running(name: &str, row: &Value) -> Vec<String> {
+    let left = &row["left"];
+    let containers = left["containers"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut told: Vec<_> = containers
+        .map(|container| format!("container {container} still runs, and service {name} is off; vm stop --profile {name} ends it"))
+        .collect();
+    if left["error"].is_string() {
+        let not_checked = format!("whether something of service {name} still runs was not checked");
+        told.push(if row["engine"].is_null() {
+            format!("{not_checked}: its Docker Engine is not known")
+        } else {
+            format!("{not_checked}: its Docker Engine did not answer; when it does, vm stop --profile {name} ends what runs")
+        });
+    }
+    told
 }
 /// One look at the engines for all rows. No service: an empty array, and no
 /// file or directory is made.
@@ -157,35 +175,55 @@ async fn draw(
         Some(Drawn { row, spec: Some(spec), report })
     });
     let mut rows: Vec<Drawn> = join_all(rows).await.into_iter().flatten().collect();
-    wakes(store, engines, &mut rows, until).await;
+    of_engines(store, engines, openers, &mut rows, until).await;
     rows
 }
+fn is_off(state: &str) -> bool {
+    matches!(state, "asleep" | "stopped" | "closed")
+}
 
-/// `wake`: whether one would be admitted now, `null` for a service that is on
-/// or may be. One look at the memory for all, and none when all are on.
-async fn wakes(store: &Arc<Store>, engines: &Engines, rows: &mut [Drawn], until: Instant) {
+/// `wake`: whether one would be admitted now. `left`: what of the service runs
+/// all the same. Both `null` for a service that is on or may be. One look at the
+/// engines for all, and none when all are on.
+async fn of_engines(
+    store: &Arc<Store>,
+    engines: &Engines,
+    openers: &Openers,
+    rows: &mut [Drawn],
+    until: Instant,
+) {
     let (mut asked, mut names) = (Vec::new(), Vec::new());
     for Drawn { row, spec, .. } in rows {
-        row["wake"] = Value::Null;
-        let Some(spec) = spec else { continue };
-        if !matches!(row["state"].as_str(), Some("asleep" | "stopped" | "closed")) {
-            continue;
-        }
-        match admission::recorded(Service { store, name: &spec.name }) {
-            Err(failure) => row["wake"] = json!({"error": failure.message}),
-            Ok(_) => {
-                names.push(spec.name.clone());
-                asked.push(row);
-            }
+        (row["wake"], row["left"]) = (Value::Null, Value::Null);
+        if let Some(spec) = spec.as_ref().filter(|_| row["state"].as_str().is_some_and(is_off)) {
+            names.push(spec.name.clone());
+            asked.push((row, spec));
         }
     }
     if names.is_empty() {
         return;
     }
-    let told = timeout_at(until, admission::outlook(engines, store, &names)).await.unwrap_or_default();
-    for (row, name) in asked.into_iter().zip(&names) {
-        row["wake"] = wake(told.get(name));
-    }
+    let Outlook { wakes, running } =
+        timeout_at(until, admission::outlook(engines, store, &names)).await.unwrap_or_default();
+    join_all(asked.into_iter().map(async |(row, spec)| {
+        let service = Service { store, name: &spec.name };
+        row["wake"] = match admission::recorded(service) {
+            Err(failure) => json!({"error": failure.message}),
+            Ok(_) => wake(wakes.get(&spec.name)),
+        };
+        let containers = running.get(&spec.name);
+        // One that woke between the two looks is not left over.
+        if containers.is_some_and(|containers| !containers.is_empty())
+            && !is_off(&look(service, spec, store, openers, until).await.state)
+        {
+            return;
+        }
+        row["left"] = json!({"containers": containers.map_or(&[][..], Vec::as_slice)});
+        if containers.is_none() {
+            row["left"]["error"] = "notChecked".into();
+        }
+    }))
+    .await;
 }
 /// The numbers are known only of a refusal.
 fn wake(outlook: Option<&std::result::Result<(), Value>>) -> Value {
@@ -585,7 +623,7 @@ mod tests {
             text.lines().filter(|line| !line.starts_with(['#', '['])).map(str::to_owned).collect()
         };
         let more = ["engine", "engine.place", "engine.sameKernel", "notApplied", "notApplied[].applied",
-            "notApplied[].setting", "openedBy", "reason", "rootDiskLostMs", "wake.error"];
+            "notApplied[].setting", "left", "left.containers", "openedBy", "reason", "rootDiskLostMs", "wake.error"];
         // The record of a command names its process on macOS.
         let fewer = ["error", "executableUuid", "exitCode", "operationId", "pid", "schemaVersion", "startSec", "startUsec"];
         let mut expected = [("list", lines(list)), ("status", lines(status))];

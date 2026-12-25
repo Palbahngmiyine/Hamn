@@ -132,7 +132,7 @@ async fn two_engines(live: Arc<Live>, places: [Place; 2], second: PathBuf, away:
         // The definition of db is the one that does not fit.
         let begun = std::time::Instant::now();
         let names = ["db", "far", "near"].map(String::from);
-        let seen = outlook(&Engines::default(), &live.home.store, &names).await;
+        let seen = outlook(&Engines::default(), &live.home.store, &names).await.wakes;
         println!("outlook of {} in {:?}", seen.len(), begun.elapsed());
         assert_eq!(rows(seen["db"].as_ref().unwrap_err()), rows(&refusal));
         assert_eq!((seen.get("near"), seen.get("far")), (Some(&Ok(())), (!silent).then_some(&Ok(()))));

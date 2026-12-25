@@ -87,6 +87,31 @@ impl Life {
     }
 }
 
+/// Requirement 13.11, also when nobody looked.
+#[tokio::test]
+async fn a_status_tells_a_container_that_still_runs() {
+    let life = Life::new("l-left", true).await;
+    life.bench.engine.off(false);
+    assert_eq!(life.run("stop").await.unwrap_err().code, "dockerUnreachable");
+    let told = async |operation: &str| life.run(operation).await.unwrap().to_string();
+    for operation in ["status", "list"] {
+        let row = told(operation).await;
+        assert!(row.contains("notChecked") || row.contains("not checked"), "{row}");
+    }
+    assert!(told("status").await.contains("whether something of service web still runs was not checked"));
+    life.bench.engine.on();
+    let name = life.running().remove(0);
+    for operation in ["status", "list"] {
+        assert!(told(operation).await.contains(&name), "vm {operation} does not tell that {name} runs");
+    }
+    assert!(told("status").await.contains("vm stop --profile web ends it"));
+    life.run("stop").await.unwrap();
+    for operation in ["status", "list"] {
+        let row = told(operation).await;
+        assert!(!row.contains(&name) && !row.contains("still runs"), "{row}");
+    }
+}
+
 /// The first takes the service away for good while the second waits for it.
 #[tokio::test]
 async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {

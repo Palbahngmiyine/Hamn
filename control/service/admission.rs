@@ -13,6 +13,7 @@ use super::{
     policy::{
         self, Snapshot,
         accounting::{self, Computer, Kernel, Measured, Other, Running, measure},
+        identity::Object,
         limits,
         system::System,
     },
@@ -119,7 +120,7 @@ async fn judge(
     let id = site.described.id.as_str();
     let (own, others) =
         tokio::join!(running(&site.engine, service.store, &known), ask(engines, service.store, &known, Some(id)));
-    let own = own.map_err(|fault| fault.failure("measure the memory of the running services"))?;
+    let (own, _) = own.map_err(|fault| fault.failure("measure the memory of the running services"))?;
     // After what the services use: what one of them takes meanwhile is counted
     // twice then, and in the other order not at all.
     let available_bytes = if site.kernel.here {
@@ -215,8 +216,10 @@ impl Runs {
         }
     }
 }
-/// The service containers of this home that run in `engine`.
-async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<Vec<Runs>> {
+/// The service containers of this home that run in `engine`, and the names of
+/// all containers there that run for each of its services, but for those that
+/// look something up and end.
+async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<(Vec<Runs>, Names)> {
     let recorded = |id: &String| {
         let mut holdings = known.services.iter().filter_map(|service| service.holdings.as_ref());
         holdings.any(|holdings| holdings.containers.values().any(|made| made.id == *id))
@@ -240,12 +243,22 @@ async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<Vec<Ru
             used_bytes,
         }))
     });
-    Ok(try_join_all(running).await?.into_iter().flatten().collect())
+    let running = try_join_all(running).await?.into_iter().flatten().collect();
+    let mut names = Names::new();
+    for container in listed.iter().filter(|container| container.running) {
+        if let Some((service, Object::Service(_) | Object::InnerHelper | Object::OuterHelper)) =
+            store.home.owned(&container.name, &container.labels, recorded(&container.id))
+        {
+            names.entry(service).or_default().push(container.name.trim_start_matches('/').to_owned());
+        }
+    }
+    Ok((running, names))
 }
+type Names = BTreeMap<String, Vec<String>>;
 
 /// What an engine says that has only to be looked at.
 enum Look {
-    Answers { total_bytes: u64, running: Vec<Runs> },
+    Answers { total_bytes: u64, running: Vec<Runs>, names: Names },
     /// Not reached, not in time, not to the end, or another engine is there.
     Silent,
     /// Nothing can run there.
@@ -278,8 +291,8 @@ async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&st
 async fn answer(engines: &Engines, place: &Place, id: &str, store: &Store, known: &Known) -> Option<Look> {
     let engine = engines.engine(place).ok()?;
     let described = engine.describe().await.ok().filter(|described| described.id == id)?;
-    let running = running(&engine, store, known).await.ok()?;
-    Some(Look::Answers { total_bytes: described.total_memory_bytes, running })
+    let (running, names) = running(&engine, store, known).await.ok()?;
+    Some(Look::Answers { total_bytes: described.total_memory_bytes, running, names })
 }
 
 /// The engine of the service that would start, and the kernel under it.
@@ -463,24 +476,42 @@ pub fn sentence(refusal: &Value) -> String {
     });
     words.join("; ")
 }
-/// For `vm list` and `vm status`: what a wake of each would be told now, from
-/// one look at the engines, within 2 s. Runs no helper and starts no
-/// distribution; a service that cannot be judged without is absent. Waits for
-/// no lock, so a service that starts at this moment can be missing in it.
-pub async fn outlook(
-    engines: &Engines,
-    store: &Store,
-    names: &[String],
-) -> BTreeMap<String, std::result::Result<(), Value>> {
-    let Ok(known) = Known::read(store) else { return BTreeMap::new() };
+/// For `vm list` and `vm status`, of services that are off.
+#[derive(Default)]
+pub struct Outlook {
+    /// What a wake would be told now. Absent: that cannot be judged without a
+    /// helper.
+    pub wakes: BTreeMap<String, std::result::Result<(), Value>>,
+    /// The containers that run all the same, mostly none (requirement 13.11).
+    /// Absent: something may run, and its engine did not tell.
+    pub running: Names,
+}
+/// From one look at the engines, within 2 s. Runs no helper and starts no
+/// distribution. Waits for no lock, so a service that starts at this moment can
+/// be missing in it.
+pub async fn outlook(engines: &Engines, store: &Store, names: &[String]) -> Outlook {
+    let Ok(known) = Known::read(store) else { return Outlook::default() };
     let looks = ask(engines, store, &known, None).await;
-    let Some(available_bytes) = available() else { return BTreeMap::new() };
+    let available_bytes = available();
     let judged = |name: &String| {
         let service = store.service(name).ok()?;
         let (spec, limits) = (service.spec().ok()??, recorded(service).ok()?.limits);
-        would(service, &spec, &limits, &known, &looks, available_bytes)
+        would(service, &spec, &limits, &known, &looks, available_bytes?)
     };
-    names.iter().filter_map(|name| Some((name.clone(), judged(name)?))).collect()
+    let runs = |name: &String| {
+        let service = known.services.iter().find(|service| service.name == *name)?;
+        let look = service.holdings.as_ref().and_then(|holdings| looks.get(&holdings.engine_id));
+        match look {
+            Some(Look::Answers { names, .. }) => Some(names.get(name).cloned().unwrap_or_default()),
+            Some(Look::Off) => Some(Vec::new()),
+            // It is recorded before a container starts and until all have ended.
+            Some(Look::Silent) | None => matches!(service.on, Ok(None)).then(Vec::new),
+        }
+    };
+    Outlook {
+        wakes: names.iter().filter_map(|name| Some((name.clone(), judged(name)?))).collect(),
+        running: names.iter().filter_map(|name| Some((name.clone(), runs(name)?))).collect(),
+    }
 }
 /// The same for a start of `spec` with `limits` in the recorded engine.
 pub async fn foretell(
@@ -504,7 +535,7 @@ fn would(
     let holdings = service.holdings().ok()??;
     // Another kernel can only be asked from inside of its engine.
     holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;
-    let Look::Answers { total_bytes, running } = looks.get(&holdings.engine_id)? else { return None };
+    let Look::Answers { total_bytes, running, .. } = looks.get(&holdings.engine_id)? else { return None };
     let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
     let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
     weigh(service, spec, limits, known, &ground, looks).ok()

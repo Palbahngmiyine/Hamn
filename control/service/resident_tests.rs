@@ -344,6 +344,22 @@ mod process {
         assert_eq!(bench.container("web").1.len(), 2);
     }
 
+    /// Requirement 13.11: the process was killed, and its service runs on.
+    #[tokio::test]
+    async fn a_status_tells_what_a_killed_process_left() {
+        for engine_is_on in [true, false] {
+            let (bench, _) = left_behind(&format!("r-told-{engine_is_on}"), App::default()).await;
+            let name = bench.engine.snapshot().containers.into_keys().find(|name| name.contains(".service.")).unwrap();
+            if !engine_is_on {
+                bench.engine.off(false);
+            }
+            let row = view::status(&bench.context("web"), &bench.openers, None).await.unwrap();
+            assert_eq!(row["state"], "closed");
+            let told = if engine_is_on { name.as_str() } else { "was not checked" };
+            assert!(row["warnings"].to_string().contains(told), "{row}");
+        }
+    }
+
     /// Row 18-16: `vm stop <distribution>` has written the entry, and tells it.
     #[tokio::test]
     async fn do_not_wake() {

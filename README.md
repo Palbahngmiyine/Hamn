@@ -253,7 +253,8 @@ What is different from macOS:
   that are set now, also where the service itself printed them.
 - `rootGiB` and `data.sizeGiB` are not applied: Docker sets no limit there.
   `cpus` cannot be more than the engine has. `vm status` lists what does not
-  apply in `notApplied`.
+  apply in `notApplied`. `left` names containers that still run although the
+  service is off, or says that the engine did not tell.
 - A service does not start while `memoryMiB` is not free there. The connection
   helper of a running service uses some memory beside it, which is not counted.
 - `vm delete` keeps the data volume, and `vm delete --purge` removes it. If the
