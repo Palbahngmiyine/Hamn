@@ -182,10 +182,17 @@ async fn unrecorded_volume_is_adopted() {
     assert_eq!(register().await.unwrap(), Volume::Same);
     let other = store::Volume { value: "another".into(), size_gib: 3 };
     for recorded in [None, Some(other)] {
+        let is_another = recorded.is_some();
         web.service().update_holdings(|holdings| holdings.volume = recorded).unwrap();
         assert_eq!(ensure(&web.site, web.service(), &web.spec).await.unwrap_err().code, "conflict");
+        if is_another {
+            // While the service is registered its data are the recorded ones.
+            assert_eq!(register().await.unwrap_err().code, "conflict");
+            web.service().set_deleted(true).unwrap();
+        }
         assert_eq!(register().await.unwrap(), Volume::Adopted);
         assert_eq!(web.holdings().volume.as_ref(), Some(&first));
+        web.service().set_deleted(false).unwrap();
     }
 
     // The name alone, and the labels of another home.

@@ -469,6 +469,33 @@ async fn volume_without_record() {
     assert!(data(&bench.engine, &bench).is_some() && containers(&bench).is_empty());
 }
 
+/// Requirement 13.16: only what was recorded is the data of a service that is
+/// registered. After a `vm delete` a volume with its labels is used and said.
+#[tokio::test]
+async fn another_volume_is_not_the_data_of_a_registered_service() {
+    let bench = with_data("a-swapped").await;
+    let service = bench.store.service("web").unwrap();
+    let engine = bench.docker("web").await;
+    engine.remove(&containers(&bench)[0]).await.unwrap();
+    engine.remove_volume(&volume(&bench)).await.unwrap();
+    let mut labels = objects::labels(service, &Object::Volume);
+    labels.insert("dev.hamn.volume".into(), "another".into());
+    engine.create_volume(&volume(&bench), labels).await.unwrap();
+    let recorded = || service.holdings().unwrap().unwrap().volume.unwrap().value;
+    let (before, config) = (recorded(), service.config().unwrap());
+    let change = file(&format!("{DATA}  env: {{A: b}}\n"));
+    for answer in [applied(&bench, &change).await, started(&bench, &change).await] {
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["is not the data of service web", &volume(&bench)]);
+        assert_eq!((recorded(), service.config().unwrap()), (before.clone(), config.clone()));
+        assert!(containers(&bench).is_empty());
+    }
+    deleted(&bench, false).await.unwrap();
+    says(&warnings(&applied(&bench, &change).await.unwrap()), &["from an earlier registration, and its contents are used"]);
+    assert_eq!(recorded(), "another");
+}
+
 /// Requirement 12.17: whatever ends the use of an image by a service, the engine
 /// keeps an image that Hamn did not build. The name that Hamn gave it can be the
 /// last one that it has.

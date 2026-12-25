@@ -54,16 +54,18 @@ pub enum Volume {
 ///
 /// `conflict`: a volume of this name that is not ours, with the name, and the
 /// `docker volume rm` for it when it has no label at all (the engine makes such
-/// a one for a container whose volume is missing). `operationFailed`: the
-/// recorded one of a service that is registered is gone; only after a
-/// `vm delete` may an empty one take its place (requirement 13.16).
+/// a one for a container whose volume is missing); or one of ours that is not the
+/// recorded one of a service that is registered. `operationFailed`: that one is
+/// gone. Only after a `vm delete` may another one or an empty one take its place
+/// (requirement 13.16).
 pub async fn register_volume(engine: &Engine, service: Service<'_>, size_gib: u32) -> Result<Volume> {
     let recorded = service.holdings()?.and_then(|holdings| holdings.volume);
+    let is_settled = recorded.is_some() && service.is_registered()?;
     let name = service.names().name(&Object::Volume);
     let new: String = wake::random::<16>()?.iter().map(|byte| format!("{byte:02x}")).collect();
     let found = match data_labels(engine, service).await? {
         Some(found) => found,
-        None if recorded.is_some() && service.is_registered()? => return Err(no_data(service)?),
+        None if is_settled => return Err(no_data(service)?),
         None => {
             let mut labels = labels(service, &Object::Volume);
             labels.insert(LABEL_VOLUME.into(), new.clone());
@@ -81,6 +83,9 @@ pub async fn register_volume(engine: &Engine, service: Service<'_>, size_gib: u3
     };
     if recorded.is_some_and(|recorded| recorded.value == *value) {
         return Ok(Volume::Same);
+    }
+    if is_settled {
+        return Err(other_data(service, &found)?);
     }
     let volume = store::Volume { value: value.clone(), size_gib };
     service.update_holdings(|holdings| holdings.volume = Some(volume))?;
