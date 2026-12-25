@@ -187,9 +187,11 @@ What to know:
   again, and a later `vm apply` keeps the stored value of a name that is not
   set. No result shows them, not even in `output`; of a value with
   several lines, only a line of nothing but brackets and commas can stay
-  visible. That is also so in `vm logs`, for the values that are set now, and
-  when the definition cannot be read `vm logs` shows nothing and names the
-  folder of the log. `vm diagnostics` leaves out what a service printed.
+  visible. The values of `secretEnv` that the service itself prints are not
+  written to its log either, and `vm logs` hides those that are set now, since
+  an earlier version of Hamn wrote them; when the definition cannot be read
+  it shows nothing and names the folder of the log. `vm diagnostics` leaves out
+  what a service printed.
 - `vm list` and `vm status` tell the state (`asleep` means that a connection
   wakes it), why the last start failed, how many connections are open and
   whether the Mac has room for a wake now. `vm status` also tells which

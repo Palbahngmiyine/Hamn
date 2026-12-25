@@ -220,30 +220,56 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
     return pipe_fds[1];
 }
 
-static void service_output(void *context, const void *bytes, size_t length)
+static void write_service_log(void *context, const void *bytes, size_t length)
 {
     struct vm_owner *owner = context;
     capped_log_write(owner->service_log, bytes, length);
 }
 
+static void service_output(void *context, const void *bytes, size_t length)
+{
+    struct vm_owner *owner = context;
+    if (owner->filter.next)
+        owner->filter.next(owner->filter.self, bytes, length,
+                           write_service_log, owner);
+    else
+        write_service_log(owner, bytes, length);
+}
+
+static void close_service_log(struct vm_owner *owner)
+{
+    capped_log_close(owner->service_log);
+    owner->service_log = NULL;
+    if (owner->filter.next)
+        owner->filter.free(owner->filter.self);
+    owner->filter = (struct vm_owner_filter){ .self = NULL };
+}
+
 static void service_output_ended(void *context)
 {
     struct vm_owner *owner = context;
-    capped_log_close(owner->service_log);
-    owner->service_log = NULL;
+    if (owner->filter.next)
+        owner->filter.end(owner->filter.self, write_service_log, owner);
+    close_service_log(owner);
     log_ended(owner);
 }
 
 int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
-                              const char *previous, char **err)
+                              const char *previous,
+                              const struct vm_owner_filter *filter, char **err)
 {
     assert(owner->name && !owner->service_log);
     owner->service_log = capped_log_open(path, previous,
                                          VM_OWNER_SERVICE_LOG_CAP,
                                          owner->name);
-    if (!owner->service_log)
-        return fail(err, "cannot open the service log %s: %s", path,
-                    strerror(errno));
+    if (!owner->service_log) {
+        fail(err, "cannot open the service log %s: %s", path, strerror(errno));
+        if (filter && filter->next)
+            filter->free(filter->self);
+        return -1;
+    }
+    if (filter)
+        owner->filter = *filter;
     int pipe_fds[2];
     if (console_pipe(pipe_fds, err) != 0)
         goto close_log;
@@ -265,8 +291,7 @@ int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
     return pipe_fds[1];
 
 close_log:
-    capped_log_close(owner->service_log);
-    owner->service_log = NULL;
+    close_service_log(owner);
     return -1;
 }
 
