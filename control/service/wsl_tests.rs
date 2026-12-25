@@ -123,7 +123,7 @@ async fn an_engine_is_picked_by_the_name_of_its_distribution() {
     assert!(!windows.is_running("Ubuntu-24.04").await.unwrap());
     let picked = windows.pick("ubuntu-24.04", true).await.unwrap();
     assert_eq!(picked.place, place("/run/user/1000/docker.sock"));
-    assert!(picked.remarks[0].contains("Ubuntu-24.04 was off"), "{:?}", picked.remarks);
+    assert!(picked.was_off && picked.remarks[0].contains("Ubuntu-24.04 was off"), "{:?}", picked.remarks);
     assert_eq!(windows.pick("Ubuntu-24.04", false).await.unwrap().remarks, [""; 0]);
     for (name, words) in [("Debian", "must be default or"), ("Old", "WSL 1"), ("Default", "must be default or")] {
         let refused = windows.pick(name, true).await.unwrap_err();
@@ -138,6 +138,10 @@ async fn an_engine_is_picked_by_the_name_of_its_distribution() {
     installed.says(CONTEXT, Err("execvpe(docker) failed: No such file or directory"));
     let refused = windows.pick("Ubuntu-24.04", true).await.unwrap_err();
     assert!(refused.message.contains("no docker command"), "{}", refused.message);
+    assert!(!refused.message.contains("was off"), "{}", refused.message);
+    installed.turn("Ubuntu-24.04", false);
+    let refused = windows.pick("Ubuntu-24.04", true).await.unwrap_err();
+    assert!(refused.message.ends_with("; the distribution Ubuntu-24.04 was off and was started"), "{}", refused.message);
 }
 
 #[tokio::test]
@@ -146,7 +150,7 @@ async fn the_engine_of_windows_needs_no_wsl() {
     let hidden = windows.pick("default", true).await.unwrap();
     assert!(hidden.remarks[0].contains("the distribution default cannot be chosen"), "{:?}", hidden.remarks);
     installed.fails(true);
-    assert_eq!(windows.pick("default", true).await.unwrap(), Picked { place: hidden.place, remarks: Vec::new() });
+    assert_eq!(windows.pick("default", true).await.unwrap(), Picked { place: hidden.place, remarks: Vec::new(), was_off: false });
     let of = |address: &str| here(Some(address.as_ref())).map_err(|failure| failure.code);
     assert_eq!(here(None).unwrap(), Place::Pipe("docker_engine".into()));
     assert_eq!(of("npipe:////./pipe/other").unwrap(), Place::Pipe("other".into()));

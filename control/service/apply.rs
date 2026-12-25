@@ -23,7 +23,7 @@ use super::{
     probe::{self, Site},
     replace::{self, Before, Went},
     spec::{self, Spec},
-    store::{Holdings, LockName, Place, Service, Store},
+    store::{Holdings, LockName, On, Place, Record, Service, Store},
     switch::{self, Purpose},
     view,
     wake::{self, Context},
@@ -65,10 +65,31 @@ pub async fn apply(
     cancel: &CancellationToken,
     events: Option<&Events>,
 ) -> Result<Value> {
-    let answer = applied(context, openers, request, cancel, events).await;
+    let mut remarks = Vec::new();
+    let answer = applied(context, openers, request, cancel, events, &mut remarks).await;
     // This process may end now, and nobody else knows of them.
     let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
-    answer.map_err(|failure| at("definition", failure))
+    match answer {
+        Ok(mut answer) => {
+            warn(&mut answer, remarks);
+            Ok(answer)
+        }
+        Err(failure) => {
+            remarks.into_iter().for_each(query_process::report);
+            Err(at("definition", failure))
+        }
+    }
+}
+/// To the `warnings` of an answer, which has none when there is nothing to tell.
+pub fn warn(answer: &mut Value, more: Vec<String>) {
+    if more.is_empty() {
+        return;
+    }
+    let more = more.into_iter().map(Value::from);
+    match answer["warnings"].as_array_mut() {
+        Some(warnings) => warnings.extend(more),
+        None => answer["warnings"] = more.collect(),
+    }
 }
 async fn applied(
     context: &Context,
@@ -76,6 +97,7 @@ async fn applied(
     request: Request,
     cancel: &CancellationToken,
     events: Option<&Events>,
+    remarks: &mut Vec<String>,
 ) -> Result<Value> {
     let (store, service) = (&context.store, context.service());
     let mut next = Definition::parse(wake::host(store), &request.definition).map_err(invalid)?;
@@ -102,7 +124,17 @@ async fn applied(
     }
     let settings = request.start.then(admission::settings).transpose()?;
 
-    let place = chosen(store.system)?;
+    // Of one that runs `admission::look` counts what it gives back.
+    if settings.is_some() && !request.dry_run && matches!(service.read::<On>(Record::On), Ok(None)) {
+        let judged = admission::first_look(&context.engines.windows, service, &spec::spec(&next)?, Some(0))?;
+        judged.map_err(|refusal| Failure {
+            message: format!("service {} was not started, and nothing was changed: {}", context.name, admission::sentence(&refusal)),
+            details: Some(refusal),
+            code: "admissionRefused".into(),
+        })?;
+    }
+    let profile = next.string(field("image.profile")).unwrap_or("default").to_owned();
+    let place = engine_of(context, &profile, !request.dry_run, remarks).await?;
     let engine = context.engines.engine(&place)?;
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
     if !described.info.abilities.memory {
@@ -322,6 +354,23 @@ fn fits_volume(service: Service<'_>, present: &Present, size_gib: Option<u32>) -
         _ => Ok(()),
     }
 }
+/// The engine that this `image.profile` means, which listens then: on Windows it can
+/// be that of a distribution (requirement 15.2). `may_start`: one that is off is
+/// started, and `remarks` says so.
+async fn engine_of(
+    context: &Context,
+    profile: &str,
+    may_start: bool,
+    remarks: &mut Vec<String>,
+) -> Result<Place> {
+    if context.store.system == System::Linux {
+        return chosen(System::Linux);
+    }
+    let picked = context.engines.windows.pick(profile, may_start).await?;
+    remarks.extend(picked.remarks);
+    wake::listens(&context.engines, &picked.place, picked.was_off).await?;
+    Ok(picked.place)
+}
 /// The engine that Docker's own command uses here.
 pub fn chosen(system: System) -> Result<Place> {
     let platform = match system {
@@ -381,6 +430,22 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
             ),
         )
     };
+    // Requirement 15.11: only a reset or a delete may start it.
+    if let Place::Wsl { distribution, .. } = &holdings.place {
+        let told = |failure: Failure| refused(failure.message);
+        if context.engines.windows.is_gone(&holdings.place).await.map_err(told)? {
+            return Err(Failure::new(
+                "conflict",
+                format!(
+                    "service {0} was registered in the distribution {distribution}, which is gone with its container and data; use vm delete --profile {0} first",
+                    context.name
+                ),
+            ));
+        }
+        if context.engines.is_off(&holdings.place).await.map_err(told)? {
+            return Err(refused(format!("the distribution {distribution} is off, so that nobody can look for its container and data")));
+        }
+    }
     let (engine, _) = wake::reach(context).await.map_err(|failure| refused(failure.message))?;
     let volume = engine.volume(&service.names().name(&Object::Volume)).await;
     let volume = volume.map_err(|fault| refused(fault.failure("find the data volume").message))?;
@@ -745,7 +810,8 @@ impl Work<'_> {
                 "service {} cannot reach 169.254.169.254, where a cloud has its metadata, since it uses connects", service.name
             ));
         }
-        if !site.kernel.here {
+        // On Windows that is so of every engine.
+        if !site.kernel.here && service.store.system == System::Linux {
             warnings.push(
                 "the Docker Engine does not run on the kernel of this computer, but in a VM or on another one; its memory is what counts".into(),
             );

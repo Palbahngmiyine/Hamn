@@ -59,6 +59,8 @@ type Wsl = dyn Fn(&[&str]) -> std::result::Result<String, String> + Send + Sync;
 pub struct Picked {
     pub place: Place,
     pub remarks: Vec<String>,
+    /// The distribution was off, so that its engine may not listen yet.
+    pub was_off: bool,
 }
 
 impl Windows {
@@ -104,7 +106,7 @@ impl Windows {
             let hidden = namesake(profile, &hidden).map(|hidden| {
                 format!("image.profile default is the Docker Engine of Windows; the distribution {} cannot be chosen by its name", hidden.name)
             });
-            return Ok(Picked { place, remarks: hidden.into_iter().collect() });
+            return Ok(Picked { place, remarks: hidden.into_iter().collect(), was_off: false });
         }
         let distributions = self.distributions().await?;
         let versions: Vec<_> = distributions.iter().map(|found| (found.name.as_str(), found.version)).collect();
@@ -113,24 +115,25 @@ impl Windows {
             Ok(Choice::Host { .. }) | Err(NoEngine::Unknown) => return Err(not_valid(NoEngine::Unknown)),
             Err(reason) => return Err(not_valid(reason)),
         };
-        let mut remarks = Vec::new();
-        if !self.is_running(&distribution).await? {
-            if !may_start {
-                let why = format!("the distribution {distribution} is off, and nothing may start it for this");
-                return Err(Failure::new("dockerUnreachable", why));
-            }
-            remarks.push(format!("the distribution {distribution} was off and was started"));
+        let was_off = !self.is_running(&distribution).await?;
+        if was_off && !may_start {
+            let why = format!("the distribution {distribution} is off, and nothing may start it for this; to start it: vm start --profile {distribution}");
+            return Err(Failure::new("dockerUnreachable", why));
         }
-        let output = self.inside(&distribution, &["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?;
+        let remarks = Vec::from_iter(was_off.then(|| was_started(&distribution)));
+        let told = remarks.iter().map(|remark| format!("; {remark}")).collect::<String>();
         let failed = |why: String| {
-            Failure::new("dockerUnreachable", format!("cannot use the Docker Engine of the distribution {distribution}: {why}"))
+            let what = format!("cannot use the Docker Engine of the distribution {distribution}: {why}{told}");
+            Failure::new("dockerUnreachable", what)
         };
+        let output = self.inside(&distribution, &["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
+        let output = output.await.map_err(|failure| failed(failure.message))?;
         if !output.status.success() {
             return Err(failed(transport::no_answer(&output.stdout, &output.stderr).to_string()));
         }
         let endpoint = decode(&output.stdout)?;
         match local_address(System::Linux, endpoint.trim()) {
-            Ok(Address::Unix(socket)) => Ok(Picked { place: Place::Wsl { distribution, socket }, remarks }),
+            Ok(Address::Unix(socket)) => Ok(Picked { place: Place::Wsl { distribution, socket }, remarks, was_off }),
             Ok(Address::Pipe(_)) => Err(failed("its address is no Unix socket".into())),
             Err(reason) => Err(failed(reason.to_string())),
         }
@@ -226,6 +229,10 @@ fn here(docker_host: Option<&std::ffi::OsStr>) -> Result<Place> {
     }
 }
 
+/// For the user, who sees it on from now on.
+pub fn was_started(distribution: &str) -> String {
+    format!("the distribution {distribution} was off and was started")
+}
 /// The distribution that has the name of a service, as WSL compares names.
 pub fn namesake<'a>(service: &str, distributions: &'a [Distro]) -> Option<&'a Distro> {
     distributions.iter().find(|found| found.name.eq_ignore_ascii_case(service))

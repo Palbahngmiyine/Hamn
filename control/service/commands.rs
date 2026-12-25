@@ -98,7 +98,7 @@ async fn obey(
     };
     if operation == "vm apply" {
         let (request, name) = registration(request, until).map_err(|failure| apply::at("definition", failure))?;
-        let admitted = distributions::admits(&engines.windows, &store, &name, &request.definition).await;
+        let admitted = distributions::admits(&engines.windows, &store, &name).await;
         admitted.map_err(|failure| apply::at("definition", failure))?;
         return apply::apply(&context(&name)?, openers, request, cancel, events.as_ref()).await;
     }

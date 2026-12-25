@@ -23,6 +23,7 @@ use super::{
     relay::Relay,
     spec::{self, Spec},
     store::{LockName, Passed, Place, Record, Replacement, Service, Store},
+    wsl,
 };
 use crate::{
     docker_context,
@@ -172,6 +173,26 @@ pub enum Ready {
 const STARTING: Duration = Duration::from_secs(60);
 const ON: Duration = Duration::from_secs(20);
 
+/// Until the engine of a distribution listens, which starts one that is off.
+/// Every other engine: at once.
+pub async fn listens(engines: &Engines, place: &Place, was_off: bool) -> Result<()> {
+    let Place::Wsl { .. } = place else { return Ok(()) };
+    let listens = engines.engine(place)?.listens(if was_off { STARTING } else { ON }).await;
+    listens.map_err(|fault| fault.failure("wait for the engine"))
+}
+/// The same for `vm reset` and `vm delete`, which cannot do without the engine
+/// (requirement 15.11). What the user has to hear of it.
+pub async fn turned_on(engines: &Engines, place: &Place) -> Result<Option<String>> {
+    let Place::Wsl { distribution, .. } = place else { return Ok(None) };
+    let was_off = engines.is_off(place).await?;
+    let told = was_off.then(|| wsl::was_started(distribution));
+    listens(engines, place, was_off).await.map_err(|failure| match &told {
+        Some(told) => Failure { message: format!("{}; {told}", failure.message), ..failure },
+        None => failure,
+    })?;
+    Ok(told)
+}
+
 /// Everything up to the judgement (design 17.8, each wake). Lifecycle lock
 /// held. No limit of its own but those of the calls: the image of the helper
 /// may have to be loaded, and a distribution may have to start.
@@ -179,17 +200,16 @@ pub async fn prepare(context: &Context) -> Result<Ready> {
     let service = context.service();
     let spec = service.spec()?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
     let place = service.holdings()?.map(|holdings| holdings.place);
-    let listens = async |within| {
-        let Some(place @ Place::Wsl { .. }) = &place else { return Ok(()) };
-        let listens = context.engines.engine(place)?.listens(within).await;
-        listens.map_err(|fault| fault.failure("wait for the engine"))
-    };
     let was_off = match &place {
         Some(place) => context.engines.is_off(place).await?,
         None => false,
     };
+    let listens = async || match &place {
+        Some(place) => listens(&context.engines, place, was_off).await,
+        None => Ok(()),
+    };
     if !was_off {
-        listens(ON).await?;
+        listens().await?;
     }
     let sweep = || clean(context, GRACE, Duration::from_secs(40), Probes::Remove);
     sweep().await?;
@@ -197,7 +217,7 @@ pub async fn prepare(context: &Context) -> Result<Ready> {
         return Ok(Ready::Refused { idle_ms: spec.idle_ms, refusal });
     }
     if was_off {
-        listens(STARTING).await?;
+        listens().await?;
         // The first one had nobody to ask.
         sweep().await?;
     }

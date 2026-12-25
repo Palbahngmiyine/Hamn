@@ -4,7 +4,7 @@
 use super::{
     address::Openers,
     clock,
-    policy::{Definition, Host, system::System},
+    policy::system::System,
     resident,
     store::{On, Place, Record, Service, Store},
     wsl::{self, Windows},
@@ -66,26 +66,14 @@ pub fn rows(services: Vec<Value>, distributions: Result<Vec<Distro>>) -> Result<
     Ok(services.iter().cloned().chain(shown).collect())
 }
 
-/// Before `vm apply` begins, with the text of a valid definition.
-pub async fn admits(windows: &Windows, store: &Store, name: &str, definition: &[u8]) -> Result<()> {
-    if store.system != System::Windows {
+/// Before `vm apply` begins (requirement 15.4).
+pub async fn admits(windows: &Windows, store: &Store, name: &str) -> Result<()> {
+    // One that is there keeps its name, whatever was installed since.
+    if store.system != System::Windows || store.service(name)?.is_registered()? {
         return Ok(());
     }
-    // One that is there keeps its name, whatever was installed since.
-    if !store.service(name)?.is_registered()? {
-        // Without WSL there are none.
-        wsl::name_is_free(name, &windows.distributions().await.unwrap_or_default())?;
-    }
-    let shown = Definition::parse(Host::Windows, definition).ok().and_then(|definition| definition.json().ok());
-    let shown = shown.and_then(|text| serde_json::from_slice::<Value>(text.as_bytes()).ok()).unwrap_or_default();
-    match shown["image"]["profile"].as_str() {
-        None | Some("default") => Ok(()),
-        // `apply` would take the engine of Windows for it.
-        Some(profile) => Err(Failure::new(
-            "unsupportedOperation",
-            format!("image.profile {profile}: a service in a WSL distribution cannot be registered by this build"),
-        )),
-    }
+    // Without WSL there are none.
+    wsl::name_is_free(name, &windows.distributions().await.unwrap_or_default())
 }
 
 /// How long a run has to end before its distribution does.
@@ -198,29 +186,19 @@ mod tests {
     async fn a_new_service_cannot_have_the_name_of_a_distribution() {
         let home = TestHome::of_windows("d-name");
         let (wsl, windows) = wsl::tests::Installed::new(&[("Ubuntu", 2)]);
-        let definition = |name: &str, profile: &str| {
-            format!(
-                "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: {name}}}\nspec:\n  image: {{reference: nginx, profile: {profile}}}\n  port: 80\n  cpus: 1\n  memoryMiB: 256\n  rootGiB: 1\n"
-            )
-        };
-        let told = async |name: &str, profile: &str| {
-            let text = definition(name, profile);
-            Definition::parse(Host::Windows, text.as_bytes()).unwrap();
-            admits(&windows, &home.store, name, text.as_bytes()).await.map_err(|failure| failure.code)
-        };
-        assert_eq!(told("ubuntu", "default").await, Err("conflict".into()));
-        assert_eq!(told("web", "default").await, Ok(()));
-        assert_eq!(told("web", "Ubuntu").await, Err("unsupportedOperation".into()));
+        let told = async |name: &str| admits(&windows, &home.store, name).await.map_err(|failure| failure.code);
+        assert_eq!(told("ubuntu").await, Err("conflict".into()));
+        assert_eq!(told("web").await, Ok(()));
         // Registered before the distribution was installed.
         home.add("ubuntu", TestHome::CONFIG);
-        assert_eq!(told("ubuntu", "default").await, Ok(()));
+        assert_eq!(told("ubuntu").await, Ok(()));
         // No WSL on this computer.
         wsl.fails(true);
-        assert_eq!(told("web", "default").await, Ok(()));
+        assert_eq!(told("web").await, Ok(()));
         // Elsewhere nobody is asked.
         let linux = TestHome::new("d-linux");
         let asked = wsl.asked.lock().unwrap().len();
-        admits(&windows, &linux.store, "ubuntu", definition("ubuntu", "work").as_bytes()).await.unwrap();
+        admits(&windows, &linux.store, "ubuntu").await.unwrap();
         assert_eq!(wsl.asked.lock().unwrap().len(), asked);
     }
 
