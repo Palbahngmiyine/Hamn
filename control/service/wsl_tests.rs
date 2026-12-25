@@ -190,6 +190,7 @@ fn a_path_is_converted_by_its_form() {
         (r"\\server", "another computer"),
         (r"relative\app", "not that of a drive"),
         (r"C:relative", "not that of a drive"),
+        ("/Users/me/app", "not that of a drive"),
         (r"\\?\Volume{0}\app", "no text"),
     ] {
         assert!(of(other).unwrap_err().contains(why), "{other}: {:?}", of(other));

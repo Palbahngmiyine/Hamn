@@ -1389,6 +1389,41 @@ mod in_wsl {
         }
     }
 
+    /// Requirement 12.20: a distribution may take a minute to start.
+    #[tokio::test]
+    async fn a_cancel_does_not_wait_for_the_start_of_a_distribution() {
+        let run = async |operation: &str| {
+            let (bench, wsl) = bench(&format!("w-cancel-{operation}")).await;
+            if operation != "apply" {
+                applied(&bench, &wsl_file(DATA)).await.unwrap();
+            }
+            wsl.turn("Ubuntu", false);
+            bench.engine.off(false);
+            let (context, cancel, begun) = (bench.context("web"), CancellationToken::new(), std::time::Instant::now());
+            let work = async {
+                match operation {
+                    "apply" => apply(&context, &bench.openers, request(&wsl_file(DATA)), &cancel, None).await,
+                    "reset" => commands::reset(&context, &bench.openers, &cancel).await,
+                    _ => commands::delete(&context, &bench.openers, true, &cancel).await,
+                }
+            };
+            let (ended, ()) = tokio::join!(work, async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel.cancel();
+            });
+            let failure = ended.unwrap_err();
+            assert_eq!(failure.code, "cancelled", "{operation}: {}", failure.message);
+            assert!((1..5).contains(&begun.elapsed().as_secs()), "{operation}: {:?}", begun.elapsed());
+            if operation == "apply" {
+                assert!(!bench.store.service("web").unwrap().dir().exists());
+            } else {
+                says(&failure.message, &[STARTED]);
+                assert!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().volume.is_some());
+            }
+        };
+        tokio::join!(run("apply"), run("reset"), run("delete"));
+    }
+
     /// Requirement 15.11: the container and the data went with it.
     #[tokio::test]
     async fn a_service_of_a_distribution_that_is_gone_can_be_deleted_and_begun_again() {

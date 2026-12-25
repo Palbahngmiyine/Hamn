@@ -182,11 +182,15 @@ pub async fn listens(engines: &Engines, place: &Place, was_off: bool) -> Result<
 }
 /// The same for `vm reset` and `vm delete`, which cannot do without the engine
 /// (requirement 15.11). What the user has to hear of it.
-pub async fn turned_on(engines: &Engines, place: &Place) -> Result<Option<String>> {
+pub async fn turned_on(engines: &Engines, place: &Place, cancel: &CancellationToken) -> Result<Option<String>> {
     let Place::Wsl { distribution, .. } = place else { return Ok(None) };
     let was_off = engines.is_off(place).await?;
     let told = was_off.then(|| wsl::was_started(distribution));
-    listens(engines, place, was_off).await.map_err(|failure| match &told {
+    let listens = tokio::select! {
+        listens = listens(engines, place, was_off) => listens,
+        () = cancel.cancelled() => Err(Failure::new("cancelled", format!("cancelled while the engine in the distribution {distribution} was waited for"))),
+    };
+    listens.map_err(|failure| match &told {
         Some(told) => Failure { message: format!("{}; {told}", failure.message), ..failure },
         None => failure,
     })?;

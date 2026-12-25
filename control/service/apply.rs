@@ -134,7 +134,10 @@ async fn applied(
         })?;
     }
     let profile = next.string(field("image.profile")).unwrap_or("default").to_owned();
-    let place = engine_of(context, &profile, !request.dry_run, remarks).await?;
+    let place = tokio::select! {
+        place = engine_of(context, &profile, !request.dry_run, remarks) => place?,
+        () = cancel.cancelled() => return Err(Failure::new("cancelled", "cancelled before anything was changed")),
+    };
     let engine = context.engines.engine(&place)?;
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
     if !described.info.abilities.memory {

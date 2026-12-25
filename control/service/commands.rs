@@ -245,10 +245,15 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
             let again = format!("use vm delete --profile {}, and then vm apply to begin again", context.name);
             return Err(Failure::new("notFound", format!("{}; {again}", gone(context, &place))));
         }
-        left.extend(wake::turned_on(&context.engines, &place).await?);
+        left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
         Result::Ok(())
     }
     .await;
+    if let Err(failure) = &is_on
+        && failure.code == "cancelled"
+    {
+        return Err(failure.clone());
+    }
     // One that is not reached is told with the address closed.
     if is_on.is_ok()
         && let Ok((engine, _)) = wake::reach(context).await
@@ -368,7 +373,7 @@ pub async fn delete(
                 left.push(gone(context, &place));
             }
             Some(Holdings { place, .. }) => {
-                left.extend(wake::turned_on(&context.engines, &place).await?);
+                left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
                 let (engine, _) = wake::reach(context).await?;
                 left.extend(objects::remove_all(&engine, service, purge).await?);
                 wake::forget_helper(context, &engine).await;
