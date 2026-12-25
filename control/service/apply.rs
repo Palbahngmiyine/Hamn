@@ -404,6 +404,13 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
             ),
         )
     };
+    // Requirement 12.4, as for the engine that is chosen.
+    if context.engines.would_start(&holdings.place).await.map_err(|failure| refused(failure.message))? {
+        return Err(refused(format!(
+            "the first one is off, and vm apply does not start it to look for its container and data; start it first, for example with docker --host {} version",
+            holdings.place
+        )));
+    }
     let (engine, _) = wake::reach(context).await.map_err(|failure| refused(failure.message))?;
     let volume = engine.volume(&service.names().name(&Object::Volume)).await;
     let volume = volume.map_err(|fault| refused(fault.failure("find the data volume").message))?;
@@ -635,6 +642,7 @@ impl Work<'_> {
         let _lifecycle =
             context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), self.cancel).await?;
         let elsewhere = was.filter(|was| was.engine_id != first.engine_id);
+        let is_replaced = elsewhere.is_some_and(|other| other.place == first.place);
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
             // A network, which `same_engine` does not look for.
@@ -646,22 +654,22 @@ impl Work<'_> {
         } else {
             service.update_holdings(|holdings| holdings.place = first.place)?;
         }
+        let mut has_room = false;
         let made = async {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
+            has_room = true;
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next).await?;
-        let mut has_room = false;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
             self.make(&site, next, told).await?;
             wake::isolated(service, &site).await?;
             if self.cancel.is_cancelled() {
                 return Err(Failure::new("cancelled", "nothing was registered"));
             }
-            has_room = true;
             service.set_config(&next.text)?;
             service.set_deleted(false)
         }
@@ -671,12 +679,13 @@ impl Work<'_> {
         let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
         let Err(failure) = made else {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
-                told.warnings.push(format!(
-                    "the data of service {} was not moved: volume {} stays in {}, and vm delete --purge does not remove it there",
-                    service.name,
-                    service.names().name(&Object::Volume),
-                    Reach::Place(elsewhere.place.clone())
-                ));
+                let (name, volume) = (service.name, service.names().name(&Object::Volume));
+                let place = Reach::Place(elsewhere.place.clone());
+                told.warnings.push(if is_replaced {
+                    format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one")
+                } else {
+                    format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there")
+                });
             }
             return Ok(());
         };

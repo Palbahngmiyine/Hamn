@@ -1703,3 +1703,41 @@ async fn every_request_may_fail() {
         stream::iter(1..=requests).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
     }
 }
+
+/// Requirement 12.4 for the engine of the record, while another one is chosen now.
+#[tokio::test]
+async fn a_recorded_engine_that_is_off_is_not_started_for_a_move() {
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    let bench = Bench::beside("a-off", &second).await;
+    let app = second.image("app", FakeImage::default());
+    bench.add_beside("web", &app, "data: {mountPoint: /data, sizeGiB: 1}").await;
+    let mut context = bench.context("web");
+    context.engines.waiting = vec![Place::Unix("/second/docker.sock".into())];
+    let asked = second.requests().len();
+    for dry_run in [true, false] {
+        let request = Request { dry_run, ..request(&file(DATA)) };
+        let failure = apply(&context, &bench.openers, request, &CancellationToken::new(), None).await.unwrap_err();
+        assert_eq!(second.requests()[asked..], [""; 0], "dry_run {dry_run}: {}", failure.message);
+        assert_eq!(failure.code, "conflict");
+        says(&failure.message, &["unix:///second/docker.sock", "is off", "docker --host unix:///second/docker.sock version"]);
+    }
+}
+
+/// Docker was installed again since the `vm delete`: another engine is at the
+/// address, and nobody knows whether the first one is still somewhere.
+#[tokio::test]
+async fn data_of_an_engine_that_was_replaced_are_not_said_to_be_in_the_next_one() {
+    let bench = Bench::new("a-again").await;
+    applied(&bench, &file(DATA)).await.unwrap();
+    deleted(&bench, false).await.unwrap();
+    let second = FakeEngine::start().await;
+    second.info("ID", "second".into());
+    second.image("app", FakeImage::default());
+    let mut context = bench.context("web");
+    let place = context.service().holdings().unwrap().unwrap().place;
+    context.engines.besides.push((place, second.address()));
+    let answer = apply(&context, &bench.openers, request(&file(DATA)), &CancellationToken::new(), None).await.unwrap();
+    says(&warnings(&answer), &["the data volume ", " is new", "is another engine than before", "does not have the earlier data"]);
+    assert!(!warnings(&answer).contains("stays in"), "{answer}");
+}
