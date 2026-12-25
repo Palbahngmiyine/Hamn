@@ -732,7 +732,7 @@ async fn an_outlook_on_windows_asks_nobody() {
     bench.add("web", &bench.app, IDLE).await;
     let (requests, asked) = (bench.engine.requests().len(), wsl.asked.lock().unwrap().len());
     let told = outlook(&bench.engines, &bench.store, &["web".into()]).await;
-    let why = told.wakes["web"].as_ref().err().expect("not judged");
+    let Err(why) = &told.wakes["web"] else { panic!("nobody can judge it") };
     assert!(why.contains("whose memory only a container there can read"), "{why}");
     assert!(told.running["web"].is_empty(), "no on-record: nothing runs");
     assert_eq!((bench.engine.requests().len(), wsl.asked.lock().unwrap().len()), (requests, asked));
