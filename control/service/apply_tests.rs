@@ -1469,8 +1469,14 @@ mod in_wsl {
         bench.engines.besides.push((Place::Pipe("docker_engine".into()), second.address()));
         let answer = deleted(&bench, true).await.unwrap();
         assert_eq!((&answer["purged"], &answer["alreadyAbsent"]), (&json!(false), &json!(true)));
-        says(&warnings(&answer), &["distributions Ubuntu has its data was not checked", &volume]);
+        says(&warnings(&answer), &["the distributions Ubuntu were not asked for it", &volume]);
         assert!(!is_on(&bench, "Ubuntu").await && data(&bench.engine, &bench).is_some());
+        // WSL that fails does not tell that there is none.
+        wsl.fails(true);
+        let answer = deleted(&bench, true).await.unwrap();
+        assert_eq!(answer["purged"], false, "{answer}");
+        says(&warnings(&answer), &["the distributions of WSL are not known: ", "Wsl/0x80070422"]);
+        wsl.fails(false);
         wsl.remove("Ubuntu");
         assert_eq!(deleted(&bench, true).await.unwrap()["purged"], true);
     }

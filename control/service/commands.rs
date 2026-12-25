@@ -400,13 +400,23 @@ pub async fn delete(
 async fn absent(context: &Context) -> Result<Value> {
     let service = context.service();
     let distributions = match context.store.system {
-        System::Linux => Vec::new(),
-        // Without WSL there are none.
-        System::Windows => context.engines.windows.distributions().await.unwrap_or_default(),
+        System::Linux => Ok(Vec::new()),
+        System::Windows => context.engines.windows.distributions().await,
     };
-    if let Some(named) = wsl::namesake(service.name, &distributions) {
+    if let Some(named) = distributions.as_ref().ok().and_then(|found| wsl::namesake(service.name, found)) {
         return Err(distributions::no_service("vm delete", &named.name));
     }
+    let volume = service.names().name(&Object::Volume);
+    // WSL that fails is not known to be without a distribution.
+    let unasked = match distributions {
+        Ok(found) if found.is_empty() => None,
+        Ok(found) => {
+            let names: Vec<_> = found.into_iter().map(|found| found.name).collect();
+            Some(format!("the distributions {} were not asked for it", names.join(", ")))
+        }
+        Err(failure) => Some(format!("the distributions of WSL are not known: {}", failure.message)),
+    };
+    let unasked = unasked.map(|why| format!("{why}; docker volume ls --filter name={volume} shows its data in a distribution that has them"));
     let looked = async {
         let place = apply::chosen(context.store.system)?;
         if context.engines.would_start(&place).await? {
@@ -417,17 +427,11 @@ async fn absent(context: &Context) -> Result<Value> {
     };
     match looked.await {
         Ok((place, commands)) if commands.is_empty() => {
-            let mut answer = json!({"deleted": true, "purged": distributions.is_empty(), "alreadyAbsent": true});
-            if !distributions.is_empty() {
-                let names: Vec<_> = distributions.iter().map(|found| found.name.as_str()).collect();
-                let name = service.names().name(&Object::Volume);
-                let told = format!(
-                    "nothing records service {} here, and the Docker Engine at {place} has nothing of it; whether one of the distributions {} has its data was not checked: docker volume ls --filter name={name} shows it there",
-                    service.name,
-                    names.join(", ")
-                );
-                apply::warn(&mut answer, vec![told]);
-            }
+            let mut answer = json!({"deleted": true, "purged": unasked.is_none(), "alreadyAbsent": true});
+            let told = unasked.map(|unasked| {
+                format!("nothing records service {} here, and the Docker Engine at {place} has nothing of it; {unasked}", service.name)
+            });
+            apply::warn(&mut answer, told.into_iter().collect());
             Ok(answer)
         }
         Ok((place, commands)) => Err(Failure::new(
@@ -439,12 +443,13 @@ async fn absent(context: &Context) -> Result<Value> {
             ),
         )),
         Err(failure) => {
-            let name = service.names().name(&Object::Volume);
             let told = format!(
-                "nothing of service {} is recorded here, and whether the Docker Engine still has its data volume {name} was not checked: {}; docker volume ls --filter name={name} shows it",
+                "nothing of service {} is recorded here, and whether the Docker Engine still has its data volume {volume} was not checked: {}; docker volume ls --filter name={volume} shows it",
                 service.name, failure.message
             );
-            Ok(json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [told]}))
+            let mut answer = json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [told]});
+            apply::warn(&mut answer, unasked.into_iter().collect());
+            Ok(answer)
         }
     }
 }
