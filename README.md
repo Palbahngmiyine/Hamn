@@ -231,11 +231,12 @@ What is different from macOS:
   `/var/run/docker.sock`. An engine on another computer (`tcp://`, `ssh://`) is
   refused. The service stays with the engine that it was registered on. To
   move it, use `vm delete` and `vm apply`; its data volume is not moved.
-- `reference` can name an image that the engine does not have: `vm apply` pulls
-  it. One that needs a login has to be there before, by `docker pull`. A `build`
-  needs the Docker CLI with the buildx plugin on this computer, and makes an
-  image for the architecture of the engine. `--dry-run` fails too when the engine
-  does not answer.
+- Hamn downloads no image. The engine must already have the one that `reference`
+  names; `docker pull` gets it. Only a `build` can download what its Dockerfile
+  names. A `build` needs the Docker CLI with the buildx plugin on this computer,
+  and makes an image for the architecture of the engine.
+- `vm apply` does not start an engine that is off, also not one that systemd
+  would start for the first connection. It fails then, and so does `--dry-run`.
 - A service shares the kernel with every other container; on macOS it has one
   of its own. It gets the default rights of a Docker container without
   `CAP_NET_RAW`, a network of its own and no published port. Hamn checks that

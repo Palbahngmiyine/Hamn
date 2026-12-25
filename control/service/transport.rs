@@ -38,7 +38,7 @@ pub const API: ClientVersion = ClientVersion { major_version: 1, minor_version: 
 pub const PREFIX: &str = "/v1.44";
 /// The most bytes of one answer with its head, `policy::engine::ANSWER_MAX`.
 /// Not for what is read piece by piece: `attach`, `archive`, and the progress of
-/// a pull, unless the engine refuses them.
+/// an import, unless the engine refuses them.
 pub const ANSWER_MAX: usize = super::policy::engine::ANSWER_MAX;
 /// To open a connection. A pipe can be busy, and a computer that is short of
 /// memory slow; everything else opens at once or not at all.

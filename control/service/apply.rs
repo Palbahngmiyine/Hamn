@@ -104,6 +104,13 @@ async fn applied(
     let settings = request.start.then(admission::settings).transpose()?;
 
     let place = chosen(store.system)?;
+    // Requirement 12.4.
+    if context.engines.would_start(&place).await? {
+        return Err(Failure::new(
+            "dockerUnreachable",
+            format!("the Docker Engine at {place} is off, and vm apply does not start it; start it first, for example with docker version"),
+        ));
+    }
     let engine = context.engines.engine(&place)?;
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
     if !described.info.abilities.memory {

@@ -495,26 +495,6 @@ impl Engine {
     pub async fn image(&self, name: &str) -> Answer<Option<Image>> {
         self.find(name, self.docker.inspect_image(name)).await?.map(|found| self.image_of(found)).transpose()
     }
-    /// Gets it from its registry as the engine does without a login, and nothing
-    /// but this one tag or digest. `progress` hears of each step. No limit of
-    /// its own: a pull that is dropped ends, and what came of it stays in the
-    /// engine for the next one.
-    pub async fn pull(&self, name: &str, mut progress: impl FnMut(&str)) -> Answer<()> {
-        let (repository, tag) = name.split_once('@').or_else(|| self.parts(name).ok()).unwrap_or((name, "latest"));
-        let options =
-            CreateImageOptions { from_image: Some(repository.into()), tag: Some(tag.into()), ..Default::default() };
-        let mut steps = pin!(self.docker.create_image(Some(options), None, None));
-        while let Some(step) = steps.next().await {
-            let step = step.map_err(|error| self.fault(&error, Call::Change))?;
-            // The bytes of a layer come many times a second, with a member of
-            // their own; the rest is what happened.
-            if let Some(status) = step.status.filter(|_| step.progress_detail.is_none_or(|detail| detail.current.is_none()))
-            {
-                progress(&shown(&step.id.map_or(status.clone(), |id| format!("{id}: {status}"))));
-            }
-        }
-        Ok(())
-    }
     pub async fn tag(&self, image_id: &str, tag: &str) -> Answer<()> {
         let (repository, tag) = self.parts(tag)?;
         let options = TagImageOptions { repo: Some(repository.into()), tag: Some(tag.into()) };

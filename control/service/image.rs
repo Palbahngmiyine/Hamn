@@ -1,4 +1,4 @@
-//! The image of a definition: found, pulled or built. Knows no service, no
+//! The image of a definition: found or built. Knows no service, no
 //! container and no lock. Used by apply only, which judges whether the image can
 //! run and gives it the tag that keeps it.
 use super::{
@@ -37,7 +37,7 @@ pub struct Ours {
     pub tag: String,
 }
 /// `build`: `docker buildx build` as a child in its own group, with the texts of
-/// macOS. `reference`: the engine's, pulled when absent.
+/// macOS. `reference`: one that the engine has.
 /// Every failure has the details of stage `build`, with at most 50 lines and 16
 /// KiB of output and no secret in them. Cancel ends the child and its group
 /// within 5 s. `events`: progress; without them it goes to standard error.
@@ -54,8 +54,7 @@ pub async fn choose(
     let chosen = match (&source.build, &source.reference) {
         (Some(build), _) => built(engine, build, recorded, cancel, &mut log).await,
         (None, Some(reference)) => {
-            let image = found(engine, reference, cancel, &log).await;
-            image.map(|image| Chosen { image, is_ours: false, temporary: None })
+            found(engine, reference).await.map(|image| Chosen { image, is_ours: false, temporary: None })
         }
         (None, None) => Err(Failure::new("configurationInvalid", "the definition has no image")),
     };
@@ -66,7 +65,7 @@ fn failed(failure: Failure, output: &VecDeque<String>) -> Failure {
     details["output"] = json!(output);
     Failure { details: Some(details), ..failure }
 }
-/// For --dry-run: what `choose` would find, without a build or a pull.
+/// For --dry-run: what `choose` would find, without a build.
 pub async fn look(engine: &Engine, source: &Source) -> Result<Option<Image>> {
     match &source.reference {
         Some(reference) => engine.image(reference).await.map_err(|fault| fault.failure("find the image")),
@@ -92,36 +91,18 @@ fn values(names: &[String]) -> Vec<Vec<u8>> {
     values.map(|value| value.into_encoded_bytes()).collect()
 }
 
-async fn found(engine: &Engine, reference: &str, cancel: &CancellationToken, log: &Log) -> Result<Image> {
-    let image = async || engine.image(reference).await.map_err(|fault| fault.failure("find the image"));
-    if let Some(image) = image().await? {
-        return Ok(image);
+async fn found(engine: &Engine, reference: &str) -> Result<Image> {
+    let image = engine.image(reference).await.map_err(|fault| fault.failure("find the image"))?;
+    image.ok_or_else(|| absent(reference))
+}
+/// Hamn downloads nothing itself (requirement 13.2).
+pub fn absent(reference: &str) -> Failure {
+    let mut message = format!("the Docker Engine has no image {reference}");
+    // An ID names none in a registry.
+    if !reference.starts_with("sha256:") {
+        message += &format!("; to get it: docker pull {reference}");
     }
-    let missing = |why: String| Failure::new("notFound", format!("the Docker Engine has no image {reference}{why}"));
-    if reference.starts_with("sha256:") {
-        return Err(missing(", and an ID names none in a registry".into()));
-    }
-    log.show(&format!("Pulling {reference}")).await;
-    let (steps, mut told) = tokio::sync::mpsc::unbounded_channel();
-    let pull = async {
-        let pulled = engine.pull(reference, |step| drop(steps.send(step.to_owned()))).await;
-        drop(steps);
-        pulled
-    };
-    let show = async {
-        while let Some(step) = told.recv().await {
-            log.show(&step).await;
-        }
-    };
-    tokio::select! {
-        (pulled, ()) = async { tokio::join!(pull, show) } => pulled.map_err(|fault| {
-            let failure = fault.failure(&format!("pull {reference}"));
-            let hint = "; an image that needs a login has to be there before: docker pull";
-            Failure { message: format!("{}{hint}", failure.message), ..failure }
-        })?,
-        () = cancel.cancelled() => return Err(Failure::new("cancelled", "cancelled before anything was changed")),
-    }
-    image().await?.ok_or_else(|| missing(" after it was pulled".into()))
+    Failure::new("notFound", message)
 }
 
 async fn built(

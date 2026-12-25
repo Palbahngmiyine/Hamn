@@ -376,7 +376,7 @@ async fn a_dry_run_makes_and_writes_nothing() {
     assert_eq!(bench.engine.snapshot(), before);
     assert!(!bench.store.root.join("web").exists());
 
-    // Of one that runs, with an image that would have to be pulled.
+    // Of one that runs, with an image that is not there.
     started(&bench, &open_file(address, DATA)).await.unwrap();
     let service = bench.store.service("web").unwrap();
     let record = |file: &str| std::fs::read(service.dir().join(file)).unwrap();
@@ -385,23 +385,45 @@ async fn a_dry_run_makes_and_writes_nothing() {
     let far = open_file(address, DATA).replace("reference: app", "reference: far");
     let told = looked(&bench, &far).await.unwrap();
     assert_eq!((&told["action"], &told["rootDisk"]), (&json!("configure"), &json!("unknown")));
-    assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(false)));
+    assert_eq!((&told["image"]["id"], &told["image"]["checked"]), (&Value::Null, &json!(true)));
     // Which image it will be is not known, and so not told as a change.
     assert_eq!(told["changes"], json!([{"key": "image.reference", "from": "app", "to": "far"}]));
     assert_eq!(told["version"], json!(service.version().unwrap()));
-    says(&warnings(&told), &["is running", "up to 242 s", "the data volume is not rolled back", "if this is another image"]);
+    says(&warnings(&told), &["is running", "up to 242 s", "the data volume is not rolled back", "if this is another image",
+        "vm apply would be refused: the Docker Engine has no image far", "docker pull far"]);
     assert_eq!((bench.engine.snapshot(), records()), (there, written));
     let changing: Vec<_> = bench.engine.requests()[asked..].iter().filter(|text| !text.starts_with("GET ")).cloned().collect();
     assert_eq!(changing, Vec::<String>::new());
     client(address).await.unwrap();
 
-    // And the change itself gets it.
-    bench.engine.registry("far", FakeImage::default());
+    // And so it is.
+    let failure = started(&bench, &far).await.unwrap_err();
+    assert_eq!((failure.code.as_str(), &failure.details.unwrap()["stage"]), ("notFound", &json!("build")));
+    client(address).await.unwrap();
+    bench.engine.image("far", FakeImage::default());
     let answer = started(&bench, &far).await.unwrap();
     assert_eq!(answer["changes"].as_array().unwrap().len(), 2, "{answer}");
     says(&warnings(&answer), &["the image changed, so the container is a new one"]);
     assert_ne!(service.spec().unwrap().unwrap().image_id, bench.app);
     client(address).await.unwrap();
+}
+
+/// Requirement 12.4: also a mere question would start an engine whose socket
+/// systemd holds.
+#[tokio::test]
+async fn an_engine_that_is_off_is_not_started() {
+    let bench = Bench::new("a-asleep").await;
+    let mut context = bench.context("web");
+    context.engines.waiting = vec![chosen(System::Linux).unwrap()];
+    let asked = bench.engine.requests().len();
+    for dry_run in [true, false] {
+        let request = Request { dry_run, ..request(&file("")) };
+        let failure = apply(&context, &bench.openers, request, &CancellationToken::new(), None).await.unwrap_err();
+        assert_eq!(failure.code, "dockerUnreachable", "{}", failure.message);
+        says(&failure.message, &["is off"]);
+    }
+    assert_eq!(bench.engine.requests()[asked..], Vec::<String>::new());
+    assert!(!context.service().dir().exists());
 }
 
 /// Without the build nobody knows whether anything changes. Its check fails here
@@ -592,7 +614,7 @@ async fn a_built_image_goes_unless_somebody_had_it() {
         let engine = context.engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
         // `docker build` of the same files without a name.
         let theirs = async || {
-            engine.pull("made", |_| {}).await.unwrap();
+            bench.engine.image("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
             engine.displace("made:latest").await.unwrap();
             engine.untag("made:latest").await.unwrap();
         };

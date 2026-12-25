@@ -58,7 +58,11 @@ pub async fn plan(
                 (true, Some(refused.message))
             }
         },
-        (Some(named), None) => (false, Some(format!("the Docker Engine does not have {named} yet and would pull it"))),
+        (Some(named), None) => {
+            let refused = image::absent(named).message;
+            warnings.push(format!("vm apply would be refused: {refused}"));
+            (true, Some(refused))
+        }
         (None, _) => (false, Some("the image would have to be built first".into())),
     };
     let shown = view::shown(&next)?;
