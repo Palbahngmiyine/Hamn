@@ -250,8 +250,9 @@ What is different from macOS:
   place of `data` changes, and with `vm reset`, `vm delete`,
   `docker container prune` and `docker system prune`.
 - The values of `env` and `secretEnv` can be read with `docker inspect` by
-  everyone who can use the engine. `vm logs` hides the values of `secretEnv`
-  that are set now, also where the service itself printed them.
+  everyone who can use the engine. The values of `secretEnv` that the
+  service itself prints are not written to its log, and `vm logs` hides those
+  that are set now.
 - `rootGiB` and `data.sizeGiB` are not applied: Docker sets no limit there.
   `cpus` cannot be more than the engine has. `vm status` lists what does not
   apply in `notApplied`. `left` names containers that still run although the

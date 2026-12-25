@@ -49,7 +49,7 @@ async fn unwritable() {
     // A folder has the name of the file: every open fails.
     fs::create_dir(logs.join("service.log")).unwrap();
     let (mut service, attached) = service();
-    let mut output = Output::follow(attached, logs.clone());
+    let mut output = Output::follow(attached, logs.clone(), Vec::new());
     // More than the pipe holds, so it was read.
     service.write_all(&[b'x'; 100_000]).await.unwrap();
     service.write_all(b"y").await.unwrap();
@@ -92,7 +92,7 @@ fn a_disk_that_fails_in_the_middle_is_noted() {
 async fn output_is_followed_to_its_end() {
     let (_home, logs) = logs("o-end");
     let (mut service, attached) = service();
-    let mut output = Output::follow(attached, logs.clone());
+    let mut output = Output::follow(attached, logs.clone(), Vec::new());
     service.write_all(b"first\nunfinished").await.unwrap();
     // The input stays open for as long as the service prints.
     let mut end = [0];
@@ -110,7 +110,7 @@ async fn output_is_followed_to_its_end() {
 async fn finish_waits_2_seconds_for_a_stream_that_stays_open() {
     let (_home, logs) = logs("o-fin");
     let (mut service, attached) = service();
-    let mut output = Output::follow(attached, logs);
+    let mut output = Output::follow(attached, logs, Vec::new());
     let start = tokio::time::Instant::now();
     output.finish().await;
     assert_eq!(start.elapsed(), FINISH);

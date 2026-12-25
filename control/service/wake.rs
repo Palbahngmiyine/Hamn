@@ -25,6 +25,7 @@ use super::{
     store::{LockName, Passed, Record, Replacement, Service, Store},
 };
 use crate::{
+    build_text::patterns,
     docker_context,
     model::{Failure, Result},
 };
@@ -243,7 +244,9 @@ pub async fn start(
         .attach(&prepared.container, false)
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
-    *output.lock().await = Some(Output::follow(attached, context.service().dir().join("logs")));
+    let service = context.service();
+    let secrets = service.definition()?.map(|definition| spec::secrets(&definition)).unwrap_or_default();
+    *output.lock().await = Some(Output::follow(attached, service.dir().join("logs"), patterns(secrets)));
     probe::still(engine, &prepared.isolation).await?;
     engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
     drop(promise);

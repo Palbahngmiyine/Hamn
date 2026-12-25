@@ -118,6 +118,11 @@ pub fn redacted(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> String {
 /// The same with every other byte as it is.
 pub fn hidden(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> Vec<u8> {
     let mut hidden = vec![false; text.len()];
+    mark(text, secrets, &mut hidden);
+    shown(&text[..limit.min(text.len())], &hidden, false)
+}
+/// Sets those of `hidden` that belong to one of `secrets`, for each byte of `text`.
+fn mark(text: &[u8], secrets: &[Vec<u8>], hidden: &mut [bool]) {
     for secret in secrets {
         for start in 0..(text.len() + 1).saturating_sub(secret.len()) {
             if text[start..].starts_with(secret) {
@@ -125,15 +130,59 @@ pub fn hidden(text: &[u8], secrets: &[Vec<u8>], limit: usize) -> Vec<u8> {
             }
         }
     }
+}
+/// `within`: the byte before `text` was hidden, and is told already.
+fn shown(text: &[u8], hidden: &[bool], mut within: bool) -> Vec<u8> {
     let mut shown = Vec::new();
-    for (index, byte) in text.iter().enumerate().take(limit) {
-        if !hidden[index] {
+    for (byte, hidden) in text.iter().zip(hidden) {
+        if !hidden {
             shown.push(*byte);
-        } else if index == 0 || !hidden[index - 1] {
+        } else if !within {
             shown.extend_from_slice(b"[redacted]");
         }
+        within = *hidden;
     }
     shown
+}
+/// `hidden` of a text that comes in pieces, whose bounds can be within a secret.
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS writes the log of a service in C"))]
+pub struct Hiding {
+    secrets: Vec<Vec<u8>>,
+    /// The end of what came, from where a secret can begin that has not come to
+    /// its end, and which of these bytes belong to another one.
+    rest: Vec<u8>,
+    hidden: Vec<bool>,
+    within: bool,
+}
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS writes the log of a service in C"))]
+impl Hiding {
+    pub fn new(secrets: Vec<Vec<u8>>) -> Self {
+        Self { secrets, rest: Vec::new(), hidden: Vec::new(), within: false }
+    }
+    /// What can be shown now.
+    pub fn next(&mut self, piece: &[u8]) -> Vec<u8> {
+        self.rest.extend_from_slice(piece);
+        self.hidden.resize(self.rest.len(), false);
+        mark(&self.rest, &self.secrets, &mut self.hidden);
+        let longest = self.secrets.iter().map(Vec::len).max().unwrap_or(0);
+        let begins = |at: &usize| {
+            let end = &self.rest[*at..];
+            self.secrets.iter().any(|secret| secret.len() > end.len() && secret.starts_with(end))
+        };
+        let all = self.rest.len();
+        self.take((all.saturating_sub(longest)..all).find(begins).unwrap_or(all))
+    }
+    /// No more comes.
+    pub fn end(&mut self) -> Vec<u8> {
+        self.take(self.rest.len())
+    }
+    fn take(&mut self, count: usize) -> Vec<u8> {
+        let hidden: Vec<_> = self.hidden.drain(..count).collect();
+        let text: Vec<_> = self.rest.drain(..count).collect();
+        let shown = shown(&text, &hidden, self.within);
+        self.within = hidden.last().copied().unwrap_or(self.within);
+        shown
+    }
 }
 
 /// The stderr of the Docker CLI.
@@ -338,6 +387,25 @@ mod tests {
         // Escape sequences and other control characters are gone.
         assert_eq!(hide("a\u{1b}[31mb\tc\r\u{7}", &[], 99), "a[31mb c");
         assert_eq!(redacted(b"\xff ok", &[], 99), "\u{fffd} ok");
+    }
+
+    /// However the text is cut, what is shown is that of the whole, and only what
+    /// can be the beginning of a secret waits.
+    #[test]
+    fn a_secret_that_comes_in_pieces_is_hidden() {
+        let secrets = ["hunter2", "abab", "ter2!", "x"].map(|secret| secret.as_bytes().to_vec());
+        for text in ["key=hunter2;\n", "ababab hunter2! hunt", "xxhunhunter2", "aba", ""] {
+            let whole = hidden(text.as_bytes(), &secrets, usize::MAX);
+            for size in 1..=text.len().max(1) {
+                let mut hiding = Hiding::new(secrets.to_vec());
+                let mut shown: Vec<u8> = text.as_bytes().chunks(size).flat_map(|piece| hiding.next(piece)).collect();
+                shown.extend(hiding.end());
+                assert_eq!(String::from_utf8(shown), String::from_utf8(whole.clone()), "{text:?} by {size}");
+            }
+        }
+        let mut hiding = Hiding::new(secrets.to_vec());
+        assert_eq!((hiding.next(b"ready\n"), hiding.next(b"a hunt")), (b"ready\n".to_vec(), b"a ".to_vec()));
+        assert_eq!(hiding.next(b"s\n"), b"hunts\n");
     }
 
     #[test]

@@ -397,3 +397,23 @@ async fn a_failed_start_does_not_show_a_secret() {
         assert!(told.contains("no such KEY=[redacted] here"), "{told}");
     }
 }
+
+/// Requirement 12.13, second sentence: neither a value that was replaced nor that
+/// of a version that was taken back, which only its own definition names.
+#[tokio::test]
+async fn the_logs_do_not_show_a_secret_of_an_earlier_version() {
+    let life = Life::new("l-old-secret", false).await;
+    let plain = life.service().config().unwrap().unwrap();
+    let with = |value: &str| {
+        let text = plain.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+        text.replace("  rootDisk", &format!("  secrets: {{KEY: \"{value}\"}}\n  rootDisk"))
+    };
+    life.bench.engine.app(App { prints: b"key=hunter2;\n".to_vec(), ..App::default() });
+    life.service().set_config(&with("hunter2")).unwrap();
+    life.run("start").await.unwrap();
+    life.run("stop").await.unwrap();
+    for text in [with("other"), plain.clone()] {
+        life.service().set_config(&text).unwrap();
+        assert_eq!(life.run("logs").await.unwrap()["lines"], json!(["key=[redacted];"]));
+    }
+}
