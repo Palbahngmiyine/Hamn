@@ -2142,4 +2142,79 @@ mod in_wsl {
         assert_eq!((failure.code.as_str(), failure.message.as_str()), ("cancelled", "cancelled, and the service was not changed"));
         says(&warnings(&failure.details.unwrap()), &[STARTED]);
     }
+
+    /// Requirement 15.11 holds for one that was removed. One that was renamed, or
+    /// imported under another name, has everything still, and WSL tells no more than
+    /// the names.
+    #[tokio::test]
+    async fn a_distribution_that_may_have_another_name_is_not_said_to_be_gone_with_its_data() {
+        for purge in [true, false] {
+            let (bench, wsl) = bench(&format!("w-named-anew-{purge}")).await;
+            started(&bench, &wsl_file(DATA)).await.unwrap();
+            bench.stop("web").await.unwrap();
+            wsl.remove("Ubuntu");
+            wsl.install("Moved");
+            let failure = reset(&bench).await.unwrap_err();
+            says(&failure.message, &["unless", "Moved", "image.profile"]);
+            let answer = deleted(&bench, purge).await.unwrap();
+            says(&warnings(&answer), &["unless", "Moved", "image.profile"]);
+            assert_eq!((&answer["deleted"], &answer["purged"]), (&json!(true), &if purge { json!(false) } else { Value::Null }));
+            assert!(!is_on(&bench, "Moved").await, "nobody was asked");
+            // It is as the answer says.
+            started(&bench, &wsl_file(DATA).replace("profile: ubuntu", "profile: Moved")).await.unwrap();
+            let own = containers(&bench).into_iter().filter(|name| name.contains(".service.")).count();
+            assert_eq!((data(&bench.engine, &bench).unwrap().len(), own), (2, 1));
+        }
+    }
+    /// The service was moved to a copy of its distribution, and the copy goes: the
+    /// first one has the data of before the move.
+    #[tokio::test]
+    async fn the_data_of_the_first_distribution_are_told_when_its_copy_is_gone() {
+        for is_deleted in [false, true] {
+            let (mut bench, wsl) = bench(&format!("w-back-{is_deleted}")).await;
+            let second = FakeEngine::start().await;
+            second.image("app", FakeImage::default());
+            for one in [&bench.engine, &second] {
+                one.info("ID", json!("0d5a7e52-0000-4000-8000-000000000001"));
+            }
+            started(&bench, &wsl_file(DATA)).await.unwrap();
+            bench.stop("web").await.unwrap();
+            // `wsl --import` copies the volume with its labels.
+            let name = volume(&bench);
+            let labels = bench.engines.engine(&wsl_place("Ubuntu")).unwrap().volume(&name).await.unwrap().unwrap();
+            wsl.install("Copy");
+            wsl.turn("Copy", true);
+            bench.engines.besides.push((wsl_place("Copy"), second.address()));
+            let there = bench.engines.engine(&wsl_place("Copy")).unwrap();
+            there.create_volume(&name, labels.into_iter().collect()).await.unwrap();
+            deleted(&bench, false).await.unwrap();
+            applied(&bench, &wsl_file(DATA).replace("profile: ubuntu", "profile: Copy")).await.unwrap();
+            if is_deleted {
+                deleted(&bench, false).await.unwrap();
+            }
+            wsl.remove("Copy");
+            for dry_run in [true, false] {
+                let answer = asked(&bench, Request { dry_run, ..request(&wsl_file(DATA)) }).await.unwrap();
+                says(&warnings(&answer), &["the distribution Copy", "is gone", "what was written in the distribution Copy"]);
+            }
+            let answer = applied(&bench, &wsl_file(DATA)).await.unwrap();
+            assert!(!warnings(&answer).contains("Copy"), "once: {answer}");
+        }
+    }
+    /// Deleted with its volume kept; then the distribution is removed and installed
+    /// again under its name.
+    #[tokio::test]
+    async fn data_of_a_distribution_that_was_installed_again_are_not_said_to_stay() {
+        let (mut bench, wsl) = bench("w-anew").await;
+        let second = FakeEngine::start().await;
+        second.image("app", FakeImage::default());
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        wsl.remove("Ubuntu");
+        wsl.install("Ubuntu");
+        bench.engines.besides.push((wsl_place("Ubuntu"), second.address()));
+        let answer = applied(&bench, &wsl_file(DATA)).await.unwrap();
+        says(&warnings(&answer), &["in the distribution Ubuntu is another engine than before"]);
+        assert!(!warnings(&answer).contains("stays in"), "{answer}");
+    }
 }

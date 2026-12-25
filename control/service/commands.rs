@@ -276,7 +276,7 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
         let Some(Holdings { place, .. }) = service.holdings()? else { return Ok(()) };
         if context.engines.windows.is_gone(&place).await? {
             let again = format!("use vm delete --profile {}, and then vm apply to begin again", context.name);
-            return Err(Failure::new("notFound", format!("{}; {again}", gone_with(context, &place))));
+            return Err(Failure::new("notFound", format!("{}; {again}", gone_with(context, &place).await.0)));
         }
         left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
         Result::Ok(())
@@ -314,10 +314,19 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     apply::warn(&mut row, left);
     Ok(row)
 }
-/// Requirement 15.11.
-fn gone_with(context: &Context, place: &Place) -> String {
+/// Requirement 15.11, and whether everything is known to be gone. A distribution
+/// that was renamed, or imported under another name, still has it, and WSL tells no
+/// more than the names.
+async fn gone_with(context: &Context, place: &Place) -> (String, bool) {
     let place = Reach::Place(place.clone());
-    format!("{place} is gone with its distribution, and so are the container and the data of service {}", context.name)
+    let gone = format!("{place} is gone with its distribution, and so are the container and the data of service {}", context.name);
+    let others = match context.engines.windows.distributions().await {
+        Ok(others) if others.is_empty() => return (gone, true),
+        Ok(others) => others.into_iter().map(|other| other.name).collect::<Vec<_>>().join(", "),
+        Err(failure) => format!("not known: {}", failure.message),
+    };
+    let told = "vm apply with its name as image.profile goes on with them";
+    (format!("{gone}, unless the distribution has another name now, which was not looked for: then {told} (installed: {others})"), false)
 }
 /// Lifecycle lock held and nothing on. `left`: as from `objects::sweep`.
 async fn made_anew(
@@ -388,14 +397,16 @@ pub async fn delete(
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
         crate::query_process::report(failure.message);
     }
-    let mut left = Vec::new();
+    let (mut left, mut is_purged) = (Vec::new(), true);
     let done = async {
         let ready = async {
             let lifecycle = switch::end(context, openers, cancel).await?;
             // A distribution that was off had nobody to ask.
             let engine = match service.holdings()? {
                 Some(Holdings { place, .. }) if context.engines.windows.is_gone(&place).await? => {
-                    left.push(gone_with(context, &place));
+                    let (told, is_all) = gone_with(context, &place).await;
+                    left.push(told);
+                    is_purged = is_all;
                     None
                 }
                 Some(Holdings { place, .. }) => {
@@ -441,7 +452,7 @@ pub async fn delete(
         return Err(failure);
     }
     let mut answer =
-        if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
+        if purge { json!({"deleted": true, "purged": is_purged, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
     apply::warn(&mut answer, left);
     Ok(answer)
 }

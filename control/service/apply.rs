@@ -151,7 +151,7 @@ async fn applied(
     if !described.info.abilities.memory {
         return Err(Failure::new("operationFailed", NoMemoryLimit));
     }
-    let moves = !same_engine(context, &place, &described.id).await?;
+    let moves = !same_engine(context, (&place, &engine), &described.id, remarks).await?;
     let size_gib = next.number(field("data.sizeGiB"));
     if !moves {
         fits_volume(service, &present, size_gib)?;
@@ -445,7 +445,12 @@ fn not_stopped(name: &str) -> Failure {
 /// Requirement 13.17: a service that is not deleted is refused, with both
 /// addresses, unless the recorded engine is reached and has neither a container
 /// nor the volume of it.
-async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Result<bool> {
+async fn same_engine(
+    context: &Context,
+    (wanted, engine): (&Place, &Engine),
+    engine_id: &str,
+    remarks: &mut Vec<String>,
+) -> Result<bool> {
     let service = context.service();
     let Some(holdings) = service.holdings()? else { return Ok(true) };
     let is_gone = context.engines.windows.is_gone(&holdings.place);
@@ -456,7 +461,20 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
             (&holdings.place, wanted),
             (Place::Wsl { distribution, .. }, Place::Wsl { distribution: other, .. }) if !distribution.eq_ignore_ascii_case(other)
         );
-        if !is_copy || is_gone.await? {
+        if !is_copy {
+            return Ok(true);
+        }
+        if is_gone.await? {
+            // The container of the record has gone along with a new name. The other
+            // one of two copies has its own, or none.
+            let mut is_there = holdings.containers.is_empty() && holdings.volume.is_none();
+            for made in holdings.containers.values() {
+                let found = engine.container(&made.id).await;
+                is_there |= found.map_err(|fault| fault.failure("look for the container of the service"))?.is_some();
+            }
+            if !is_there {
+                remarks.push(not_the_same(&context.name, &holdings.place, wanted));
+            }
             return Ok(true);
         }
     }
@@ -481,7 +499,7 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
             return Err(Failure::new(
                 "conflict",
                 format!(
-                    "service {0} was registered in the distribution {distribution}, which is gone with its container and data; use vm delete --profile {0} first",
+                    "service {0} was registered in the distribution {distribution}, which is gone, and so are its container and data unless it has another name now; use vm delete --profile {0} first",
                     context.name
                 ),
             ));
@@ -505,6 +523,16 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
         return Err(refused("its container or its data is there".into()));
     }
     Ok(false)
+}
+fn not_the_same(service: &str, first: &Place, wanted: &Place) -> String {
+    let named = |place: &Place| match place {
+        Place::Wsl { distribution, .. } => format!("the distribution {distribution}"),
+        place => Reach::Place(place.clone()).to_string(),
+    };
+    let (first, wanted) = (named(first), named(wanted));
+    format!(
+        "{first}, where service {service} was registered, is gone, and nothing shows that {wanted} is the same one under another name: the service goes on with what {wanted} has of it, and if they are two, what was written in {first} since the copy was made is gone"
+    )
 }
 /// What Hamn built for the services of this home in this engine. Records that
 /// cannot be read tell of none, and then the image stays.
@@ -772,7 +800,7 @@ impl Work<'_> {
                     format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one")
                 } else {
                     match context.engines.windows.is_gone(&elsewhere.place).await {
-                        Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, and the service begins without them"),
+                        Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, unless that has another name now, and the service begins without them"),
                         Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
                         Err(failure) => format!(
                             "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
