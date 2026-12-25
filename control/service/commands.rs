@@ -22,6 +22,7 @@ use super::{
 use crate::{
     build_text::patterns,
     model::{Failure, Request, Result},
+    platform::wsl_parse::Distro,
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -101,7 +102,9 @@ async fn obey(
         let (request, name) = registration(request, until).map_err(|failure| apply::at("definition", failure))?;
         let admitted = distributions::admits(&engines.windows, &store, &name).await;
         admitted.map_err(|failure| apply::at("definition", failure))?;
-        return apply::apply(&context(&name)?, openers, request, cancel, events.as_ref()).await;
+        let context = context(&name)?;
+        let answer = apply::apply(&context, openers, request, cancel, events.as_ref()).await;
+        return told_namesake(&context, wsl::beside, answer).await;
     }
     let name = request.profile.as_deref().ok_or_else(|| Failure::new("invalidRequest", "--profile is required"))?;
     let context = context(name)?;
@@ -129,12 +132,26 @@ async fn obey(
         "vm start" => start(&context, openers, cancel).await,
         "vm stop" => stop(&context, openers, cancel).await,
         "vm reset" => reset(&context, openers, cancel).await,
-        "vm delete" if request.forget => forget(&context, openers, cancel).await,
-        "vm delete" => delete(&context, openers, request.purge, cancel).await,
-        "vm logs" => logs(service, request.tail as usize),
+        "vm delete" => {
+            let deleted = match request.forget {
+                true => forget(&context, openers, cancel).await,
+                false => delete(&context, openers, request.purge, cancel).await,
+            };
+            told_namesake(&context, wsl::after, deleted).await
+        }
+        "vm logs" => told_namesake(&context, wsl::beside, logs(service, request.tail as usize)).await,
         _ => Err(Failure::new("unsupportedOperation", format!("{operation} is not for a service in a container engine"))),
     };
     answer.map_err(|failure| Failure { message: switch::without_secrets(service, &failure.message), ..failure })
+}
+/// Requirement 15.4, for an answer that has no row of `vm status` in it.
+async fn told_namesake(context: &Context, tell: fn(&Distro) -> String, answer: Result<Value>) -> Result<Value> {
+    let mut answer = answer?;
+    if context.store.system == System::Windows {
+        let named = context.engines.windows.beside(&context.name, Instant::now() + Duration::from_secs(3)).await;
+        apply::warn(&mut answer, named.as_ref().map(tell).into_iter().collect());
+    }
+    Ok(answer)
 }
 /// Without the values of `secretEnv` (requirement 12.13), so that they have to be
 /// known. What it hides, its refusal and the code of that are those of
@@ -270,8 +287,10 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     // One that is not reached is told with the address closed.
     if is_on.is_ok()
         && let Ok((engine, _)) = wake::reach(context).await
+        && let Err(mut failure) = can_be_made(&engine, service, &present).await
     {
-        can_be_made(&engine, service, &present).await?;
+        switch::warn(&mut failure, left);
+        return Err(failure);
     }
     switch::note(service, "vm reset", "stopping")?;
     let done = async {
@@ -368,7 +387,23 @@ pub async fn delete(
     }
     let mut left = Vec::new();
     let done = async {
-        let lifecycle = switch::end(context, openers, cancel).await.map_err(|failure| {
+        let ready = async {
+            let lifecycle = switch::end(context, openers, cancel).await?;
+            // A distribution that was off had nobody to ask.
+            let engine = match service.holdings()? {
+                Some(Holdings { place, .. }) if context.engines.windows.is_gone(&place).await? => {
+                    left.push(gone_with(context, &place));
+                    None
+                }
+                Some(Holdings { place, .. }) => {
+                    left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
+                    Some(wake::reach(context).await?.0)
+                }
+                None => None,
+            };
+            Ok((lifecycle, engine))
+        };
+        let (lifecycle, engine) = ready.await.map_err(|failure: Failure| {
             let mut message = format!("{}; nothing was removed", failure.message);
             // A record that is of no use says it itself.
             if !matches!(failure.code.as_str(), "cancelled" | "recordInvalid") {
@@ -377,19 +412,16 @@ pub async fn delete(
             Failure { message, ..failure }
         })?;
         service.set_deleted(true)?;
-        match service.holdings()? {
-            Some(Holdings { place, .. }) if context.engines.windows.is_gone(&place).await? => {
+        match engine {
+            Some(engine) => {
+                objects::remove_all(&engine, service, purge, &mut left).await?;
+                wake::forget_helper(context, &engine).await;
+            }
+            None if service.holdings()?.is_some() => {
                 service.update_holdings(|holdings| {
                     holdings.containers.clear();
                     (holdings.network_id, holdings.volume) = (None, None);
                 })?;
-                left.push(gone_with(context, &place));
-            }
-            Some(Holdings { place, .. }) => {
-                left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
-                let (engine, _) = wake::reach(context).await?;
-                objects::remove_all(&engine, service, purge, &mut left).await?;
-                wake::forget_helper(context, &engine).await;
             }
             None => {}
         }

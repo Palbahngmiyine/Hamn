@@ -54,11 +54,10 @@ pub struct Fake {
 #[cfg(test)]
 type Wsl = dyn Fn(&[&str]) -> std::result::Result<String, String> + Send + Sync;
 
-/// An engine for `image.profile`, and what the user has to hear of the choice.
+/// An engine for `image.profile`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Picked {
     pub place: Place,
-    pub remarks: Vec<String>,
     /// The distribution was off, so that its engine may not listen yet.
     pub was_off: bool,
 }
@@ -96,17 +95,18 @@ impl Windows {
     /// The engine that a definition means. For one in a distribution the socket
     /// is that of the context that `docker` uses there now; the record of the
     /// service keeps it, whatever is chosen there later. `may_start`: a
-    /// distribution that is off is started for the question, and a remark says
-    /// so; otherwise that is `dockerUnreachable`.
-    pub async fn pick(&self, profile: &str, may_start: bool) -> Result<Picked> {
+    /// distribution that is off is started for the question, and otherwise that is
+    /// `dockerUnreachable`. `remarks`: what the user has to hear of the choice, also
+    /// after a failure and when this is dropped.
+    pub async fn pick(&self, profile: &str, may_start: bool, remarks: &mut Vec<String>) -> Result<Picked> {
         if profile == "default" {
             let place = here(std::env::var_os("DOCKER_HOST").as_deref())?;
             // WSL need not be there for this engine.
             let hidden = self.distributions().await.unwrap_or_default();
-            let hidden = namesake(profile, &hidden).map(|hidden| {
+            remarks.extend(namesake(profile, &hidden).map(|hidden| {
                 format!("image.profile default is the Docker Engine of Windows; the distribution {} cannot be chosen by its name", hidden.name)
-            });
-            return Ok(Picked { place, remarks: hidden.into_iter().collect(), was_off: false });
+            }));
+            return Ok(Picked { place, was_off: false });
         }
         let distributions = self.distributions().await?;
         let versions: Vec<_> = distributions.iter().map(|found| (found.name.as_str(), found.version)).collect();
@@ -120,11 +120,10 @@ impl Windows {
             let why = format!("the distribution {distribution} is off, and nothing may start it for this; to start it: vm start --profile {distribution}");
             return Err(Failure::new("dockerUnreachable", why));
         }
-        let remarks = Vec::from_iter(was_off.then(|| was_started(&distribution)));
-        let told = remarks.iter().map(|remark| format!("; {remark}")).collect::<String>();
+        // Before the first command there: a cancel can end this in the middle.
+        remarks.extend(was_off.then(|| was_started(&distribution)));
         let failed = |why: String| {
-            let what = format!("cannot use the Docker Engine of the distribution {distribution}: {why}{told}");
-            Failure::new("dockerUnreachable", what)
+            Failure::new("dockerUnreachable", format!("cannot use the Docker Engine of the distribution {distribution}: {why}"))
         };
         let output = self.inside(&distribution, &["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
         let output = output.await.map_err(|failure| failed(failure.message))?;
@@ -132,11 +131,25 @@ impl Windows {
             return Err(failed(transport::no_answer(&output.stdout, &output.stderr).to_string()));
         }
         let endpoint = decode(&output.stdout)?;
-        match local_address(System::Linux, endpoint.trim()) {
-            Ok(Address::Unix(socket)) => Ok(Picked { place: Place::Wsl { distribution, socket }, remarks, was_off }),
-            Ok(Address::Pipe(_)) => Err(failed("its address is no Unix socket".into())),
-            Err(reason) => Err(failed(reason.to_string())),
+        let socket = match local_address(System::Linux, endpoint.trim()) {
+            Ok(Address::Unix(socket)) => socket,
+            Ok(Address::Pipe(_)) => return Err(failed("its address is no Unix socket".into())),
+            Err(reason) => return Err(failed(reason.to_string())),
+        };
+        // What all distributions share is there, and the usual path can be a link to
+        // it. Without an answer the path is what it says.
+        let leads_to = self.inside(&distribution, &["readlink", "-f", &socket]).await;
+        let leads_to = leads_to.ok().filter(|output| output.status.success()).and_then(|output| decode(&output.stdout).ok());
+        if [Some(socket.as_str()), leads_to.as_deref()].into_iter().flatten().any(|path| path.starts_with("/mnt/wsl/")) {
+            return Err(not_its_own(&distribution));
         }
+        Ok(Picked { place: Place::Wsl { distribution, socket }, was_off })
+    }
+    /// The distribution that has the name of this service too. No answer until
+    /// `until` is nobody's failure here.
+    pub async fn beside(&self, service: &str, until: tokio::time::Instant) -> Option<Distro> {
+        let distributions = tokio::time::timeout_at(until, self.distributions()).await.ok()?.ok()?;
+        namesake(service, &distributions).cloned()
     }
 
     /// Where the distribution has a file or a folder of Windows, once it was seen
@@ -229,6 +242,16 @@ fn here(docker_host: Option<&std::ffi::OsStr>) -> Result<Place> {
     }
 }
 
+/// A service whose distribution is off or gone counts as stopped or gone with it
+/// (requirement 15.11), so the engine must be the distribution's own.
+pub fn not_its_own(distribution: &str) -> Failure {
+    Failure::new(
+        "configurationInvalid",
+        format!(
+            "the Docker Engine that the distribution {distribution} uses is not its own and goes on without it; use image.profile default for Docker Desktop, or the name of the distribution that the engine is in"
+        ),
+    )
+}
 /// For the user, who sees it on from now on.
 pub fn was_started(distribution: &str) -> String {
     format!("the distribution {distribution} was off and was started")
@@ -251,6 +274,13 @@ pub fn name_is_free(service: &str, distributions: &[Distro]) -> Result<()> {
 pub fn beside(distribution: &Distro) -> String {
     format!(
         "a WSL distribution is named {0} too; in hamn vm commands this name means the service, and the distribution needs wsl.exe, for example: wsl --terminate {0}",
+        distribution.name
+    )
+}
+/// The same once the service is deleted.
+pub fn after(distribution: &Distro) -> String {
+    format!(
+        "a WSL distribution is named {0} too, and nothing was done to it; without the service this name means it in hamn vm commands",
         distribution.name
     )
 }

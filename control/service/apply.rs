@@ -28,6 +28,7 @@ use super::{
     switch::{self, Purpose},
     view,
     wake::{self, Context},
+    wsl,
 };
 use crate::{
     build_text::{self, patterns, redacted},
@@ -76,8 +77,9 @@ pub async fn apply(
             Ok(answer)
         }
         Err(failure) => {
-            remarks.into_iter().for_each(query_process::report);
-            Err(at("definition", failure))
+            let mut failure = at("definition", failure);
+            switch::warn(&mut failure, remarks);
+            Err(failure)
         }
     }
 }
@@ -137,10 +139,15 @@ async fn applied(
     let profile = next.string(field("image.profile")).unwrap_or("default").to_owned();
     let place = tokio::select! {
         place = engine_of(context, &profile, !request.dry_run, remarks) => place?,
-        () = cancel.cancelled() => return Err(Failure::new("cancelled", "cancelled before anything was changed")),
+        () = cancel.cancelled() => return Err(Failure::new("cancelled", "cancelled, and the service was not changed")),
     };
     let engine = context.engines.engine(&place)?;
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
+    if let Place::Wsl { distribution, .. } = &place
+        && described.info.is_docker_desktop
+    {
+        return Err(wsl::not_its_own(distribution));
+    }
     if !described.info.abilities.memory {
         return Err(Failure::new("operationFailed", NoMemoryLimit));
     }
@@ -383,8 +390,7 @@ async fn engine_of(
         }
         return Ok(place);
     }
-    let picked = context.engines.windows.pick(profile, may_start).await?;
-    remarks.extend(picked.remarks);
+    let picked = context.engines.windows.pick(profile, may_start, remarks).await?;
     wake::listens(&context.engines, &picked.place, picked.was_off).await?;
     Ok(picked.place)
 }
@@ -430,9 +436,19 @@ fn not_stopped(name: &str) -> Failure {
 /// nor the volume of it.
 async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Result<bool> {
     let service = context.service();
-    let Some(holdings) = service.holdings()?.filter(|holdings| holdings.engine_id != engine_id) else {
-        return Ok(true);
-    };
+    let Some(holdings) = service.holdings()? else { return Ok(true) };
+    let is_gone = context.engines.windows.is_gone(&holdings.place);
+    if holdings.engine_id == engine_id {
+        // An imported copy of a distribution has the ID of the first, and data of
+        // its own. The first can be gone since: then this is it under another name.
+        let is_copy = matches!(
+            (&holdings.place, wanted),
+            (Place::Wsl { distribution, .. }, Place::Wsl { distribution: other, .. }) if !distribution.eq_ignore_ascii_case(other)
+        );
+        if !is_copy || is_gone.await? {
+            return Ok(true);
+        }
+    }
     if service.is_deleted()? && holdings.containers.is_empty() && holdings.network_id.is_none() {
         return Ok(false);
     }
@@ -601,7 +617,7 @@ impl Work<'_> {
         let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || is_left);
         let mut started = None;
         let changed = if is_new || moves {
-            self.register(first, was.as_ref(), &next, told).await.map(|()| None)
+            self.register(first, was.as_ref(), moves, &next, told).await.map(|()| None)
         } else {
             let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, told).await;
             changed.map_err(|failure| self.with_volume(failure, was.as_ref()))
@@ -671,11 +687,12 @@ impl Work<'_> {
 
     /// A new service, from its tag to its config.yaml, or one that moves to this
     /// engine, stopped. The lifecycle lock is held throughout: nothing can wake
-    /// it before. `was`: its holdings until now.
+    /// it before. `was`: its holdings until now; `moves`: they are elsewhere.
     async fn register(
         &self,
         first: Holdings,
         was: Option<&Holdings>,
+        moves: bool,
         next: &Next,
         told: &mut Told,
     ) -> Result<()> {
@@ -683,7 +700,7 @@ impl Work<'_> {
         let had_folder = service.dir().is_dir();
         let _lifecycle =
             context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), self.cancel).await?;
-        let elsewhere = was.filter(|was| was.engine_id != first.engine_id);
+        let elsewhere = was.filter(|_| moves);
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
             // A network, which `same_engine` does not look for.
@@ -716,12 +733,16 @@ impl Work<'_> {
         let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
         let Err(failure) = made else {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
-                told.warnings.push(format!(
-                    "the data of service {} was not moved: volume {} stays in {}, and vm delete --purge does not remove it there",
-                    service.name,
-                    service.names().name(&Object::Volume),
-                    Reach::Place(elsewhere.place.clone())
-                ));
+                let (name, volume) = (service.name, service.names().name(&Object::Volume));
+                let place = Reach::Place(elsewhere.place.clone());
+                told.warnings.push(match context.engines.windows.is_gone(&elsewhere.place).await {
+                    Ok(true) => format!("the data of service {name} are gone with the distribution of {place}, and the service begins without them"),
+                    Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
+                    Err(failure) => format!(
+                        "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
+                        failure.message
+                    ),
+                });
             }
             return Ok(());
         };

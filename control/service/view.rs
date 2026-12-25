@@ -43,8 +43,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
         if store.system != System::Windows {
             return None;
         }
-        let distributions = timeout_at(until, context.engines.windows.distributions()).await.ok()?.ok()?;
-        wsl::namesake(&context.name, &distributions).map(wsl::beside)
+        context.engines.windows.beside(&context.name, until).await.as_ref().map(wsl::beside)
     };
     let (drawn, targets, beside) =
         join3(draw(store, &context.engines, openers, &[&context.name], true, until), targets, beside).await;

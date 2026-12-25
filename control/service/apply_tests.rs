@@ -1621,6 +1621,7 @@ mod in_wsl {
             assert_eq!(failure.code, "cancelled", "{operation}: {}", failure.message);
             assert!((1..5).contains(&begun.elapsed().as_secs()), "{operation}: {:?}", begun.elapsed());
             if operation == "apply" {
+                says(&warnings(&failure.details.unwrap()), &[STARTED]);
                 assert!(!bench.store.service("web").unwrap().dir().exists());
             } else {
                 says(&failure.message, &[STARTED]);
@@ -1728,5 +1729,167 @@ mod in_wsl {
         let failure = commands::delete(&context, &bench.openers, true, &CancellationToken::new()).await.unwrap_err();
         assert_eq!(failure.code, "notFound");
         assert!(bench.engine.requests().is_empty());
+    }
+    /// Whether the container of `web` runs.
+    fn runs(bench: &Bench) -> bool {
+        let all = bench.engine.snapshot().containers;
+        all.into_iter().any(|(name, (running, _))| running && name.contains(".web.service."))
+    }
+
+    /// Requirement 15.11 holds only for an engine that goes with its distribution:
+    /// one that goes on would have containers that count as stopped, and data that
+    /// count as gone. A distribution of Docker Desktop has a socket of its engine.
+    #[tokio::test]
+    async fn the_engine_of_docker_desktop_is_refused_under_the_name_of_a_distribution() {
+        let (bench, wsl) = bench("w-desktop").await;
+        wsl.turn("Ubuntu", false);
+        // As its documentation shows `docker info`; not seen on a device.
+        bench.engine.info("OperatingSystem", json!("Docker Desktop"));
+        let failure = started(&bench, &wsl_file(DATA)).await.unwrap_err();
+        assert_eq!(failure.code, "configurationInvalid", "{}", failure.message);
+        says(&failure.message, &["the distribution Ubuntu", "use image.profile default"]);
+        says(&warnings(failure.details.as_ref().unwrap()), &[STARTED]);
+        assert!(containers(&bench).is_empty() && !bench.store.service("web").unwrap().dir().exists());
+        let mut bench = bench;
+        bench.engines.besides.push((Place::Pipe("docker_engine".into()), bench.engine.address()));
+        applied(&bench, &file(DATA)).await.unwrap();
+    }
+
+    /// Requirement 13.23, also for a distribution that was removed and installed
+    /// again under its name (requirement 15.11), whose engine is another one.
+    #[tokio::test]
+    async fn a_delete_that_does_not_reach_the_engine_leaves_the_service() {
+        let (mut bench, wsl) = bench("w-again").await;
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        let second = FakeEngine::start().await;
+        bench.engines.besides.push((wsl_place("Ubuntu"), second.address()));
+        for on in [true, false] {
+            for purge in [false, true] {
+                wsl.turn("Ubuntu", on);
+                let failure = deleted(&bench, purge).await.unwrap_err();
+                assert_eq!(failure.code, "conflict");
+                says(&failure.message, &["is another one", "nothing was removed", "vm delete --forget --profile web"]);
+                assert_eq!(!on, warnings(&failure.details.unwrap_or_default()).contains(STARTED));
+                assert!(bench.store.service("web").unwrap().is_registered().unwrap(), "on={on}: {}", failure.message);
+            }
+        }
+        assert!(second.snapshot().containers.is_empty() && data(&bench.engine, &bench).is_some());
+    }
+    #[tokio::test]
+    async fn a_delete_that_is_cancelled_while_the_distribution_starts_leaves_the_service() {
+        let (bench, wsl) = bench("w-cancelled").await;
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        wsl.turn("Ubuntu", false);
+        bench.engine.off(false);
+        let (context, cancel) = (bench.context("web"), CancellationToken::new());
+        let (ended, ()) = tokio::join!(commands::delete(&context, &bench.openers, false, &cancel), async {
+            // It waits for the engine since.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel.cancel();
+        });
+        let failure = ended.unwrap_err();
+        assert_eq!(failure.code, "cancelled");
+        says(&failure.message, &["nothing was removed", STARTED]);
+        bench.engine.on();
+        commands::start(&context, &bench.openers, &CancellationToken::new()).await.unwrap();
+    }
+    /// Deleted with its volume kept; then the distribution goes, and the volume with
+    /// it.
+    #[tokio::test]
+    async fn data_that_went_with_their_distribution_are_not_said_to_stay() {
+        let (mut bench, wsl) = bench("w-went").await;
+        let second = FakeEngine::start().await;
+        second.image("app", FakeImage::default());
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        wsl.remove("Ubuntu");
+        bench.engine.off(true);
+        bench.engines.besides.push((Place::Pipe("docker_engine".into()), second.address()));
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        says(&warnings(&answer), &["the data of service web are gone with the distribution of ", "Ubuntu"]);
+        assert!(!warnings(&answer).contains("stays in"), "{answer}");
+    }
+    #[tokio::test]
+    async fn data_may_stay_where_wsl_does_not_tell() {
+        let (mut bench, wsl) = bench("w-unknown").await;
+        let second = FakeEngine::start().await;
+        second.image("app", FakeImage::default());
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        deleted(&bench, false).await.unwrap();
+        wsl.fails(true);
+        bench.engines.besides.push((Place::Pipe("docker_engine".into()), second.address()));
+        let answer = applied(&bench, &file(DATA)).await.unwrap();
+        says(&warnings(&answer), &[&volume(&bench), "may be in ", "Wsl/0x80070422"]);
+    }
+
+    /// Requirement 13.17. `wsl --export` and `wsl --import` copy the engine with its
+    /// ID and the data of that day.
+    #[tokio::test]
+    async fn a_copy_of_a_distribution_is_another_engine() {
+        let (mut bench, wsl) = bench("w-copy").await;
+        let second = FakeEngine::start().await;
+        second.image("app", FakeImage::default());
+        for one in [&bench.engine, &second] {
+            one.info("ID", json!("0d5a7e52-0000-4000-8000-000000000001"));
+        }
+        started(&bench, &wsl_file(DATA)).await.unwrap();
+        bench.stop("web").await.unwrap();
+        wsl.install("Copy");
+        bench.engines.besides.push((wsl_place("Copy"), second.address()));
+        let copy = wsl_file(DATA).replace("profile: ubuntu", "profile: Copy");
+        for dry_run in [true, false] {
+            wsl.turn("Copy", true);
+            let failure = asked(&bench, Request { dry_run, ..request(&copy) }).await.unwrap_err();
+            assert_eq!(failure.code, "conflict");
+            says(&failure.message, &["in the distribution Ubuntu and not on", "in the distribution Copy", "its data is there"]);
+        }
+        assert_eq!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().place, wsl_place("Ubuntu"));
+
+        // As for every other engine: after a delete, and the volume is told.
+        deleted(&bench, false).await.unwrap();
+        let answer = applied(&bench, &copy).await.unwrap();
+        says(&warnings(&answer), &["was not moved", &volume(&bench), "in the distribution Ubuntu"]);
+        assert!(data(&bench.engine, &bench).is_some() && second.snapshot().volumes.contains_key(&volume(&bench)));
+        assert_eq!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().place, wsl_place("Copy"));
+    }
+    #[tokio::test]
+    async fn a_distribution_that_was_imported_under_another_name_has_its_services() {
+        let (bench, wsl) = bench("w-renamed").await;
+        applied(&bench, &wsl_file(DATA)).await.unwrap();
+        wsl.remove("Ubuntu");
+        wsl.install("Moved");
+        let answer = applied(&bench, &wsl_file(DATA).replace("profile: ubuntu", "profile: Moved")).await.unwrap();
+        assert!(!warnings(&answer).contains("data"), "{answer}");
+        assert_eq!(bench.store.service("web").unwrap().holdings().unwrap().unwrap().place, wsl_place("Moved"));
+        assert_eq!(containers(&bench).len(), 1);
+    }
+
+    /// Requirement 15.11.
+    #[tokio::test]
+    async fn a_reset_that_fails_at_its_first_look_tells_what_it_started() {
+        let (bench, wsl) = bench("w-reset").await;
+        started(&bench, &wsl_file(DATA)).await.unwrap();
+        bench.stop("web").await.unwrap();
+        wsl.turn("Ubuntu", false);
+        bench.engine.fail("GET /images/", 1, When::Before, How::Status(500, "server error"));
+        let failure = reset(&bench).await.unwrap_err();
+        says(&failure.message, &["server error"]);
+        says(&warnings(&failure.details.unwrap()), &[STARTED]);
+        assert!(!runs(&bench));
+    }
+    #[tokio::test]
+    async fn a_registration_that_is_cancelled_tells_what_it_started() {
+        let (bench, wsl) = bench("w-stopped").await;
+        wsl.turn("Ubuntu", false);
+        bench.engine.off(false);
+        let (context, cancel) = (bench.context("web"), CancellationToken::new());
+        let file = wsl_file(DATA);
+        let (ended, ()) = tokio::join!(apply(&context, &bench.openers, request(&file), &cancel, None), async {
+            until("it waits for the engine", async || is_on(&bench, "Ubuntu").await).await;
+            cancel.cancel();
+        });
+        let failure = ended.unwrap_err();
+        assert_eq!((failure.code.as_str(), failure.message.as_str()), ("cancelled", "cancelled, and the service was not changed"));
+        says(&warnings(&failure.details.unwrap()), &[STARTED]);
     }
 }

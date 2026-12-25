@@ -38,6 +38,10 @@ impl Installed {
         self.turn(name, false);
         self.all.lock().unwrap().retain(|(known, _)| known != name);
     }
+    /// It is off.
+    pub fn install(&self, name: &str) {
+        self.all.lock().unwrap().push((name.into(), 2));
+    }
     /// `wsl.exe` fails from now on.
     pub fn fails(&self, does: bool) {
         *self.broken.lock().unwrap() = does;
@@ -78,7 +82,7 @@ impl Installed {
         match command.strip_prefix("wslpath -a -u ") {
             Some(path) if path.starts_with('/') => Ok(format!("{path}\n")),
             _ if command.starts_with("test ") => Ok(String::new()),
-            _ => panic!("{command}"),
+            _ => Ok(format!("{}\n", command.strip_prefix("readlink -f ").unwrap_or_else(|| panic!("{command}")))),
         }
     }
 }
@@ -118,39 +122,58 @@ async fn off_is_told_from_gone_and_from_unknown() {
 #[tokio::test]
 async fn an_engine_is_picked_by_the_name_of_its_distribution() {
     let (installed, windows) = ubuntu();
-    let refused = windows.pick("ubuntu-24.04", false).await.unwrap_err();
-    assert_eq!(refused.code, "dockerUnreachable");
+    let remarks = &mut Vec::new();
+    let refused = windows.pick("ubuntu-24.04", false, remarks).await.unwrap_err();
+    assert_eq!((refused.code.as_str(), remarks.len()), ("dockerUnreachable", 0));
     assert!(!windows.is_running("Ubuntu-24.04").await.unwrap());
-    let picked = windows.pick("ubuntu-24.04", true).await.unwrap();
+    let picked = windows.pick("ubuntu-24.04", true, remarks).await.unwrap();
     assert_eq!(picked.place, place("/run/user/1000/docker.sock"));
-    assert!(picked.was_off && picked.remarks[0].contains("Ubuntu-24.04 was off"), "{:?}", picked.remarks);
-    assert_eq!(windows.pick("Ubuntu-24.04", false).await.unwrap().remarks, [""; 0]);
+    let started = ["the distribution Ubuntu-24.04 was off and was started"];
+    assert!(picked.was_off && *remarks == started, "{remarks:?}");
+    assert!(!windows.pick("Ubuntu-24.04", false, remarks).await.unwrap().was_off);
     for (name, words) in [("Debian", "must be default or"), ("Old", "WSL 1"), ("Default", "must be default or")] {
-        let refused = windows.pick(name, true).await.unwrap_err();
+        let refused = windows.pick(name, true, remarks).await.unwrap_err();
         assert_eq!(refused.code, "configurationInvalid", "{name}");
         assert!(refused.message.contains(words), "{}", refused.message);
     }
     // Every other address leads out of the distribution.
     for address in ["tcp://10.0.0.1:2375", "ssh://host", "", "unix://relative"] {
         installed.says(CONTEXT, Ok(address));
-        assert_eq!(windows.pick("Ubuntu-24.04", true).await.unwrap_err().code, "dockerUnreachable", "{address:?}");
+        assert_eq!(windows.pick("Ubuntu-24.04", true, remarks).await.unwrap_err().code, "dockerUnreachable", "{address:?}");
     }
     installed.says(CONTEXT, Err("execvpe(docker) failed: No such file or directory"));
-    let refused = windows.pick("Ubuntu-24.04", true).await.unwrap_err();
+    let refused = windows.pick("Ubuntu-24.04", true, remarks).await.unwrap_err();
     assert!(refused.message.contains("no docker command"), "{}", refused.message);
-    assert!(!refused.message.contains("was off"), "{}", refused.message);
+    assert_eq!(*remarks, started, "it was on since");
     installed.turn("Ubuntu-24.04", false);
-    let refused = windows.pick("Ubuntu-24.04", true).await.unwrap_err();
-    assert!(refused.message.ends_with("; the distribution Ubuntu-24.04 was off and was started"), "{}", refused.message);
+    remarks.clear();
+    windows.pick("Ubuntu-24.04", true, remarks).await.unwrap_err();
+    assert_eq!(*remarks, started, "also with a failure");
+}
+/// One that goes on without the distribution would run what counts as stopped.
+#[tokio::test]
+async fn an_engine_that_distributions_share_is_not_picked_by_one_of_them() {
+    let (installed, windows) = ubuntu();
+    let refused = async || windows.pick("Ubuntu-24.04", true, &mut Vec::new()).await.unwrap_err();
+    installed.says("readlink -f /run/user/1000/docker.sock", Ok("/mnt/wsl/shared/docker.sock\n"));
+    let by_link = refused().await;
+    assert_eq!(by_link.code, "configurationInvalid");
+    assert!(by_link.message.contains("use image.profile default for Docker Desktop"), "{}", by_link.message);
+    installed.says(CONTEXT, Ok("unix:///mnt/wsl/shared/docker.sock\n"));
+    installed.says("readlink", Err("readlink: not found"));
+    assert_eq!(refused().await.message, by_link.message);
 }
 
 #[tokio::test]
 async fn the_engine_of_windows_needs_no_wsl() {
     let (installed, windows) = ubuntu();
-    let hidden = windows.pick("default", true).await.unwrap();
-    assert!(hidden.remarks[0].contains("the distribution default cannot be chosen"), "{:?}", hidden.remarks);
+    let mut remarks = Vec::new();
+    let picked = windows.pick("default", true, &mut remarks).await.unwrap();
+    assert!(remarks[0].contains("the distribution default cannot be chosen"), "{remarks:?}");
     installed.fails(true);
-    assert_eq!(windows.pick("default", true).await.unwrap(), Picked { place: hidden.place, remarks: Vec::new(), was_off: false });
+    remarks.clear();
+    assert_eq!(windows.pick("default", true, &mut remarks).await.unwrap(), picked);
+    assert!(!picked.was_off && remarks.is_empty(), "{remarks:?}");
     let of = |address: &str| here(Some(address.as_ref())).map_err(|failure| failure.code);
     assert_eq!(here(None).unwrap(), Place::Pipe("docker_engine".into()));
     assert_eq!(of("npipe:////./pipe/other").unwrap(), Place::Pipe("other".into()));
