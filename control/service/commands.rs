@@ -108,6 +108,7 @@ async fn obey(
     if !there {
         return match operation.as_str() {
             "vm delete" if request.purge => absent(&context).await,
+            "vm delete" if !request.forget => Ok(json!({"deleted": true})),
             "vm reset" | "vm start" if service.is_deleted()? => Err(Failure::new(
                 "notFound",
                 format!("service {name} is deleted; vm apply with its definition brings it back, with its data volume"),
@@ -512,7 +513,13 @@ mod tests {
     async fn no_command_comes_near_a_service_that_is_not_there() {
         let home = TestHome::new("missing");
         let openers = Openers::default();
-        for words in ["vm start", "vm stop", "vm status", "vm logs", "vm reset", "vm delete"] {
+        // As on macOS, so that a script can clean up without a look before.
+        assert_eq!(told(&home.store, &openers, &request("vm delete")).await.unwrap(), json!({"deleted": true}));
+        let forget = Request { forget: true, ..request("vm delete") };
+        assert_eq!(told(&home.store, &openers, &forget).await.unwrap_err().code, "notFound");
+        let outside = Request { profile: Some("../x".into()), ..request("vm delete") };
+        assert_eq!(told(&home.store, &openers, &outside).await.unwrap_err().code, "invalidRequest");
+        for words in ["vm start", "vm stop", "vm status", "vm logs", "vm reset"] {
             let failure = told(&home.store, &openers, &request(words)).await.unwrap_err();
             assert_eq!((failure.code.as_str(), home.store.root.exists()), ("notFound", false), "{words}");
             let name = Request { profile: Some("../x".into()), ..request(words) };
