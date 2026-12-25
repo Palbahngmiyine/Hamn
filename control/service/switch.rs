@@ -368,7 +368,7 @@ async fn answered(
     loop {
         // In this order: the outcome is there before anyone removes the record.
         let start = service.read::<Start>(Record::Start)?;
-        let outcome = service.read::<Outcome>(Record::Outcome)?;
+        let outcome = service.read::<Outcome>(Record::Outcome).ok().flatten();
         if let Some(outcome) = outcome.filter(|outcome| outcome.token.as_ref() == Some(&token)) {
             return Ok(outcome);
         }

@@ -714,11 +714,13 @@ impl Service<'_> {
         Ok(left)
     }
     /// The record that `settle` would give, without a lock and without a change.
+    /// A note that cannot be read says that nothing has answered, and one beside
+    /// no record says nothing.
     pub fn unsettled(&self) -> Result<Option<Replacement>> {
-        let record = self.read::<Replacement>(Record::Replacement)?;
-        let answered = self.read::<Answered>(Record::Answered)?.map(|answered| answered.version);
+        let Some(record) = self.read::<Replacement>(Record::Replacement)? else { return Ok(None) };
+        let answered = self.read::<Answered>(Record::Answered).ok().flatten().map(|answered| answered.version);
         let is_left = answered.is_none() || answered != self.version()?;
-        Ok(record.filter(|_| is_left))
+        Ok(is_left.then_some(record))
     }
     /// It has answered or is undone. In this order: a note without a record says
     /// nothing, while a record whose note is gone would lead back too far.

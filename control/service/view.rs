@@ -10,7 +10,7 @@ use super::{
     engine::Engines,
     policy::{Definition, Limits, Listen, identity::Object},
     spec::Spec,
-    store::{Answered, Holdings, Kind, Outcome, Record, Replacement, Service, Store},
+    store::{Holdings, Kind, Outcome, Record, Replacement, Service, Store},
     switch::{self, Started},
     wake::{self, Context},
 };
@@ -333,8 +333,7 @@ fn replacement(service: Service<'_>) -> Value {
     let told = || {
         let Some(record) = service.read::<Replacement>(Record::Replacement)? else { return Ok(Value::Null) };
         let active = service.is_being_replaced()?;
-        let answered = service.read::<Answered>(Record::Answered)?.map(|answered| answered.version);
-        if !active && answered.is_some() && answered == service.version()? {
+        if !active && service.unsettled()?.is_none() {
             return Ok(Value::Null);
         }
         let previous = wake::previous(service, &record)?;

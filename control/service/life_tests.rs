@@ -147,6 +147,22 @@ async fn a_purge_after_a_forget_tells_what_is_left() {
     assert!(matches!(engine.volume(&volume).await, Ok::<_, Fault>(Some(_))));
 }
 
+/// service-result.json is a report, and the next start writes another one.
+/// Without a replacement nothing asks which version has answered.
+#[tokio::test]
+async fn a_damaged_report_does_not_keep_a_service_off() {
+    let life = Life::new("l-result", false).await;
+    let damage = |file: &str| std::fs::write(life.service().dir().join(file), "{").unwrap();
+    damage("service-result.json");
+    life.run("start").await.unwrap();
+    client(life.web).await.unwrap();
+    damage("service-answered.json");
+    life.run("replace").await.unwrap();
+    client(life.web).await.unwrap();
+    damage("service-answered.json");
+    life.run("reset").await.unwrap();
+}
+
 /// Requirement 12.20: a question that has no answer has changed nothing.
 #[tokio::test]
 async fn an_apply_that_wrote_nothing_does_not_say_that_it_may_have() {
