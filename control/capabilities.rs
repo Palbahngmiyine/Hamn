@@ -217,7 +217,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":if linux_service { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine; a service that does not exist is reported as alreadyAbsent" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
+            json!({"type":"boolean", "default":false, "description":if linux_service { "Permanently delete the service with its container, its data volume and its settings instead of hiding it; the build cache of its image stays in the Docker Engine; a service that does not exist is reported as alreadyAbsent, or as a conflict while the Docker Engine still has something of it" } else { "Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent" }}),
             false,
         );
         if linux_service {
