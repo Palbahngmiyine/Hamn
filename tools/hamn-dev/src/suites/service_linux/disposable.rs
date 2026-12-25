@@ -28,6 +28,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("engine_restart", When::Disposable, engine_restart),
         scenario("reopen/no_process_left", When::Disposable, no_process_left),
         scenario("e8_logout", When::Disposable, logout),
+        scenario("e8_login/never_sleeps", When::Disposable, a_login_starts_what_never_sleeps),
         scenario("reboot", When::Disposable, reboot),
     ]
 }
@@ -494,6 +495,27 @@ fn logout(lab: &Lab) {
     thread::sleep(Duration::from_secs(25));
     home.get("/").start();
     account.does("h stop --yes");
+    assert!(!account.is_open());
+}
+
+/// Requirement 13.20, with `atLogin` as `vm apply` stores it.
+fn a_login_starts_what_never_sleeps(lab: &Lab) {
+    // Only for its waits and its definition.
+    let mut home = Home::new(lab, "login", "serve 80", false);
+    home.port = SERVICE_PORT;
+    home.define("web", "serve 80", false, "  atLogin: true\n");
+    let account = Account::new(lab);
+    let file = account.folder.join("web.yaml").display().to_string();
+    sudo(&["install", "--mode=644", home.path.join("web.yaml").to_str().unwrap(), &file]);
+    account.does("h apply --file web.yaml --start --yes");
+    account.is_off(&home);
+    // Nobody connects.
+    let status = account.does("n=0; until h status | grep -q '\"state\":\"running\"' || [ $n = 30 ]; do n=$((n+1)); sleep 1; done; h status");
+    assert_eq!(status["state"], "running", "not started by the login: {status}");
+    account.is_off(&home);
+    // Nor by one after `vm stop`.
+    account.does("h stop --yes");
+    assert_eq!(account.does("sleep 5; h status")["state"], "stopped");
     assert!(!account.is_open());
 }
 
