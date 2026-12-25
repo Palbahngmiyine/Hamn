@@ -6,8 +6,8 @@
 
 /*
  * The end of what a service printed, for vm logs. service-run writes it with
- * vmrun/capped_log.h to the first of these files in the profile directory;
- * the second one is the older.
+ * vmrun/capped_log.h to the first of these files in the profile directory,
+ * without the values of the secrets of that start; the second one is the older.
  */
 #define SERVICE_LOG_FILE "service.log"
 #define SERVICE_LOG_PREVIOUS_FILE "service.previous.log"
@@ -28,8 +28,8 @@
  * What a service prints is untrusted: a NUL and each byte that is not part of
  * valid UTF-8 become U+FFFD. Other control characters stay, so whoever shows
  * a line on a terminal must remove them. The values of secrets are hidden
- * first, as service/redact.h says, also one that is in both files or that was
- * cut where the reading began. Other text that the service chose to print is
+ * first, as service/redact.h says, since an earlier version of Hamn wrote them:
+ * also one that is in both files or that was cut where the reading began. Other text that the service chose to print is
  * there.
  *
  * The files must be regular files of this user, reached without a symbolic

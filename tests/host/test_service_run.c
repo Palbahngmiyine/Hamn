@@ -143,7 +143,7 @@ struct service_limits test_limits;
 static atomic_int bits;
 
 struct vz_vm {
-    int serial;
+    int serial, output;
     struct {
         vz_connection_fn incoming;
         void *context;
@@ -249,6 +249,9 @@ vz_vm *fake_vz_vm_create(const vz_vm_spec *spec, vz_state_cb cb, void *ud,
            access(spec->disk_img, R_OK | W_OK) == 0);
     present = calloc(1, sizeof(*present));
     present->serial = fcntl(spec->serial_fd, F_DUPFD_CLOEXEC, 3);
+    present->output = fcntl(spec->output_fd, F_DUPFD_CLOEXEC, 3);
+    /* A service that prints its secret, and the rest of it at its end. */
+    assert(dprintf(present->output, "key=%.9s", SECRET) == 13);
     tell('C', (int)spec->cpus, -1);
     return present;
 }
@@ -304,6 +307,8 @@ void fake_vz_vm_release(vz_vm *vm)
     for (int i = 0; i < dial_count; i++)
         answer_dial(i, 0);
     close(vm->serial);
+    assert(dprintf(vm->output, "%s\n", &SECRET[9]) > 1);
+    close(vm->output);
     free(vm);
     tell('R', 0, -1);
 }
@@ -1164,6 +1169,9 @@ static void a_connection_wakes_and_quiet_ends(void)
     await_exit(0);
     expect_clean();
     expect_outcome(SERVICE_RESULT_READY, SERVICE_REASON_NONE, "", 0);
+    char *printed = read_all(at("logs/service.log"));
+    CHECK(strcmp(printed, "key=[redacted]\n") == 0);
+    free(printed);
     CHECK(strcmp(process.seen, "PAICSNDR") == 0 ||
           strcmp(process.seen, "PAICSDNR") == 0);
 }

@@ -257,7 +257,7 @@ fn stop_as_from_su(home: &Home, within: &[&str]) -> serde_json::Value {
         home.hamn.display()
     );
     let text = sudo(&[within, &["su", &name, "-c", &hamn]].concat());
-    let answer = text.lines().last().and_then(|line| serde_json::from_str(line).ok());
+    let answer = serde_json::from_str(&text).ok();
     answer.unwrap_or_else(|| panic!("no answer: {text:?}"))
 }
 /// The folder of the user manager is found by the number of the user.

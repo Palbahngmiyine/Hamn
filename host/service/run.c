@@ -19,6 +19,7 @@
 #include "service/log_tail.h"
 #include "service/machine.h"
 #include "service/record.h"
+#include "service/redact.h"
 #include "service/run_forward.h"
 #include "service/run_guest.h"
 #include "service/run_steps.h"
@@ -568,14 +569,37 @@ static char *control_observe(void *context)
     return text;
 }
 
+static void hide_secrets(void *redactor, const void *bytes, size_t length,
+                         service_redacted_fn write, void *context)
+{
+    service_redactor_next(redactor, bytes, length, write, context);
+}
+
+static void hide_the_last_secrets(void *redactor, service_redacted_fn write,
+                                  void *context)
+{
+    service_redactor_end(redactor, write, context);
+}
+
+static void free_redactor(void *redactor)
+{
+    service_redactor_free(redactor);
+}
+
 static int open_logs(struct vm *vm, vz_vm_spec *spec, char **error)
 {
     spec->serial_fd = vm_owner_open_console(&vm->owner, run.serial_log, NULL,
                                             guest_panicked, vm, error);
     if (spec->serial_fd < 0)
         return -1;
+    /* Taken over by the relay, which outlives the boot. */
+    const struct vm_owner_filter filter = { vm->boot->redactor, hide_secrets,
+                                            hide_the_last_secrets,
+                                            free_redactor };
+    vm->boot->redactor = NULL;
     spec->output_fd = vm_owner_open_service_log(&vm->owner, run.service_log,
-                                                run.previous_log, error);
+                                                run.previous_log, &filter,
+                                                error);
     return spec->output_fd < 0 ? -1 : 0;
 }
 

@@ -142,6 +142,23 @@ fn secret(lab: &Lab) {
     let there = home.container().id;
     assert_eq!(apply(None)["action"], "none");
     assert_eq!((home.container().id, value(&home), home.get("/").start()), (there, has("hidden-two"), 1));
+    // The environment of its container is the one place in the engine that has it.
+    let hash = home.hash().unwrap();
+    let mut told: Vec<String> =
+        ["/networks?", "/volumes?"].iter().flat_map(|list| home.engine.labelled(list, &hash)).map(|row| row.to_string()).collect();
+    let containers = home.containers();
+    assert!(containers.iter().any(|container| !container.is_service()), "no helper: {containers:?}");
+    for container in &containers {
+        let mut found = home.engine.get(&format!("/containers/{}/json", container.id)).expect("a container");
+        if container.is_service() {
+            let environment = found["Config"]["Env"].take().to_string();
+            assert!(environment.contains("hidden-two"), "{environment}");
+        }
+        told.push(found.to_string());
+    }
+    for told in told {
+        assert!(!told.contains("hidden-"), "{told}");
+    }
     for told in [home.vm("status").to_string(), home.vm("logs").to_string(), home.journal()] {
         assert!(!told.contains("hidden-"), "{told}");
     }

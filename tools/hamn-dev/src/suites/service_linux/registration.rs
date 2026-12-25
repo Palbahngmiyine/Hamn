@@ -14,6 +14,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("reset_delete/without_the_image", When::Shared, reset_without_the_image),
         scenario("reset_delete/dry_run", When::Shared, dry_run),
         scenario("two_homes", When::Shared, two_homes),
+        scenario("stop_signal_of_the_image", When::Shared, stop_signal_of_the_image),
     ]
 }
 
@@ -190,4 +191,19 @@ fn two_homes(lab: &Lab) {
     two.sleep_now();
     assert_eq!(two.get("/").start(), start + 1);
     assert_eq!(two.engine.tags(&two.hash().unwrap()).len(), 1);
+}
+
+/// Requirement 4.8: nothing in the definition names it.
+fn stop_signal_of_the_image(lab: &Lab) {
+    let image = Image::new(lab, "signal", "STOPSIGNAL%20SIGQUIT");
+    let home = image.home(lab, "signal").started();
+    let id = home.container().id;
+    for (end, count) in [(&(|| home.sleep_now()) as &dyn Fn(), 1), (&|| home.stopped("after vm stop"), 2)] {
+        home.get("/").start();
+        end();
+        let state = home.engine.get(&format!("/containers/{id}/json")).unwrap()["State"].take();
+        assert_eq!(state["ExitCode"], 0, "{state}");
+        let logs = home.done("logs").to_string();
+        assert_eq!(logs.matches("told to end by signal 3").count(), count, "{logs}");
+    }
 }

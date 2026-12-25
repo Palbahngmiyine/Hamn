@@ -129,6 +129,7 @@ fn on_term(mode: String) {
         let mut mask: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGQUIT);
         libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
         mask
     };
@@ -137,6 +138,9 @@ fn on_term(mode: String) {
             let mut signal = 0;
             // SAFETY: both point to local values.
             unsafe { libc::sigwait(&mask, &mut signal) };
+            if signal != libc::SIGTERM {
+                println!("told to end by signal {signal}");
+            }
             if mode == "stubborn" {
                 println!("ignores SIGTERM");
                 continue;

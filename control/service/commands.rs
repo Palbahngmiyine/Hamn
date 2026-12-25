@@ -47,7 +47,7 @@ pub async fn dispatch(
 }
 const HOST: Host = if cfg!(windows) { Host::Windows } else { Host::Posix };
 
-async fn answer(
+pub(super) async fn answer(
     store: Arc<Store>,
     engines: &Engines,
     openers: &Openers,
@@ -56,6 +56,9 @@ async fn answer(
     events: Option<Events>,
 ) -> Result<Value> {
     let until = Instant::now() + Duration::from_secs(request.timeout);
+    // As on macOS: standard output is one JSON document there, so progress goes to
+    // standard error.
+    let events = events.filter(|_| !request.headless);
     // macOS has no code of its own for a start that a stop ended.
     let told = |answer: Result<Value>| {
         answer.map_err(|failure| if failure.code == "stopped" { Failure { code: "operationFailed".into(), ..failure } } else { failure })

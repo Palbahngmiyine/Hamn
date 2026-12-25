@@ -492,7 +492,8 @@ impl Begun {
             panic!("hamn {} did not end in {COMMAND:?}", self.what);
         };
         let text = String::from_utf8_lossy(&captured.stdout);
-        let answer = text.lines().last().and_then(|line| serde_json::from_str(line).ok());
+        // All of it: whoever reads the output of a headless command parses one document.
+        let answer = serde_json::from_str(&text).ok();
         answer.unwrap_or_else(|| {
             panic!("hamn {} gave no answer: {text:?} {}", self.what, String::from_utf8_lossy(&captured.stderr))
         })

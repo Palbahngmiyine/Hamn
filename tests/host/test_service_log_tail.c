@@ -1,7 +1,7 @@
 /*
  * The end of what a service printed (host/service/log_tail.h). Every answer is
  * compared with one worked out here from the whole text, character by
- * character.
+ * character. And what hides secrets before that text is written.
  *
  *   test_service_log_tail [SEED]    SEED (decimal) repeats the random texts of
  *                                   an earlier run
@@ -19,6 +19,7 @@
 
 #include "service/definition.h"
 #include "service/log_tail.h"
+#include "service/redact.h"
 #include "vmrun/capped_log.h"
 
 static char dir[128];
@@ -265,6 +266,130 @@ static void no_part_of_a_secret_is_left_by_a_cut(uint32_t seed)
     service_definition_free(&owner);
 }
 
+static char written[256];
+static void write_down(void *context, const void *bytes, size_t length)
+{
+    size_t used = strlen(written);
+    REQUIRE(context == &owner && length > 0 &&
+            used + length < sizeof(written));
+    memcpy(written + used, bytes, length);
+    written[used + length] = '\0';
+}
+
+/* The cases of control/build_text.rs, which has the same rule. */
+static void a_secret_that_comes_in_pieces_is_hidden(void)
+{
+    static const struct {
+        const char *text, *shown;
+    } cases[] = {
+        { "key=hunter2;\n", "key=[redacted];\n" },
+        { "ababab hunter2! hunt", "[redacted] [redacted] hunt" },
+        { "xxhunhunter2", "[redacted]hun[redacted]" },
+        { "aba", "aba" },
+        { "", "" },
+    };
+    give_secret("A", "hunter2");
+    give_secret("B", "abab");
+    give_secret("C", "ter2!");
+    give_secret("D", "x");
+    give_secret("NONE", "");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t length = strlen(cases[i].text);
+        for (size_t piece = 1; piece <= length + 1; piece++) {
+            struct service_redactor *redactor =
+                service_redactor_create(&owner.secrets);
+            REQUIRE(redactor);
+            written[0] = '\0';
+            for (size_t at = 0; at < length; at += piece) {
+                size_t count = length - at < piece ? length - at : piece;
+                service_redactor_next(redactor, cases[i].text + at, count,
+                                      write_down, &owner);
+            }
+            service_redactor_end(redactor, write_down, &owner);
+            service_redactor_free(redactor);
+            REQUIRE(strcmp(written, cases[i].shown) == 0);
+        }
+    }
+    /* Nothing waits that cannot be the beginning of a value. */
+    struct service_redactor *redactor = service_redactor_create(&owner.secrets);
+    REQUIRE(redactor);
+    static const char *const steps[][2] = {
+        { "listening", "listening" }, { " hunte", " " }, { "d", "hunted" },
+        { "h", "" }, { "i\n", "hi\n" }, { "hunter2", "[redacted]" },
+    };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        written[0] = '\0';
+        service_redactor_next(redactor, steps[i][0], strlen(steps[i][0]),
+                              write_down, &owner);
+        REQUIRE(strcmp(written, steps[i][1]) == 0);
+    }
+    service_redactor_free(redactor);
+    service_definition_free(&owner);
+}
+
+struct text {
+    char *bytes;
+    size_t length;
+};
+static void collect(void *context, const void *bytes, size_t length)
+{
+    struct text *text = context;
+    memcpy(text->bytes + text->length, bytes, length);
+    text->length += length;
+}
+
+/* Random pieces give what the reader makes of the whole text. */
+static void pieces_give_what_the_whole_text_gives(uint32_t seed)
+{
+    static char text[20000], marks[sizeof(text)];
+    static char whole[10 * sizeof(text)], pieces[10 * sizeof(text)];
+    static const char letters[] = "ab\n {";
+    state = seed;
+    for (int round = 0; round < 300; round++) {
+        static const char *const names[] = { "A", "B", "C" };
+        for (size_t i = 0; i < 1 + (size_t)draw(3); i++) {
+            char secret[6001];
+            size_t length = draw(round % 10 ? 8 : 6000);
+            for (size_t index = 0; index < length; index++)
+                secret[index] = letters[draw(sizeof(letters) - 1)];
+            secret[length] = '\0';
+            give_secret(names[i], secret);
+        }
+        size_t length = draw(round % 10 ? 100 : sizeof(text));
+        for (size_t index = 0; index < length; index++)
+            text[index] = letters[draw(sizeof(letters) - 1)];
+        const char *known = owner.secrets.items[0].value;
+        if (strlen(known) < length)
+            memcpy(text + draw((uint32_t)(length - strlen(known))), known,
+                   strlen(known));
+        memset(marks, 0, sizeof(marks));
+        const struct service_map *secrets = &owner.secrets;
+        (void)service_redact_mark(text, length, &secrets, 1, marks);
+        struct text expected = { whole, 0 }, got = { pieces, 0 };
+        for (size_t index = 0; index < length; index++) {
+            if (!marks[index])
+                collect(&expected, text + index, 1);
+            else if (index == 0 || !marks[index - 1])
+                collect(&expected, SERVICE_REDACTED, strlen(SERVICE_REDACTED));
+        }
+        struct service_redactor *redactor =
+            service_redactor_create(&owner.secrets);
+        REQUIRE(redactor);
+        size_t most = 1 + draw(round % 10 ? 9 : 9000);
+        for (size_t at = 0, count; at < length; at += count) {
+            count = 1 + draw((uint32_t)most);
+            if (count > length - at)
+                count = length - at;
+            service_redactor_next(redactor, text + at, count, collect, &got);
+        }
+        service_redactor_end(redactor, collect, &got);
+        service_redactor_free(redactor);
+        REQUIRE(got.length == expected.length &&
+                memcmp(pieces, whole, got.length) == 0);
+        service_definition_free(&owner);
+    }
+}
+
 static void a_replacement_leaves_no_gap_and_no_repetition(void)
 {
     clear();
@@ -395,6 +520,8 @@ int main(int argc, char **argv)
         what_is_not_a_log_is_refused();
         the_values_of_secrets_are_hidden();
         no_part_of_a_secret_is_left_by_a_cut(seed);
+        a_secret_that_comes_in_pieces_is_hidden();
+        pieces_give_what_the_whole_text_gives(seed);
         random_texts_end_as_they_were_printed(seed);
         exit(0);
     }

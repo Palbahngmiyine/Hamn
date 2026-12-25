@@ -1,13 +1,18 @@
 //! The ways of a service that nobody disturbs, and of one that ends by itself.
 use super::home::{Got, Home, IDLE, Lab, error};
+use super::proxy::At;
 use super::{Scenario, When, scenario};
 use serde_json::json;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("thin_path", When::Shared, thin_path),
         scenario("hundred_clients", When::Shared, hundred_clients),
+        scenario("silent_client", When::Shared, silent_client),
+        scenario("client_leaves_a_wake", When::Shared, client_leaves_a_wake),
         scenario("root_contents_stay", When::Shared, root_contents_stay),
         scenario("never_sleeps/killed", When::Shared, comes_back_by_itself),
         scenario("exits_at_once/in_a_start", When::Shared, exits_at_once),
@@ -49,6 +54,40 @@ fn hundred_clients(lab: &Lab) {
     for client in clients {
         assert_eq!(client.join().unwrap(), Got::Answer(200, "start 2".into()));
     }
+}
+
+/// Requirement 4.3: a connection keeps the service awake, also one that says
+/// nothing for longer than `idleSeconds`.
+fn silent_client(lab: &Lab) {
+    let home = Home::new(lab, "silent", "serve 80", true).started();
+    let mut client = TcpStream::connect(("127.0.0.1", home.port)).unwrap();
+    std::thread::sleep(Duration::from_secs(2 * IDLE));
+    assert_eq!((home.state().as_str(), &home.done("status")["openConnections"]), ("running", &json!(1)));
+    write!(client, "GET / HTTP/1.1\r\nHost: web\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("start 1"), "{answer}");
+    drop(client);
+    home.until("asleep", IDLE + 15, || home.is_asleep());
+}
+
+/// Requirement 2.5: the wake goes on, and the service that nobody asks sleeps
+/// again after `idleSeconds`.
+fn client_leaves_a_wake(lab: &Lab) {
+    let home = Home::behind_proxy(lab, "leaves", "serve 80", true).started();
+    home.sleep_now();
+    let hold = home.proxy().hold(1, At::Request, "");
+    let client = TcpStream::connect(("127.0.0.1", home.port)).unwrap();
+    hold.reached(|| false).expect("a request of the wake");
+    drop(client);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(hold);
+    home.until("running", 60, || home.state() == "running");
+    let awake = Instant::now();
+    home.until("asleep", IDLE + 15, || home.is_asleep());
+    assert!(awake.elapsed().as_secs() >= IDLE - 2, "asleep after {:?}", awake.elapsed());
+    assert_eq!(home.done("status")["lastResult"]["result"], "ready");
+    assert_eq!(home.get("/").start(), 3);
 }
 
 /// What the service writes beside its data, through every kind of end but a new

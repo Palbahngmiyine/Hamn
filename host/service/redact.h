@@ -6,8 +6,8 @@
 #include "service/definition.h"
 
 /*
- * Hides the values of secrets in what a service printed, before a result shows
- * it.
+ * Hides the values of secrets in what a service printed, before its log is
+ * written and before a result shows it.
  *
  * Looked for are the value, the value without the blanks around it, and when it
  * has several lines each line without the blanks around it, since a program can
@@ -28,5 +28,37 @@
 size_t service_redact_mark(const char *text, size_t length,
                            const struct service_map *const secrets[],
                            size_t count, char *marks);
+
+/*
+ * The same for a text that comes in pieces, whose bounds can be within a value:
+ * what a service prints, before it is written. The text that comes out has
+ * SERVICE_REDACTED for each run of hidden bytes and every other byte as it was,
+ * wherever the pieces were cut. Hiding in control/build_text.rs has the same
+ * rule for the other systems.
+ *
+ * Only the end of what came is held back, from where a value can have begun
+ * that has not come to its end: fewer bytes than the longest value has. It is
+ * handed on with the next piece that decides it, or by service_redactor_end.
+ * There is no time limit, since what is held can be the beginning of a value.
+ *
+ * Every function but the first runs without a memory allocation. One thread at
+ * a time.
+ */
+struct service_redactor;
+/* The next length (at least 1) bytes that can be shown; valid during the call. */
+typedef void (*service_redacted_fn)(void *context, const void *bytes,
+                                    size_t length);
+
+/* Copies what it needs of secrets. NULL when memory runs out. */
+struct service_redactor *service_redactor_create(
+    const struct service_map *secrets);
+void service_redactor_next(struct service_redactor *redactor,
+                           const void *bytes, size_t length,
+                           service_redacted_fn write, void *context);
+/* No more comes: hands on what was held back, which is no whole value. */
+void service_redactor_end(struct service_redactor *redactor,
+                          service_redacted_fn write, void *context);
+/* NULL is allowed. */
+void service_redactor_free(struct service_redactor *redactor);
 
 #endif

@@ -683,7 +683,8 @@ static void the_logs_are_complete_when_their_end_is_told(void)
     write_file(output, "an earlier wake\n");
     int console = vm_owner_open_console(&owner, serial, NULL, never_panics,
                                         NULL, &err);
-    int service = vm_owner_open_service_log(&owner, output, previous, &err);
+    int service = vm_owner_open_service_log(&owner, output, previous, NULL,
+                                            &err);
     assert(console > STDERR_FILENO && service > STDERR_FILENO && !err);
     assert(fcntl(service, F_GETFD) & FD_CLOEXEC);
     vm_owner_when_logs_end(&owner, signal_event, ended);
@@ -719,6 +720,61 @@ static void the_logs_are_complete_when_their_end_is_told(void)
            unlink(previous) == 0);
 }
 
+struct counting {
+    int pieces, ends, frees;
+};
+static void in_brackets(void *self, const void *bytes, size_t length,
+                        void (*write)(void *, const void *, size_t),
+                        void *context)
+{
+    struct counting *counting = self;
+    assert(!counting->ends && !counting->frees);
+    counting->pieces++;
+    write(context, "<", 1);
+    write(context, bytes, length);
+    write(context, ">", 1);
+}
+static void with_a_last_word(void *self,
+                             void (*write)(void *, const void *, size_t),
+                             void *context)
+{
+    struct counting *counting = self;
+    assert(!counting->frees);
+    counting->ends++;
+    write(context, "end", 3);
+}
+static void count_free(void *self)
+{
+    ((struct counting *)self)->frees++;
+}
+
+static void a_filter_has_the_last_word_and_is_freed_once(void)
+{
+    static struct counting used, unused;
+    static struct vm_owner owner = { .name = "test" }, none = { .name = "no" };
+    struct vm_owner_filter filter = { &used, in_brackets, with_a_last_word,
+                                      count_free };
+    char *output = at("service.log"), *previous = at("service.log.1");
+    char *err = NULL, text[64];
+    int service = vm_owner_open_service_log(&owner, output, previous, &filter,
+                                            &err);
+    assert(service > STDERR_FILENO && write(service, "one", 3) == 3);
+    close(service);
+    dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+    vm_owner_when_logs_end(&owner, signal_event, ended);
+    wait_for(ended);
+    read_file(output, text, sizeof(text));
+    assert(strcmp(text, "<one>end") == 0);
+    assert(used.pieces == 1 && used.ends == 1 && used.frees == 1);
+    assert(unlink(output) == 0);
+
+    filter.self = &unused;
+    assert(vm_owner_open_service_log(&none, at("no/service.log"), previous,
+                                     &filter, &err) == -1 && err);
+    free(err);
+    assert(unused.pieces == 0 && unused.ends == 0 && unused.frees == 1);
+}
+
 static void run_beside_the_main_queue(void *unused)
 {
     (void)unused;
@@ -734,6 +790,7 @@ static void run_beside_the_main_queue(void *unused)
     a_release_does_not_wait_for_the_main_queue();
     served_sockets_do_not_add_up();
     the_logs_are_complete_when_their_end_is_told();
+    a_filter_has_the_last_word_and_is_freed_once();
     a_panic_is_recorded_and_handed_over_once();
     if (rmdir(root) != 0) {
         fprintf(stderr, "FAIL: %s is not empty\n", root);

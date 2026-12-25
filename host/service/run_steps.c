@@ -15,6 +15,7 @@
 #include "core/log.h"
 #include "service/image.h"
 #include "service/launchd.h"
+#include "service/redact.h"
 #include "service/run_guest.h"
 #include "util/proc.h"
 
@@ -39,8 +40,10 @@ static int fail(char *reason, const char *format, ...)
 
 void service_boot_free(struct service_boot *boot)
 {
-    if (boot)
+    if (boot) {
         free(boot->config);
+        service_redactor_free(boot->redactor);
+    }
     free(boot);
 }
 
@@ -226,6 +229,9 @@ static int fill_boot(const struct service_steps *steps,
     boot->mem_mib = definition->mem_mib;
     boot->port = definition->port;
     boot->idle_seconds = definition->idle_seconds;
+    boot->redactor = service_redactor_create(&definition->secrets);
+    if (!boot->redactor)
+        return fail(reason, "out of memory");
     if (check_address(steps, definition, reason) != 0)
         return -1;
     if (!definition->image_id || !definition->root_disk)
