@@ -1007,6 +1007,22 @@ async fn unreached_removes_nothing() {
 }
 
 /// Requirement 13.14: it goes on running.
+/// Requirement 13.23, at every look at the engine.
+#[tokio::test]
+async fn a_delete_that_loses_the_engine_leaves_the_service() {
+    let bench = Bench::new("a-lost").await;
+    applied(&bench, &file(DATA)).await.unwrap();
+    for nth in 1.. {
+        // Each look has its own.
+        bench.engine.fail("GET /info", nth, When::Before, How::Status(500, "server error"));
+        let Err(failure) = deleted(&bench, false).await else {
+            assert!(nth > 2, "it looks before and after the container has ended");
+            break;
+        };
+        says(&failure.message, &["server error", "nothing was removed", "vm delete --forget --profile web"]);
+        assert!(bench.store.service("web").unwrap().is_registered().unwrap(), "look {nth}");
+    }
+}
 #[tokio::test]
 async fn reset_needs_the_image() {
     let bench = Bench::new("a-noimage").await;

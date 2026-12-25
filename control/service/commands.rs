@@ -340,7 +340,12 @@ pub async fn delete(
     }
     let mut left = Vec::new();
     let done = async {
-        let lifecycle = switch::end(context, openers, cancel).await.map_err(|failure| {
+        let ready = async {
+            let lifecycle = switch::end(context, openers, cancel).await?;
+            let engine = if service.holdings()?.is_some() { Some(wake::reach(context).await?.0) } else { None };
+            Ok((lifecycle, engine))
+        };
+        let (lifecycle, engine) = ready.await.map_err(|failure: Failure| {
             let mut message = format!("{}; nothing was removed", failure.message);
             // A record that is of no use says it itself.
             if !matches!(failure.code.as_str(), "cancelled" | "recordInvalid") {
@@ -349,8 +354,7 @@ pub async fn delete(
             Failure { message, ..failure }
         })?;
         service.set_deleted(true)?;
-        if service.holdings()?.is_some() {
-            let (engine, _) = wake::reach(context).await?;
+        if let Some(engine) = engine {
             objects::remove_all(&engine, service, purge, &mut left).await?;
             wake::forget_helper(context, &engine).await;
         }
