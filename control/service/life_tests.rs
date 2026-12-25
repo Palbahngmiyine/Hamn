@@ -365,5 +365,8 @@ async fn the_logs_do_not_show_a_secret() {
     // Without its definition nobody can tell what has to be hidden.
     std::fs::write(life.service().dir().join("config.yaml"), "{").unwrap();
     let failure = life.run("logs").await.unwrap_err();
-    assert!(!failure.message.contains("hunter2") && failure.message.contains("logs"), "{}", failure.message);
+    // As on macOS, so that a script sees no difference.
+    assert_eq!(failure.code, "profileUnavailable");
+    let folder = format!("{}, which is therefore not shown: ", life.service().dir().join("logs").display());
+    assert!(!failure.message.contains("hunter2") && failure.message.contains(&folder), "{}", failure.message);
 }

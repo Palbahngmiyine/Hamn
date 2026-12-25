@@ -170,8 +170,9 @@ hamn --headless vm apply --profile web --file web.yaml --start --yes
   적고 `RUN --mount=type=secret`으로 읽습니다.
 - `build.secrets`와 `secretEnv`의 값은 `vm apply`의 환경변수에서 가져옵니다. `output`을
   포함해 어떤 결과에도 그 값이 나오지 않습니다. 다만 값이 여러 줄이면 괄호와 쉼표로만 된
-  줄은 보일 수 있습니다. `vm logs`는 서비스가 직접 출력한 내용을 그대로 보여 주고,
-  `vm diagnostics`는 그 내용을 넣지 않습니다.
+  줄은 보일 수 있습니다. `vm logs`도 지금 설정된 값을 가리며, 정의를 읽을 수 없으면
+  아무것도 보여 주지 않고 로그 폴더를 알려 줍니다. `vm diagnostics`는 서비스가 출력한
+  내용을 넣지 않습니다.
 - `vm list`와 `vm status`는 상태(`asleep`은 연결이 오면 깨어난다는 뜻), 마지막
   시작이 실패한 이유, 열린 연결 수, 지금 깨울 여유가 있는지를 알려 줍니다. 어느
   서비스가 연결했는지는 `vm status`가 알려 줍니다. 두 명령과 `vm logs`는 서비스를

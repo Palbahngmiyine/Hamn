@@ -131,10 +131,11 @@ async fn obey(
     }
 }
 /// Without the values of `secretEnv` (requirement 12.13), so that they have to be
-/// known.
+/// known. What it hides, its refusal and the code of that are those of
+/// `hamn_control_logs` in host/core/control.h.
 fn logs(service: Service<'_>, lines: usize) -> Result<Value> {
     let logs = service.dir().join("logs");
-    let failed = |why: String| Failure::new("operationFailed", why);
+    let failed = |why: String| Failure::new("profileUnavailable", why);
     let definition = service.definition().and_then(|definition| definition.ok_or_else(|| switch::missing(service.name)));
     let definition = definition.map_err(|failure| {
         failed(format!("cannot tell what is a secret in {}, which is therefore not shown: {}", logs.display(), failure.message))

@@ -2,6 +2,7 @@
 #define HAMN_SERVICE_LOG_TAIL_H
 
 #include "cjson/cJSON.h"
+#include "service/definition.h"
 
 /*
  * The end of what a service printed, for vm logs. service-run writes it with
@@ -26,15 +27,18 @@
  *
  * What a service prints is untrusted: a NUL and each byte that is not part of
  * valid UTF-8 become U+FFFD. Other control characters stay, so whoever shows
- * a line on a terminal must remove them. The text can hold what the service
- * chose to print, its secrets included.
+ * a line on a terminal must remove them. The values of secrets are hidden
+ * first, as service/redact.h says, also one that is in both files or that was
+ * cut where the reading began. Other text that the service chose to print is
+ * there.
  *
  * The files must be regular files of this user, reached without a symbolic
  * link below dir (EINVAL, ELOOP, ENOTDIR). Takes no lock and changes nothing;
  * a service may print meanwhile. EAGAIN when the files were replaced under
  * the reader each time it tried.
  */
-cJSON *service_log_tail(const char *dir, unsigned lines);
+cJSON *service_log_tail(const char *dir, unsigned lines,
+                        const struct service_map *secrets);
 
 #ifdef HAMN_TEST
 /* Runs hook before the files are opened (stage 0), between the two (1). */

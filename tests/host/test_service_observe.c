@@ -517,11 +517,13 @@ static void a_service_that_lost_its_kind_is_still_one(void)
     REQUIRE(hamn_control_access("broken", NULL, &text) == 2 && !text &&
             hamn_control_access(NULL, NULL, &after) == 0 &&
             strcmp(before, after) == 0);
+    /* A secret can be in its log, and nobody can tell which text it is. */
     REQUIRE(mkdir(at(".hamn/broken/logs"), 0700) == 0);
-    write_file(".hamn/broken/logs/service.log", "last words\n", 0600);
-    REQUIRE(hamn_control_logs("broken", 1, &text) == 0 &&
-            strstr(text, "last words"));
-    hamn_control_free(text);
+    write_file(".hamn/broken/logs/service.log", SECRET_VALUE, 0600);
+    REQUIRE(hamn_control_logs("broken", 1, &text) == 1 && !text &&
+            strstr(log_last_error(), "/.hamn/broken/logs, which is therefore "
+                   "not shown: ") &&
+            !strstr(log_last_error(), SECRET_VALUE));
     hamn_control_free(before);
     hamn_control_free(after);
     REQUIRE(unlink(at(".hamn/broken/logs/service.log")) == 0 &&
@@ -745,6 +747,27 @@ static void reading_wakes_nothing_and_changes_nothing(void)
     close(peer);
 }
 
+/* The program of a service prints what it likes, also when it ends for it. */
+static void logs_have_no_value_of_a_secret(void)
+{
+    char *text = NULL;
+    make_service("web", "secretEnv:\n  - \"API_KEY\"\n");
+    REQUIRE(mkdir(at(".hamn/web/logs"), 0700) == 0);
+    write_file(".hamn/web/logs/service.previous.log",
+               "no key " SECRET_VALUE "\nno key canary-of-", 0600);
+    write_file(".hamn/web/logs/service.log", "a-stored-secret, API_KEY\n",
+               0600);
+    REQUIRE(hamn_control_logs("web", 9, &text) == 0 &&
+            strcmp(text, "{\"lines\":[\"no key [redacted]\","
+                   "\"no key [redacted], API_KEY\"],\"truncated\":false,"
+                   "\"profile\":\"web\"}") == 0);
+    hamn_control_free(text);
+    make_service("web", "");
+    REQUIRE(unlink(at(".hamn/web/logs/service.previous.log")) == 0 &&
+            unlink(at(".hamn/web/logs/service.log")) == 0 &&
+            rmdir(at(".hamn/web/logs")) == 0);
+}
+
 static void logs_are_of_services_only(void)
 {
     char *text = NULL;
@@ -791,6 +814,7 @@ int main(void)
         a_result_is_told_in_a_sentence();
         an_unfinished_replacement_is_told();
         reading_wakes_nothing_and_changes_nothing();
+        logs_have_no_value_of_a_secret();
         logs_are_of_services_only();
         exit(0);
     }
