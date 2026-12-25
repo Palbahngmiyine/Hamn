@@ -80,7 +80,8 @@ fn counted(store: &Store, begins: bool) -> Result<OpenList> {
     if !clock::same_boot(&list.boot, &boot) {
         // While a process holds the addresses, this computer did not restart: on
         // Windows it is the clock that was set.
-        if begins || store.try_lock(LockName::Host)?.is_some() {
+        // Without an entry there may be no folder for the lock either.
+        if !list.open.is_empty() && (begins || store.try_lock(LockName::Host)?.is_some()) {
             list.open.retain(|name, _| opens_at_login(store, name));
         }
         list.boot = boot;
