@@ -661,12 +661,15 @@ async fn a_kill_between_the_two_steps_of_a_tag_leaves_no_empty_image() {
 }
 /// Requirement 12.17: the engine can do late what a killed command asked for. The
 /// next one has given the tag back to the image of the user by then, and it is the
-/// only name that this has.
+/// only name that this has. Also with an engine whose empty image Hamn does not know.
 #[tokio::test]
 async fn a_late_removal_of_an_empty_image_takes_no_image_of_the_user() {
     const REMOVAL: &str = "DELETE /images/";
-    for way in ["delete", "apply"] {
-        let bench = Bench::new(&format!("a-late-{way}")).await;
+    for (way, is_known) in [("delete", true), ("apply", true), ("delete", false)] {
+        let bench = Bench::new(&format!("a-late-{way}-{is_known}")).await;
+        if !is_known {
+            bench.engine.shows_empty_images_otherwise();
+        }
         let other = bench.engine.image("other", FakeImage::default());
         let text = file("").replace("reference: app", &format!("reference: \"{}\"", bench.app));
         applied(&bench, &text).await.unwrap();

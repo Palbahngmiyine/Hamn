@@ -537,10 +537,14 @@ impl Engine {
     /// user (requirement 12.17): one that was registered by its ID, or whose own tag
     /// a later build took. It stays without a name then. `Some`: why the tag stays.
     /// What a kill between the two steps leaves, an empty image with the tag, goes
-    /// with it at the next call.
+    /// with it at the next call. An empty image is removed by its ID, for the reason
+    /// that `remove_empty` gives.
     pub async fn drop_tag(&self, tag: &str, ours: impl Fn(&str) -> bool) -> Answer<Option<String>> {
         let Some(mut image) = self.image(tag).await? else { return Ok(None) };
-        if !image.is_empty_of_hamn && !ours(&image.id) {
+        if !image.is_empty_of_hamn {
+            if ours(&image.id) {
+                return self.untag(tag).await.map(|()| None);
+            }
             match self.displace(tag).await {
                 Ok(()) => {}
                 Err(Fault::Refused { message, .. }) => return Ok(Some(message)),
@@ -550,12 +554,10 @@ impl Engine {
             if there.id == image.id {
                 return Ok(Some("the engine did not give it to another image".into()));
             }
+            // The empty one, also when this engine shows it otherwise.
             image = there;
         }
-        if image.is_empty_of_hamn {
-            return self.remove_empty(&image).await.map(|()| None);
-        }
-        self.untag(tag).await.map(|()| None)
+        self.remove_by_id(&image.id).await.map(|()| None)
     }
     /// Removes an empty image of Hamn with its tag, by its ID: the engine can still
     /// do this after a kill, when the next command has given the tag to an image of
@@ -565,7 +567,10 @@ impl Engine {
         if !image.is_empty_of_hamn {
             return Err(Fault::Broken(format!("{} is not an empty image of Hamn", image.id)));
         }
-        let removed = self.docker.remove_image(&image.id, None::<RemoveImageOptions>, None);
+        self.remove_by_id(&image.id).await
+    }
+    async fn remove_by_id(&self, id: &str) -> Answer<()> {
+        let removed = self.docker.remove_image(id, None::<RemoveImageOptions>, None);
         absent_is_done(self.ask(Call::Change, removed).await.map(drop))
     }
     /// Removes only the tag, never an image by ID. Absent is success. The
