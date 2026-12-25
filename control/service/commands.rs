@@ -120,7 +120,7 @@ async fn obey(
         let message = format!("service {name} takes its resources from its definition; change it with vm apply");
         return Err(Failure::new("operationFailed", message));
     }
-    match operation.as_str() {
+    let answer = match operation.as_str() {
         "vm status" => super::view::status(&context, openers, None).await,
         "vm start" => start(&context, openers, cancel).await,
         "vm stop" => stop(&context, openers, cancel).await,
@@ -129,7 +129,8 @@ async fn obey(
         "vm delete" => delete(&context, openers, request.purge, cancel).await,
         "vm logs" => logs(service, request.tail as usize),
         _ => Err(Failure::new("unsupportedOperation", format!("{operation} is not for a service in a container engine"))),
-    }
+    };
+    answer.map_err(|failure| Failure { message: switch::without_secrets(service, &failure.message), ..failure })
 }
 /// Without the values of `secretEnv` (requirement 12.13), so that they have to be
 /// known. What it hides, its refusal and the code of that are those of

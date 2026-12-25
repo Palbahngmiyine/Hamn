@@ -824,6 +824,10 @@ async fn secret_is_kept_or_named() {
     says(&warnings(&answer), &["docker inspect"]);
     let env = json!(["A=b", "HAMN_TEST_IS_NOT_SET=kept-value"]);
     assert!(bench.engine.create_bodies().iter().any(|body| body["Env"] == env));
+    // Requirement 12.13: nor when the engine repeats it in a failure.
+    bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no kept-value here"));
+    let failure = applied(&bench, &file(&format!("  {secrets}\n  env: {{A: c}}\n"))).await.unwrap_err();
+    says(&failure.message, &["no [redacted] here"]);
 }
 
 /// Requirements 6.7 and 12.18.

@@ -370,3 +370,30 @@ async fn the_logs_do_not_show_a_secret() {
     let folder = format!("{}, which is therefore not shown: ", life.service().dir().join("logs").display());
     assert!(!failure.message.contains("hunter2") && failure.message.contains(&folder), "{}", failure.message);
 }
+
+/// Requirement 12.13. Whatever the engine says to a failed start is in the answer,
+/// in the records and in later results.
+#[tokio::test]
+async fn a_failed_start_does_not_show_a_secret() {
+    let life = Life::new("l-start", false).await;
+    let text = life.service().config().unwrap().unwrap();
+    let text = text.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]").replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk");
+    life.service().set_config(&text).unwrap();
+    life.bench.engine.fail("POST /containers/", 1, When::Before, How::Status(500, "no such KEY=hunter2 here"));
+    let failure = life.run("start").await.unwrap_err();
+    let status = life.run("status").await.unwrap();
+    for told in [&failure.message, &status["lastResult"]["message"].to_string(), &status["lastOperation"]["error"].to_string()] {
+        assert!(told.contains("no such KEY=[redacted] here"), "{told}: {status}");
+    }
+    let records = std::fs::read_dir(life.service().dir()).unwrap().map(|file| file.unwrap().path());
+    for file in records.filter(|path| path.is_file() && !path.ends_with("config.yaml")) {
+        assert!(!String::from_utf8_lossy(&std::fs::read(&file).unwrap()).contains("hunter2"), "{}", file.display());
+    }
+    // The same for a failure that is no run's.
+    life.bench.engine.fail("POST /containers/create", 1, When::Before, How::Status(500, "no such KEY=hunter2 here"));
+    let failure = life.run("reset").await.unwrap_err();
+    let error = life.service().operation().end.unwrap().error;
+    for told in [&failure.message, &error] {
+        assert!(told.contains("no such KEY=[redacted] here"), "{told}");
+    }
+}

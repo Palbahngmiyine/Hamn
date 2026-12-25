@@ -17,7 +17,7 @@ use super::{
     wake::{self, Context},
 };
 use crate::{
-    build_text::patterns,
+    build_text::{hidden, patterns},
     model::{Failure, Result},
     private_files::Lock,
 };
@@ -591,6 +591,14 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
         }
     })
 }
+/// What went wrong, without the values of `secretEnv` (requirement 12.13): an engine
+/// can repeat what it was given. It gets them only after the definition was read, so
+/// a text about one that cannot be read has none.
+pub fn without_secrets(service: Service<'_>, text: &str) -> String {
+    let definition = service.definition().ok().flatten();
+    let secrets = patterns(definition.map(|definition| spec::secrets(&definition)).unwrap_or_default());
+    String::from_utf8_lossy(&hidden(text.as_bytes(), &secrets, usize::MAX)).into_owned()
+}
 /// The end of it. Only a report, so a full disk does not change the answer.
 pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
     let (status, exit_code) = match result.as_ref().map_err(|failure| failure.code.as_str()) {
@@ -599,7 +607,7 @@ pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
         Err("outcomeUnknown") => ("outcomeUnknown", 1),
         Err(_) => ("failed", 1),
     };
-    let error = result.as_ref().err().map(|failure| failure.message.clone()).unwrap_or_default();
+    let error = result.as_ref().err().map(|failure| without_secrets(service, &failure.message)).unwrap_or_default();
     if let Err(failure) =
         service.update_operation(|record| (record.status, record.end) = (status.into(), Some(End { exit_code, error })))
     {
