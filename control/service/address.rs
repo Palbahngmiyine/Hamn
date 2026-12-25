@@ -78,12 +78,18 @@ impl Openers {
     }
     /// Those that may have opened this service: the recorded one, which fails
     /// later when it cannot be reached; none when no start was ever recorded;
-    /// every one that this computer has when the record cannot be read.
+    /// every one that can have done it when the record cannot be read or is gone.
     pub fn of(&self, service: Service<'_>, store: &Arc<Store>) -> Vec<Opener> {
-        let kinds = match service.recorded() {
-            Ok(holdings) => holdings.and_then(|holdings| holdings.opener).into_iter().collect(),
-            Err(_) if cfg!(windows) => vec![Kind::Resident],
-            Err(_) => vec![Kind::Systemd, Kind::Resident],
+        let kinds: Vec<Kind> = match service.recorded() {
+            Ok(Some(holdings)) => holdings.opener.into_iter().collect(),
+            Ok(None) if matches!(service.lost_holdings(), Ok(None)) => Vec::new(),
+            #[cfg(test)]
+            _ if self.instead.is_some() => return self.instead.iter().cloned().collect(),
+            // One kind opens it at a time, and a manager that cannot be asked must
+            // not keep this address open.
+            _ if resident::listed(store).is_ok_and(|list| list.open.contains_key(service.name)) => vec![Kind::Resident],
+            _ if cfg!(windows) || systemd::Manager::here().has_nothing(service) => vec![Kind::Resident],
+            _ => vec![Kind::Systemd, Kind::Resident],
         };
         let opener = |kind| match kind {
             Kind::Systemd => Opener::Systemd(systemd::Manager::here()),
@@ -93,7 +99,7 @@ impl Openers {
         #[cfg(test)]
         if let Some(instead) = &self.instead {
             let given = |kind| if kind == instead.kind() { instead.clone() } else { opener(kind) };
-            return if kinds.len() > 1 { vec![instead.clone()] } else { kinds.into_iter().map(given).collect() };
+            return kinds.into_iter().map(given).collect();
         }
         kinds.into_iter().map(opener).collect()
     }
@@ -469,8 +475,22 @@ mod tests {
             web.update_holdings(|holdings| holdings.opener = Some(kind)).unwrap();
             assert_eq!(of(web), [kind]);
         }
+        // Damaged, and gone. A manager is asked only where one runs.
+        #[cfg(unix)]
+        let has_systemd = !systemd::Manager::here().has_nothing(web);
+        #[cfg(windows)]
+        let has_systemd = false;
+        let any = if has_systemd { vec![Kind::Systemd, Kind::Resident] } else { vec![Kind::Resident] };
         crate::private_files::replace(&web.dir().join("service-engine.json"), b"{").unwrap();
-        assert_eq!(of(web), if cfg!(windows) { vec![Kind::Resident] } else { vec![Kind::Systemd, Kind::Resident] });
+        assert_eq!(of(web), any);
+        std::fs::remove_file(web.dir().join("service-engine.json")).unwrap();
+        assert_eq!(of(web), any);
+        let mut list = store.open_list().unwrap();
+        list.boot = super::super::clock::boot().unwrap();
+        list.open.insert("web".into(), Default::default());
+        let held = store.try_lock(super::super::store::LockName::OpenList).unwrap().unwrap();
+        store.set_open_list(&list, &held).unwrap();
+        assert_eq!(of(web), [Kind::Resident]);
     }
 
     #[cfg(unix)]

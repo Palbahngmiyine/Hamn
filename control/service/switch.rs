@@ -464,8 +464,13 @@ async fn release(context: &Context, opener: &Opener, spec: &Spec, token: &str, k
 /// wish. Needs no readable definition. When the engine or its records cannot be
 /// read or used, it fails, but only after the address is closed, and says so.
 pub async fn end(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Lock> {
+    let service = context.service();
     let lifecycle = close(context, openers, cancel).await?;
-    wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await.map_err(|failure| {
+    let ended = match service.lost_holdings() {
+        Ok(None) => wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await,
+        Ok(Some(lost)) | Err(lost) => Err(lost),
+    };
+    ended.map_err(|failure| {
         let left = "its address is closed, and nothing confirms that its container has ended";
         Failure { message: format!("{}; {left}", failure.message), ..failure }
     })?;

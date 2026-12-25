@@ -469,6 +469,13 @@ impl Manager {
         let doing = format!("start service {}", service.name);
         self.systemctl(&doing, &["restart", "--no-block", &names.service]).await.map(drop)
     }
+    /// No manager of this user runs, and no file of the service is there for the
+    /// next one. Asks nobody.
+    pub fn has_nothing(&self, service: Service<'_>) -> bool {
+        // Of the manager itself, and there as long as it runs.
+        let runs = self.booted && self.runtime.with_file_name("private").exists();
+        !runs && self.paths(&recorded(service)).all(|path| path.symlink_metadata().is_err())
+    }
     /// Closed now, and no run of the service is left. Changes no file.
     pub async fn halt(&self, service: Service<'_>) -> Result<()> {
         self.stop(&recorded(service)).await.map(drop)
@@ -498,6 +505,15 @@ impl Manager {
             }
         }
     }
+    /// Its links and unit files, wherever they can be.
+    fn paths(&self, names: &Names) -> impl Iterator<Item = PathBuf> {
+        let links = [
+            self.config.join("sockets.target.wants").join(&names.socket),
+            self.config.join("default.target.wants").join(&names.service),
+        ];
+        let files = [&self.config, &self.runtime].into_iter().flat_map(|folder| names.all().map(|name| folder.join(name)));
+        links.into_iter().chain(files)
+    }
     /// `halt`, and then nothing opens it again, no timer and no login.
     /// Lifecycle lock held.
     pub async fn close(&self, service: Service<'_>) -> Result<()> {
@@ -508,12 +524,7 @@ impl Manager {
         let mut known = self.stop(names).await?;
         // By hand and not with `disable`, which needs the files, and the user
         // can have removed them.
-        let links = [
-            self.config.join("sockets.target.wants").join(&names.socket),
-            self.config.join("default.target.wants").join(&names.service),
-        ];
-        let files = [&self.config, &self.runtime].into_iter().flat_map(|folder| names.all().map(|name| folder.join(name)));
-        for path in links.into_iter().chain(files) {
+        for path in self.paths(names) {
             match fs::remove_file(&path) {
                 Ok(()) => known = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}

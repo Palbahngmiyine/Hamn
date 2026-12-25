@@ -72,10 +72,7 @@ pub async fn promise(
     }
     let on = On {
         schema_version: 1,
-        place: service
-            .holdings()?
-            .ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?
-            .place,
+        place: service.holdings()?.ok_or_else(|| service.no_holdings())?.place,
         engine_id: site.described.id.clone(),
         memory_mib: spec.wanted.memory_mib,
         boot_id: site.kernel.boot_id.clone(),

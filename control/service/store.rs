@@ -605,7 +605,25 @@ impl Service<'_> {
     /// service-engine.json as it is. For closing the address and for `vm
     /// status`, which both name units after `Holdings::home`.
     pub fn recorded(&self) -> Result<Option<Holdings>> {
-        read(&self.dir().join(HOLDINGS), RECORD_CAP, false)
+        read(&self.dir().join(HOLDINGS), RECORD_CAP, false).map_err(|failure| {
+            if failure.code == "recordInvalid" { self.of_no_use(&failure.message) } else { failure }
+        })
+    }
+    /// That of a service that has none: it is written before anything is made
+    /// and removed last, so that somebody else removed it. `Ok(None)`: it is
+    /// there, or this is no service yet.
+    pub fn lost_holdings(&self) -> Result<Option<Failure>> {
+        let is_lost = (self.is_registered()? || self.is_deleted()?) && self.recorded()?.is_none();
+        Ok(is_lost.then(|| self.no_holdings()))
+    }
+    pub fn no_holdings(&self) -> Failure {
+        let what = "which tells the Docker Engine with its container and data";
+        self.of_no_use(&format!("service-engine.json of service {} is gone, {what}", self.name))
+    }
+    /// Every command needs this record but the one that is named here.
+    fn of_no_use(&self, why: &str) -> Failure {
+        let out = format!("when it cannot be put back: vm delete --forget --profile {}", self.name);
+        Failure::new("recordInvalid", format!("{why}; {out}"))
     }
     /// The same for everything that asks the engine or changes something:
     /// `recordInvalid` with both hashes when it was written for another user,
@@ -615,13 +633,10 @@ impl Service<'_> {
         let holdings = self.recorded()?;
         let now = self.store.home.to_string();
         match &holdings {
-            Some(there) if there.home != now => Err(Failure::new(
-                "recordInvalid",
-                format!(
-                    "service {} was registered as {} and this is {now}: the user, the home folder or /etc/machine-id has changed",
-                    self.name, there.home
-                ),
-            )),
+            Some(there) if there.home != now => Err(self.of_no_use(&format!(
+                "service {} was registered as {} and this is {now}: the user, the home folder or /etc/machine-id has changed",
+                self.name, there.home
+            ))),
             _ => Ok(holdings),
         }
     }
@@ -633,7 +648,7 @@ impl Service<'_> {
         let _records = self.store.records(self.name)?;
         let mut holdings = self
             .holdings()?
-            .ok_or_else(|| Failure::new("recordInvalid", format!("no engine is recorded for service {}", self.name)))?;
+            .ok_or_else(|| self.no_holdings())?;
         change(&mut holdings);
         self.replace(&self.dir().join(HOLDINGS), RECORD_CAP, &holdings)?;
         Ok(holdings)

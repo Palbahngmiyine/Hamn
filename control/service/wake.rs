@@ -81,7 +81,7 @@ pub enum Watched {
 /// 13.23).
 pub async fn reach(context: &Context) -> Result<(Engine, Described)> {
     let holdings =
-        context.service().holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
+        context.service().holdings()?.ok_or_else(|| context.service().no_holdings())?;
     let mut engine = context.engines.engine(&holdings.place)?;
     engine.making = context.making.clone();
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
@@ -191,7 +191,7 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
 /// `objects::ensure` or `objects::create`, which make the network. Everything
 /// but `Ok` refuses the service: nothing of it may be started then.
 pub async fn isolated(service: Service<'_>, site: &Site) -> Result<Passed> {
-    let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
+    let holdings = service.holdings()?.ok_or_else(|| service.no_holdings())?;
     let id = holdings.network_id.clone().unwrap_or_default();
     let network = site
         .engine

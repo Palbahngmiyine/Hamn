@@ -517,7 +517,7 @@ impl Work<'_> {
         }
         self.tell_lost(lost_ms, &mut warnings)?;
         warnings.extend(shown_by_inspect(&next.spec));
-        let holdings = service.holdings()?.ok_or_else(|| Failure::new("recordInvalid", "no engine is recorded"))?;
+        let holdings = service.holdings()?.ok_or_else(|| service.no_holdings())?;
         let mut answer = json!({
             "profile": service.name,
             "kind": "Service",

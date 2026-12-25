@@ -292,7 +292,7 @@ fn settings(service: Service<'_>, definition: &Definition, spec: &Spec, detailed
 }
 /// Of service-engine.json: what macOS has no word for.
 fn held(service: Service<'_>, row: &mut Value) {
-    let holdings = match service.holdings() {
+    let holdings = match service.holdings().and_then(|holdings| holdings.ok_or_else(|| service.no_holdings()).map(Some)) {
         Ok(holdings) => holdings,
         Err(failure) => {
             row["recordError"] = failure.message.into();

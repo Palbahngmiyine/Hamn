@@ -315,27 +315,18 @@ pub async fn delete(
             format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
         ));
     }
-    // It is written before anything is made and removed last, so it was lost.
-    if (service.is_registered()? || service.is_deleted()?) && service.recorded()?.is_none() {
-        return Err(Failure::new(
-            "recordInvalid",
-            format!(
-                "service-engine.json of service {0} is gone, which tells the Docker Engine with its container and data, and nothing was removed; vm delete --forget --profile {0} removes the rest and tells how to find them",
-                context.name
-            ),
-        ));
-    }
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
         crate::query_process::report(failure.message);
     }
     let mut left = Vec::new();
     let done = async {
         let lifecycle = switch::end(context, openers, cancel).await.map_err(|failure| {
-            if failure.code == "cancelled" {
-                return failure;
+            let mut message = format!("{}; nothing was removed", failure.message);
+            // A record that is of no use says it itself.
+            if !matches!(failure.code.as_str(), "cancelled" | "recordInvalid") {
+                message += &format!("; when the engine is gone for good: vm delete --forget --profile {}", context.name);
             }
-            let hint = format!("nothing was removed; when the engine is gone for good: vm delete --forget --profile {}", context.name);
-            Failure { message: format!("{}; {hint}", failure.message), ..failure }
+            Failure { message, ..failure }
         })?;
         service.set_deleted(true)?;
         if service.holdings()?.is_some() {
@@ -577,13 +568,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_that_has_nothing_to_stop_succeeds_and_is_recorded() {
-        let home = TestHome::new("stop");
-        home.store.service("web").unwrap().set_config(TestHome::CONFIG).unwrap();
+        let bench = Bench::new("c-stop").await;
+        bench.add("web", &bench.app, "").await;
+        let (engines, cancel) = (&bench.context("web").engines, CancellationToken::new());
         for _ in 0..2 {
-            let row = told(&home.store, &Openers::default(), &request("vm stop")).await.unwrap();
+            let row = answer(bench.store.clone(), engines, &Openers::default(), &request("vm stop"), &cancel, None).await;
+            let row = row.unwrap();
             assert_eq!((&row["state"], &row["lastOperation"]["status"]), (&json!("stopped"), &json!("completed")));
         }
-        assert!(home.store.service("web").unwrap().operation().stopped_ms.is_some());
+        assert!(bench.store.service("web").unwrap().operation().stopped_ms.is_some());
     }
 
     /// Requirements 5.9 and 13.23: the address is closed, and what cannot be
@@ -625,7 +618,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_ends_with_its_time_or_with_its_user() {
         let home = TestHome::new("time");
-        home.store.service("web").unwrap().set_config(TestHome::CONFIG).unwrap();
+        home.add("web", TestHome::CONFIG);
         let _held = home.store.try_lock(LockName::Lifecycle("web".into())).unwrap().unwrap();
         let short = Request { timeout: 1, ..request("vm stop") };
         let failure = told(&home.store, &Openers::default(), &short).await.unwrap_err();

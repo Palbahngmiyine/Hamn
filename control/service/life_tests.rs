@@ -161,6 +161,32 @@ async fn an_apply_that_wrote_nothing_does_not_say_that_it_may_have() {
     }
 }
 
+/// Requirements 5.1, 5.3, 13.23 and 13.28: the address goes, whatever is left
+/// of the records, and only what is confirmed is told as stopped.
+#[tokio::test]
+async fn without_the_engine_record_an_address_is_closed_and_nothing_is_confirmed() {
+    for operation in ["stop", "reset", "delete", "purge", "forget"] {
+        let life = Life::new(&format!("l-norec-{operation}"), true).await;
+        life.lose_the_engine_record();
+        let row = life.run("status").await.unwrap();
+        assert_eq!(row["state"], "running", "{row}");
+        assert!(row["recordError"].as_str().is_some_and(|text| text.contains("service-engine.json")), "{row}");
+        client(life.web).await.unwrap();
+        let answer = life.run(operation).await;
+        assert!(client(life.web).await.is_err(), "{operation}: its address answers");
+        if operation == "forget" {
+            assert_eq!(answer.unwrap()["forgotten"], true);
+            continue;
+        }
+        let failure = answer.unwrap_err();
+        assert_eq!(failure.code, "recordInvalid", "{operation}: {}", failure.message);
+        assert!(failure.message.contains("nothing confirms that its container has ended"), "{}", failure.message);
+        assert!(failure.message.contains("vm delete --forget --profile web"), "{}", failure.message);
+        assert!(life.service().is_registered().unwrap());
+        assert_eq!(life.run("status").await.unwrap()["state"], "stopped");
+    }
+}
+
 /// Requirement 12.13. What the service prints is its own, and a value that was
 /// given to it as a secret can be in it.
 #[tokio::test]
