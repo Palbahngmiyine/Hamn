@@ -725,6 +725,62 @@ async fn a_service_from_before_wsl_was_started_again_counts_no_more() {
     }
 }
 
+/// An imported copy has the ID of the first distribution and runs beside it.
+#[tokio::test]
+async fn a_copy_of_a_distribution_is_an_engine_of_its_own() {
+    let copy = FakeEngine::start().await;
+    let second = Place::Wsl { distribution: "Copy".into(), socket: "/var/run/docker.sock".into() };
+    let (mut bench, wsl) = Bench::in_wsl_beside("m-wsl-copy", vec![(second.clone(), copy.address())]).await;
+    for engine in [&bench.engine, &copy] {
+        has(engine, HERE, 8192);
+        engine.info("ID", "both".into());
+    }
+    let app = copy.image("app", crate::service::fake_engine::Image::default());
+    let first = bench.place.clone();
+    wsl.turn("Copy", true);
+    for name in ["web", "db"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    bench.place = Some(second);
+    bench.add("far", &app, IDLE).await;
+    bench.place = first;
+    for name in ["web", "far"] {
+        bench.start(name).await.unwrap();
+    }
+    for is_answering in [true, false] {
+        if !is_answering {
+            copy.off(false);
+        }
+        for (mib, fits) in [(384, true), (383, false)] {
+            total(&bench.engine, mib);
+            let judged = asked(&bench, "db").await.unwrap();
+            assert_eq!(judged.is_ok(), fits, "{mib} {is_answering}");
+            if let Err(refusal) = judged {
+                assert_eq!(refusal["runningProfiles"], json!([row("far", 128, is_answering), row("web", 128, true)]));
+            }
+        }
+    }
+}
+/// The copy has the containers of the first as well, with their IDs.
+#[tokio::test]
+async fn the_same_container_runs_in_a_distribution_and_in_its_copy() {
+    let (mut bench, wsl) = Bench::in_wsl("m-wsl-ids").await;
+    has(&bench.engine, HERE, 8192);
+    let second = Place::Wsl { distribution: "Copy".into(), socket: "/var/run/docker.sock".into() };
+    bench.engines.besides.push((second.clone(), bench.engine.address()));
+    wsl.turn("Copy", true);
+    for name in ["web", "db", "far"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    bench.start("web").await.unwrap();
+    // One that is off there, so that the copy is known.
+    bench.store.service("far").unwrap().update_holdings(|holdings| holdings.place = second).unwrap();
+    for (mib, fits) in [(384, true), (383, false)] {
+        total(&bench.engine, mib);
+        assert_eq!(asked(&bench, "db").await.unwrap().is_ok(), fits, "{mib}");
+    }
+}
+
 /// Requirement 15.8: `vm list` and `vm status` ask no distribution.
 #[tokio::test]
 async fn an_outlook_on_windows_asks_nobody() {

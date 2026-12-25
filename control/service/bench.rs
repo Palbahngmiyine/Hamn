@@ -86,10 +86,14 @@ impl Bench {
     }
     /// On Windows, in the engine of the distribution `Ubuntu`, which is on.
     pub async fn in_wsl(label: &str) -> (Self, Arc<Installed>) {
+        Self::in_wsl_beside(label, Vec::new()).await
+    }
+    /// The same with other places, which its resident process reaches as well.
+    pub async fn in_wsl_beside(label: &str, besides: Vec<(Place, SocketAddr)>) -> (Self, Arc<Installed>) {
         let engine = FakeEngine::start().await;
         let (installed, windows) = Installed::new(&[("Ubuntu", 2)]);
         installed.turn("Ubuntu", true);
-        let engines = Engines { windows, ..engine.engines() };
+        let engines = Engines { windows, besides, ..engine.engines() };
         let mut bench = Self::at(TestHome::of_windows(label), driver::LIMITS.ready_ms, engine, engines);
         bench.place = Some(Place::Wsl { distribution: "Ubuntu".into(), socket: "/var/run/docker.sock".into() });
         (bench, installed)
