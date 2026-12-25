@@ -327,7 +327,9 @@ fn stopped_or_ready(start: Begun, line: &str) {
     if answer["ok"] == true {
         assert_eq!(answer["data"]["lastResult"]["result"], "ready", "{line}: {answer}");
     } else {
-        assert_eq!(error(answer)["code"], "stopped", "{line}");
+        let failure = error(answer);
+        assert_eq!(failure["code"], "operationFailed", "{line}: {failure}");
+        assert!(failure["message"].as_str().unwrap().contains("another command stopped service"), "{line}: {failure}");
     }
 }
 

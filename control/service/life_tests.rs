@@ -112,6 +112,61 @@ async fn a_status_tells_a_container_that_still_runs() {
     }
 }
 
+/// Requirement 12.20, also at the end of the time.
+#[tokio::test]
+async fn a_command_that_ends_early_says_what_became_of_the_service() {
+    for operation in ["reset", "start"] {
+        for by_user in [true, false] {
+            let life = Life::new(&format!("l-{operation}-{by_user}"), operation != "start").await;
+            let engine = &life.bench.engine;
+            // The end of the container for a reset, and a new one for the start.
+            let held = if operation == "start" {
+                "POST /containers/create".into()
+            } else {
+                let container = life.bench.docker("web").await.container(&life.running()[0]).await.unwrap().unwrap();
+                let stop = |seconds| format!("POST /containers/{}/stop?t={seconds}", container.id);
+                // The run gives this one up and sends the other.
+                engine.fail(&stop(10), 1, When::Before, How::Hold);
+                stop(0)
+            };
+            engine.app(App { ready_after: None, ..App::default() });
+            engine.fail(&held, 1, When::Before, How::Hold);
+            let asked = engine.requests().len();
+            let request = Request { timeout: if by_user { 600 } else { 2 }, ..life.request(operation) };
+            let cancel = CancellationToken::new();
+            let (answer, ()) = tokio::join!(life.ask(&request, &cancel), async {
+                let is_held = async || engine.requests()[asked..].iter().any(|text| text.starts_with(&held));
+                until("it is held", is_held).await;
+                if by_user {
+                    cancel.cancel();
+                } else {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                }
+                engine.release();
+            });
+            let failure = answer.unwrap_err();
+            assert_eq!(failure.code, if by_user { "cancelled" } else { "timeout" }, "{}", failure.message);
+            // The run ends the container, or after it the reset.
+            let told: &[&str] = if operation == "start" {
+                &["the start of service web"]
+            } else {
+                &["its address is closed", "the service is stopped, and its container is the same"]
+            };
+            assert!(told.iter().any(|told| failure.message.contains(told)), "{operation}: {}", failure.message);
+            assert_eq!(failure.message.starts_with("not finished within 2 s; "), !by_user, "{}", failure.message);
+        }
+    }
+    // One that waits for a lock has done nothing but close the address.
+    let life = Life::new("l-waits", true).await;
+    let lock = LockName::Lifecycle("web".into());
+    let _held = life.bench.store.lock(lock, Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+    let failure = life.ask(&Request { timeout: 1, ..life.request("stop") }, &CancellationToken::new()).await.unwrap_err();
+    assert_eq!(failure.code, "timeout");
+    for part in ["service web", "its address is closed", "nothing confirms that its container has ended"] {
+        assert!(failure.message.contains(part), "{part:?} is not in: {}", failure.message);
+    }
+}
+
 /// The first takes the service away for good while the second waits for it.
 #[tokio::test]
 async fn a_delete_beside_a_purge_finds_nothing_and_leaves_nothing() {
@@ -186,6 +241,43 @@ async fn a_damaged_report_does_not_keep_a_service_off() {
     client(life.web).await.unwrap();
     damage("service-answered.json");
     life.run("reset").await.unwrap();
+}
+
+/// macOS has no code of its own for it.
+#[tokio::test]
+async fn a_start_that_a_stop_ends_is_told_so() {
+    let life = Life::new("l-code", false).await;
+    life.bench.engine.app(App { ready_after: None, ..App::default() });
+    let (started, stopped) = tokio::join!(life.run("start"), async {
+        life.bench.begins("web").await;
+        life.run("stop").await
+    });
+    stopped.unwrap();
+    let failure = started.unwrap_err();
+    assert_eq!(failure.code, "operationFailed");
+    assert!(failure.message.contains("stopped service web while it started"), "{}", failure.message);
+}
+
+/// It stays open, and so does the one whose answer was waited for.
+#[tokio::test]
+async fn a_cancelled_start_tells_the_targets_that_it_opened() {
+    let bench = Bench::within("l-targets", 20_000).await;
+    let silent = Image { app: App { ready_after: None, ..App::default() }, ..Default::default() };
+    let silent = bench.engine.image("silent", silent);
+    let db = bench.add("db", &bench.app, "idleSeconds: 60").await;
+    bench.add("slow", &silent, "").await;
+    bench.add("web", &bench.app, "idleSeconds: 60\nconnects: [db, slow]").await;
+    let cancel = CancellationToken::new();
+    let (answer, ()) = tokio::join!(bench.start_until("web", &cancel), async {
+        bench.begins("slow").await;
+        cancel.cancel();
+    });
+    let failure = answer.err().unwrap();
+    assert_eq!(failure.code, "cancelled");
+    client(db).await.unwrap();
+    let told = failure.details.map(|details| details["startedTargets"].clone()).unwrap_or_default();
+    let told: Vec<_> = told.as_array().into_iter().flatten().map(|row| (row["name"].clone(), row["result"].clone())).collect();
+    assert_eq!(told, [(json!("db"), json!("registered")), (json!("slow"), json!("failed"))]);
 }
 
 /// Requirement 12.20: a question that has no answer has changed nothing.

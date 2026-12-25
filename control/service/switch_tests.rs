@@ -130,7 +130,7 @@ async fn a_start_follows_a_later_one_and_not_a_stop() {
         service.write(Record::Outcome, &outcome).unwrap()
     };
     let cancel = CancellationToken::new();
-    let answer = || answered(service, &opener, &spec, ("first", "vm start"), 0, &cancel);
+    let answer = || answered(service, &opener, &spec, ("first", LastStop::of(service)), 0, &cancel);
 
     service.write(Record::Start, &start("later")).unwrap();
     let ready = async {
@@ -231,12 +231,21 @@ async fn an_address_that_a_stop_closes_is_not_lost() {
     let opener = Opener::Resident(crate::service::resident::Client::new(home.store.clone()));
     let open = |open: &mut std::collections::BTreeMap<_, _>| { open.insert("web".into(), Default::default()); };
     crate::service::resident::change_list(&home.store, open).await.unwrap();
-    for (operation, code) in [("vm start", "operationFailed"), ("vm stop", "stopped")] {
-        note(service, operation, "running").unwrap();
-        let cancel = CancellationToken::new();
-        let failure = answered(service, &opener, &spec, ("own", "vm start"), 0, &cancel).await.err().unwrap();
-        assert_eq!(failure.code, code, "{}", failure.message);
-    }
+    let cancel = CancellationToken::new();
+    let code = async |last_stop| {
+        answered(service, &opener, &spec, ("own", last_stop), 0, &cancel).await.err().unwrap().code
+    };
+    let before = LastStop::of(service);
+    note(service, "vm start", "launched").unwrap();
+    assert_eq!(code(before).await, "operationFailed");
+    note(service, "vm stop", "stopping").unwrap();
+    assert_eq!(code(before).await, "stopped");
+    // The start that began meanwhile has written its own name since.
+    let under_way = LastStop::of(service);
+    note(service, "vm start", "launched").unwrap();
+    assert_eq!((code(before).await.as_str(), code(under_way).await.as_str()), ("stopped", "stopped"));
+    // The next one finds a stop that is over.
+    assert_eq!(code(LastStop::of(service)).await, "operationFailed");
 }
 
 /// Whatever cannot be read, the address is closed and the run ends its
@@ -331,7 +340,8 @@ async fn a_target_that_does_not_answer_is_told_and_stays_open() {
     let (context, cancel) = (bench.context("web"), CancellationToken::new());
     let settings = crate::service::admission::recorded(context.service()).unwrap();
     let opener = who_opens(&context, &bench.openers).await.unwrap();
-    let targets = open_targets(&context, &bench.openers, &opener, &settings, &cancel).await.unwrap();
+    let (targets, untold) = open_targets(&context, &bench.openers, &opener, &settings, &cancel).await;
+    assert!(untold.is_none());
     assert_eq!(told(&targets), [("db", "refused", "service db did not answer")]);
     assert!(bench.report("db").await.is_some());
 }
@@ -477,7 +487,7 @@ mod of_systemd {
         let spec = service.spec().unwrap().unwrap();
         service.write(Record::Start, &Start { schema_version: 1, token: "own".into(), opens: false }).unwrap();
         let cancel = CancellationToken::new();
-        let answer = || answered(service, &opener, &spec, ("own", "vm start"), 0, &cancel);
+        let answer = || answered(service, &opener, &spec, ("own", LastStop::of(service)), 0, &cancel);
         fake.set(|state| state.broken = (0..10_000).collect());
         let failure = answer().await.err().unwrap();
         assert!(failure.message.contains("did not answer in 180 s"), "{}", failure.message);

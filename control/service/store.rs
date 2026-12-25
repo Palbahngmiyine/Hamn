@@ -342,16 +342,18 @@ impl Store {
         Ok(set)
     }
     /// Waits by trying every 100 ms (awake time). `conflict` after `wait`,
-    /// `cancelled` when `cancel` fires first.
+    /// `cancelled` when `cancel` fires first, with what was waited for.
     pub async fn lock(&self, name: LockName, wait: Duration, cancel: &CancellationToken) -> Result<Lock> {
         let end = tokio::time::Instant::now() + wait;
+        let mut why = "operation cancelled".to_owned();
         loop {
             if cancel.is_cancelled() {
-                return Err(Failure::new("cancelled", "operation cancelled"));
+                return Err(Failure::new("cancelled", why));
             }
             if let Some(lock) = self.look(&name)? {
                 return Ok(lock);
             }
+            why = format!("cancelled while {}", name.held().message);
             let left = end.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 return Err(name.held());

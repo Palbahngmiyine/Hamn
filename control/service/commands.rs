@@ -53,6 +53,10 @@ async fn answer(
     events: Option<Events>,
 ) -> Result<Value> {
     let until = Instant::now() + Duration::from_secs(request.timeout);
+    // macOS has no code of its own for a start that a stop ended.
+    let told = |answer: Result<Value>| {
+        answer.map_err(|failure| if failure.code == "stopped" { Failure { code: "operationFailed".into(), ..failure } } else { failure })
+    };
     if !request.mutates() {
         // Safe to drop, and whoever asks drops it at the end of the time.
         return obey(store, engines, openers, request, until, cancel, events).await;
@@ -62,13 +66,13 @@ async fn answer(
     let work = obey(store, engines, openers, request, until, &ended, events);
     tokio::pin!(work);
     tokio::select! {
-        answer = &mut work => return answer,
+        answer = &mut work => return told(answer),
         () = tokio::time::sleep_until(until) => ended.cancel(),
     }
-    work.await.map_err(|failure| match failure.code.as_str() {
+    told(work.await).map_err(|failure| match failure.code.as_str() {
         "cancelled" if !cancel.is_cancelled() => {
-            let message = format!("not finished within {} s", request.timeout);
-            Failure { details: failure.details, ..Failure::new("timeout", message) }
+            let message = format!("not finished within {} s; {}", request.timeout, failure.message);
+            Failure { code: "timeout".into(), message, ..failure }
         }
         _ => failure,
     })
@@ -562,7 +566,8 @@ mod tests {
         let engines = &bench.context("web").engines;
         let answer = answer(bench.store.clone(), engines, &bench.openers, &late, &CancellationToken::new(), None).await;
         let failure = answer.unwrap_err();
-        assert_eq!((failure.code.as_str(), failure.message.as_str()), ("timeout", "not finished within 1 s"));
+        let told = "not finished within 1 s; cancelled while another command adds, changes or removes a service";
+        assert_eq!((failure.code.as_str(), failure.message.as_str()), ("timeout", told));
         assert_eq!(failure.details, Some(switch::details("definition")));
     }
 
@@ -622,7 +627,8 @@ mod tests {
         let _held = home.store.try_lock(LockName::Lifecycle("web".into())).unwrap().unwrap();
         let short = Request { timeout: 1, ..request("vm stop") };
         let failure = told(&home.store, &Openers::default(), &short).await.unwrap_err();
-        assert_eq!((failure.code.as_str(), failure.message.as_str()), ("timeout", "not finished within 1 s"));
+        let told = "not finished within 1 s; cancelled while another command or a run holds service web; ";
+        assert!(failure.code == "timeout" && failure.message.starts_with(told), "{}", failure.message);
         let cancel = CancellationToken::new();
         cancel.cancel();
         let (engines, openers, request) = (Engines::default(), Openers::default(), request("vm stop"));

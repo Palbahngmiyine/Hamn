@@ -76,7 +76,7 @@ impl Started {
 /// whose outcome is waited for. A run that does not say what it does is left
 /// alone: a failure that changes nothing. After another failure or a cancel an
 /// address that this call opened is closed again, one that was open stays;
-/// targets stay.
+/// targets stay, and whatever fails after them tells them.
 pub async fn bring_up(
     context: &Context,
     openers: &Openers,
@@ -85,28 +85,42 @@ pub async fn bring_up(
     cancel: &CancellationToken,
 ) -> Result<Started> {
     let service = context.service();
+    let last_stop = LastStop::of(service);
     allowed(service, purpose)?;
     let opener = who_opens(context, openers).await?;
-    let (targets, untold) = match open_targets(context, openers, &opener, settings, cancel).await {
-        Ok(targets) => (targets, None),
-        Err(failure) if failure.code == "cancelled" => return Err(failure),
-        Err(failure) => (
-            Vec::new(),
-            Some(format!("the services that {} connects to were not opened: {}", context.name, failure.message)),
-        ),
-    };
+    let (targets, untold) = open_targets(context, openers, &opener, settings, cancel).await;
+    let mut started = Started { launched: false, address: None, targets, warnings: Vec::new() };
+    match untold {
+        Some(failure) if failure.code == "cancelled" => return Err(started.beside(failure)),
+        Some(failure) => started
+            .warnings
+            .push(format!("the services that {} connects to were not opened: {}", context.name, failure.message)),
+        None => {}
+    }
+    match bring_itself_up(context, openers, &opener, (purpose, last_stop), settings, &mut started, cancel).await {
+        Ok(()) => Ok(started),
+        Err(failure) => Err(started.beside(failure)),
+    }
+}
+/// `bring_up` without the targets. Adds to `started`.
+async fn bring_itself_up(
+    context: &Context,
+    openers: &Openers,
+    opener: &Opener,
+    (purpose, last_stop): (Purpose, LastStop),
+    settings: &Settings,
+    started: &mut Started,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let service = context.service();
     let lifecycle =
         context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), cancel).await?;
     // From here on nothing of this service starts, ends or is replaced. All
     // that was read before can be of another version.
     allowed(service, purpose)?;
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
-    let mut started = Started {
-        launched: false,
-        address: spec.listen.map(|listen| address(&listen)),
-        warnings: untold.into_iter().chain(too_much_memory(context, &spec, &targets).await).collect(),
-        targets,
-    };
+    started.address = spec.listen.map(|listen| address(&listen));
+    started.warnings.extend(too_much_memory(context, &spec, &started.targets).await);
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     let mut was_open = false;
     for other in openers.of(service, &context.store) {
@@ -116,14 +130,14 @@ pub async fn bring_up(
                 // The start that began it may be cancelled before it has seen its
                 // answer. Without the record it leaves the address open.
                 service.remove(Record::Start)?;
-                started.warnings.extend(after_a_logout(&opener, &spec).await);
+                started.warnings.extend(after_a_logout(opener, &spec).await);
                 started.warnings.extend(opener.remarks(service).await);
-                return Ok(started);
+                return Ok(());
             }
             seen => was_open |= matches!(seen, Seen::Open(_)),
         }
     }
-    started.warnings.extend(after_a_logout(&opener, &spec).await);
+    started.warnings.extend(after_a_logout(opener, &spec).await);
     // Only one of the same kind keeps the queue of its address.
     was_open &= recorded == Some(opener.kind());
     let launch = Launch {
@@ -132,13 +146,33 @@ pub async fn bring_up(
         waits: !matches!(purpose, Purpose::Restore { .. }),
         stays: was_open && !is_unanswered(service),
         others: started.targets.len(),
+        last_stop,
     };
     started.launched = launch.wakes;
-    if let Err(failure) = launch.run(context, openers, &opener, &spec, settings, lifecycle, cancel).await {
-        return Err(started.beside(failure));
-    }
+    launch.run(context, openers, opener, &spec, settings, lifecycle, cancel).await?;
     started.warnings.extend(opener.remarks(service).await);
-    Ok(started)
+    Ok(())
+}
+/// What tells a `vm stop` that comes while a service starts from one before it.
+/// Read before the start waits for anything: a lock that it gets can be one that
+/// the stop, which goes on, still waits for.
+#[derive(Clone, Copy)]
+struct LastStop {
+    time_ms: Option<i64>,
+    is_over: bool,
+}
+impl LastStop {
+    fn of(service: Service<'_>) -> Self {
+        let last = service.operation();
+        Self { time_ms: last.stopped_ms, is_over: !(is_a_stop(&last.operation) && last.status == "running") }
+    }
+    fn is_the_last(self, service: Service<'_>) -> bool {
+        self.is_over && service.operation().stopped_ms == self.time_ms
+    }
+}
+/// `vm reset` and `vm delete` begin with one.
+fn is_a_stop(operation: &str) -> bool {
+    matches!(operation, "vm stop" | "vm reset" | "vm delete")
 }
 /// By whom a start opens the service and its targets. Neither kind reaches a
 /// service of the other, so all of them have to be with one; and a service that
@@ -207,6 +241,7 @@ struct Launch {
     stays: bool,
     /// Services that may have to wake before it.
     others: usize,
+    last_stop: LastStop,
 }
 impl Launch {
     /// The lifecycle lock is let go before the wait, since the run takes it.
@@ -231,17 +266,25 @@ impl Launch {
                 // the first connection would wait for earlier failures.
                 service.remove(Record::Outcome)?;
             }
-            open_address(context, openers, opener, spec, settings).await?;
+            // The resident process ends with the last address that a stop closes.
+            let or_stopped = |failure: Failure| {
+                if self.last_stop.is_the_last(service) {
+                    return failure;
+                }
+                let stopped = stopped(service.name);
+                Failure { message: format!("{}: {}", stopped.message, failure.message), ..stopped }
+            };
+            open_address(context, openers, opener, spec, settings).await.map_err(or_stopped)?;
             note(service, operation, if self.wakes { "launched" } else { "registered" })?;
             drop(lifecycle);
             if !self.wakes {
                 return Ok(());
             }
-            opener.wake(service).await?;
+            opener.wake(service).await.map_err(or_stopped)?;
             if !self.waits {
                 return Ok(());
             }
-            let outcome = answered(service, opener, spec, (&token, operation), self.others, cancel).await?;
+            let outcome = answered(service, opener, spec, (&token, self.last_stop), self.others, cancel).await?;
             if outcome.result == "ready" { Ok(()) } else { Err(refused(service, spec, &outcome, &begin)) }
         }
         .await;
@@ -259,6 +302,10 @@ impl Launch {
             }
         }
     }
+}
+/// `stopped` is for `replace` and never told: macOS has no such code.
+fn stopped(name: &str) -> Failure {
+    Failure::new("stopped", format!("another command stopped service {name} while it started"))
 }
 /// A replacement is not interfered with, and a `vm stop` during one wins.
 fn allowed(service: Service<'_>, purpose: Purpose) -> Result<()> {
@@ -295,27 +342,35 @@ async fn open_address(
     service.update_holdings(|holdings| holdings.opener = Some(opener.kind()))?;
     opener.open(service, spec).await
 }
-/// `Set::targets`, those that others need first. `Err`: which they are cannot
-/// be told, or `cancelled`; the failure of one of them is its own row.
+/// `Set::targets`, those that others need first. A failure beside them: which
+/// they are cannot be told, or `cancelled`, with a row for the one that was
+/// waited for; the failure of one of them is only its own row.
 async fn open_targets(
     context: &Context,
     openers: &Openers,
     opener: &Opener,
     settings: &Settings,
     cancel: &CancellationToken,
-) -> Result<Vec<(String, &'static str, Option<String>)>> {
-    let names = context.store.set()?.targets(&context.name).map_err(wake::not_valid)?;
+) -> (Vec<(String, &'static str, Option<String>)>, Option<Failure>) {
+    let names = context.store.set().and_then(|set| set.targets(&context.name).map_err(wake::not_valid));
+    let names = match names {
+        Ok(names) => names,
+        Err(failure) => return (Vec::new(), Some(failure)),
+    };
     let mut targets = Vec::with_capacity(names.len());
     for name in names {
         let target = Context { name: name.clone(), making: Default::default(), ..context.clone() };
         targets.push(match open_target(&target, openers, opener, settings, targets.len(), cancel).await {
             Ok(result) => (name, result, None),
-            Err(failure) if failure.code == "cancelled" => return Err(failure),
+            Err(failure) if failure.code == "cancelled" => {
+                targets.push((name, "failed", Some(failure.message.clone())));
+                return (targets, Some(failure));
+            }
             Err(failure) if failure.code == "admissionRefused" => (name, "refused", Some(failure.message)),
             Err(failure) => (name, "failed", Some(failure.message)),
         });
     }
-    Ok(targets)
+    (targets, None)
 }
 /// Under its own lifecycle lock: an open one is `unchanged`, a closed one is
 /// opened. A connection wakes it then; one that never sleeps is woken now, and
@@ -331,6 +386,7 @@ async fn open_target(
     cancel: &CancellationToken,
 ) -> Result<&'static str> {
     let service = context.service();
+    let last_stop = LastStop::of(service);
     let lifecycle = context.store.lock(LockName::Lifecycle(context.name.clone()), WAKE, cancel).await?;
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
     for other in openers.of(service, &context.store) {
@@ -339,15 +395,16 @@ async fn open_target(
         }
     }
     allowed(service, Purpose::Start)?;
-    let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, waits: true, stays: true, others };
+    let launch = Launch { operation: "vm start", wakes: spec.idle_ms == 0, waits: true, stays: true, others, last_stop };
     launch.run(context, openers, opener, &spec, settings, lifecycle, cancel).await?;
     Ok(if launch.wakes { "ready" } else { "registered" })
 }
 /// The outcome with `token`, or with that of a later `vm start` that took over,
 /// looked for every 100 ms. Ends as well when none will come:
 /// service-start.json is gone (a stop), the address is closed or lost, or, from
-/// 5 s after `wake` and twice seen 1 s apart, `Run::Asleep`. A lost address is
-/// `stopped` when operation.json no longer names `operation`. `Changing` is
+/// 5 s after `wake` and twice seen 1 s apart, `Run::Asleep`. An address that is
+/// not open any more is `stopped` when another stop than `last_stop` closed it.
+/// A result that cannot be read is none, and the run writes another. `Changing` is
 /// waited for: an engine that is gone makes the end of the run before this one
 /// take 23 s. A look that fails says nothing: systemd can be slow. At most
 /// `MARGIN`, and `WAKE` for this service and each of `others`; `cancelled` at
@@ -356,12 +413,11 @@ async fn answered(
     service: Service<'_>,
     opener: &Opener,
     spec: &Spec,
-    (token, operation): (&str, &str),
+    (token, last_stop): (&str, LastStop),
     others: usize,
     cancel: &CancellationToken,
 ) -> Result<Outcome> {
     let (name, mut token) = (service.name, token.to_owned());
-    let stopped = || Failure::new("stopped", format!("another command stopped service {name} while it started"));
     let woken = Instant::now();
     let within = MARGIN + WAKE * (1 + others as u32);
     let (mut look, mut asleep, mut unseen) = (woken + Duration::from_secs(1), false, None);
@@ -373,7 +429,7 @@ async fn answered(
             return Ok(outcome);
         }
         // The result of a later start is as good as an own one, as on macOS.
-        token = start.ok_or_else(stopped)?.token;
+        token = start.ok_or_else(|| stopped(name))?.token;
         // Not each time: it can cost a process.
         if Instant::now() >= look {
             look = Instant::now() + Duration::from_secs(1);
@@ -381,15 +437,15 @@ async fn answered(
             unseen = seen.as_ref().err().map(|failure| format!(": {}", failure.message));
             match seen {
                 Err(_) => {}
+                // `vm stop` closes it before it can take the record away: the run
+                // that it ends has the lock.
+                Ok(Seen::Closed | Seen::Lost(_)) if !last_stop.is_the_last(service) => return Err(stopped(name)),
                 Ok(Seen::Closed) => {
                     return Err(Failure::new(
                         "stopped",
                         format!("the address of service {name} was closed while it started"),
                     ));
                 }
-                // `vm stop` closes it before it can take the record away: the run
-                // that it ends has the lock.
-                Ok(Seen::Lost(_)) if service.operation().operation != operation => return Err(stopped()),
                 Ok(Seen::Lost(reason)) => {
                     return Err(Failure::new(
                         "operationFailed",
@@ -476,7 +532,8 @@ pub async fn end(context: &Context, openers: &Openers, cancel: &CancellationToke
     })?;
     Ok(lifecycle)
 }
-/// The part of `end` that asks no engine.
+/// The part of `end` that asks no engine. When the lock is not given it fails
+/// with what is so by then.
 pub async fn close(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Lock> {
     let service = context.service();
     let mut rounds = 0;
@@ -487,7 +544,15 @@ pub async fn close(context: &Context, openers: &Openers, cancel: &CancellationTo
         }
         match context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(1), cancel).await {
             Err(failure) if failure.code == "conflict" && rounds < 180 => rounds += 1,
-            lock => break lock?,
+            lock => {
+                break lock.map_err(|failure| {
+                    let left = format!(
+                        "service {} may be opened again: its address is closed for now, and nothing confirms that its container has ended",
+                        service.name
+                    );
+                    Failure { message: format!("{}; {left}", failure.message), ..failure }
+                })?;
+            }
         }
     };
     for opener in openers.of(service, &context.store) {
@@ -503,7 +568,7 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
     service.update_operation(|record| {
         (record.schema_version, record.operation, record.phase, record.status) =
             (1, operation.into(), phase.into(), "running".into());
-        if matches!(operation, "vm stop" | "vm reset" | "vm delete") {
+        if is_a_stop(operation) {
             record.stopped_ms = Some(super::clock::wall_ms());
         }
     })
