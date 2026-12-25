@@ -189,6 +189,10 @@ impl FakeEngine {
     pub fn registry(&self, name: &str, image: Image) {
         self.core.state().registry.push((with_tag(name), image));
     }
+    /// The same engine for another home. It ends with the first of the two.
+    pub fn same(&self) -> Self {
+        Self { core: self.core.clone() }
+    }
     /// An image with the connection helper, as after a load. Its ID.
     pub fn helper(&self) -> String {
         let id = self.image("hamn-helper-of-a-test", Image { user: "65532:65532".into(), ..Default::default() });

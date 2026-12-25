@@ -895,20 +895,24 @@ async fn a_delete_keeps_the_volume_and_a_purge_takes_it() {
     }
 }
 
-/// Another home may be between a look at the image and the start of a helper.
+/// Requirement 5.5. Another home may be between a look at the image and the start
+/// of its first helper, and has nothing else in the engine then.
 #[tokio::test]
-async fn the_last_delete_takes_the_helper_image_unless_another_home_is_there() {
-    let bench = with_data("a-helper").await;
-    let has_helper = || bench.engine.snapshot().tags.iter().any(|tag| tag.starts_with("hamn/helper:"));
-    let engine = bench.docker("web").await;
-    let labels = [("dev.hamn.home".to_owned(), "0123456789abcdef".to_owned())].into();
-    let body = ContainerCreateBody { image: Some("app:latest".into()), labels: Some(labels), ..Default::default() };
-    let (theirs, _) = engine.create("theirs", body).await.unwrap();
+async fn the_last_delete_leaves_the_helper_image_of_another_home() {
+    let (bench, other) = Bench::two_homes("a-helper").await;
+    let helpers = || bench.engine.snapshot().tags.into_iter().filter(|tag| tag.contains("helper")).count();
+    applied(&bench, &file("")).await.unwrap();
+    other.register("web", &other.app, "").await;
+    let context = other.context("web");
+    let site = wake::site(&context).await.unwrap();
+    assert!(bench.engine.snapshot().containers.len() == 1, "only the service of the first home");
     deleted(&bench, false).await.unwrap();
-    assert!(has_helper());
-    engine.remove(&theirs).await.unwrap();
-    deleted(&bench, false).await.unwrap();
-    assert!(!has_helper());
+    assert_eq!(helpers(), 1);
+    let body = ContainerCreateBody { image: Some(site.helper), ..Default::default() };
+    let (id, _) = site.engine.create("theirs", body).await.unwrap();
+    site.engine.remove(&id).await.unwrap();
+    commands::delete(&context, &other.openers, false, &CancellationToken::new()).await.unwrap();
+    assert_eq!(helpers(), 0);
 }
 
 /// Requirement 13.16: an empty volume in place of a lost one only after a
@@ -1225,7 +1229,7 @@ async fn a_failure_leaves_nothing_but_the_volume_that_it_names() {
     let run = async |nth: usize| {
         let bench = Bench::new(&format!("a-{nth}")).await;
         let service = bench.store.service("web").unwrap();
-        let tags = |tags: Vec<String>| tags.into_iter().filter(|tag| !tag.contains("hamn/helper")).collect::<Vec<_>>();
+        let tags = |tags: Vec<String>| tags.into_iter().filter(|tag| !tag.contains("hamn-helper/")).collect::<Vec<_>>();
         let before = bench.engine.snapshot();
         if nth > 0 {
             bench.engine.fail("", nth, When::After, How::Status(500, "no"));

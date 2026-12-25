@@ -62,6 +62,13 @@ impl Home {
         format!("{LABEL_HOME}={self}")
     }
 
+    /// Where the helper image has its tag of this home, `hamn-helper/<home>`. An
+    /// engine removes an image with its last tag: with one of its own no home can
+    /// take the image away from another.
+    pub fn helper_repository(&self) -> String {
+        format!("hamn-helper/{self}")
+    }
+
     /// What something in the engine is. `None` when it is not ours, and then it
     /// must not be touched. `recorded`: its ID is the one that Hamn wrote down
     /// when it made this container; always false for what is no container.

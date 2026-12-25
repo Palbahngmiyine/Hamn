@@ -16,7 +16,7 @@ use super::{
         self, Definition, Host,
         addresses::link_local,
         engine::Architecture,
-        identity::{LABEL_HOME, Number, Object},
+        identity::{Number, Object},
         system::System,
     },
     probe::{self, Site},
@@ -110,33 +110,28 @@ async fn helper(context: &Context, engine: &Engine, described: &Described) -> Re
     let image = image(kit(described.info.architecture))?;
     let within = Duration::from_secs(120);
     let _one = context.store.lock(LockName::Helper, within, &CancellationToken::new()).await?;
-    tokio::time::timeout(within, image.ensure(engine.docker(), HELPER)).await.unwrap_or_else(|_| {
+    let repository = context.store.home.helper_repository();
+    tokio::time::timeout(within, image.ensure(engine.docker(), &repository)).await.unwrap_or_else(|_| {
         Err(Failure::new(
             "outcomeUnknown",
             format!("the Docker Engine did not finish loading the connection helper in {} s", within.as_secs()),
         ))
     })
 }
-const HELPER: &str = "hamn/helper";
-/// After the last service of this home: takes the name from the helper image,
-/// and the image goes with it. It stays while the engine has a container of
-/// another home, which may be about to start a helper from it. Registration lock
-/// held. A name that stays is no failure.
+/// After the last service of this home: takes its name from the helper image,
+/// which goes unless another home has given it a name too. Registration lock held.
+/// A name that stays is no failure.
 pub async fn forget_helper(context: &Context, engine: &Engine) {
     let is_there = |name: &String| context.store.service(name).and_then(|service| service.is_registered()).unwrap_or(true);
     if context.store.services().is_ok_and(|names| names.iter().any(is_there)) {
         return;
     }
     let left = async {
-        let others = engine.containers(LABEL_HOME).await.map_err(|fault| fault.failure("look for other homes"))?;
-        if !others.is_empty() {
-            return Ok(());
-        }
         let architecture = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
         let image = image(kit(architecture.info.architecture))?;
         let wait = Duration::from_secs(5);
         let _one = context.store.lock(LockName::Helper, wait, &CancellationToken::new()).await?;
-        match engine.untag(&format!("{HELPER}:{}", image.tag())).await {
+        match engine.untag(&format!("{}:{}", context.store.home.helper_repository(), image.tag())).await {
             Ok(()) | Err(Fault::Missing(_)) => Ok(()),
             Err(fault) => Err(fault.failure("remove the image of the helper")),
         }
