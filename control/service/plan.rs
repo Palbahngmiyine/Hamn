@@ -156,15 +156,15 @@ pub async fn plan(
     let refused = |why: String| Some(format!("vm apply --start would be refused now: {why}"));
     let foretold = match admission::settings() {
         Err(wrong) => refused(wrong.message),
-        Ok(_) if about.moves => None,
+        Ok(_) if about.moves => not_checked("the service would be in another Docker Engine than before"),
         Ok(settings) => match admission::foretell(&context.engines, service, &spec, &settings.limits).await {
-            Some(Ok(_)) => Some(String::new()),
-            Some(Err(refusal)) => refused(admission::sentence(&refusal)),
-            None => None,
+    let not_checked = |why: &str| Some(format!("whether there is memory for the service was not checked: {why}"));
+            Ok(Ok(_)) => None,
+            Ok(Err(refusal)) => refused(admission::sentence(&refusal)),
+            Err(why) => not_checked(&why),
         },
     };
-    let foretold = foretold.unwrap_or_else(|| "whether there is memory for the service was not checked".into());
-    warnings.extend(Some(foretold).filter(|told| !told.is_empty()));
+    warnings.extend(foretold);
 
     let mut answer = json!({
         "profile": context.name,

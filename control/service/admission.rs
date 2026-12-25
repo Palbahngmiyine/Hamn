@@ -485,12 +485,14 @@ pub fn sentence(refusal: &Value) -> String {
     });
     words.join("; ")
 }
+/// `Err`: why it was not judged. To find out would start something.
+pub type Foretold = std::result::Result<Verdict, String>;
+
 /// For `vm list` and `vm status`, of services that are off.
 #[derive(Default)]
 pub struct Outlook {
-    /// What a wake would be told now. Absent: that cannot be judged without a
-    /// helper.
-    pub wakes: BTreeMap<String, Verdict>,
+    /// What a wake would be told now. Absent: no engine told in time.
+    pub wakes: BTreeMap<String, Foretold>,
     /// The containers that run all the same, mostly none (requirement 13.11).
     /// Absent: something may run, and its engine did not tell.
     pub running: Names,
@@ -499,13 +501,19 @@ pub struct Outlook {
 /// distribution. Waits for no lock, so a service that starts at this moment can
 /// be missing in it.
 pub async fn outlook(engines: &Engines, store: &Store, names: &[String]) -> Outlook {
-    let Ok(known) = Known::read(store) else { return Outlook::default() };
+    let known = match Known::read(store) {
+        Ok(known) => known,
+        Err(failure) => {
+            let wakes = names.iter().map(|name| (name.clone(), Err(failure.message.clone())));
+            return Outlook { wakes: wakes.collect(), ..Outlook::default() };
+        }
+    };
     let looks = ask(engines, store, &known, None).await;
     let available_bytes = available();
     let judged = |name: &String| {
         let service = store.service(name).ok()?;
         let (spec, limits) = (service.spec().ok()??, recorded(service).ok()?.limits);
-        would(service, &spec, &limits, &known, &looks, available_bytes?)
+        Some(would(service, &spec, &limits, &known, &looks, available_bytes))
     };
     let runs = |name: &String| {
         let service = known.services.iter().find(|service| service.name == *name)?;
@@ -528,10 +536,10 @@ pub async fn foretell(
     service: Service<'_>,
     spec: &Spec,
     limits: &policy::Limits,
-) -> Option<Verdict> {
-    let known = Known::read(service.store).ok()?;
+) -> Foretold {
+    let known = Known::read(service.store).map_err(|failure| failure.message)?;
     let looks = ask(engines, service.store, &known, None).await;
-    would(service, spec, limits, &known, &looks, available()?)
+    would(service, spec, limits, &known, &looks, available())
 }
 fn would(
     service: Service<'_>,
@@ -539,15 +547,21 @@ fn would(
     limits: &policy::Limits,
     known: &Known,
     looks: &BTreeMap<String, Look>,
-    available_bytes: u64,
-) -> Option<Verdict> {
-    let holdings = service.holdings().ok()??;
-    // Another kernel can only be asked from inside of its engine.
-    holdings.shared_kernel.as_ref().filter(|kernel| **kernel == known.boot)?;
-    let Look::Answers { total_bytes, running, .. } = looks.get(&holdings.engine_id)? else { return None };
+    available_bytes: Option<u64>,
+) -> Foretold {
+    let holdings = service.holdings().map_err(|failure| failure.message)?;
+    let holdings = holdings.ok_or("nothing is known of its Docker Engine before the registration")?;
+    if holdings.shared_kernel.as_ref() != Some(&known.boot) {
+        // Also one that was not looked at since this computer started.
+        return Err("its Docker Engine may run on another kernel, whose memory only a container there can read".into());
+    }
+    let Some(Look::Answers { total_bytes, running, .. }) = looks.get(&holdings.engine_id) else {
+        return Err("its Docker Engine is off or did not answer".into());
+    };
+    let available_bytes = available_bytes.ok_or("the free memory of this computer cannot be read")?;
     let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
     let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
-    weigh(service, spec, limits, known, &ground, looks).ok()
+    weigh(service, spec, limits, known, &ground, looks).map_err(|failure| failure.message)
 }
 /// The four `HAMN_ADMISSION_*` of this process; `invalidRequest` for one that
 /// is wrong or that this system cannot measure (requirement 13.19).

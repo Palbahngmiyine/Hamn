@@ -602,13 +602,14 @@ async fn an_outlook_changes_nothing() {
     assert_eq!(running, BTreeMap::from([nothing("db"), nothing("far"), nothing("other")]));
     let of_web = outlook(&engines, &bench.store, &["web".into()]).await.running.remove("web").unwrap();
     assert!(of_web.contains(&runs), "{runs} is not in {of_web:?}");
+    assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "far", "other"]);
     if !is_linux {
-        assert_eq!(seen, BTreeMap::new());
+        assert!(seen.values().all(|told| told.as_ref().is_err_and(|why| why.contains("another kernel"))), "{seen:?}");
         return;
     }
-    assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "far", "other"]);
-    assert!(seen["db"].is_ok() && seen["far"].is_ok(), "{seen:?}");
-    let refusal = seen["other"].as_ref().unwrap_err();
+    let is_admitted = |name: &str| matches!(seen[name], Ok(Ok(_)));
+    assert!(is_admitted("db") && is_admitted("far"), "{seen:?}");
+    let refusal = seen["other"].as_ref().unwrap().as_ref().unwrap_err();
     assert_eq!((&refusal["reasons"], &refusal["runningProfiles"]), (&json!(["memory"]), &json!([row("web", 128, true)])));
 
     // As on macOS the numbers are there also when nothing speaks against a wake.
@@ -618,11 +619,15 @@ async fn an_outlook_changes_nothing() {
 
     // One that does not answer costs only its own services.
     second.fail("GET /version", 1, When::Before, How::Hold);
-    let seen = outlook(&engines, &bench.store, &names).await.wakes;
-    assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "other"]);
+    let judged = async || {
+        let seen = outlook(&engines, &bench.store, &names).await.wakes;
+        assert!(seen.values().filter_map(|told| told.as_ref().err()).all(|why| why.contains("did not answer")), "{seen:?}");
+        seen.into_iter().filter(|(_, told)| told.is_ok()).map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(judged().await, ["db", "other"]);
     second.release();
     bench.engine.off(false);
-    assert_eq!(outlook(&engines, &bench.store, &names).await.wakes.keys().collect::<Vec<_>>(), ["far"]);
+    assert_eq!(judged().await, ["far"]);
 }
 /// Each file of the home, with what is in it.
 fn files(bench: &Bench) -> BTreeMap<std::path::PathBuf, Vec<u8>> {

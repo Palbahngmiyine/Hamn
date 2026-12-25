@@ -7,6 +7,7 @@ use crate::service::{
     wake::bench::{Bench, HURRY, client, until},
 };
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The least that a definition can have.
 const SHORT: &str = "idleSeconds: 10";
@@ -34,6 +35,62 @@ async fn unused_goes_to_sleep() {
     // The same container again, with what it wrote.
     drop(client(web).await.unwrap());
     assert_eq!(bench.container("web").1.len(), 2);
+}
+
+/// Requirements 4.7 and 6.5.
+#[tokio::test]
+async fn a_look_neither_keeps_it_awake_nor_hides_what_it_did_not_ask() {
+    let bench = Bench::new("d-looks").await;
+    let web = bench.add("web", &bench.app, SHORT).await;
+    bench.open("web").await;
+    let context = bench.context("web");
+    let look = async || crate::service::view::status(&context, &bench.openers, None).await.unwrap();
+    let wake = look().await["wake"].clone();
+    assert_eq!((&wake["admitted"], &wake["error"], &wake["lastCheckedMs"]), (&Value::Null, &"notChecked".into(), &Value::Null));
+    assert!(wake["reason"].as_str().is_some_and(|why| why.contains("another kernel")), "{wake}");
+
+    let before = clock::wall_ms();
+    drop(client(web).await.unwrap());
+    let answered = clock::wall_ms();
+    until("asleep", async || {
+        look().await;
+        bench.is_asleep("web").await
+    })
+    .await;
+    // It was measured before the start, whenever the run ended.
+    let checked = look().await["wake"]["lastCheckedMs"].as_i64().unwrap();
+    assert!((before..=answered).contains(&checked), "{before} {checked} {answered}");
+}
+
+/// Requirement 4.3: no byte moves for longer than `idleSeconds`.
+#[tokio::test]
+async fn a_silent_connection_keeps_it_awake() {
+    let bench = Bench::new("d-silent").await;
+    let web = bench.add("web", &bench.app, SHORT).await;
+    bench.open("web").await;
+    let mut client = client(web).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(bench.container("web").0);
+    client.write_all(b"more").await.unwrap();
+    let mut answer = [0; 4];
+    client.read_exact(&mut answer).await.unwrap();
+    assert_eq!((&answer, bench.container("web").1.len()), (b"more", 1));
+    drop(client);
+    until("asleep", || bench.is_asleep("web")).await;
+}
+
+/// Requirement 2.5.
+#[tokio::test]
+async fn a_wake_goes_on_without_its_client() {
+    let bench = Bench::new("d-leaves").await;
+    bench.engine.app(App { ready_after: Some(Duration::from_secs(1)), ..App::default() });
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.open("web").await;
+    let client = tokio::net::TcpStream::connect(web).await.unwrap();
+    until("starting", async || bench.report("web").await.is_some_and(|report| report.state == "starting")).await;
+    drop(client);
+    until("ready", async || bench.outcome("web").is_some_and(|outcome| outcome.result == "ready")).await;
+    assert_eq!((bench.container("web").0, bench.container("web").1.len()), (true, 1));
 }
 
 #[tokio::test]

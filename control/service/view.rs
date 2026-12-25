@@ -5,7 +5,7 @@
 //! every await.
 use super::{
     address::{Openers, Run, Seen},
-    admission::{self, Outlook, Verdict},
+    admission::{self, Foretold, Outlook, Verdict},
     clock,
     driver::Report,
     engine::Engines,
@@ -217,7 +217,7 @@ async fn of_engines(
         let service = Service { store, name: &spec.name };
         row["wake"] = match admission::recorded(service) {
             Err(failure) => json!({"error": failure.message}),
-            Ok(_) => wake(wakes.get(&spec.name)),
+            Ok(_) => wake(service, wakes.get(&spec.name)),
         };
         let containers = running.get(&spec.name);
         // One that woke between the two looks is not left over.
@@ -233,24 +233,28 @@ async fn of_engines(
     }))
     .await;
 }
-fn wake(outlook: Option<&Verdict>) -> Value {
+fn wake(service: Service<'_>, outlook: Option<&Foretold>) -> Value {
     let told = |reasons: &Value, running: Value, total: Value| {
         json!({
-            "admitted": outlook.map(Verdict::is_ok),
+            "admitted": outlook.and_then(|outlook| outlook.as_ref().ok()).map(Verdict::is_ok),
             "reasons": reasons,
             "runningMemoryMiB": running,
             "totalMemoryMiB": total,
         })
     };
     match outlook {
-        Some(Ok(memory)) => told(&json!([]), json!(memory.running_mib), json!(memory.total_mib)),
-        Some(Err(refusal)) => {
+        Some(Ok(Ok(memory))) => told(&json!([]), json!(memory.running_mib), json!(memory.total_mib)),
+        Some(Ok(Err(refusal))) => {
             let measured = |name: &str| refusal["measured"][name].clone();
             told(&refusal["reasons"], measured("runningMemoryMiB"), measured("totalMemoryMiB"))
         }
-        None => {
+        unknown => {
+            let why = unknown.and_then(|unknown| unknown.as_ref().err());
             let mut wake = told(&json!([]), Value::Null, Value::Null);
             wake["error"] = "notChecked".into();
+            wake["reason"] = why.map_or("the Docker Engine did not answer in time", String::as_str).into();
+            let last = service.read::<Outcome>(Record::Outcome).ok().flatten();
+            wake["lastCheckedMs"] = last.and_then(|last| last.judged_ms).into();
             wake
         }
     }
@@ -635,7 +639,8 @@ mod tests {
             text.lines().filter(|line| !line.starts_with(['#', '['])).map(str::to_owned).collect()
         };
         let more = ["engine", "engine.place", "engine.sameKernel", "notApplied", "notApplied[].applied",
-            "notApplied[].setting", "left", "left.containers", "openedBy", "reason", "rootDiskLostMs", "wake.error"];
+            "notApplied[].setting", "left", "left.containers", "openedBy", "reason", "rootDiskLostMs", "wake.error",
+            "wake.lastCheckedMs", "wake.reason"];
         // The record of a command names its process on macOS.
         let fewer = ["executableUuid", "operationId", "pid", "startSec", "startUsec"];
         let mut expected = [("list", lines(list)), ("status", lines(status))];
@@ -730,29 +735,32 @@ mod tests {
     #[tokio::test]
     async fn wake_says_what_a_connection_would_meet_now() {
         let refusal = json!({"reasons": ["memory"], "measured": {"runningMemoryMiB": 5, "totalMemoryMiB": 9}});
-        for (outlook, expected) in [
-            (
-                Some(Ok(admission::Memory { total_mib: Some(9), running_mib: Some(5) })),
-                json!({"admitted": true, "reasons": [], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
-            ),
-            (
-                Some(Err(refusal)),
-                json!({"admitted": false, "reasons": ["memory"], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
-            ),
-            (
-                None,
-                json!({
-                    "admitted": null, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null,
-                    "error": "notChecked",
-                }),
-            ),
-        ] {
-            assert_eq!(wake(outlook.as_ref()), expected);
-        }
-
         let fake = Fake::new("wake", TestHome::CONFIG);
         let (context, openers) = of(&fake);
         let web = fake.web();
+        let of_last = Outcome { judged_ms: Some(7), ..Outcome::default() };
+        web.write(Record::Outcome, &of_last).unwrap();
+        for (outlook, expected) in [
+            (
+                Some(Ok(Ok(admission::Memory { total_mib: Some(9), running_mib: Some(5) }))),
+                json!({"admitted": true, "reasons": [], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
+            ),
+            (
+                Some(Ok(Err(refusal))),
+                json!({"admitted": false, "reasons": ["memory"], "runningMemoryMiB": 5, "totalMemoryMiB": 9}),
+            ),
+            (
+                Some(Err("why".into())),
+                json!({
+                    "admitted": null, "reasons": [], "runningMemoryMiB": null, "totalMemoryMiB": null,
+                    "error": "notChecked", "reason": "why", "lastCheckedMs": 7,
+                }),
+            ),
+        ] {
+            assert_eq!(wake(web, outlook.as_ref()), expected);
+        }
+        assert!(wake(web, None)["reason"].as_str().unwrap().contains("in time"));
+
         let row = async || status(&context, &openers, None).await.unwrap();
         let limits = json!({
             "memoryReserveMiB": 0, "memoryPressure": "critical", "maxLoadPerCpu": null, "minBatteryPercent": 0,

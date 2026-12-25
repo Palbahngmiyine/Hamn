@@ -195,6 +195,9 @@ pub struct Outcome {
     pub out_of_memory: Option<bool>,
     pub listening_ports: Option<Vec<u16>>,
     pub refusal: Option<serde_json::Value>,
+    /// When the memory was last measured for a wake that was then admitted or
+    /// refused, also an earlier one.
+    pub judged_ms: Option<i64>,
     pub failures: u32,
     pub last_failure_ms: Option<i64>,
     /// `Start::token` that this answers.

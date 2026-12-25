@@ -1469,7 +1469,8 @@ fn service_detail(row: &Value, rows: &[Value]) -> String {
     } else if row["wake"]["admitted"] == true {
         add("Wake", format!("{} has room for it now", if container { "this computer" } else { "the Mac" }));
     } else if row["wake"]["error"] == "notChecked" {
-        add("Wake", "whether there is room for it is looked at when it starts".into());
+        let why = text(&row["wake"]["reason"]).map(|why| format!("; now it was not, since {why}")).unwrap_or_default();
+        add("Wake", format!("whether there is room for it is looked at when it starts{why}"));
     }
     let left: Vec<_> = row["left"]["containers"].as_array().into_iter().flatten().filter_map(text).collect();
     if !left.is_empty() {

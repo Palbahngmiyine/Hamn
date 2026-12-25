@@ -139,6 +139,7 @@ struct Driver<'a> {
     refusals: TaskTracker,
     /// Failures in a row and the time of the last, as the file has them.
     history: (u32, Option<i64>),
+    judged_ms: Option<i64>,
     stop: CancellationToken,
     exit: bool,
     given_up: bool,
@@ -178,6 +179,7 @@ pub async fn run(
         outcome: Outcome::default(),
         refusals: TaskTracker::new(),
         history: (0, None),
+        judged_ms: None,
         stop: stop.clone(),
         exit: false,
         given_up: false,
@@ -186,10 +188,11 @@ pub async fn run(
         driver.context.service().read::<Start>(Record::Start).ok().flatten().map(|start| start.token);
     // A `vm start` begins without a history, once: the record of one that was
     // killed stays, and its token is in the outcome then.
-    if let Ok(Some(last)) = driver.context.service().read::<Outcome>(Record::Outcome)
-        && (driver.outcome.token.is_none() || driver.outcome.token == last.token)
-    {
-        driver.history = (last.failures, last.last_failure_ms);
+    if let Ok(Some(last)) = driver.context.service().read::<Outcome>(Record::Outcome) {
+        driver.judged_ms = last.judged_ms;
+        if driver.outcome.token.is_none() || driver.outcome.token == last.token {
+            driver.history = (last.failures, last.last_failure_ms);
+        }
     }
     let (mut listen, mut deadline, mut stopping, mut released) = (Listening::Leave, None, false, true);
     let mut open = 0;
@@ -397,10 +400,12 @@ impl Driver<'_> {
                     Event { idle_ms, ..EventType::Prepared.into() }
                 }
                 Done::Admitted(Ok(Ok(promise))) => {
+                    self.judged_ms = Some(clock::wall_ms());
                     self.promise = Some(promise);
                     EventType::Admitted.into()
                 }
                 Done::Admitted(Ok(Err(refusal))) => {
+                    self.judged_ms = Some(clock::wall_ms());
                     self.outcome.message = Some(admission::sentence(&refusal));
                     self.outcome.refusal = Some(refusal);
                     EventType::Refused.into()
@@ -531,7 +536,7 @@ impl Driver<'_> {
         }
         .into();
         outcome.reason = word(output.reason).map(str::to_owned);
-        outcome.time_ms = clock::wall_ms();
+        (outcome.time_ms, outcome.judged_ms) = (clock::wall_ms(), self.judged_ms);
         // `None`: the history in the file stays, so it is written again.
         if let Some(failures) = output.failures {
             self.history = (failures, (failures > 0).then_some(outcome.time_ms));
