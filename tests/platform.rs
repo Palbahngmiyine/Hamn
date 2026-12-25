@@ -54,7 +54,9 @@ mod platform {
         for (args, code) in [
             (&["service-host"][..], 0),
             (&["--headless", "vm", "logs", "--profile", "web"], 1),
-            (&["--headless", "vm", "delete", "--profile", "web", "--yes"], 1),
+            // As on macOS, for scripts that clean up; on Windows the name can be
+            // that of a distribution, which Hamn does not delete.
+            (&["--headless", "vm", "delete", "--profile", "web", "--yes"], i32::from(cfg!(windows))),
             (&["--headless", "vm", "schema"], 0),
         ] {
             let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hamn"));
