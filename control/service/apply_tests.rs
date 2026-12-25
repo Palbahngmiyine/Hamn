@@ -1745,6 +1745,49 @@ async fn a_registration_that_fails_after_the_old_container_says_that_it_is_gone(
     let runs = (removal..=last).flat_map(|nth| [(nth, When::Before), (nth, When::After)]).skip(1);
     stream::iter(runs).map(run).buffer_unordered(8).collect::<Vec<_>>().await;
 }
+/// The engine fails again when what is left is looked for: then nobody knows whether
+/// the old container is there, once its removal can have begun.
+#[tokio::test]
+async fn a_registration_that_cannot_look_says_that_the_old_container_may_be_gone() {
+    const LISTS: &str = "GET /containers/json";
+    let run = async |label: &str, faults: &[(&str, usize, How)]| {
+        let bench = Bench::new(&format!("a-look-{label}")).await;
+        bench.engine.image("other", FakeImage { user: "7".into(), ..FakeImage::default() });
+        applied(&bench, &file(DATA)).await.unwrap();
+        let name = containers(&bench).remove(0);
+        forgotten(&bench).await.unwrap();
+        let next = file(DATA).replace("reference: app", "reference: other");
+        let asked = bench.engine.requests().len();
+        for (request, nth, how) in faults {
+            bench.engine.fail(request, *nth, When::After, how.clone());
+        }
+        let told = applied(&bench, &next).await.map_err(|failure| warnings(&failure.details.unwrap_or_default()));
+        let requests = bench.engine.requests()[asked..].to_vec();
+        bench.engine.mend();
+        if told.is_err() {
+            applied(&bench, &next).await.unwrap_or_else(|failure| panic!("{label}: {}", failure.message));
+        }
+        (told.map(drop), name.trim_start_matches('/').to_owned(), requests)
+    };
+    let (_, _, requests) = run("all", &[]).await;
+    let tag = 1 + requests.iter().position(|one| one.contains("/tag?repo=hamn-service")).unwrap();
+    let removal = tag + 1 + requests[tag..].iter().position(|one| one.starts_with("DELETE /containers/")).unwrap();
+    for (nth, may_be_gone) in [(tag, false), (removal, true)] {
+        let first = ("", nth, How::Status(500, "no space left"));
+        let lists = |requests: &[String]| requests.iter().filter(|one| one.starts_with(LISTS)).count();
+        let (_, _, requests) = run(&format!("{nth}"), std::slice::from_ref(&first)).await;
+        let (before, all) = (lists(&requests[..nth]), lists(&requests));
+        assert!(all > before + 1, "{requests:#?}");
+        // That of the first look, and that of the last one.
+        for list in [before + 1, all] {
+            let faults = [first.clone(), (LISTS, list, How::Answer(b"no JSON".into()))];
+            let (told, name, _) = run(&format!("{nth}-{list}"), &faults).await;
+            let told = told.unwrap_err();
+            assert_eq!(told.contains(&format!("container {name}")), may_be_gone, "{nth}, list {list}: {told}");
+            assert_eq!(told.contains("may be removed"), may_be_gone, "{nth}, list {list}: {told}");
+        }
+    }
+}
 /// It can have written data.
 #[tokio::test]
 async fn a_first_start_that_loses_its_room_removes_nothing_that_ran() {

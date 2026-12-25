@@ -654,7 +654,7 @@ impl Work<'_> {
         } else {
             service.update_holdings(|holdings| holdings.place = first.place)?;
         }
-        let (mut replaces, mut tags, mut earlier) = (false, false, Vec::new());
+        let (mut replaces, mut sweeps, mut tags, mut earlier) = (false, false, false, Vec::new());
         let made = async {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
@@ -666,6 +666,7 @@ impl Work<'_> {
             tags = there.as_ref().is_none_or(|there| there.id != next.spec.image_id);
             // Before the sweep: an earlier tag can be the last name of this image.
             self.tag(next, there).await?;
+            sweeps = true;
             objects::sweep(engine, service, Some(&next.spec), &mut told.left).await?;
             replaces = true;
             self.make(&site, next, told).await?;
@@ -699,16 +700,21 @@ impl Work<'_> {
         };
         let undone = async {
             let (known, within) = ([next.spec.number.clone()], Duration::from_secs(40));
-            objects::quiet(engine, service, &known, Probes::Remove, GRACE, within)
-                .await
-                .map_err(|fault| fault.failure("stop what was made"))?;
-            let there = objects::own(engine, service).await?;
-            let is_there = |id: &str| there.iter().any(|(container, _)| container.id == id);
-            // The sweep can have failed after them.
-            told.left.extend(earlier.iter().filter(|(container, _)| !is_there(&container.id)).map(|(container, _)| {
+            let there = match objects::quiet(engine, service, &known, Probes::Remove, GRACE, within).await {
+                Ok(_) => objects::own(engine, service).await,
+                Err(fault) => Err(fault.failure("stop what was made")),
+            };
+            // The sweep can have failed after them, or the engine since then.
+            let (is_there, removed) = match &there {
+                Ok(there) => (there.iter().map(|(container, _)| container.id.as_str()).collect(), "is removed"),
+                Err(_) => (Vec::new(), "may be removed"),
+            };
+            let gone = earlier.iter().filter(|(container, _)| sweeps && !is_there.contains(&container.id.as_str()));
+            told.left.extend(gone.map(|(container, _)| {
                 let name = container.name.trim_start_matches('/');
-                format!("container {name}, which an earlier registration of service {} left, is removed, with the files that were only in it", service.name)
+                format!("container {name}, which an earlier registration of service {} left, {removed}, with the files that were only in it", service.name)
             }));
+            let there = there?;
             if replaces {
                 return objects::remove_all(engine, service, false, &mut told.left).await;
             }
