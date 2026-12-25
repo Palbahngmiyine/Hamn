@@ -99,8 +99,9 @@ pub(super) async fn call_control(
         return services(request, cancel, events).await;
     }
     match operation.as_str() {
-        // What `vm delete --forget` has left has no folder any more.
-        "vm delete" if request.purge && is_a_name_for_a_service(request)? => services(request, cancel, events).await,
+        // What `vm delete --forget` has left has no folder any more, and a name that
+        // nobody has is no failure.
+        "vm delete" if is_a_name_for_a_service(request)? => services(request, cancel, events).await,
         "vm delete" | "vm reset" => Err(distributions::no_service(&operation, profile(request)?)),
         "vm start" => start(request, deadline, cancel).await,
         "vm stop" => stop(request, deadline, cancel).await,

@@ -395,6 +395,32 @@ mod tests {
         }
     }
 
+    /// As on macOS and Linux, unless the answer could be taken for the end of a
+    /// distribution (requirement 15.4).
+    #[tokio::test]
+    async fn a_delete_of_a_name_that_nobody_has_is_no_failure() {
+        let (bench, wsl) = Bench::in_wsl("d-nobody").await;
+        let delete = async |name: &str| {
+            let request = crate::model::Request {
+                words: vec!["vm".into(), "delete".into()],
+                profile: Some(name.into()),
+                yes: true,
+                timeout: 60,
+                ..Default::default()
+            };
+            let (store, engines, cancel) = (bench.store.clone(), bench.engines.clone(), CancellationToken::new());
+            Box::pin(commands::answer(store, &engines, &bench.openers, &request, &cancel, None)).await
+        };
+        assert_eq!(delete("web").await.unwrap(), json!({"deleted": true}));
+        let failure = delete("ubuntu").await.unwrap_err();
+        assert_eq!((failure.code.as_str(), failure.message.contains("none is named Ubuntu")), ("notFound", true));
+        wsl.fails(true);
+        let answer = delete("ubuntu").await.unwrap();
+        assert!(answer["warnings"][0].as_str().unwrap().contains("none was removed"), "{answer}");
+        assert!(wsl.asked.lock().unwrap().iter().all(|asked| asked.starts_with("--list")));
+        assert!(!bench.store.service("web").unwrap().dir().exists());
+    }
+
     /// Requirement 15.4: the command is the service's, and says so.
     #[tokio::test]
     async fn a_distribution_that_came_later_is_told() {

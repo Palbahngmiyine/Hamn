@@ -118,7 +118,7 @@ async fn obey(
     if !there {
         return match operation.as_str() {
             "vm delete" if request.purge => absent(&context).await,
-            "vm delete" if !request.forget => Ok(json!({"deleted": true})),
+            "vm delete" if !request.forget => nothing_to_delete(&context).await,
             "vm reset" | "vm start" if service.is_deleted()? => Err(Failure::new(
                 "notFound",
                 format!("service {name} is deleted; vm apply with its definition brings it back, with its data volume"),
@@ -482,6 +482,25 @@ async fn absent(context: &Context) -> Result<Value> {
         Err(unknown) => json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [unknown]}),
     };
     apply::warn(&mut answer, unasked.into_iter().collect());
+    Ok(answer)
+}
+/// `vm delete` of a name that no service has. A distribution of this name is there
+/// and stays, so then it is a failure (requirement 15.4).
+async fn nothing_to_delete(context: &Context) -> Result<Value> {
+    let mut answer = json!({"deleted": true});
+    if context.store.system == System::Windows {
+        match context.engines.windows.distributions().await {
+            Ok(found) => {
+                if let Some(named) = wsl::namesake(&context.name, &found) {
+                    return Err(distributions::no_service("vm delete", &named.name));
+                }
+            }
+            Err(failure) => {
+                let told = format!("whether a WSL distribution has this name is not known, and none was removed: {}", failure.message);
+                apply::warn(&mut answer, vec![told]);
+            }
+        }
+    }
     Ok(answer)
 }
 /// A `vm delete` that waited for the command that took the folder away: a
