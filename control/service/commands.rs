@@ -162,6 +162,12 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     }
     let name = match Definition::parse(HOST, &definition) {
         Ok(definition) => definition.name().to_owned(),
+        Err(Error::Invalid(_)) if is_docker_vm(&definition) => {
+            return Err(Failure::new(
+                "unsupportedOnPlatform",
+                format!("{file} has kind: Profile, a Docker VM, which Hamn makes only on macOS; a service has kind: Service"),
+            ));
+        }
         Err(Error::Invalid(why) | Error::NotStorable(why)) => return Err(invalid(format!("{file}: {why}"))),
         Err(Error::NoMemory) => return Err(Failure::new("operationFailed", "out of memory")),
     };
@@ -170,6 +176,12 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     }
     let folder = path.parent().unwrap_or(&path).to_owned();
     Ok((apply::Request { definition, folder, dry_run: request.dry_run, start: request.start, until }, name))
+}
+
+/// Requirement 13.15. The parser of definitions refuses every other kind alike.
+fn is_docker_vm(definition: &[u8]) -> bool {
+    let root = serde_yaml::from_slice::<serde_yaml::Value>(definition);
+    root.is_ok_and(|root| root.get("kind").and_then(|kind| kind.as_str()) == Some("Profile"))
 }
 
 pub async fn start(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
@@ -624,6 +636,22 @@ mod tests {
             let failure = told(&home.store, &Openers::default(), &apply).await.unwrap_err();
             assert_eq!(failure.code, "invalidRequest", "{}", failure.message);
             assert_eq!(failure.details, Some(switch::details("definition")), "{text:?}");
+        }
+    }
+
+    /// Requirements 1.5 and 13.15.
+    #[tokio::test]
+    async fn a_docker_vm_cannot_be_registered_here() {
+        let home = TestHome::new("kind");
+        let file = home.path.join("web.yaml");
+        let apply = Request { file: Some(file.to_str().unwrap().into()), ..request("vm apply") };
+        for (kind, code) in [("Profile", "unsupportedOnPlatform"), ("'Profile'", "unsupportedOnPlatform"), ("Servce", "invalidRequest")] {
+            let text = format!("apiVersion: hamn/v1\nkind: {kind}\nmetadata: {{name: web}}\nspec: {{cpus: 2}}\n");
+            std::fs::write(&file, text).unwrap();
+            let failure = told(&home.store, &Openers::default(), &apply).await.unwrap_err();
+            assert_eq!(failure.code, code, "{kind}: {}", failure.message);
+            assert_eq!(failure.message.contains("only on macOS"), kind != "Servce", "{}", failure.message);
+            assert_eq!(failure.details, Some(switch::details("definition")));
         }
     }
 

@@ -426,6 +426,73 @@ async fn an_engine_that_is_off_is_not_started() {
     assert!(!context.service().dir().exists());
 }
 
+/// Requirement 12.10.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_example_can_be_registered_as_it_is() {
+    let bench = Bench::new("a-example").await;
+    bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+    let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap().join("example");
+    std::fs::create_dir_all(&folder).unwrap();
+    let schema = commands::schema(Host::Posix).unwrap();
+    let text = |member: &str| schema["example"][member].as_str().unwrap().to_owned();
+    std::fs::write(folder.join("Dockerfile"), text("dockerfile")).unwrap();
+    std::fs::write(folder.join("docker"), BUILDS).unwrap();
+    std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut context = bench.context("web");
+    context.engines.program = folder.join("docker").into();
+    let request = Request { folder, ..request(&text("definition")) };
+    let answer = apply(&context, &bench.openers, request, &CancellationToken::new(), None).await.unwrap();
+    assert_eq!(answer["action"], "create");
+    assert!(context.service().is_registered().unwrap());
+}
+
+/// Requirement 7.10: everything that makes a new container loses them, and so
+/// says also the dry run.
+#[tokio::test]
+async fn what_the_image_keeps_outside_of_data_is_told_with_every_change_that_loses_it() {
+    let bench = Bench::new("a-volumes").await;
+    bench.engine.image("app", FakeImage { volumes: vec!["/data/sub".into(), "/var/cache".into()], ..Default::default() });
+    let more = |lines: &str| file(&format!("{DATA}{lines}"));
+    for (text, is_new) in [
+        (more(""), true),
+        (more("").replace("memoryMiB: 128", "memoryMiB: 256"), false),
+        (more("  env: {A: c}\n"), true),
+    ] {
+        for answer in [looked(&bench, &text).await, applied(&bench, &text).await] {
+            let told = warnings(&answer.unwrap());
+            assert_eq!(told.contains("/var/cache (VOLUME)"), is_new, "{told}");
+            assert!(!told.contains("/data/sub"), "{told}");
+            if is_new {
+                says(&told, &["image, rootGiB, env, secretEnv, command, args, connects", "vm reset and vm delete"]);
+            }
+        }
+    }
+}
+
+/// Requirement 11.4: also without `listen`, and only where it is so.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn who_reaches_the_container_by_its_address_is_told() {
+    let boot = crate::service::clock::boot().unwrap();
+    let elsewhere = "00000000-0000-4000-8000-000000000002";
+    for (label, boot, rootless, is_reached) in [
+        ("a-ip", boot.as_str(), None, true),
+        ("a-ip-vm", elsewhere, None, false),
+        // Its networks are not those of the computer.
+        ("a-ip-less", boot.as_str(), Some(false), false),
+    ] {
+        let bench = Bench::new(label).await;
+        bench.engine.says("machine", &format!("boot_id {boot}\nmem_available_kib 1048576\n"), Some(0));
+        if let Some(reached) = rootless {
+            bench.engine.rootless(reached);
+            bench.engine.info("SecurityOptions", json!(["name=rootless"]));
+        }
+        let told = warnings(&applied(&bench, &file("")).await.unwrap());
+        assert_eq!(told.contains("connect to the container of service web by its IP address"), is_reached, "{label}: {told}");
+    }
+}
+
 /// Without the build nobody knows whether anything changes. Its check fails here
 /// for want of the Docker CLI, which is told and is no failure.
 #[tokio::test]

@@ -450,8 +450,8 @@ struct Next {
     /// It had a volume, and an empty one is all that it can get now, unless one is
     /// there that is not recorded.
     data_is_gone: bool,
-    /// `VOLUME`s of the image outside of the data volume.
-    unkept: Vec<String>,
+    /// The `VOLUME`s of the image.
+    volumes: Vec<String>,
 }
 /// What a change has to say besides its answer.
 #[derive(Default)]
@@ -584,7 +584,6 @@ impl Work<'_> {
     fn next(&self, definition: &Definition, chosen: &Chosen, change: Change, was_deleted: bool) -> Result<Next> {
         let image = &chosen.image;
         let spec = spec::spec(definition)?;
-        let kept = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
         Ok(Next {
             text: replace::text(definition)?,
             tag: self.service().names().image_tag(&image.id).ok_or_else(|| {
@@ -592,7 +591,7 @@ impl Work<'_> {
             })?,
             is_ours: chosen.is_ours,
             size_gib: definition.number(field("data.sizeGiB")),
-            unkept: image.volumes.iter().filter(kept).cloned().collect(),
+            volumes: image.volumes.clone(),
             change,
             was_deleted,
             data_is_gone: false,
@@ -780,16 +779,16 @@ impl Work<'_> {
             warnings.push(format!("the data volume {name} stays and is not used: the definition has no data"));
         }
         objects::create(&site, service, &next.spec).await?;
-        for folder in &next.unkept {
-            // The path comes from the image and goes to a terminal.
-            let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };
-            warnings.push(format!(
-                "the image keeps data in {shown} (VOLUME), which is lost with the container when the image changes, and at vm reset and vm delete; set data.mountPoint to keep it"
-            ));
-        }
+        warnings.extend(unkept(&next.volumes, &next.spec));
         if !next.spec.connects.is_empty() {
             warnings.push(format!(
                 "service {} cannot reach 169.254.169.254, where a cloud has its metadata, since it uses connects", service.name
+            ));
+        }
+        if site.kernel.here && !site.described.info.rootless {
+            warnings.push(format!(
+                "every user and program of this computer can connect to the container of service {} by its IP address, also without listen",
+                service.name
             ));
         }
         if !site.kernel.here {
@@ -847,6 +846,18 @@ impl Work<'_> {
             _ => failure,
         }
     }
+}
+/// Requirement 7.10, for a container that is made: the `volumes` of its image that
+/// `data` does not hold, and what makes the next one (row 12.18).
+pub fn unkept(volumes: &[String], spec: &Spec) -> impl Iterator<Item = String> {
+    let is_lost = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
+    volumes.iter().filter(is_lost).map(|folder| {
+        // The path comes from the image and goes to a terminal.
+        let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };
+        format!(
+            "the image keeps data in {shown} (VOLUME), which is lost with the container: when image, rootGiB, env, secretEnv, command, args, connects or the place of data changes, and at vm reset and vm delete; set data.mountPoint to keep it"
+        )
+    })
 }
 /// Requirement 6.7, whatever the registration changes.
 pub fn shown_by_inspect(spec: &Spec) -> Option<String> {
