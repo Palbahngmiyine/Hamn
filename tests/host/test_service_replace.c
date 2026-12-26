@@ -291,6 +291,18 @@ int unlink(const char *path)
     return unlinkat(AT_FDCWD, path, 0);
 }
 
+#define LOOK_AT_PLIST "a look at the property list"
+
+/* Counts as a step only for a case that asks for it. */
+int lstat(const char *path, struct stat *status)
+{
+    const char *name = strrchr(path, '/');
+    if (steps.only && strcmp(steps.only, LOOK_AT_PLIST) == 0 && name &&
+        strcmp(name, "/service.plist") == 0)
+        (void)step(LOOK_AT_PLIST);
+    return fstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW);
+}
+
 /* ---- Commands ---- */
 
 static unsigned remaining = 600;
@@ -1946,6 +1958,29 @@ static void the_last_failed_start_leaves_nothing_registered(void)
             !there(job("web").login_plist));
 }
 
+/* The Mac had no room for the first vm start, whose process stays a while. The
+ * second one restarts it when the first is about to end the registration. */
+static void a_failed_start_leaves_the_next_one_alone(void)
+{
+    begin_with_one(STATE_STOPPED);
+    plan("one", "refused");
+    /* After its own registration it looks again to undo that. */
+    stand_before(LOOK_AT_PLIST, NULL, 2);
+    steps.until = "look";
+    pid_t first = begin_standing(run_start_with_steps);
+    wait_for(at("step"), 1);
+    plan("one", "ready");
+    put(at("kickstart-waits"), "");
+    pid_t second = begin(run_start, "web");
+    wait_for(at("kickstart-stands"), 1);
+    put(at("look"), "");
+    put(at("go"), "");
+    REQUIRE(finish(first) == REFUSED && strstr(why, "no room"));
+    REQUIRE(finish(second) == OK);
+    REQUIRE(is_awake() && registered("web") && listed("web") &&
+            there(HAMN("web/service.plist")));
+}
+
 /* A vm start after the stop that ended the start is the last word, unless it
  * fails. */
 static void a_start_after_the_stop_counts_if_it_succeeds(void)
@@ -2568,6 +2603,7 @@ static const struct world_case cases[] = {
     CASE(the_undoing_of_another_start_is_no_stop),
     CASE(the_undoing_before_the_look_for_a_result_is_no_stop),
     CASE(the_last_failed_start_leaves_nothing_registered),
+    CASE(a_failed_start_leaves_the_next_one_alone),
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
     CASE(an_answer_during_a_reset_counts),
