@@ -1761,10 +1761,20 @@ static void test_dhcp_lease(void)
     CHECK(now == start + day && broadcasts > 0 && unicasts > 0);
     CHECK(out.send && dhcp.state == DHCP_SELECTING);
 
-    /* A refusal ends the lease at once. */
+    /* A refusal ends the lease at once, but only a whole one. */
     bind_client(&dhcp, start, 86400);
     dhcp_expire(&dhcp, start + day / 2, &out);
     reply = answer(out.packet, 6, 0, 0);
+    const struct dhcp before = dhcp;
+    for (size_t length = 0; length < reply.length; length++) {
+        dhcp_receive(&dhcp, reply.bytes, length, start + day / 2, &out);
+        CHECK(!out.lost && !out.send && !out.bound &&
+              dhcp.state == before.state && dhcp.deadline == before.deadline);
+    }
+    struct reply nameless = reply;
+    memset(nameless.bytes + 240 + 3, 0, 6); /* padding for the server */
+    dhcp_receive(&dhcp, nameless.bytes, nameless.length, start + day / 2, &out);
+    CHECK(!out.lost && dhcp.state == before.state);
     dhcp_receive(&dhcp, reply.bytes, reply.length, start + day / 2, &out);
     CHECK(out.lost && out.send && dhcp.state == DHCP_SELECTING);
 
@@ -1811,8 +1821,8 @@ static void test_dhcp_refusals(void)
         CHECK(!out.send && !out.bound && !out.lost &&
               dhcp.state == DHCP_SELECTING);
     }
-    /* Cut anywhere before the last needed option, it is no offer. */
-    for (size_t length = 0; length < 240 + 3 + 6 + 6 + 6; length++) {
+    /* Cut anywhere, it is no offer. */
+    for (size_t length = 0; length < good.length; length++) {
         uint8_t *exact = malloc(length ? length : 1);
         memcpy(exact, good.bytes, length);
         dhcp_receive(&dhcp, exact, length, 0, &out);
