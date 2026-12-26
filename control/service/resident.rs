@@ -380,6 +380,8 @@ async fn cleaned(context: &Context) -> bool {
         Ok(Err(failure)) => failure.message,
         Err(_) => "the engine took more than 60 s".into(),
     };
+    // An engine can repeat what it was given.
+    let failure = switch::without_secrets(context.service(), &failure);
     eprintln!("hamn: clean up service {}: {failure}", context.name);
     false
 }

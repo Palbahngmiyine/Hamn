@@ -13,6 +13,7 @@ use super::{
     policy::Listen,
     spec::Spec,
     store::{LockName, Service, Store},
+    switch,
     wake::{self, Context},
 };
 #[cfg(unix)]
@@ -22,7 +23,6 @@ use super::{
     listener::Listener,
     modes::told_to_stop,
     resident::Command,
-    switch,
 };
 use crate::model::{Failure, Result};
 #[cfg(unix)]
@@ -731,12 +731,16 @@ pub fn service_clean(name: &str) -> i32 {
         let context = context(name)?;
         let lifecycle = context.store.try_lock(LockName::Lifecycle(name.to_owned()))?;
         let probes = if lifecycle.is_some() { Probes::Remove } else { Probes::Leave };
-        let cleaned = wake::clean(&context, GRACE, Duration::from_secs(15), probes);
-        match tokio::time::timeout(Duration::from_secs(20), cleaned).await {
-            Ok(cleaned) => cleaned.map(|()| 0),
-            Err(_) => Err(failed(&format!("clean up service {name}"), "the engine took more than 20 s")),
-        }
+        clean(&context, probes).await.map(|()| 0)
     })
+}
+async fn clean(context: &Context, probes: Probes) -> Result<()> {
+    let cleaned = wake::clean(context, GRACE, Duration::from_secs(15), probes);
+    let cleaned = tokio::time::timeout(Duration::from_secs(20), cleaned).await;
+    let cleaned = cleaned
+        .unwrap_or_else(|_| Err(failed(&format!("clean up service {}", context.name), "the engine took more than 20 s")));
+    // An engine can repeat what it was given, and the journal keeps it.
+    cleaned.map_err(|failure| Failure { message: switch::without_secrets(context.service(), &failure.message), ..failure })
 }
 fn context(name: &str) -> Result<Context> {
     let store = Arc::new(Store::open()?);
@@ -1195,6 +1199,23 @@ Unit=hamn-0a1b-web.socket
         assert!(both("--system").holds(&socket).await.unwrap());
         assert!(!both("--none").holds(&socket).await.unwrap());
         assert_eq!(*asked.lock().unwrap(), ["--system", "--user", "--system", "--system", "--user"]);
+    }
+
+    /// Requirement 12.13: it is written to the journal.
+    #[tokio::test]
+    async fn a_failed_clean_up_says_no_secret() {
+        use crate::service::{
+            fake_engine::{How, When},
+            wake::bench::Bench,
+        };
+        let (bench, _) = Bench::on("s-secret").await;
+        let service = bench.store.service("web").unwrap();
+        let config = String::from_utf8(fs::read(service.dir().join("config.yaml")).unwrap()).unwrap();
+        let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+        service.set_config(&config.replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk")).unwrap();
+        bench.engine.fail("GET /", 1, When::Before, How::Status(500, "no hunter2 today"));
+        let failure = clean(&bench.context("web"), Probes::Leave).await.unwrap_err();
+        assert!(failure.message.contains("today") && !failure.message.contains("hunter2"), "{}", failure.message);
     }
     const RUNTIME: [&str; 3] = ["run/hamn-H-web-reopen.timer", "run/hamn-H-web.service", "run/hamn-H-web.socket"];
 
