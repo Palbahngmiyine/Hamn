@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -156,6 +157,8 @@ struct router {
     volatile int sourced;      /* first requests that claimed an address */
     volatile uint32_t seconds;
     volatile uint8_t host;
+    volatile uint8_t dns;      /* 0: the same as host */
+    volatile uint8_t gateway;  /* network 10.GATEWAY.0.0 has it */
 };
 
 static size_t option(uint8_t *at, uint8_t code, const void *value, uint8_t size)
@@ -206,7 +209,9 @@ static void route(struct router *router)
             continue;
         uint32_t seconds = htonl(router->seconds);
         uint8_t type = kind == 1 ? 2 : 5;
-        uint8_t dns[4] = { 10, 77, 0, router->host };
+        uint8_t dns[4] = { 10, 77, 0, router->dns ? router->dns
+                                                  : router->host };
+        const uint8_t gateway[4] = { 10, router->gateway, 0, 1 };
         size_t at = 240;
         packet[0] = 2;
         memcpy(packet + 16, self, 3);
@@ -215,7 +220,7 @@ static void route(struct router *router)
         at += option(packet + at, 54, self, 4);
         at += option(packet + at, 51, &seconds, 4);
         at += option(packet + at, 1, mask, 4);
-        at += option(packet + at, 3, self, 4);
+        at += option(packet + at, 3, gateway, 4);
         at += option(packet + at, 6, dns, 4);
         packet[at++] = 255;
         sendto(fd, packet, at, 0, (struct sockaddr *)&all, sizeof(all));
@@ -312,6 +317,7 @@ static void guest_prepare(struct guest *guest, const char *name)
     must(guest->router != MAP_FAILED && pipe2(go, O_CLOEXEC) == 0, "guest");
     guest->router->seconds = 3600;
     guest->router->host = 9;
+    guest->router->gateway = 77;
     guest->go = go[1];
     fflush(NULL);
     guest->pid = (pid_t)syscall(SYS_clone,
@@ -1150,6 +1156,60 @@ static void test_lease(void)
     guest_end(&g);
 }
 
+/* COMMAND in the guest's network until it says WANT, or in vain. */
+static int comes_to_say(const struct guest *guest, const char *command,
+                        const char *want)
+{
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (now_ms() < deadline) {
+        if (strstr(in_guest_network(guest, command), want))
+            return 1;
+        poll(NULL, 0, 20);
+    }
+    return 0;
+}
+
+static int resolver_comes_to_say(const struct guest *guest, const char *want)
+{
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (now_ms() < deadline) {
+        if (strcmp(guest_file(guest, "files/resolv.conf"), want) == 0)
+            return 1;
+        poll(NULL, 0, 5);
+    }
+    return 0;
+}
+
+/* A renewal that brings something new, which cannot be set at that moment. */
+static void test_failed_renewal(void)
+{
+    struct guest g;
+    guest_prepare(&g, "a new route or name server that cannot be set at once");
+    g.router->seconds = 4;
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
+    /* The kernel refuses a gateway that no address of the device reaches. */
+    g.router->gateway = 88;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (!strstr(guest_file(&g, "host/kernel"), "set the network address") &&
+           now_ms() < deadline)
+        poll(NULL, 0, 20);
+    CHECK(strstr(guest_file(&g, "host/kernel"), "set the network address"));
+    in_guest_network(&g, "ip addr add 10.88.0.9/24 dev eth0");
+    CHECK(comes_to_say(&g, "ip route show default",
+                       "default via 10.88.0.1 dev eth0"));
+    /* A file system without room does not take the servers. */
+    struct rlimit none = { 0, RLIM_INFINITY }, before;
+    must(prlimit(g.pid, RLIMIT_FSIZE, &none, &before) == 0, "prlimit");
+    g.router->dns = 53;
+    CHECK(resolver_comes_to_say(&g, ""));
+    must(prlimit(g.pid, RLIMIT_FSIZE, &before, NULL) == 0, "prlimit");
+    CHECK(resolver_comes_to_say(&g, "nameserver 10.77.0.53\n"));
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
 static void test_data(void)
 {
     static const struct {
@@ -1852,6 +1912,7 @@ int main(int argc, char **argv)
     test_unreadable_users();
     test_orphans();
     test_lease();
+    test_failed_renewal();
     test_data();
     test_hostile_image();
     test_targets();

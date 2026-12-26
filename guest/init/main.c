@@ -134,6 +134,8 @@ static struct {
     struct watch dhcp_watch;
     struct dhcp_lease lease;   /* what the device has */
     int addressed;             /* the device has it now */
+    int half_configured;       /* it, or its route, could not be set */
+    int servers_unwritten;     /* resolv.conf does not have its servers */
     int64_t network_deadline;
 
     char cgroup[256];
@@ -781,8 +783,12 @@ static void take_lease(const struct dhcp_lease *lease)
     int first = app.phase == PHASE_BOOTING;
     int new_servers = app.lease.dns_count != lease->dns_count ||
                       memcmp(app.lease.dns, lease->dns, sizeof(lease->dns));
-    if (!app.addressed || !same_configuration(&app.lease, lease)) {
-        if (link_configure(platform_network_device, lease) != 0) {
+    /* What fails while the service runs is tried again at the next renewal. */
+    if (!app.addressed || app.half_configured ||
+        !same_configuration(&app.lease, lease)) {
+        app.half_configured =
+            link_configure(platform_network_device, lease) != 0;
+        if (app.half_configured) {
             if (first)
                 fail_errno(FAILED_NETWORK, "set the network address");
             log_error("set the network address");
@@ -792,10 +798,13 @@ static void take_lease(const struct dhcp_lease *lease)
     app.addressed = 1;
     app.network_deadline = NEVER;
     /* Unchanged servers are not written again: the service may edit the file. */
-    if ((first || new_servers) && write_resolver() != 0) {
-        if (first)
-            fail_errno(FAILED_NETWORK, "write resolv.conf");
-        log_error("write resolv.conf");
+    if (first || new_servers || app.servers_unwritten) {
+        app.servers_unwritten = write_resolver() != 0;
+        if (app.servers_unwritten) {
+            if (first)
+                fail_errno(FAILED_NETWORK, "write resolv.conf");
+            log_error("write resolv.conf");
+        }
     }
 }
 
