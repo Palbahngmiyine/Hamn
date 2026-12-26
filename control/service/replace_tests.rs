@@ -527,6 +527,25 @@ async fn start_does_not_wait() {
     assert_eq!(two.seen(), ("8".into(), true));
 }
 
+/// A `vm stop` that comes on the way back and is killed before it stopped anything.
+#[tokio::test]
+async fn what_is_told_as_stopped_is_stopped() {
+    let two = Two::new("r-stop-killed", Before::Awake).await;
+    two.bench.engine.app(App { ready_after: Some(Duration::from_secs(1)), ..App::default() });
+    let stop = async {
+        two.begins().await;
+        until("the way back", async || two.service().config().unwrap().as_ref() == Some(&two.first) && two.bench.container("web").0).await;
+        note(two.service(), "vm stop", "stopping").unwrap();
+    };
+    let never = CancellationToken::new();
+    let (went, ()) = tokio::join!(two.replace(8, false, LONG, &never), stop);
+    let (_, previous_running, failure) = back(went);
+    assert_eq!(previous_running, Some(false));
+    assert!(failure.message.contains("is back and stopped, as vm stop asked"), "{}", failure.message);
+    assert_eq!(two.seen(), ("7".into(), false));
+    assert!(client(two.web).await.is_err(), "its address is open");
+}
+
 /// What a user can do after a `vm apply --start` was killed. The version that
 /// answered last, with its container, is there until another one has answered.
 async fn after_a_kill(point: Point, act: &str) {

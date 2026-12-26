@@ -336,7 +336,12 @@ impl Way {
             Before::Awake => Purpose::Replace { stopped_ms },
         };
         let how = match switch::bring_up(context, openers, purpose, &self.settings, &never).await {
-            _ if is_stopped() => AS_ASKED,
+            // That stop can still be under way, or have been killed: only an end of
+            // its own tells that nothing runs.
+            _ if is_stopped() => {
+                switch::end(context, openers, &never).await?;
+                AS_ASKED
+            }
             Ok(_) if self.before == Before::Awake => (Some(true), "is back and answers"),
             // Nothing waited for one that never sleeps.
             Ok(started) if started.launched => {
