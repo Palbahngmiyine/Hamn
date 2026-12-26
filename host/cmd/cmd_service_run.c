@@ -155,6 +155,14 @@ static void end_registration(const struct service_job *job)
     vm_lifecycle_lock_release(&lock);
 }
 
+/* Not a link to one: that leads to the files of something else. */
+static int is_folder(const char *dir)
+{
+    struct stat status;
+    return lstat(dir, &status) == 0 && S_ISDIR(status.st_mode) &&
+           status.st_uid == geteuid();
+}
+
 static int is_deleted(const char *dir)
 {
     char path[PROFILE_PATH_CAP + sizeof("/deleted")];
@@ -219,6 +227,11 @@ static int read_service(const char *name, struct service_definition *definition,
         snprintf(definition->dir, sizeof(definition->dir), "%.*s/%s",
                  (int)(sizeof(definition->dir) - PROFILE_NAME_CAP - 2), root,
                  name);
+        if (!is_folder(definition->dir)) {
+            logmsg("service-run: cannot run %s: %s", name, reason);
+            linger_until(awake_ms() + SERVICE_RUN_LINGER_MS);
+            return 0;
+        }
     }
     return !is_deleted(definition->dir);
 }

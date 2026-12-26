@@ -1416,6 +1416,24 @@ static void a_log_that_is_another_file_is_left_alone(void)
     }
 }
 
+/* Behind a link are the files of somebody else, another service perhaps. */
+static void a_link_in_place_of_the_folder_is_not_followed(void)
+{
+    char token[SERVICE_START_TOKEN_CAP], other[PATH_MAX];
+    begin("a link in place of the folder");
+    CHECK(service_start_request_write(at(""), token) == 0);
+    snprintf(other, sizeof(other), "%s/.hamn/other", home);
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof(folder), "%s/.hamn/web", home);
+    CHECK(rename(folder, other) == 0 && symlink("other", folder) == 0);
+    uint64_t start = awake_ms();
+    launch(0, DEFAULT_LIMITS);
+    await_exit(0);
+    CHECK(awake_ms() - start >= 500); /* SERVICE_RUN_LINGER_MS */
+    CHECK(!process.count && exists("service-start.json") &&
+          !exists("service-result.json"));
+}
+
 static void a_disk_in_use_is_waited_for(void)
 {
     begin("the disk of a killed owner is still open");
@@ -2427,6 +2445,7 @@ static const struct {
     CASE(failures_are_told_and_leave_nothing),
     CASE(what_is_wrong_on_disk_is_told),
     CASE(a_log_that_is_another_file_is_left_alone),
+    CASE(a_link_in_place_of_the_folder_is_not_followed),
     CASE(a_disk_in_use_is_waited_for),
     CASE(the_lock_is_waited_for),
     CASE(a_new_definition_gets_a_new_process),
