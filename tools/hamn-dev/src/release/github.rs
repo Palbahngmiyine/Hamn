@@ -8,7 +8,8 @@
 //! - `report-pr` says what the open release PR still needs: the repository's
 //!   approval policy holds the `pull_request` run for a PR the automatic token
 //!   opened, so a maintainer approves it before its checks report. With no
-//!   release PR at all it explains which repository setting withheld it.
+//!   release PR at all it explains which repository setting withheld it,
+//!   unless the branch left behind is a release already merged and published.
 //!
 //! An API, authentication or network failure is always an error, never
 //! "pending": a pending result must be proven by a 404 or a draft release.
@@ -138,10 +139,16 @@ pub fn complete_command(args: &[String]) -> Result<(), String> {
 }
 
 /// A release branch Release Please wrote but left without a pull request: one
-/// under its naming prefix that still holds commits `main` does not. A single
-/// repository setting lets the automatic token create pull requests, and with
-/// it off Release Please writes the branch and then fails, so no release can
-/// start until it is on. A merged branch that outlives its PR is not this.
+/// under its naming prefix whose head holds commits `main` does not and is not
+/// a release already merged and published. A single repository setting lets
+/// the automatic token create pull requests, and with it off Release Please
+/// writes the branch and then fails, so no release can start until it is on.
+///
+/// Release Please opens every release PR from the same branch, and the
+/// repository keeps merged branches. A merge commit leaves the branch inside
+/// `main`, but a squash merge copies its commit under a new hash, so the
+/// merged branch stays diverged from `main` until the next release rewrites
+/// it. `merged_and_published` tells that finished branch from a stranded one.
 fn stranded_release_branch(commands: &dyn Commands, repository: &str) -> Result<Option<String>, String> {
     let prefix = format!("heads/{RELEASE_BRANCH}");
     let listing = output(commands, "gh", &["api", &format!("repos/{repository}/git/matching-refs/{prefix}")])?;
@@ -152,17 +159,89 @@ fn stranded_release_branch(commands: &dyn Commands, repository: &str) -> Result<
         let Some(branch) = name.filter(|branch| is_branch(branch)) else {
             return Err("invalid release branch name".into());
         };
-        let comparison = output(commands, "gh", &["api", &format!("repos/{repository}/compare/main...{branch}")])?;
-        let comparison = parse(&comparison, "release branch comparison")?;
-        let status = comparison.get("status").and_then(Value::as_str);
-        match status.ok_or("release branch comparison is invalid")? {
-            // Merged, or holding nothing of its own left to merge.
-            "identical" | "behind" => continue,
-            "ahead" | "diverged" => return Ok(Some(branch.to_owned())),
-            other => return Err(format!("unexpected comparison status {other}")),
+        // Every later step reads this commit rather than the branch name, so a
+        // branch rewritten meanwhile cannot mix two heads into one answer.
+        let head = reference.get("object").and_then(|object| object.get("sha")).and_then(Value::as_str);
+        let Some(head) = head.filter(|head| is_hex(head, 40)) else {
+            return Err("invalid release branch head".into());
+        };
+        if !main_contains(commands, repository, head)? && !merged_and_published(commands, repository, branch, head)? {
+            return Ok(Some(branch.to_owned()));
         }
     }
     Ok(None)
+}
+
+/// Whether `main` contains `commit`: it is identical to or behind `main`, so
+/// it holds nothing of its own left to merge.
+fn main_contains(commands: &dyn Commands, repository: &str, commit: &str) -> Result<bool, String> {
+    let comparison = output(commands, "gh", &["api", &format!("repos/{repository}/compare/main...{commit}")])?;
+    let comparison = parse(&comparison, "comparison with main")?;
+    match comparison.get("status").and_then(Value::as_str).ok_or("comparison with main is invalid")? {
+        "identical" | "behind" => Ok(true),
+        "ahead" | "diverged" => Ok(false),
+        other => Err(format!("unexpected comparison status {other}")),
+    }
+}
+
+/// Whether the release branch at `head` is a release already finished: a PR
+/// merged into `main` from exactly this head, `main` contains that PR's merge
+/// commit, and the version this head carries is published, stable and
+/// immutable. Anything less is not proof, and an unreadable answer is an error
+/// rather than either verdict.
+fn merged_and_published(commands: &dyn Commands, repository: &str, branch: &str, head: &str) -> Result<bool, String> {
+    // The listing holds every earlier release PR from this reused branch too;
+    // only one whose head is this commit speaks for it.
+    let limit = 1000;
+    let listing = output(
+        commands,
+        "gh",
+        &[
+            "pr",
+            "list",
+            "--repo",
+            repository,
+            "--state",
+            "merged",
+            "--base",
+            "main",
+            "--head",
+            branch,
+            "--limit",
+            &limit.to_string(),
+            "--json",
+            "number,headRefOid,mergeCommit",
+        ],
+    )?;
+    let listing = parse(&listing, "merged release PR listing")?;
+    let listing =
+        listing.as_array().filter(|merged| merged.len() < limit).ok_or("merged release PR listing is incomplete")?;
+    let mut merged = None;
+    for pr in listing {
+        let number = pr.get("number").and_then(Value::as_u64).filter(|number| *number > 0);
+        let pr_head = pr.get("headRefOid").and_then(Value::as_str).filter(|oid| is_hex(oid, 40));
+        let merge = pr.get("mergeCommit").and_then(|commit| commit.get("oid")).and_then(Value::as_str);
+        let (Some(number), Some(pr_head), Some(merge)) = (number, pr_head, merge.filter(|oid| is_hex(oid, 40))) else {
+            return Err("invalid merged release PR identity".into());
+        };
+        if pr_head == head {
+            merged = Some((number, merge));
+        }
+    }
+    let Some((number, merge)) = merged else {
+        return Ok(false);
+    };
+    if !main_contains(commands, repository, merge)? {
+        return Ok(false);
+    }
+    // The workflow checks out only `main`, so `head` is read through the API.
+    let path = format!("repos/{repository}/contents/.release-please-manifest.json?ref={head}");
+    let manifest = output(commands, "gh", &["api", "-H", "Accept: application/vnd.github.raw+json", &path])?;
+    if !ready(commands, repository, &parse(&manifest, "release branch manifest")?)? {
+        return Ok(false);
+    }
+    println!("{branch} is release PR #{number}, merged into main and published.");
+    Ok(true)
 }
 
 /// Reports what the open release PR still needs, and returns its head branch.
