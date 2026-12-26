@@ -28,7 +28,7 @@ fn main() {
         // The first thread runs whole commands. Windows gives it 1 MiB unless
         // the program asks for more; macOS and Linux give it 8.
         if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
-            let is_msvc = env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc";
+            let is_msvc = env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|name| name == "msvc");
             println!("cargo:rustc-link-arg-bins={}", if is_msvc { "/STACK:8388608" } else { "-Wl,--stack,8388608" });
         }
         return;
