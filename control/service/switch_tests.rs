@@ -51,6 +51,19 @@ fn a_result_hides_a_secret_in_what_is_told_in_words_only() {
     assert_eq!((told.code.as_str(), told.message.as_str(), told.details), ("conflict", "a [redacted]", Some(hidden)));
 }
 
+/// A start that looks again for its opener goes through its targets again.
+#[test]
+fn what_the_first_round_did_for_the_targets_stays_told() {
+    let row = |name: &str, result: &'static str| (name.to_owned(), result, None);
+    let first = || vec![row("db", "ready"), row("cache", "registered"), row("mail", "failed")];
+    let now = vec![row("db", "unchanged"), row("cache", "failed"), row("mail", "ready"), row("log", "unchanged")];
+    let expected = [row("db", "ready"), row("cache", "failed"), row("mail", "ready"), row("log", "unchanged")];
+    assert_eq!(with_earlier(first(), now), expected);
+    // It was cancelled before it came to the others.
+    assert_eq!(with_earlier(first(), vec![row("db", "unchanged")]), first());
+    assert_eq!(with_earlier(Vec::new(), first()), first());
+}
+
 /// The codes and texts of `operation_finish` in host/core/operation.c.
 #[test]
 fn an_operation_that_ended_has_its_exit_code() {

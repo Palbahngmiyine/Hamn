@@ -48,12 +48,13 @@ pub enum Purpose {
         stopped_ms: Option<i64>,
     },
 }
+/// name, result, message: `unchanged`, `registered` (a connection wakes it),
+/// `ready`, `refused`, `failed`.
+type Target = (String, &'static str, Option<String>);
 pub struct Started {
     pub launched: bool,
     pub address: Option<String>,
-    /// name, result, message: `unchanged`, `registered` (a connection wakes it),
-    /// `ready`, `refused`, `failed`.
-    pub targets: Vec<(String, &'static str, Option<String>)>,
+    pub targets: Vec<Target>,
     pub warnings: Vec<String>,
 }
 
@@ -98,6 +99,7 @@ pub async fn bring_up(
     let (mut is_last, mut before) = (false, Vec::new());
     loop {
         let (targets, untold) = open_targets(context, openers, &opener, settings, cancel).await;
+        let targets = with_earlier(std::mem::take(&mut before), targets);
         let mut started = Started { launched: false, address: None, targets, warnings: Vec::new() };
         match untold {
             Some(failure) if failure.code == "cancelled" => return Err(started.beside(failure)),
@@ -111,7 +113,7 @@ pub async fn bring_up(
             Ok(true) => return Ok(started),
             // The targets have to be with the opener that it stays with.
             Ok(false) => match who_opens(context, openers).await {
-                Ok(again) => opener = again,
+                Ok(again) => (opener, before) = (again, started.targets),
                 Err(failure) => return Err(started.beside(failure)),
             },
             Err(failure) => return Err(started.beside(failure)),
@@ -120,6 +122,18 @@ pub async fn bring_up(
         // keep this start for ever.
         is_last = true;
     }
+}
+/// What became of the targets in two rounds: what the first one did stays told, also
+/// when the second had nothing left to do for it, or did not come to it.
+fn with_earlier(earlier: Vec<Target>, mut now: Vec<Target>) -> Vec<Target> {
+    for (at, first) in earlier.into_iter().enumerate() {
+        match now.iter_mut().find(|(name, ..)| *name == first.0) {
+            Some(again) if again.1 == "unchanged" => *again = first,
+            Some(_) => {}
+            None => now.insert(at.min(now.len()), first),
+        }
+    }
+    now
 }
 /// `bring_up` without the targets. Adds to `started`. `false`: the other kind has
 /// a run of this service now, and the service was left as it is. With `is_last`
@@ -409,7 +423,7 @@ async fn open_targets(
     opener: &Opener,
     settings: &Settings,
     cancel: &CancellationToken,
-) -> (Vec<(String, &'static str, Option<String>)>, Option<Failure>) {
+) -> (Vec<Target>, Option<Failure>) {
     let names = context.store.set().and_then(|set| set.targets(&context.name).map_err(wake::not_valid));
     let names = match names {
         Ok(names) => names,
@@ -729,7 +743,7 @@ fn address(listen: &Listen) -> String {
 async fn too_much_memory(
     context: &Context,
     spec: &Spec,
-    targets: &[(String, &'static str, Option<String>)],
+    targets: &[Target],
 ) -> Option<String> {
     if targets.is_empty() {
         return None;
