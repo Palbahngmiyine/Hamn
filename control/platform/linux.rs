@@ -80,8 +80,28 @@ mod tests {
         assert!(has_home(Some(OsStr::new("/dev/null/home"))));
     }
 
+    /// In a process with a home of its own: that of whoever runs the tests can
+    /// have services.
+    #[test]
+    fn linux_vm_list_is_empty() {
+        let home = std::env::temp_dir().join(format!("h-list-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "platform::linux::tests::child", "--ignored"]).env("HOME", &home).env(IS_CHILD, "1");
+        let output = child.output();
+        std::fs::remove_dir_all(&home).unwrap();
+        let output = output.unwrap();
+        let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+    }
+    const IS_CHILD: &str = "HAMN_LIST_TEST_IS_CHILD";
+    /// Only as the child of the test above.
     #[tokio::test]
-    async fn linux_vm_list_is_empty() {
+    #[ignore = "a part of linux_vm_list_is_empty"]
+    async fn child() {
+        if std::env::var_os(IS_CHILD).is_none() {
+            return;
+        }
         let request = Request {
             words: vec!["vm".into(), "list".into()],
             ..Default::default()

@@ -126,10 +126,15 @@ impl Drop for Live {
             for place in [Hidden, Here] {
                 let _ = self.begin(place, "stop", name).wait();
             }
+            // Of this home only: another one can have a service of this name.
+            // Without a record nothing was made.
+            let record = fs::read(self.home.join(".hamn").join(name).join("service-engine.json")).unwrap_or_default();
+            let record: Value = serde_json::from_slice(&record).unwrap_or_default();
+            let Some(home) = record["home"].as_str().filter(|home| !home.is_empty()) else { continue };
             let script = format!(
-                "docker rm -f -v $(docker ps -aq --filter 'name=\\.{name}\\.'); \
-                 docker network rm $(docker network ls -q --filter 'name=\\.{name}\\.'); \
-                 docker rmi $(docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' | grep -- '-{name}$')"
+                "docker rm -f -v $(docker ps -aq --filter 'name=^/?hamn\\.{home}\\.{name}\\.'); \
+                 docker network rm $(docker network ls -q --filter 'name=^hamn\\.{home}\\.{name}\\.'); \
+                 docker rmi $(docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' 'hamn-service/{home}' | grep -- '-{name}$')"
             );
             let _ = Command::new("sh").args(["-c", &script]).output();
         }

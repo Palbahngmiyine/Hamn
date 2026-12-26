@@ -372,6 +372,9 @@ impl Host {
             tokio::select! {
                 () = stop.cancelled() => break None,
                 () = self.answered.notified() => {}
+                // A command that was killed can have taken the last entry away
+                // and not said so.
+                () = sleep(AGAIN), if self.open.lock().unwrap().is_empty() => {}
             }
         };
         self.ending.cancel();
@@ -409,7 +412,7 @@ async fn keep(
     never_sleeps: bool,
     mut left: bool,
 ) {
-    let mut again = never_sleeps && !rests(&host.store, &context.name);
+    let mut again = never_sleeps;
     let mut looks_again = false;
     loop {
         if left {
@@ -429,15 +432,17 @@ async fn keep(
         while let Ok(poke) = pokes.try_recv() {
             again = matches!(poke, Poke::Wake);
         }
+        // `vm stop <distribution>` writes it down before it tells it. Only a
+        // connection takes it back here; a `vm start` has done so.
+        again = again && !rests(&host.store, &context.name);
         if !again {
             tokio::select! {
                 () = stop.cancelled() => return,
-                _ = listener.next(Listening::Watch) => {}
+                _ = listener.next(Listening::Watch) => wakes(&host.store, &context.name).await,
                 Some(poke) = pokes.recv() => if matches!(poke, Poke::Rest) { continue },
                 () = sleep(AGAIN), if looks_again => continue,
             }
         }
-        wakes(&host.store, &context.name).await;
         again = never_sleeps;
         let run = stop.child_token();
         let ended = driver::run(context.clone(), &mut listener, &host.limits, &status, &run);
@@ -462,6 +467,8 @@ async fn cleaned(context: &Context) -> Result<()> {
     let cleaned = timeout(Duration::from_secs(60), cleaned).await;
     cleaned
         .unwrap_or_else(|_| Err(Failure::new("operationFailed", "the engine took more than 60 s")))
+        // An engine can repeat what it was given.
+        .map_err(|failure| Failure { message: switch::without_secrets(context.service(), &failure.message), ..failure })
         .inspect_err(|failure| eprintln!("hamn: clean up service {}: {}", context.name, failure.message))
 }
 /// Whether to look again and again would keep a distribution on for nothing
@@ -475,7 +482,7 @@ fn would_keep_on(context: &Context, failure: &Failure) -> bool {
 fn rests(store: &Store, name: &str) -> bool {
     listed(store).is_ok_and(|list| list.open.get(name).is_some_and(|entry| entry.do_not_wake))
 }
-/// Clears it, when it is set: a connection or a `vm start` came.
+/// Clears it, when it is set: a connection came.
 async fn wakes(store: &Store, name: &str) {
     if !rests(store, name) {
         return;

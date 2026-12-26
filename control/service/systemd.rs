@@ -13,6 +13,7 @@ use super::{
     policy::Listen,
     spec::Spec,
     store::{LockName, Service, Store},
+    switch,
     wake::{self, Context},
 };
 #[cfg(unix)]
@@ -22,7 +23,6 @@ use super::{
     listener::Listener,
     modes::told_to_stop,
     resident::Command,
-    switch,
 };
 use crate::model::{Failure, Result};
 #[cfg(unix)]
@@ -212,18 +212,7 @@ fn address(listen: Listen) -> SocketAddr {
 /// Whether a connection to this socket would start what is behind it: systemd
 /// listens there, and the service has not run since.
 pub async fn holds(socket: &Path) -> Result<bool> {
-    let manager = Manager::here();
-    // Without the file nothing is reached, and so nothing starts.
-    let Some(socket) = fs::canonicalize(socket).ok().filter(|_| manager.booted) else { return Ok(false) };
-    // The runtime folder of a user is `/run/user/<number>`.
-    let scope = if socket.starts_with("/run/user") { "--user" } else { "--system" };
-    let asked = [scope, "show", "--property=Listen,SubState", "*.socket"].map(str::to_owned).to_vec();
-    let doing = "ask systemd for its sockets";
-    let output = (manager.call)("systemctl", asked).await.map_err(|error| failed(doing, error))?;
-    if !output.status.success() {
-        return Err(failed(doing, complaint(&output)));
-    }
-    Ok(waits_at(&String::from_utf8_lossy(&output.stdout), &socket))
+    Manager::here().holds(socket).await
 }
 /// `shown`: one unit after the other, with an empty line between them.
 fn waits_at(shown: &str, socket: &Path) -> bool {
@@ -334,6 +323,32 @@ impl Manager {
         let arguments = std::iter::once("--user").chain(arguments.iter().copied()).map(str::to_owned).collect();
         (self.call)("systemctl", arguments).await
     }
+    /// `holds`.
+    async fn holds(&self, socket: &Path) -> Result<bool> {
+        // Without the file nothing is reached, and so nothing starts.
+        let Some(socket) = fs::canonicalize(socket).ok().filter(|_| self.booted) else { return Ok(false) };
+        // The runtime folder of a user is `/run/user/<number>`. Elsewhere the
+        // socket of either can lie, and that of the user manager is the user's.
+        let scopes: &[_] = if socket.starts_with("/run/user") {
+            &["--user"]
+        } else if is_of_this_user(&socket) && self.runs() {
+            &["--system", "--user"]
+        } else {
+            &["--system"]
+        };
+        let doing = "ask systemd for its sockets";
+        for scope in scopes {
+            let asked = [scope, "show", "--property=Listen,SubState", "*.socket"].map(str::to_owned).to_vec();
+            let output = (self.call)("systemctl", asked).await.map_err(|error| failed(doing, error))?;
+            if !output.status.success() {
+                return Err(failed(doing, complaint(&output)));
+            }
+            if waits_at(&String::from_utf8_lossy(&output.stdout), &socket) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// Its standard output after a success.
     async fn systemctl(&self, doing: &str, arguments: &[&str]) -> Result<String> {
         let output = self.run(arguments).await.map_err(|error| failed(doing, error))?;
@@ -386,11 +401,15 @@ impl Manager {
             if spec.at_login { (&self.config, &self.runtime) } else { (&self.runtime, &self.config) };
 
         let shown = self.show(&names).await?;
-        let has = |folder: &Path, unit: &Unit| fs::read(folder.join(&unit.name));
-        let written = units.iter().all(|unit| has(folder, unit).is_ok_and(|text| text == unit.text.as_bytes()));
+        let is_written = |unit: &Unit| {
+            let path = folder.join(&unit.name);
+            // A pipe in its place would never end.
+            path.metadata().is_ok_and(|found| found.is_file() && found.len() == unit.text.len() as u64)
+                && fs::read(path).is_ok_and(|text| text == unit.text.as_bytes())
+        };
         let [socket, run, _] = &shown;
-        if written
-            && units.iter().all(|unit| has(other, unit).is_err())
+        if units.iter().all(is_written)
+            && units.iter().all(|unit| other.join(&unit.name).symlink_metadata().is_err())
             && shown.iter().all(|unit| unit.loaded && !unit.outdated)
             && socket.active == "active"
             && !socket.job
@@ -469,12 +488,17 @@ impl Manager {
         let doing = format!("start service {}", service.name);
         self.systemctl(&doing, &["restart", "--no-block", &names.service]).await.map(drop)
     }
+    fn runs(&self) -> bool {
+        // Of the manager itself, and there as long as it runs.
+        self.booted && self.runtime.with_file_name("private").exists()
+    }
     /// No manager of this user runs, and no file of the service is there for the
     /// next one. Asks nobody.
     pub fn has_nothing(&self, service: Service<'_>) -> bool {
-        // Of the manager itself, and there as long as it runs.
-        let runs = self.booted && self.runtime.with_file_name("private").exists();
-        !runs && self.paths(&recorded(service)).all(|path| path.symlink_metadata().is_err())
+        !self.runs() && !self.has_files(service)
+    }
+    pub fn has_files(&self, service: Service<'_>) -> bool {
+        self.paths(&recorded(service)).any(|path| path.symlink_metadata().is_ok())
     }
     /// Closed now, and no run of the service is left. Changes no file.
     pub async fn halt(&self, service: Service<'_>) -> Result<()> {
@@ -617,7 +641,7 @@ impl Manager {
 fn recorded(service: Service<'_>) -> Names {
     let home = service.recorded().ok().flatten().map(|holdings| holdings.home);
     // It becomes part of a path.
-    let home = home.filter(|home| home.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let home = home.filter(|home| !home.is_empty() && home.bytes().all(|byte| byte.is_ascii_hexdigit()));
     Names::new(&home.unwrap_or_else(|| service.store.home.to_string()), service.name)
 }
 /// Whole or not at all. Not by `private_files`, which refuses a folder that a
@@ -625,9 +649,14 @@ fn recorded(service: Service<'_>) -> Names {
 fn put(path: &Path, text: &str) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     // systemd reads no file whose name begins with a dot. One that a crash left
-    // is written over: only one command at a time has the lifecycle lock.
+    // is removed: only one command at a time has the lifecycle lock. It is not
+    // written over, since a link there names a file of somebody else.
     let new = path.with_file_name(format!(".{name}.new"));
-    let mut file = fs::File::create(&new)?;
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
     io::Write::write_all(&mut file, text.as_bytes())?;
     file.sync_all()?;
     fs::rename(&new, path)
@@ -635,6 +664,12 @@ fn put(path: &Path, text: &str) -> io::Result<()> {
 fn is_socket(_file: &fs::Metadata) -> bool {
     #[cfg(unix)]
     return std::os::unix::fs::FileTypeExt::is_socket(&_file.file_type());
+    #[cfg(windows)]
+    false
+}
+fn is_of_this_user(_path: &Path) -> bool {
+    #[cfg(unix)]
+    return _path.metadata().is_ok_and(|found| std::os::unix::fs::MetadataExt::uid(&found).to_string() == user());
     #[cfg(windows)]
     false
 }
@@ -699,12 +734,16 @@ pub fn service_clean(name: &str) -> i32 {
         let context = context(name)?;
         let lifecycle = context.store.try_lock(LockName::Lifecycle(name.to_owned()))?;
         let probes = if lifecycle.is_some() { Probes::Remove } else { Probes::Leave };
-        let cleaned = wake::clean(&context, GRACE, Duration::from_secs(15), probes);
-        match tokio::time::timeout(Duration::from_secs(20), cleaned).await {
-            Ok(cleaned) => cleaned.map(|()| 0),
-            Err(_) => Err(failed(&format!("clean up service {name}"), "the engine took more than 20 s")),
-        }
+        clean(&context, probes).await.map(|()| 0)
     })
+}
+async fn clean(context: &Context, probes: Probes) -> Result<()> {
+    let cleaned = wake::clean(context, GRACE, Duration::from_secs(15), probes);
+    let cleaned = tokio::time::timeout(Duration::from_secs(20), cleaned).await;
+    let cleaned = cleaned
+        .unwrap_or_else(|_| Err(failed(&format!("clean up service {}", context.name), "the engine took more than 20 s")));
+    // An engine can repeat what it was given, and the journal keeps it.
+    cleaned.map_err(|failure| Failure { message: switch::without_secrets(context.service(), &failure.message), ..failure })
 }
 fn context(name: &str) -> Result<Context> {
     let store = Arc::new(Store::open()?);
@@ -735,10 +774,12 @@ async fn run(name: &str) -> Result<End> {
         async move { driver::report(&now).await }
     };
     // Without it the service runs as well, only `vm status` cannot tell more.
-    let _answers = answers(&socket, name.to_owned(), report)
+    let answers = answers(&socket, name.to_owned(), report)
         .inspect_err(|error| eprintln!("hamn: cannot open {}: {error}", socket.display()));
     let end = driver::run(context, &mut listener, &driver::LIMITS, &status, &stop).await;
-    let _ = fs::remove_file(&socket);
+    if answers.is_ok() {
+        let _ = fs::remove_file(&socket);
+    }
     Ok(end)
 }
 
@@ -1086,6 +1127,101 @@ Unit=hamn-0a1b-web.socket
         }
     }
     const STOP: &str = "stop web.socket web.service web-reopen.timer";
+
+    /// A link that is there already names a file of the user.
+    #[test]
+    fn a_unit_is_not_written_through_a_link() {
+        let home = TestHome::new("link");
+        let (unit, mine) = (home.path.join("a.socket"), home.path.join("mine"));
+        fs::write(&mine, "mine").unwrap();
+        std::os::unix::fs::symlink(&mine, home.path.join(".a.socket.new")).unwrap();
+        put(&unit, "text").unwrap();
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+        assert!(unit.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "text");
+        assert!(home.path.join(".a.socket.new").symlink_metadata().is_err());
+    }
+
+    /// Nobody writes to a pipe there, and to read it would take for ever.
+    #[tokio::test]
+    async fn a_pipe_in_the_place_of_a_unit_is_not_read() {
+        let fake = Arc::new(Fake::new("pipe", TestHome::CONFIG));
+        fake.open().await.unwrap();
+        let unit = fake.manager.runtime.join(format!("hamn-{}-web.socket", fake.home.store.home));
+        fs::remove_file(&unit).unwrap();
+        let path = std::ffi::CString::new(unit.to_str().unwrap()).unwrap();
+        // SAFETY: the path ends with a NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (sender, opened) = std::sync::mpsc::channel();
+        let again = fake.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _ = sender.send(runtime.block_on(again.open()));
+        });
+        opened.recv_timeout(Duration::from_secs(20)).expect("it waits for the pipe").unwrap();
+        assert!(unit.symlink_metadata().unwrap().is_file());
+    }
+
+    /// `.all` of no letters is true, and no home has that name.
+    #[test]
+    fn a_record_without_a_home_has_the_units_of_this_one() {
+        let home = TestHome::new("nohome");
+        home.add("web", TestHome::CONFIG);
+        let service = home.store.service("web").unwrap();
+        let there = service.recorded().unwrap().unwrap();
+        service.set_first_holdings(&Holdings { home: String::new(), ..there }).unwrap();
+        assert_eq!(recorded(service).socket, format!("hamn-{}-web.socket", home.store.home));
+    }
+
+    /// The user manager can hold the socket of an engine anywhere.
+    #[tokio::test]
+    async fn a_socket_of_the_user_is_looked_for_in_both_managers() {
+        let home = TestHome::new("holds");
+        let socket = home.path.join("docker.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let manager = |of: &'static str| {
+            let (asked, socket) = (asked.clone(), socket.clone());
+            let call: Call = Arc::new(move |_, arguments| {
+                asked.lock().unwrap().push(arguments[0].clone());
+                let shown = if arguments[0] == of {
+                    format!("Listen={} (Stream)\nSubState=listening\n", socket.display())
+                } else {
+                    String::new()
+                };
+                let output = Output { status: ExitStatus::from_raw(0), stdout: shown.into_bytes(), stderr: Vec::new() };
+                Box::pin(async move { Ok(output) }) as Pin<Box<dyn Future<Output = _> + Send>>
+            });
+            Manager { call, runtime: home.path.join("systemd/user"), ..Manager::here() }
+        };
+        let both = |of| Manager { booted: true, ..manager(of) };
+        // No user manager runs, so it holds nothing, and it would not answer.
+        assert!(!both("--user").holds(&socket).await.unwrap());
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["--system"]);
+        fs::create_dir_all(home.path.join("systemd")).unwrap();
+        fs::write(home.path.join("systemd/private"), "").unwrap();
+        assert!(both("--user").holds(&socket).await.unwrap());
+        assert!(both("--system").holds(&socket).await.unwrap());
+        assert!(!both("--none").holds(&socket).await.unwrap());
+        assert_eq!(*asked.lock().unwrap(), ["--system", "--user", "--system", "--system", "--user"]);
+    }
+
+    /// Requirement 12.13: it is written to the journal.
+    #[tokio::test]
+    async fn a_failed_clean_up_says_no_secret() {
+        use crate::service::{
+            fake_engine::{How, When},
+            wake::bench::Bench,
+        };
+        let (bench, _) = Bench::on("s-secret").await;
+        let service = bench.store.service("web").unwrap();
+        let config = String::from_utf8(fs::read(service.dir().join("config.yaml")).unwrap()).unwrap();
+        let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+        service.set_config(&config.replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk")).unwrap();
+        bench.engine.fail("GET /", 1, When::Before, How::Status(500, "no hunter2 today"));
+        let failure = clean(&bench.context("web"), Probes::Leave).await.unwrap_err();
+        assert!(failure.message.contains("today") && !failure.message.contains("hunter2"), "{}", failure.message);
+    }
     const RUNTIME: [&str; 3] = ["run/hamn-H-web-reopen.timer", "run/hamn-H-web.service", "run/hamn-H-web.socket"];
 
     #[tokio::test]
