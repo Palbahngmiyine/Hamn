@@ -34,7 +34,6 @@ use crate::{
     docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
-    query_process,
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -797,6 +796,8 @@ impl Work<'_> {
         told: &mut Told,
     ) -> Result<Option<Went>> {
         let (context, engine, service) = (self.context, self.engine, self.service());
+        let before = service.version()?;
+        let not_applied = service.holdings()?.map(|holdings| holdings.not_applied).unwrap_or_default();
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
         // Before the sweep: an earlier tag can be the last name of this image.
@@ -843,7 +844,14 @@ impl Work<'_> {
         // The old container after a change, the new one after a failure: what
         // neither config.yaml nor a replacement names.
         if let Err(failure) = objects::sweep(engine, service, None, &mut told.left).await {
-            query_process::report(failure.message);
+            self.report(&failure);
+        }
+        // A new container was made with other limits than the one that stays.
+        if !matches!(changed, Ok(None | Some(Went::Forward(_)))) && !service.version().is_ok_and(|now| now != before) {
+            let put_back = service.update_holdings(|holdings| holdings.not_applied = not_applied);
+            if let Err(failure) = put_back {
+                self.report(&failure);
+            }
         }
         changed
     }
@@ -1001,7 +1009,7 @@ impl Work<'_> {
             if service.settle()?.is_none() { objects::sweep(self.engine, service, None, left).await } else { Ok(()) }
         };
         if let Err(failure) = work.await {
-            query_process::report(failure.message);
+            self.report(&failure);
         }
     }
     /// A loss of before is told until this registration; one of its own start

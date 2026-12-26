@@ -2144,11 +2144,19 @@ async fn every_request_may_fail() {
                 "reset" => reset(&bench).await,
                 _ => deleted(&bench, false).await,
             };
+            // What `vm status` tells of the container that is there.
+            let service = bench.store.service("web").unwrap();
+            let not_applied = vec![("cpus".to_owned(), Some("1".to_owned()))];
+            service.update_holdings(|holdings| holdings.not_applied = not_applied.clone()).unwrap();
+            let config = service.config().unwrap();
             let asked = bench.engine.requests().len();
             if nth > 0 {
                 bench.engine.fail("", nth, When::After, How::Status(500, "no"));
             }
             let first = perform().await;
+            if operation == "change" && first.is_err() && service.config().unwrap() == config {
+                assert_eq!(service.holdings().unwrap().unwrap().not_applied, not_applied, "request {nth}");
+            }
             let requests = bench.engine.requests().len() - asked;
             assert_eq!(data(&bench.engine, &bench), there, "{operation}, request {nth}");
             bench.engine.mend();
