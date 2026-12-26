@@ -35,6 +35,8 @@
 #include "image/disk.h"
 #include "image/fetch.h"
 #include "seed/cloudinit.h"
+#include "service/control.h"
+#include "service/start.h"
 #include "sshmgr/ssh.h"
 #include "util/dhcp_leases.h"
 #include "util/fs.h"
@@ -428,7 +430,10 @@ static int start_admit(const struct profile *p)
     struct admission_request request = {
         .cpus = p->cpus, .memory_mib = p->mem_mib,
     };
-    int rc = admission_admit(p->name, &request, &start_admission,
+    struct admission_limits limits;
+    if (admission_limits_read(&limits) != 0)
+        return -1;
+    int rc = admission_admit(p->name, &request, &limits, &start_admission,
                              &start_refusal);
     if (rc == 0)
         return start_reactivate(p);
@@ -989,6 +994,41 @@ int control_start_locked(const char *profile, unsigned cpus,
     return rc;
 }
 
+/* What the start of a service had to say: added to the status after a success
+ * and to the refusal after one, and alone after another failure. NULL when
+ * there is nothing, or it cannot be told. */
+static char *service_start_text(const char *name, int rc,
+                                struct service_start_report *report)
+{
+    char *text = report->refusal;
+    report->refusal = NULL;
+    if ((!report->targets && !report->warnings) ||
+        (rc == 0 && hamn_control_query(name, &text) != 0))
+        return text;
+    cJSON *value = text ? cJSON_Parse(text) : cJSON_CreateObject();
+    if (value && report->targets &&
+        cJSON_AddItemToObject(value, "startedTargets", report->targets))
+        report->targets = NULL;
+    if (value && report->warnings &&
+        cJSON_AddItemToObject(value, "warnings", report->warnings))
+        report->warnings = NULL;
+    char *whole = value ? cJSON_PrintUnformatted(value) : NULL;
+    cJSON_Delete(value);
+    if (!whole)
+        return text;
+    hamn_control_free(text);
+    return whole;
+}
+
+static int start_service(const char *name, char **output)
+{
+    struct service_start_report report = { 0 };
+    int rc = service_control_start(name, NULL, &report);
+    *output = service_start_text(name, rc, &report);
+    service_start_report_release(&report);
+    return rc;
+}
+
 int hamn_control_start(const char *profile, unsigned cpus,
                        unsigned memory_gib, unsigned disk_gib,
                        char **refusal)
@@ -997,6 +1037,12 @@ int hamn_control_start(const char *profile, unsigned cpus,
     if (!profile_name_valid(profile) || memory_gib > UINT_MAX / 1024U) {
         logerr("invalid VM resource request");
         return 2;
+    }
+    if (service_control_applies(profile)) {
+        if (!cpus && !memory_gib && !disk_gib)
+            return start_service(profile, refusal);
+        logerr(PROFILE_IS_SERVICE_FORMAT, profile);
+        return 1;
     }
     struct vm_lifecycle_lock lock;
     if (vm_lifecycle_lock_acquire(profile, &lock) != 0) {

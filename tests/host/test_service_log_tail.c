@@ -1,0 +1,315 @@
+/*
+ * The end of what a service printed (host/service/log_tail.h). Every answer is
+ * compared with one worked out here from the whole text, character by
+ * character.
+ *
+ *   test_service_log_tail [SEED]    SEED (decimal) repeats the random texts of
+ *                                   an earlier run
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "service/log_tail.h"
+#include "vmrun/capped_log.h"
+
+static char dir[128];
+
+#define REQUIRE(condition)                                                    \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "%s:%d: %s: errno=%s\n", __FILE__, __LINE__,      \
+                    #condition, strerror(errno));                             \
+            exit(1);                                                          \
+        }                                                                     \
+    } while (0)
+
+static const char *at(const char *file)
+{
+    static char paths[4][256];
+    static int next;
+    next = (next + 1) % 4;
+    snprintf(paths[next], sizeof(paths[next]), "%s/%s", dir, file);
+    return paths[next];
+}
+#define CURRENT "logs/" SERVICE_LOG_FILE
+#define PREVIOUS "logs/" SERVICE_LOG_PREVIOUS_FILE
+
+static void put(const char *file, const void *bytes, size_t length)
+{
+    int fd = open(at(file), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    REQUIRE(fd >= 0 && write(fd, bytes, length) == (ssize_t)length &&
+            close(fd) == 0);
+}
+
+static void clear(void)
+{
+    (void)unlink(at(CURRENT));
+    (void)unlink(at(PREVIOUS));
+}
+
+/* The answer as printed JSON, which must read back as what was printed. */
+static char *tail(unsigned lines)
+{
+    cJSON *value = service_log_tail(dir, lines);
+    REQUIRE(value);
+    char *text = cJSON_PrintUnformatted(value);
+    cJSON *again = cJSON_Parse(text);
+    REQUIRE(cJSON_Compare(value, again, 1));
+    cJSON_Delete(again);
+    cJSON_Delete(value);
+    return text;
+}
+
+static void expect(unsigned lines, const char *expected)
+{
+    char *text = tail(lines);
+    if (strcmp(text, expected) != 0) {
+        fprintf(stderr, "the last %u lines are %s, not %s\n", lines, text,
+                expected);
+        exit(1);
+    }
+    cJSON_free(text);
+}
+
+static void lines_run_on_from_one_file_to_the_other(void)
+{
+    clear();
+    expect(5, "{\"lines\":[],\"truncated\":false}");
+    put(CURRENT, "", 0);
+    expect(5, "{\"lines\":[],\"truncated\":false}");
+    put(CURRENT, "\n", 1);
+    expect(5, "{\"lines\":[\"\"],\"truncated\":false}");
+    put(CURRENT, "a\n\nb", 4);
+    expect(5, "{\"lines\":[\"a\",\"\",\"b\"],\"truncated\":false}");
+    expect(3, "{\"lines\":[\"a\",\"\",\"b\"],\"truncated\":false}");
+    expect(2, "{\"lines\":[\"\",\"b\"],\"truncated\":false}");
+    put(PREVIOUS, "old\nstart of ", 13);
+    expect(4, "{\"lines\":[\"old\",\"start of a\",\"\",\"b\"],"
+           "\"truncated\":false}");
+    expect(3, "{\"lines\":[\"start of a\",\"\",\"b\"],\"truncated\":false}");
+    REQUIRE(unlink(at(CURRENT)) == 0);
+    expect(4, "{\"lines\":[\"old\",\"start of \"],\"truncated\":false}");
+}
+
+static void bytes_that_are_no_text_are_replaced(void)
+{
+    /* Each invalid byte by itself: a lone continuation, an overlong form, a
+     * surrogate, one above U+10FFFF, a cut character, 0xff and a NUL. */
+    static const char bytes[] = "\x80|\xc0\xaf|\xed\xa0\x80|\xf4\x90\x80\x80|"
+        "\xe2\x82|\xff|\0|\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80|\x1b[31m\r\n";
+#define R "\xef\xbf\xbd"
+    clear();
+    put(CURRENT, bytes, sizeof(bytes) - 1);
+    expect(1, "{\"lines\":[\"" R "|" R R "|" R R R "|" R R R R "|" R R "|" R
+           "|" R "|\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80|\\u001b[31m\\r\"],"
+           "\"truncated\":false}");
+}
+
+static size_t line_count(const char *printed)
+{
+    cJSON *value = cJSON_Parse(printed);
+    size_t count = (size_t)cJSON_GetArraySize(cJSON_GetObjectItem(value,
+                                                                  "lines"));
+    cJSON_Delete(value);
+    return count;
+}
+
+static void an_answer_has_a_largest_size(void)
+{
+    static char text[2 * SERVICE_LOG_TEXT_MAX];
+    clear();
+    /* One line of control characters, each of which JSON writes as six. */
+    memset(text, 1, sizeof(text));
+    put(CURRENT, text, sizeof(text));
+    char *printed = tail(5);
+    REQUIRE(strlen(printed) <= SERVICE_LOG_TEXT_MAX + 64 &&
+            strlen(printed) > SERVICE_LOG_TEXT_MAX / 2 &&
+            line_count(printed) == 1 && strstr(printed, "\"truncated\":true"));
+    cJSON_free(printed);
+
+    /* A cut line keeps its end, and is not cut within a character. */
+    for (size_t offset = 0; offset < sizeof(text); offset += 3)
+        memcpy(text + offset, "\xe2\x82\xac", offset + 3 <= sizeof(text) ? 3 :
+               sizeof(text) - offset);
+    for (size_t extra = 0; extra < 3; extra++) {
+        char end[8] = "xyz";
+        size_t length = sizeof(text) / 3 * 3;
+        memcpy(text + length - 3, end, 3);
+        put(CURRENT, text + extra, length - extra);
+        printed = tail(1);
+        REQUIRE(!strstr(printed, R) &&
+                strstr(printed, "xyz\"],\"truncated\":true}"));
+        cJSON_free(printed);
+    }
+
+    /* Whole lines, as many as fit: 100 bytes each, with quotes and comma. */
+    memset(text, 'a', sizeof(text));
+    for (size_t offset = 97; offset < sizeof(text); offset += 98)
+        text[offset] = '\n';
+    size_t length = sizeof(text) / 98 * 98;
+    put(PREVIOUS, text, length);
+    put(CURRENT, text, 98 * 10);
+    printed = tail(SERVICE_LOG_LINES_MAX);
+    size_t count = line_count(printed);
+    REQUIRE(count <= SERVICE_LOG_TEXT_MAX / 100 &&
+            count >= SERVICE_LOG_TEXT_MAX / 100 - 1 &&
+            strstr(printed, "\"truncated\":true"));
+    cJSON_free(printed);
+    printed = tail(1000);
+    REQUIRE(line_count(printed) == 1000 &&
+            strstr(printed, "\"truncated\":false"));
+    cJSON_free(printed);
+}
+
+static int turns;
+
+static void replace_between(int stage)
+{
+    if (stage != 1 || turns == 0)
+        return;
+    turns--;
+    REQUIRE(rename(at(CURRENT), at(PREVIOUS)) == 0);
+    put(CURRENT, "new\n", 4);
+}
+
+static void a_replacement_leaves_no_gap_and_no_repetition(void)
+{
+    clear();
+    put(PREVIOUS, "one\n", 4);
+    put(CURRENT, "two\n", 4);
+    service_log_tail_test_hook(replace_between);
+    turns = 1;
+    expect(9, "{\"lines\":[\"two\",\"new\"],\"truncated\":false}");
+    turns = 1000;
+    errno = 0;
+    REQUIRE(!service_log_tail(dir, 9) && errno == EAGAIN);
+    service_log_tail_test_hook(NULL);
+}
+
+static void what_is_not_a_log_is_refused(void)
+{
+    errno = 0;
+    REQUIRE(!service_log_tail(dir, 0) && errno == EINVAL);
+    errno = 0;
+    REQUIRE(!service_log_tail(dir, SERVICE_LOG_LINES_MAX + 1) &&
+            errno == EINVAL);
+    clear();
+    put("elsewhere", "private\n", 8);
+    REQUIRE(symlink(at("elsewhere"), at(CURRENT)) == 0);
+    REQUIRE(!service_log_tail(dir, 1) && errno == ELOOP);
+    REQUIRE(unlink(at(CURRENT)) == 0 && mkfifo(at(CURRENT), 0600) == 0);
+    REQUIRE(!service_log_tail(dir, 1) && errno == EINVAL);
+    clear();
+    REQUIRE(rename(at("logs"), at("real")) == 0 &&
+            symlink("real", at("logs")) == 0);
+    REQUIRE(!service_log_tail(dir, 1) && errno == ENOTDIR);
+    REQUIRE(unlink(at("logs")) == 0);
+    expect(1, "{\"lines\":[],\"truncated\":false}");
+    REQUIRE(rename(at("real"), at("logs")) == 0);
+}
+
+static uint32_t state;
+static uint32_t draw(uint32_t below)
+{
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state % below;
+}
+
+/* What the product's writer leaves, against the text that was given to it. */
+static void random_texts_end_as_they_were_printed(uint32_t seed)
+{
+    static const char alphabet[] = "ab\n\n\"\\\t\x01";
+    static char all[4096], expected[8 * sizeof(all)];
+    state = seed;
+    for (int round = 0; round < 2000; round++) {
+        clear();
+        uint64_t cap = 1 + draw(200);
+        struct capped_log *log = capped_log_open(at(CURRENT), at(PREVIOUS),
+                                                 cap, "test");
+        REQUIRE(log);
+        size_t length = 0, pieces = draw(8);
+        for (size_t piece = 0; piece < pieces; piece++) {
+            size_t size = draw(120);
+            for (size_t index = 0; index < size; index++)
+                all[length + index] = alphabet[draw(sizeof(alphabet) - 1)];
+            capped_log_write(log, all + length, size);
+            length += size;
+        }
+        capped_log_close(log);
+        struct stat first, second = { .st_size = 0 };
+        REQUIRE(stat(at(CURRENT), &first) == 0);
+        (void)stat(at(PREVIOUS), &second);
+        size_t kept = (size_t)(first.st_size + second.st_size);
+        REQUIRE(kept <= length);
+        const char *text = all + length - kept;
+        /* From the front: the lines, of which the last `wanted` count. */
+        cJSON *lines = cJSON_CreateArray();
+        for (size_t start = 0; start < kept;) {
+            const char *end = memchr(text + start, '\n', kept - start);
+            size_t size = end ? (size_t)(end - text) - start : kept - start;
+            char line[sizeof(all)];
+            memcpy(line, text + start, size);
+            line[size] = '\0';
+            REQUIRE(cJSON_AddItemToArray(lines, cJSON_CreateString(line)));
+            start += size + 1;
+        }
+        unsigned wanted = 1 + draw(40);
+        while (cJSON_GetArraySize(lines) > (int)wanted)
+            cJSON_DeleteItemFromArray(lines, 0);
+        char *printed = cJSON_PrintUnformatted(lines);
+        snprintf(expected, sizeof(expected),
+                 "{\"lines\":%s,\"truncated\":false}", printed);
+        expect(wanted, expected);
+        cJSON_free(printed);
+        cJSON_Delete(lines);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    uint32_t seed = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10) :
+        (uint32_t)time(NULL) ^ (uint32_t)getpid();
+    if (seed == 0)
+        seed = 1;
+    printf("service log tail: seed %u\n", seed);
+    fflush(stdout);
+    const char *temporary = getenv("TMPDIR");
+    snprintf(dir, sizeof(dir), "%s/hamn-log-tail-XXXXXX",
+             temporary ? temporary : "/tmp");
+    REQUIRE(mkdtemp(dir) && mkdir(at("logs"), 0700) == 0);
+    pid_t runner = fork();
+    REQUIRE(runner >= 0);
+    if (runner == 0) {
+        alarm(120);
+        lines_run_on_from_one_file_to_the_other();
+        bytes_that_are_no_text_are_replaced();
+        an_answer_has_a_largest_size();
+        a_replacement_leaves_no_gap_and_no_repetition();
+        what_is_not_a_log_is_refused();
+        random_texts_end_as_they_were_printed(seed);
+        exit(0);
+    }
+    int status = 0;
+    REQUIRE(waitpid(runner, &status, 0) == runner);
+    char command[192];
+    snprintf(command, sizeof(command), "/bin/rm -rf '%s'", dir);
+    int removed = system(command) == 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: service log tail (wait status %d, seed %u)\n",
+                status, seed);
+        return 1;
+    }
+    REQUIRE(removed);
+    puts("PASS: the last lines of a service are what it printed");
+    return 0;
+}

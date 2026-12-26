@@ -1,6 +1,5 @@
 #include "core/profile.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -14,16 +13,13 @@
 #include <yaml.h>
 
 #include "cjson/cJSON.h"
+#include "core/yaml_scan.h"
 #include "util/fs.h"
 
 #define PROFILE_CONFIG_FILE "config.yaml"
 #define PROFILE_YAML_CAP (64 * 1024)
 #define PROFILE_SEEN_KEY_CAP 16
-
-struct yaml_parse {
-    yaml_parser_t parser;
-    char error[PROFILE_REASON_CAP];
-};
+#define SERVICE_REFUSED "it is a service, not a Docker VM"
 
 struct yaml_text {
     char data[PROFILE_YAML_CAP];
@@ -38,32 +34,6 @@ void profile_defaults(struct profile *profile)
     profile->mem_mib = 4096;
     profile->disk_gib = 60;
     profile->mount_home = 1;
-}
-
-int profile_name_valid(const char *name)
-{
-    if (!name || !name[0] || strlen(name) >= PROFILE_NAME_CAP)
-        return 0;
-    for (const unsigned char *cursor = (const unsigned char *)name; *cursor;
-         cursor++) {
-        if (!(isalnum(*cursor) || *cursor == '-' || *cursor == '_'))
-            return 0;
-    }
-    return strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
-           strcmp(name, "cache") != 0;
-}
-
-int profile_parse_positive(const char *text, unsigned *out)
-{
-    if (!text || !*text || text[0] == '-')
-        return -1;
-    char *end = NULL;
-    errno = 0;
-    unsigned long value = strtoul(text, &end, 10);
-    if (errno || !end || *end || value == 0 || value > UINT_MAX)
-        return -1;
-    *out = (unsigned)value;
-    return 0;
 }
 
 static int json_keys_unique(const cJSON *value)
@@ -114,14 +84,11 @@ int profile_docker_daemon_json_valid(const char *text)
     return valid;
 }
 
-int profile_path_within(const char *base, const char *path)
-{
-    size_t length = strlen(base);
-    return strncmp(base, path, length) == 0 &&
-        (base[length - 1] == '/' || path[length] == '\0' || path[length] == '/');
-}
+_Static_assert(PROFILE_PATH_CAP >= PATH_MAX,
+               "realpath writes up to PATH_MAX bytes");
 
-static int canonical_owned_directory(const char *path, char output[PATH_MAX],
+static int canonical_owned_directory(const char *path,
+                                     char output[PROFILE_PATH_CAP],
                                      int reject_symlinks)
 {
     struct stat status;
@@ -136,13 +103,14 @@ static int canonical_owned_directory(const char *path, char output[PATH_MAX],
     return 0;
 }
 
-int profile_home_source(const char *home, char source[PATH_MAX])
+int profile_home_source(const char *home, char source[PROFILE_PATH_CAP])
 {
     return canonical_owned_directory(home, source, 0);
 }
 
 int profile_mount_source(const struct profile_mount *mount,
-                         const char *home_real, char source[PATH_MAX])
+                         const char *home_real,
+                         char source[PROFILE_PATH_CAP])
 {
     if (canonical_owned_directory(mount->location, source, 1) != 0 ||
         (mount->writable && !profile_path_within(home_real, source)))
@@ -182,75 +150,6 @@ const char *profile_path(const struct profile *profile, const char *file,
         snprintf(buf, cap, "%s/%s", profile->dir, file) >= (int)cap)
         return NULL;
     return buf;
-}
-
-static void yaml_fail(struct yaml_parse *parse, const char *format, ...)
-{
-    if (parse->error[0])
-        return;
-    va_list arguments;
-    va_start(arguments, format);
-    vsnprintf(parse->error, sizeof(parse->error), format, arguments);
-    va_end(arguments);
-    /* A reason can quote a key of the file and is shown on a terminal. */
-    for (unsigned char *cursor = (unsigned char *)parse->error; *cursor;
-         cursor++) {
-        if (*cursor < 0x20 || *cursor > 0x7e)
-            *cursor = '?';
-    }
-}
-
-static void reason_set(char *reason, const char *text)
-{
-    if (reason)
-        snprintf(reason, PROFILE_REASON_CAP, "%s", text);
-}
-
-static int yaml_event_forbidden(struct yaml_parse *parse,
-                                const yaml_event_t *event)
-{
-    switch (event->type) {
-    case YAML_ALIAS_EVENT:
-        yaml_fail(parse, "YAML aliases are not supported");
-        return 1;
-    case YAML_SCALAR_EVENT:
-        if (event->data.scalar.anchor || event->data.scalar.tag) {
-            yaml_fail(parse, "YAML anchors and tags are not supported");
-            return 1;
-        }
-        return 0;
-    case YAML_SEQUENCE_START_EVENT:
-        if (event->data.sequence_start.anchor || event->data.sequence_start.tag) {
-            yaml_fail(parse, "YAML anchors and tags are not supported");
-            return 1;
-        }
-        return 0;
-    case YAML_MAPPING_START_EVENT:
-        if (event->data.mapping_start.anchor || event->data.mapping_start.tag) {
-            yaml_fail(parse, "YAML anchors and tags are not supported");
-            return 1;
-        }
-        return 0;
-    default:
-        return 0;
-    }
-}
-
-static int yaml_next(struct yaml_parse *parse, yaml_event_t *event)
-{
-    memset(event, 0, sizeof(*event));
-    if (!yaml_parser_parse(&parse->parser, event)) {
-        const char *problem = parse->parser.problem ?
-            parse->parser.problem : "invalid YAML";
-        yaml_fail(parse, "%s at line %zu", problem,
-                  parse->parser.problem_mark.line + 1);
-        return -1;
-    }
-    if (yaml_event_forbidden(parse, event)) {
-        yaml_event_delete(event);
-        return -1;
-    }
-    return 0;
 }
 
 /* The next event, which must be of `type`. An event of another type is
@@ -359,25 +258,6 @@ static int seen_key(char keys[PROFILE_SEEN_KEY_CAP][64], size_t *count,
     return 0;
 }
 
-static int clean_absolute_path(const char *path, int allow_root)
-{
-    if (!path || path[0] != '/' || (!allow_root && strcmp(path, "/") == 0))
-        return 0;
-    const char *part = path + 1;
-    while (*part) {
-        const char *end = strchr(part, '/');
-        size_t length = end ? (size_t)(end - part) : strlen(part);
-        if (length == 0 || (length == 1 && part[0] == '.') ||
-            (length == 2 && part[0] == '.' && part[1] == '.') ||
-            memchr(part, '\n', length) || memchr(part, '\r', length))
-            return 0;
-        if (!end)
-            break;
-        part = end + 1;
-    }
-    return 1;
-}
-
 static int hook_stage_valid(const char *stage)
 {
     return strcmp(stage, "system") == 0 || strcmp(stage, "user") == 0 ||
@@ -389,6 +269,8 @@ static const char *profile_violation(const struct profile *profile)
 {
     if (!profile)
         return "no profile";
+    if (profile->kind != PROFILE_KIND_DOCKER)
+        return SERVICE_REFUSED;
     if (!profile->cpus || !profile->mem_mib || !profile->disk_gib)
         return "cpus, memoryMiB and diskGiB must be positive";
     if (profile->home_read_only && !profile->mount_home)
@@ -403,9 +285,9 @@ static const char *profile_violation(const struct profile *profile)
     int has_writable_share = profile->mount_home && !profile->home_read_only;
     for (size_t index = 0; index < profile->mount_count; index++) {
         const struct profile_mount *mount = &profile->mounts[index];
-        if (!clean_absolute_path(mount->location, 1))
+        if (!profile_path_normalized(mount->location, 1))
             return "a mount location must be a normalized absolute path";
-        if (!clean_absolute_path(mount->mount_point, 0))
+        if (!profile_path_normalized(mount->mount_point, 0))
             return "a mountPoint must be a normalized absolute path other "
                    "than /";
         if (mount->writable)
@@ -866,21 +748,6 @@ out:;
     return rc;
 }
 
-/* The configuration in config.yaml, already open as file. On failure errno
- * is EINVAL, or ENOMEM when the parser cannot be made or runs out of memory. */
-static int profile_parse_yaml(FILE *file, struct profile *profile,
-                              char *reason)
-{
-    struct yaml_parse parse;
-    memset(&parse, 0, sizeof(parse));
-    if (!yaml_parser_initialize(&parse.parser)) {
-        errno = ENOMEM;
-        return -1;
-    }
-    yaml_parser_set_input_file(&parse.parser, file);
-    return profile_parse_document(&parse, parse_root, profile, reason);
-}
-
 /* The document in length bytes of text, which stay valid during the call:
  * a configuration for parse_root, a profile definition for
  * parse_definition. */
@@ -920,10 +787,12 @@ int profile_definition_parse(const char *text, size_t length,
     return rc;
 }
 
-static int profile_open_config(const struct profile *profile, FILE **file_out,
-                               char *reason)
+int profile_config_read(const struct profile *profile, char **text,
+                        size_t *length, char reason[PROFILE_REASON_CAP])
 {
     char path[PROFILE_PATH_CAP];
+    *text = NULL;
+    *length = 0;
     if (!profile_path(profile, PROFILE_CONFIG_FILE, path, sizeof(path))) {
         errno = ENAMETOOLONG;
         return -1;
@@ -932,33 +801,52 @@ static int profile_open_config(const struct profile *profile, FILE **file_out,
      * a writer; it is refused below as not a regular file. */
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
-        return errno == ENOENT ? 0 : -1;
-    struct stat status;
-    if (fstat(fd, &status) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
         return -1;
-    }
+    char *data = NULL;
+    size_t used = 0;
+    int error;
+    struct stat status;
+    if (fstat(fd, &status) != 0)
+        goto fail_errno;
     /* Not a failed call: errno still holds whatever an earlier one left, and
      * a leftover ENOENT would report this configuration as missing. */
-    if (!S_ISREG(status.st_mode) || status.st_size > PROFILE_YAML_CAP) {
-        reason_set(reason, S_ISREG(status.st_mode) ?
-                   "config.yaml is larger than 65536 bytes" :
-                   "config.yaml is not a regular file");
-        close(fd);
-        errno = EINVAL;
-        return -1;
+    error = EINVAL;
+    if (!S_ISREG(status.st_mode)) {
+        reason_set(reason, "config.yaml is not a regular file");
+        goto fail;
     }
-    FILE *file = fdopen(fd, "r");
-    if (!file) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
+    if (status.st_size > PROFILE_YAML_CAP)
+        goto too_large;
+    data = malloc(PROFILE_YAML_CAP + 1);
+    if (!data)
+        goto fail_errno;
+    for (;;) {
+        ssize_t count = read(fd, data + used, PROFILE_YAML_CAP + 1 - used);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0)
+            goto fail_errno;
+        if (count == 0)
+            break;
+        used += (size_t)count;
+        if (used > PROFILE_YAML_CAP) /* it grew since the fstat */
+            goto too_large;
     }
-    *file_out = file;
-    return 1;
+    close(fd);
+    data[used] = '\0';
+    *text = data;
+    *length = used;
+    return 0;
+too_large:
+    reason_set(reason, "config.yaml is larger than 65536 bytes");
+    goto fail;
+fail_errno:
+    error = errno;
+fail:
+    close(fd);
+    free(data);
+    errno = error;
+    return -1;
 }
 
 int profile_locate(struct profile *profile)
@@ -990,13 +878,39 @@ int profile_directory_private(const struct profile *profile)
            !(status.st_mode & 0022);
 }
 
+/* What struct profile holds of a service whose config.yaml has this root.
+ * fault, when given, says why the walk over the file failed. */
+static int service_summary(struct profile *profile,
+                           const struct profile_yaml_root *root,
+                           const char *fault, char *reason)
+{
+    if (fault || !root->cpus || !root->mem_mib) {
+        reason_set(reason, fault ? fault :
+                   "cpus and memoryMiB must be positive integers");
+        errno = EINVAL;
+        return -1;
+    }
+    char name[PROFILE_NAME_CAP], dir[PROFILE_PATH_CAP];
+    memcpy(name, profile->name, sizeof(name));
+    memcpy(dir, profile->dir, sizeof(dir));
+    memset(profile, 0, sizeof(*profile));
+    memcpy(profile->name, name, sizeof(name));
+    memcpy(profile->dir, dir, sizeof(dir));
+    profile->kind = PROFILE_KIND_SERVICE;
+    profile->cpus = root->cpus;
+    profile->mem_mib = root->mem_mib;
+    return 0;
+}
+
 /* The profile cannot be read (-1), or with create its directory cannot be
  * made (PROFILE_UNCREATED): there was no configuration to read yet. reason,
  * when given, receives the cause of a refusal that errno alone does not name;
  * it is left untouched otherwise. */
 #define PROFILE_UNCREATED (-2)
 
-static int profile_read(struct profile *profile, const char *name, int create,
+/* Sets profile to the defaults, its name and its directory, which must be
+ * private and with create is made. */
+static int profile_find(struct profile *profile, const char *name, int create,
                         char *reason)
 {
     if (!profile || !profile_name_valid(name)) {
@@ -1023,29 +937,54 @@ static int profile_read(struct profile *profile, const char *name, int create,
         errno = EINVAL;
         return -1;
     }
-    FILE *file = NULL;
-    int opened = profile_open_config(profile, &file, reason);
-    if (opened == 0) {
-        if (!create)
-            errno = ENOENT;
-        return create ? 0 : -1;
+    return 0;
+}
+
+static int profile_read(struct profile *profile, const char *name, int create,
+                        char *reason)
+{
+    int found = profile_find(profile, name, create, reason);
+    if (found != 0)
+        return found;
+    char *text;
+    size_t length;
+    if (profile_config_read(profile, &text, &length, reason) != 0)
+        return create && errno == ENOENT ? 0 : -1;
+    struct profile_yaml_root root;
+    char fault[PROFILE_REASON_CAP] = "";
+    int rc = profile_yaml_scan(text, length, &root, fault);
+    int error = rc == 0 ? 0 : errno;
+    if (error == ENOMEM) {
+        /* It says nothing about the file, not even its kind. */
+    } else if (root.kind == PROFILE_KIND_SERVICE) {
+        rc = service_summary(profile, &root, rc == 0 ? NULL : fault, reason);
+        error = errno;
+    } else {
+        rc = profile_parse_text(text, length, parse_root, profile, reason);
+        error = errno;
     }
-    if (opened < 0)
-        return -1;
-    int rc = profile_parse_yaml(file, profile, reason);
-    int saved = errno;
-    if (fclose(file) != 0 && rc == 0) {
-        saved = errno;
-        rc = -1;
-    }
+    free(text);
     if (rc != 0)
-        errno = saved;
+        errno = error;
     return rc;
+}
+
+/* A service that was read for an operation on a Docker VM. rc is the result
+ * of profile_read, and so is this one. */
+static int profile_docker_only(const struct profile *profile, int rc,
+                               char *reason)
+{
+    if (rc != 0 || profile->kind == PROFILE_KIND_DOCKER)
+        return rc;
+    reason_set(reason, SERVICE_REFUSED);
+    errno = EINVAL;
+    return -1;
 }
 
 int profile_load(struct profile *profile, const char *name)
 {
-    return profile_read(profile, name, 1, NULL) == 0 ? 0 : -1;
+    int rc = profile_read(profile, name, 1, NULL);
+    return profile_docker_only(profile, rc, NULL) == 0 ? 0 : -1;
 }
 
 int profile_read_existing(struct profile *profile, const char *name)
@@ -1066,6 +1005,34 @@ static int profile_read_reason(struct profile *profile, const char *name,
         errno = saved;
     }
     return rc;
+}
+
+int profile_kind_read(const char *name, enum profile_kind *kind,
+                      char reason[PROFILE_REASON_CAP])
+{
+    struct profile profile;
+    reason[0] = '\0';
+    *kind = PROFILE_KIND_DOCKER;
+    int rc = profile_find(&profile, name, 0, reason);
+    char *text = NULL;
+    size_t length;
+    if (rc == 0)
+        rc = profile_config_read(&profile, &text, &length, reason);
+    if (rc == 0) {
+        struct profile_yaml_root root;
+        rc = profile_yaml_scan(text, length, &root, reason);
+        if (rc != 0 && errno != ENOMEM && root.has_kind) {
+            reason[0] = '\0';
+            rc = 0;
+        }
+        *kind = root.kind;
+    }
+    int saved = errno;
+    free(text);
+    if (rc != 0 && !reason[0])
+        reason_set(reason, strerror(saved));
+    errno = saved;
+    return rc == 0 ? 0 : -1;
 }
 
 int profile_read_existing_reason(struct profile *profile, const char *name,
@@ -1091,6 +1058,8 @@ static int profile_explain(int rc, const char *name, const char *reason,
     else if (saved == ENOENT)
         snprintf(failure, PROFILE_FAILURE_CAP, "profile %s does not exist",
                  name);
+    else if (strcmp(reason, SERVICE_REFUSED) == 0)
+        snprintf(failure, PROFILE_FAILURE_CAP, PROFILE_IS_SERVICE_FORMAT, name);
     else
         snprintf(failure, PROFILE_FAILURE_CAP, PROFILE_UNREADABLE_FORMAT, name,
                  reason);
@@ -1103,6 +1072,7 @@ int profile_read_existing_explained(struct profile *profile, const char *name,
 {
     char reason[PROFILE_REASON_CAP];
     int rc = profile_read_reason(profile, name, 0, reason);
+    rc = profile_docker_only(profile, rc, reason);
     return profile_explain(rc, name, reason, failure);
 }
 
@@ -1111,26 +1081,8 @@ int profile_load_explained(struct profile *profile, const char *name,
 {
     char reason[PROFILE_REASON_CAP];
     int rc = profile_read_reason(profile, name, 1, reason);
+    rc = profile_docker_only(profile, rc, reason);
     return profile_explain(rc, name, reason, failure);
-}
-
-const char *profile_setting_key(enum profile_setting setting)
-{
-    static const char *const keys[PROFILE_SETTING_COUNT] = {
-        [PROFILE_SETTING_CPUS] = "cpus",
-        [PROFILE_SETTING_MEMORY_MIB] = "memoryMiB",
-        [PROFILE_SETTING_DISK_GIB] = "diskGiB",
-        [PROFILE_SETTING_MOUNT_HOME] = "mountHome",
-        [PROFILE_SETTING_HOME_READ_ONLY] = "homeReadOnly",
-        [PROFILE_SETTING_MOUNT_INOTIFY] = "mountInotify",
-        [PROFILE_SETTING_DOCKER_DAEMON_JSON] = "docker.daemonJson",
-        [PROFILE_SETTING_ROSETTA] = "rosetta",
-        [PROFILE_SETTING_NESTED_VIRTUALIZATION] = "nestedVirtualization",
-        [PROFILE_SETTING_SSH_AGENT] = "sshAgent",
-        [PROFILE_SETTING_MOUNTS] = "mounts",
-        [PROFILE_SETTING_PROVISION] = "provision",
-    };
-    return (unsigned)setting < PROFILE_SETTING_COUNT ? keys[setting] : NULL;
 }
 
 static int mounts_differ(const struct profile *a, const struct profile *b)

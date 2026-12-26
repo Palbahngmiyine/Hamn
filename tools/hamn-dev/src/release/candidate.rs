@@ -3,14 +3,18 @@
 //!
 //! Inputs (environment): `RELEASE_REF` (must name the checked-out commit),
 //! `RELEASE_TAG` (`vX.Y.Z-rc.N`), `OUTPUT_DIR` (created; must be empty),
-//! `HAMN_GUEST_IMAGE` (an owned, single-link regular file), the release
-//! repository `GITHUB_REPOSITORY` or else `HAMN_RELEASE_REPOSITORY`
-//! (`owner/repository`), and `HAMN_RELEASE_MANIFEST_URL` (required without a
-//! repository). `HAMN_RELEASE_ALLOW_DIRTY=1` accepts a dirty tree and
+//! `HAMN_GUEST_IMAGE` (an owned, single-link regular file),
+//! `HAMN_BOOT_KIT_DIR` (the boot kit made from that image's kernel, in the
+//! form of `boot_kit`), the release repository `GITHUB_REPOSITORY` or else
+//! `HAMN_RELEASE_REPOSITORY` (`owner/repository`), and
+//! `HAMN_RELEASE_MANIFEST_URL` (required without a repository). `HAMN_RELEASE_ALLOW_DIRTY=1` accepts a dirty tree and
 //! `HAMN_RELEASE_ALLOW_LOCAL=1` local `file://` URLs; both are for tests.
 //!
 //! Effects: every input is checked before anything is built or written.
-//! `make host VERSION=X.Y.Z` then replaces the checkout's build/hamn, and
+//! `make host VERSION=X.Y.Z` then replaces the checkout's build/hamn. The
+//! kit is part of that executable and no artifact of its own: a build that
+//! does not embed exactly the given kit is refused, because it would install
+//! and then be unable to start service VMs. Then
 //! OUTPUT_DIR receives exactly the host archive, the guest image,
 //! `install.sh`, the SPDX SBOM, `candidate.json` and `SHA256SUMS`. The
 //! archive is staged in a private workspace inside OUTPUT_DIR that is
@@ -18,11 +22,14 @@
 //! files behind, which a later validation rejects as an incomplete set.
 //! Each metadata file is canonical JSON (or shell) derived only from its
 //! inputs, so equal inputs give equal bytes.
+use super::boot_kit::{self, Manifest};
 use super::checkout::{Checkout, empty_output_directory, environment, machine, required, variable};
+use super::embedded_kit;
 use super::files::{Workspace, canonical_json, copy_new, owned_regular, set_mode, sha256_file, write_new};
 use super::process::{self, Spec};
 use super::syntax::{candidate_tag_version, is_digits, is_repository, shell_quote};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -32,6 +39,9 @@ use std::time::Duration;
 /// A cold release build of the host executable fits well within this.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
 const TAR_TIMEOUT: Duration = Duration::from_secs(600);
+/// The largest host archive that installed clients accept.
+/// The updater of an older Hamn installs this one, so it cannot grow.
+const HOST_ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
 
 /// `build-candidate`; see the module documentation.
 pub fn build_candidate(args: &[String]) -> Result<(), String> {
@@ -97,6 +107,7 @@ fn build() -> Result<(), String> {
     }
     let guest_image = variable("HAMN_GUEST_IMAGE")?;
     owned_regular(Path::new(&guest_image)).map_err(|_| "HAMN_GUEST_IMAGE must name one owned regular guest image")?;
+    let kit = BootKit::from_environment()?;
     let allow_local = variable("HAMN_RELEASE_ALLOW_LOCAL")? == "1";
     let repository = match variable("GITHUB_REPOSITORY")? {
         github if github.is_empty() => variable("HAMN_RELEASE_REPOSITORY")?,
@@ -113,7 +124,7 @@ fn build() -> Result<(), String> {
         .map_err(|error| format!("cannot create candidate workspace: {error}"))?;
 
     let plain_version = &version[1..];
-    let binary = build_host(&checkout.root, plain_version)?;
+    let binary = build_host(&checkout.root, plain_version, &kit)?;
     let host_name = format!("hamn-{version}-darwin-arm64");
     // The archive holds exactly one generation payload: the executable
     // and its update manifest pointer. The executable installs itself.
@@ -134,6 +145,8 @@ fn build() -> Result<(), String> {
         ["-C".as_ref(), work.path().as_os_str(), "-czf".as_ref(), host_artifact.as_os_str(), host_name.as_ref()];
     let spec = Spec { environment: Some(&archive_environment), ..Spec::default() };
     process::run(OsStr::new("tar"), &archive_args, &spec, TAR_TIMEOUT)?;
+    let archive_size = fs::metadata(&host_artifact).map_err(|error| format!("{host_file}: {error}"))?.len();
+    archive_fits(archive_size)?;
     let guest_file = format!("hamn-{version}-ubuntu-24.04-arm64.img");
     let guest_artifact = output_dir.join(&guest_file);
     copy_new(Path::new(&guest_image), &guest_artifact, 0o644)?;
@@ -170,7 +183,8 @@ fn build() -> Result<(), String> {
     set_mode(&installer, 0o755)?;
     let sbom_file = format!("hamn-{version}.spdx.json");
     let sbom_path = output_dir.join(&sbom_file);
-    let document = sbom(&version, &commit, &tree, epoch, (&host_file, &host_sha256), (&guest_file, &guest_sha256))?;
+    let (host, guest) = ((host_file.as_str(), host_sha256.as_str()), (guest_file.as_str(), guest_sha256.as_str()));
+    let document = sbom(&version, &commit, &tree, epoch, host, guest, &kit)?;
     write_new(&sbom_path, canonical_json(&document).as_bytes())?;
     set_mode(&sbom_path, 0o644)?;
 
@@ -193,13 +207,39 @@ fn build() -> Result<(), String> {
     Ok(())
 }
 
-/// `make host VERSION=VERSION` in the checkout, then the version the built
-/// executable reports; returns build/hamn.
-fn build_host(root: &Path, version: &str) -> Result<std::path::PathBuf, String> {
+/// The checked boot kit that this candidate must embed.
+struct BootKit {
+    directory: String,
+    manifest: Manifest,
+    bytes: Vec<u8>,
+}
+
+impl BootKit {
+    fn from_environment() -> Result<Self, String> {
+        let named = variable("HAMN_BOOT_KIT_DIR")?;
+        if named.is_empty() {
+            return Err("HAMN_BOOT_KIT_DIR must name the boot kit made from the guest image".into());
+        }
+        // Absolute, because build.rs runs in another directory.
+        let directory = fs::canonicalize(&named).map_err(|error| format!("HAMN_BOOT_KIT_DIR: {error}"))?;
+        let (manifest, bytes) =
+            boot_kit::validate(&directory, &sha256_file).map_err(|error| format!("HAMN_BOOT_KIT_DIR: {error}"))?;
+        let directory = directory.into_os_string().into_string().map_err(|_| "HAMN_BOOT_KIT_DIR is not valid UTF-8")?;
+        Ok(Self { directory, manifest, bytes })
+    }
+}
+
+/// `make host VERSION=VERSION` in the checkout with the boot kit, then the
+/// version the built executable reports and the kit it embeds; returns
+/// build/hamn.
+fn build_host(root: &Path, version: &str, kit: &BootKit) -> Result<std::path::PathBuf, String> {
     let environment = environment(&[])?;
     let spec = Spec { environment: Some(&environment), ..Spec::default() };
     let assignment = format!("VERSION={version}");
-    let args: [&OsStr; 4] = ["-C".as_ref(), root.as_os_str(), "host".as_ref(), assignment.as_ref()];
+    // An argument: it wins over a value that an outer make was given.
+    let kit_assignment = format!("HAMN_BOOT_KIT_DIR={}", kit.directory.replace('$', "$$"));
+    let args: [&OsStr; 5] =
+        ["-C".as_ref(), root.as_os_str(), "host".as_ref(), assignment.as_ref(), kit_assignment.as_ref()];
     // The build's progress and warnings stay visible; its stdout is not.
     process::run_passing_stderr(OsStr::new("make"), &args, &spec, BUILD_TIMEOUT)?;
     let binary = root.join("build/hamn");
@@ -209,7 +249,17 @@ fn build_host(root: &Path, version: &str) -> Result<std::path::PathBuf, String> 
     if !reported.lines().any(|line| line == format!("hamn {version}")) {
         return Err(mismatch(reported.trim_end().to_owned()));
     }
+    embedded_kit::verify(&binary, &kit.manifest, &kit.bytes)?;
     Ok(binary)
+}
+
+fn archive_fits(size: u64) -> Result<(), String> {
+    if size > HOST_ARCHIVE_LIMIT {
+        return Err(format!(
+            "the host archive is {size} bytes; installed clients refuse more than {HOST_ARCHIVE_LIMIT}"
+        ));
+    }
+    Ok(())
 }
 
 /// `mkdir -m 0755`: a new directory with exactly that mode.
@@ -254,7 +304,9 @@ pub fn utc_timestamp(epoch: u64) -> Result<String, String> {
 }
 
 /// The SPDX 2.3 SBOM of the host archive and guest image (`(name,
-/// sha256)` each), created at the commit's timestamp.
+/// sha256)` each) and of the boot kit inside the host executable, created at
+/// the commit's timestamp. The kit's checksum is that of its manifest, which
+/// binds the kernel and the initial RAM disk.
 fn sbom(
     version: &str,
     commit: &str,
@@ -262,7 +314,9 @@ fn sbom(
     epoch: u64,
     host: (&str, &str),
     guest: (&str, &str),
+    kit: &BootKit,
 ) -> Result<Value, String> {
+    let kit_sha256: String = Sha256::digest(&kit.bytes).iter().map(|byte| format!("{byte:02x}")).collect();
     let package = |id: &str, (name, digest): (&str, &str)| {
         json!({
             "SPDXID": id,
@@ -284,7 +338,11 @@ fn sbom(
             "created": utc_timestamp(epoch)?,
             "licenseListVersion": "3.23",
         },
-        "packages": [package("SPDXRef-HamnHost", host), package("SPDXRef-HamnGuest", guest)],
+        "packages": [
+            package("SPDXRef-HamnHost", host),
+            package("SPDXRef-HamnGuest", guest),
+            package("SPDXRef-HamnBootKit", ("hamn-boot-kit", &kit_sha256)),
+        ],
         "annotations": [{
             "annotationType": "OTHER",
             "annotator": "Tool: hamn-release-candidate",
@@ -312,6 +370,15 @@ fn candidate(tag: &str, version: &str, commit: &str, tree: &str, artifacts: &[(S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::boot_kit::fixture;
+    use crate::support::tmp::TempDir;
+
+    #[test]
+    fn host_archives_stay_installable_by_released_clients() {
+        // What the updaters of the released versions accept.
+        assert!(archive_fits(134_217_728).is_ok());
+        assert!(archive_fits(134_217_729).unwrap_err().contains("installed clients refuse"));
+    }
 
     #[test]
     fn timestamps_are_utc_iso_8601() {
@@ -369,11 +436,20 @@ mod tests {
     fn metadata_documents_bind_the_source_and_artifacts() {
         let commit = "a".repeat(40);
         let tree = "b".repeat(40);
-        let document = sbom("v0.0.1", &commit, &tree, 0, ("host.tar.gz", "1"), ("guest.img", "2")).unwrap();
+        let directory = TempDir::new("hamn-candidate-kit-");
+        fixture(directory.path());
+        let (manifest, bytes) = boot_kit::validate(directory.path(), &sha256_file).unwrap();
+        let kit = BootKit { directory: String::new(), manifest, bytes };
+        let document = sbom("v0.0.1", &commit, &tree, 0, ("host.tar.gz", "1"), ("guest.img", "2"), &kit).unwrap();
         assert_eq!(document["creationInfo"]["created"], "1970-01-01T00:00:00Z");
         assert_eq!(document["packages"][1]["checksums"][0]["checksumValue"], "2");
+        assert_eq!(document["packages"][2]["name"], "hamn-boot-kit");
+        assert_eq!(
+            document["packages"][2]["checksums"][0]["checksumValue"],
+            sha256_file(&directory.path().join("manifest")).unwrap()
+        );
         assert_eq!(document["annotations"][0]["comment"], format!("commit={commit} sourceTree={tree}"));
-        assert!(sbom("v0.0.1", &commit, &tree, 253_402_300_800, ("h", "1"), ("g", "2")).is_err());
+        assert!(sbom("v0.0.1", &commit, &tree, 253_402_300_800, ("h", "1"), ("g", "2"), &kit).is_err());
         let artifacts = ["h", "g", "install.sh", "s"].map(|name| (name.to_owned(), format!("{name}-digest")));
         let value = candidate("v0.0.1-rc.1", "v0.0.1", &commit, &tree, &artifacts);
         assert_eq!(value["artifacts"][2], json!({"name": "install.sh", "sha256": "install.sh-digest"}));

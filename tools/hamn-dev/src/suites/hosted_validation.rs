@@ -8,6 +8,7 @@
 //! candidate fixtures.
 use crate::release::files::sha256_file;
 use crate::runner::{self, case};
+use crate::support::boot_kit;
 use crate::support::exec::output_within;
 use crate::support::release_driver::{
     Outcome, Repo, RestoreHost, candidate_directory, git, hamn_dev, is_empty_directory, outcome, pairs,
@@ -52,6 +53,8 @@ fn built_candidate_binds_exact_bytes() {
     let work = TempDir::new("hamn-hosted-validation-");
     let guest = work.path().join("guest.img");
     fs::write(&guest, "immutable guest image fixture\n").unwrap();
+    let kit = work.path().join("boot-kit");
+    boot_kit::fixture(&kit);
     let candidate = text(&work.path().join("candidate"));
     let release_ref = git(Path::new("."), &["rev-parse", "HEAD"]);
     let tree = git(Path::new("."), &["rev-parse", "HEAD^{tree}"]);
@@ -61,6 +64,7 @@ fn built_candidate_binds_exact_bytes() {
         ("RELEASE_TAG", RC),
         ("OUTPUT_DIR", &candidate),
         ("HAMN_GUEST_IMAGE", &text(&guest)),
+        ("HAMN_BOOT_KIT_DIR", &text(&kit)),
         ("HAMN_RELEASE_ALLOW_DIRTY", "1"),
     ]);
     build.args(["release", "build-candidate"]);

@@ -1,6 +1,7 @@
 //! Shared test support: PTYs, the screen recorder, temporary directories and
 //! the TUI harness.
 pub mod api_fixtures;
+pub mod boot_kit;
 pub mod bounded_process;
 pub mod c_extract;
 pub mod docker_engine;
@@ -15,6 +16,8 @@ pub mod real_cli;
 pub mod release_driver;
 pub mod released;
 pub mod screen;
+#[cfg(target_os = "macos")]
+pub mod services;
 pub mod termios;
 pub mod tmp;
 pub mod tui;

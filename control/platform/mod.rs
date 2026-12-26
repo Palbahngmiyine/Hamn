@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 /// Process modes that run the C core instead of the CLI (Requirement 3.4).
-const INTERNAL_MODES: [&str; 7] = [
+const INTERNAL_MODES: [&str; 8] = [
     "__core-worker",
     "vmrun",
     "port-observer",
@@ -39,6 +39,7 @@ const INTERNAL_MODES: [&str; 7] = [
     "mount-inotify-watch",
     "qcow2-extract",
     "workspace-reclaim",
+    "service-run",
 ];
 
 /// `Err(unsupportedOnPlatform)` when this platform does not run the request.
@@ -74,6 +75,18 @@ pub async fn call_control(
 /// a URI that `docker::execute` accepts (`unix://…`, `npipe://…`, `tcp://…`).
 pub async fn docker_endpoint(request: &Request) -> Result<String> {
     backend::docker_endpoint(request).await
+}
+
+/// Whether `profile` is a service (kind Service) of this user, as far as its
+/// configuration can be read. Only macOS has services.
+pub fn is_service_profile(profile: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::is_service_profile(profile);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = profile;
+        false
+    }
 }
 
 /// Resolve the home for preferences and kubeconfig. Keep Unix HOME semantics.

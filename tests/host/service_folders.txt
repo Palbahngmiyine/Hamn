@@ -1,0 +1,64 @@
+# Which files a build of a service may see. test_service_folders.c judges these
+# cases with the C core and control/service/policy/folders.rs with the code of
+# Linux and Windows. Each line is run in order, below a new empty HOME; words
+# are separated by one blank.
+#
+#   folder PATH                 file PATH                 link PATH TARGET
+#   takes DEFINITION CONTEXT DOCKERFILE STORED-CONTEXT STORED-DOCKERFILE
+#   refuses DEFINITION CONTEXT DOCKERFILE WORDS-OF-THE-REASON
+#
+# DEFINITION and the stored paths are below HOME. DOCKERFILE "-": none given.
+# A DEFINITION need not exist: only its folder counts.
+folder project
+folder project/web
+folder project/docker
+folder project/web2
+folder outside
+file project/web/Dockerfile
+file project/web2/Dockerfile
+file project/docker/prod
+file outside/Dockerfile
+link project/inner web
+link project/outer ../outside
+link project/up ..
+link project/web/linked ../../outside/Dockerfile
+link project/web/beside ../docker/prod
+link elsewhere.yaml project/web.yaml
+link project-link project
+
+# The default Dockerfile, below the context, links followed.
+takes project/web.yaml web - project/web project/web/Dockerfile
+takes project/web.yaml ./web - project/web project/web/Dockerfile
+takes project/web.yaml inner - project/web project/web/Dockerfile
+takes project/web.yaml docker/../web - project/web project/web/Dockerfile
+takes project/web.yaml . web/Dockerfile project project/web/Dockerfile
+takes project-link/web.yaml web - project/web project/web/Dockerfile
+# A Dockerfile beside the context, but in the folder of the definition.
+takes project/web.yaml web ../docker/prod project/web project/docker/prod
+takes project/web.yaml web beside project/web project/docker/prod
+# A definition in HOME itself: HOME is no context, a folder in it is.
+takes web.yaml outside - outside outside/Dockerfile
+refuses web.yaml . - home folder
+
+refuses project/web.yaml outer - must be in the folder of the definition file
+refuses project/web.yaml ../outside - must be in the folder of the definition file
+refuses project/web.yaml up - must not be the home folder or a folder above it
+refuses project/web.yaml .. - must not be the home folder or a folder above it
+refuses project/web.yaml ../.. - must not be the home folder or a folder above it
+refuses project/web.yaml / - must not be the home folder or a folder above it
+refuses project/web.yaml missing - No such file
+refuses project/web.yaml web/Dockerfile - not a folder
+refuses project/web.yaml docker - No such file
+refuses project/web.yaml web linked must be in the folder of the definition file
+refuses project/web.yaml web . not a file
+# A name that only begins like the folder.
+refuses project/web/web.yaml ../web2 - must be in the folder of the definition file
+refuses project/web/web.yaml . ../web2/Dockerfile must be in the folder of the definition file
+# The folder that the name is in counts, not that of a link's target.
+refuses elsewhere.yaml web - No such file
+
+# Docker offers the folder of the Dockerfile to the build too.
+file Dockerfile
+link outside/up ../Dockerfile
+refuses web.yaml outside ../Dockerfile must not be directly in the home folder
+refuses web.yaml outside up must not be directly in the home folder

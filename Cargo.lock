@@ -854,6 +854,7 @@ dependencies = [
  "crossterm",
  "flate2",
  "futures-util",
+ "hamn-policy-sys",
  "jiff",
  "k8s-openapi",
  "kube",
@@ -884,6 +885,13 @@ dependencies = [
  "sha2",
  "tar",
  "unicode-width",
+]
+
+[[package]]
+name = "hamn-policy-sys"
+version = "0.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

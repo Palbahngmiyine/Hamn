@@ -34,6 +34,20 @@ static VZEFIBootLoader *make_bootloader(const vz_vm_spec *spec,
     return efi;
 }
 
+static VZLinuxBootLoader *make_kernel_loader(const vz_vm_spec *spec,
+                                             NSError **outErr)
+{
+    if (!spec->initrd || spec->seed_iso) {
+        *outErr = mk_err(@"a kernel needs an initial RAM disk and no seed");
+        return nil;
+    }
+    VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc]
+        initWithKernelURL:[NSURL fileURLWithPath:@(spec->kernel)]];
+    loader.initialRamdiskURL = [NSURL fileURLWithPath:@(spec->initrd)];
+    loader.commandLine = @VZ_KERNEL_COMMAND_LINE;
+    return loader;
+}
+
 static VZGenericPlatformConfiguration *make_platform(const vz_vm_spec *spec,
                                                      NSError **outErr)
 {
@@ -106,15 +120,72 @@ static VZVirtioBlockDeviceConfiguration *make_disk(const char *path,
     return [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:att];
 }
 
+/* A guest console (hvc0, hvc1) → the caller's descriptor (a console relay). */
+static VZVirtioConsoleDeviceSerialPortConfiguration *make_serial(int caller_fd,
+                                                                 NSError **outErr)
+{
+    int fd = fcntl(caller_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) {
+        *outErr = mk_err(@"cannot duplicate the serial console descriptor");
+        return nil;
+    }
+    NSFileHandle *wh = [[NSFileHandle alloc] initWithFileDescriptor:fd
+                                                     closeOnDealloc:YES];
+    VZFileHandleSerialPortAttachment *spa =
+        [[VZFileHandleSerialPortAttachment alloc]
+            initWithFileHandleForReading:nil
+                    fileHandleForWriting:wh];
+    VZVirtioConsoleDeviceSerialPortConfiguration *serial =
+        [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
+    serial.attachment = spa;
+    return serial;
+}
+
+/* What only a VM with its own kernel has: the data disk, the second console
+ * and the vsock device, over which the host talks to its init. It has no
+ * balloon, which nothing would use. */
+static BOOL add_service_devices(VZVirtualMachineConfiguration *cfg,
+                                const vz_vm_spec *spec, NSError **outErr)
+{
+    if (spec->data_img) {
+        VZVirtioBlockDeviceConfiguration *data =
+            make_disk(spec->data_img, NO, outErr);
+        if (!data)
+            return NO;
+        cfg.storageDevices =
+            [cfg.storageDevices arrayByAddingObject:data];
+    }
+    if (spec->output_fd > 0) {
+        VZVirtioConsoleDeviceSerialPortConfiguration *output =
+            make_serial(spec->output_fd, outErr);
+        if (!output)
+            return NO;
+        cfg.serialPorts = [cfg.serialPorts arrayByAddingObject:output];
+    }
+    cfg.socketDevices =
+        @[ [[VZVirtioSocketDeviceConfiguration alloc] init] ];
+    return YES;
+}
+
 VZVirtualMachineConfiguration *hamn_vz_build_config(const vz_vm_spec *spec,
                                                     NSError **outErr)
 {
+    if ((!spec->kernel && (spec->initrd || spec->data_img ||
+                           spec->output_fd > 0)) ||
+        (spec->output_fd > 0 && spec->serial_fd <= 0)) {
+        *outErr = mk_err(@"a setting of a service VM without its kernel or "
+                          "first console");
+        return nil;
+    }
     VZVirtualMachineConfiguration *cfg =
         [[VZVirtualMachineConfiguration alloc] init];
     cfg.CPUCount = spec->cpus;
     cfg.memorySize = spec->mem_bytes;
 
-    cfg.bootLoader = make_bootloader(spec, outErr);
+    if (spec->kernel)
+        cfg.bootLoader = make_kernel_loader(spec, outErr);
+    else
+        cfg.bootLoader = make_bootloader(spec, outErr);
     if (!cfg.bootLoader)
         return nil;
 
@@ -154,23 +225,11 @@ VZVirtualMachineConfiguration *hamn_vz_build_config(const vz_vm_spec *spec,
     }
     cfg.networkDevices = @[ net ];
 
-    /* Guest console (hvc0) → the caller's descriptor (vmrun's console relay) */
     if (spec->serial_fd > 0) {
-        int fd = fcntl(spec->serial_fd, F_DUPFD_CLOEXEC, 0);
-        if (fd < 0) {
-            *outErr = mk_err(@"cannot duplicate the serial console descriptor");
-            return nil;
-        }
-        NSFileHandle *wh =
-            [[NSFileHandle alloc] initWithFileDescriptor:fd
-                                          closeOnDealloc:YES];
-        VZFileHandleSerialPortAttachment *spa =
-            [[VZFileHandleSerialPortAttachment alloc]
-                initWithFileHandleForReading:nil
-                        fileHandleForWriting:wh];
         VZVirtioConsoleDeviceSerialPortConfiguration *serial =
-            [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
-        serial.attachment = spa;
+            make_serial(spec->serial_fd, outErr);
+        if (!serial)
+            return nil;
         cfg.serialPorts = @[ serial ];
     }
 
@@ -190,8 +249,9 @@ VZVirtualMachineConfiguration *hamn_vz_build_config(const vz_vm_spec *spec,
 
     cfg.entropyDevices =
         @[ [[VZVirtioEntropyDeviceConfiguration alloc] init] ];
+    if (spec->kernel)
+        return add_service_devices(cfg, spec, outErr) ? cfg : nil;
     cfg.memoryBalloonDevices =
         @[ [[VZVirtioTraditionalMemoryBalloonDeviceConfiguration alloc] init] ];
-
     return cfg;
 }

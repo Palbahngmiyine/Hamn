@@ -1,6 +1,7 @@
 use crate::{
     model::{Failure, Request, envelope},
     service,
+    termination::Termination,
 };
 use std::io::{self, Write};
 use tokio_util::sync::CancellationToken;
@@ -9,13 +10,7 @@ pub async fn run(request: Request) -> i32 {
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
     let listener = tokio::spawn(async move {
-        // A closing Windows console is the counterpart of SIGTERM.
-        #[cfg(unix)]
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("signal handler");
-        #[cfg(windows)]
-        let mut terminate = tokio::signal::windows::ctrl_close().expect("signal handler");
+        let mut terminate = Termination::new().expect("signal handler");
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
         signal.cancel();
     });
@@ -64,7 +59,7 @@ pub async fn run(request: Request) -> i32 {
         let mut value = envelope(&request, &id, result);
         if request.watch
             || request.follow
-            || request.words.last().is_some_and(|word| word == "logs")
+            || request.streams_logs()
         {
             value["type"] = if request.watch { "snapshot" } else { "result" }.into();
             value["sequence"] = sequence.into();

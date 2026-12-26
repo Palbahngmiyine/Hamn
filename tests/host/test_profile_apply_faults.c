@@ -22,6 +22,14 @@
 #include "core/profile.h"
 #include "util/fs.h"
 
+/* vm apply without --start. */
+static int apply_file(const char *profile, const char *path, int dry_run,
+                      char **result)
+{
+    return hamn_control_apply(&(struct hamn_control_apply_request){
+        .profile = profile, .path = path, .dry_run = dry_run }, result);
+}
+
 #define DEFINITION(name, spec) \
     "apiVersion: hamn/v1\nkind: Profile\nmetadata:\n  name: " name "\nspec:" spec
 
@@ -123,7 +131,7 @@ static int apply(const char *profile, const char *text, enum save_fault save,
     reads_until_failure = failing_read;
     saves = 0;
     char *json = NULL;
-    int rc = hamn_control_apply(profile, definition, 0, &json);
+    int rc = apply_file(profile, definition, 0, &json);
     save_fault = SAVE_WORKS;
     reads_until_failure = 0;
     cJSON_InitHooks(NULL);

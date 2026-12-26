@@ -19,6 +19,10 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("archive_is_private_complete_and_redacted", archive_is_private_complete_and_redacted),
             case("operation_error_is_redacted", operation_error_is_redacted),
             case("guest_filesystem_record_is_reported_and_redacted", guest_filesystem_record_is_reported_and_redacted),
+            #[cfg(target_os = "macos")]
+            case("a_service_archive_leaves_out_what_the_service_printed", a_service_archive_leaves_out_what_the_service_printed),
+            #[cfg(target_os = "macos")]
+            case("a_service_that_cannot_be_read_still_has_an_archive", a_service_that_cannot_be_read_still_has_an_archive),
             case("existing_files_and_symlinks_are_never_replaced", existing_files_and_symlinks_are_never_replaced),
             case("bounded_tail_drops_its_partial_first_line", bounded_tail_drops_its_partial_first_line),
             case("log_symlinks_are_not_followed", log_symlinks_are_not_followed),
@@ -323,6 +327,90 @@ fn guest_filesystem_record_is_reported_and_redacted() {
     let redacted = status("guest-filesystem-redacted");
     assert_eq!(redacted["vm"]["guestFilesystem"]["detail"], "[REDACTED sensitive log line]", "{redacted}");
     assert_eq!(redacted["vm"]["guestFilesystem"]["state"], "unreadable", "{redacted}");
+}
+
+/// The archive of a service has its status, its last result and Hamn's own
+/// logs, and nothing that holds a secret, a setting's value or its output.
+#[cfg(target_os = "macos")]
+fn a_service_archive_leaves_out_what_the_service_printed() {
+    use crate::support::services::{self, CANARIES};
+    const PRINTED: &str = "canary-that-the-service-printed";
+    let directory = TempDir::new("hamn-diagnostics-");
+    let home = directory.path();
+    services::install_launchctl(home);
+    let web = services::make_service(home, "web", "");
+    services::record_result(&web, &serde_json::json!({"reason": "exited", "listening": [],
+        "detail": format!("token: {TOKEN}"), "exit": {"code": 3, "signal": 0, "oom": false}}));
+    private_file(&web.join("service-replacement.json"), &format!("{{\"old\":\"{}\"}}", CANARIES[1]));
+    private_file(&web.join("logs/service.log"), &format!("{PRINTED}\n"));
+    private_file(&web.join("logs/service.previous.log"), &format!("{PRINTED}\n"));
+    private_file(&web.join("logs/serial.log"), &format!("guest booted safely\ntoken: {TOKEN}\n"));
+    private_file(&web.join("logs/service-run.log"), "service process started safely\n");
+    let hamn = |arguments: &[&str]| {
+        Command::new(hamn()).env("HOME", home).env("PATH", format!("{}/bin:/usr/bin:/bin", home.display()))
+            .arg("--headless").args(arguments).output().expect("run hamn")
+    };
+    let archive = home.join("web.tar");
+    let result = hamn(&["vm", "diagnostics", "--profile", "web", "--yes", "--path", archive.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(mode(&archive), 0o600);
+    let extracted = home.join("extracted");
+    fs::create_dir(&extracted).unwrap();
+    run(Command::new("/usr/bin/tar").arg("-xf").arg(&archive).arg("-C").arg(&extracted));
+    assert_redacted(&extracted);
+    let mut members: Vec<String> =
+        run(Command::new("/usr/bin/tar").arg("-tf").arg(&archive)).lines().map(str::to_owned).collect();
+    members.sort();
+    assert_eq!(members, ["logs/serial.log", "logs/service-run.log", "manifest.json", "operation.json", "status.json"]);
+    let bytes = fs::read(&archive).unwrap();
+    for canary in CANARIES.iter().chain([&PRINTED]) {
+        assert!(!bytes.windows(canary.len()).any(|window| window == canary.as_bytes()), "{canary}");
+    }
+    assert!(has_line(&extracted.join("logs/serial.log"), "guest booted safely"));
+    assert!(has_line(&extracted.join("logs/service-run.log"), "service process started safely"));
+    let status: serde_json::Value = serde_json::from_str(&fs::read_to_string(extracted.join("status.json")).unwrap()).unwrap();
+    assert!(status["profile"] == "web" && status["service"]["state"] == "stopped", "{status}");
+    let last = &status["service"]["lastResult"];
+    assert!(last["exitCode"] == 3 && last["reason"] == "exited" && last["detail"] == "[REDACTED sensitive log line]", "{status}");
+    let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(extracted.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["files"],
+        serde_json::json!(["status.json", "operation.json", "logs/serial.log", "logs/service-run.log"]));
+}
+
+/// A definition that cannot be read is when a bug report is needed.
+#[cfg(target_os = "macos")]
+fn a_service_that_cannot_be_read_still_has_an_archive() {
+    use crate::support::services::{self, CANARIES};
+    let directory = TempDir::new("hamn-diagnostics-");
+    let home = directory.path();
+    services::install_launchctl(home);
+    // Without cpus, no YAML any more, and without its kind.
+    for (name, lost, left) in [("bad", "cpus: 2\n", ""), ("torn", "cpus: 2\n", "cpus: [\n"), ("kindless", "kind: Service\n", "")] {
+        let service = services::make_service(home, name, "");
+        let config = fs::read_to_string(service.join("config.yaml")).unwrap();
+        assert!(config.contains(lost));
+        private_file(&service.join("config.yaml"), &config.replace(lost, left));
+        private_file(&service.join("root-a.img"), "");
+        private_file(&service.join("logs/service-run.log"), "service process started safely\n");
+        let archive = home.join(format!("{name}.tar"));
+        let result = Command::new(hamn()).env("HOME", home).env("PATH", format!("{}/bin:/usr/bin:/bin", home.display()))
+            .args(["--headless", "vm", "diagnostics", "--profile", name, "--yes", "--path"]).arg(&archive).output().expect("run hamn");
+        assert!(result.status.success(), "{result:?}");
+        let member = |name: &str| run(Command::new("/usr/bin/tar").arg("-xOf").arg(&archive).arg(name));
+        let status: serde_json::Value = serde_json::from_str(&member("status.json")).unwrap();
+        let mut service = status["service"].clone();
+        let reason = service.as_object_mut().unwrap().remove("configurationError").unwrap();
+        let prefix = format!("cannot read the configuration of profile {name}: ");
+        assert!(reason.as_str().unwrap().strip_prefix(&prefix).is_some_and(|rest| !rest.is_empty()), "{reason}");
+        assert!(name != "bad" || reason.as_str().unwrap().ends_with(": cpus is required"), "{reason}");
+        assert_eq!(service, serde_json::json!({"kind": "Service", "name": name, "state": "stopped"}));
+        assert_eq!(member("operation.json").trim(), "null");
+        assert!(member("logs/service-run.log").contains("service process started safely"));
+        let bytes = fs::read(&archive).unwrap();
+        for canary in CANARIES {
+            assert!(!bytes.windows(canary.len()).any(|window| window == canary.as_bytes()), "{canary}");
+        }
+    }
 }
 
 fn existing_files_and_symlinks_are_never_replaced() {

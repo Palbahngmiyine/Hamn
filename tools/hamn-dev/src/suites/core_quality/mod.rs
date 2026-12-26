@@ -7,7 +7,7 @@
 use crate::runner::{self, case};
 use crate::support::exec::output_within;
 use crate::support::{hamn, tmp::TempDir};
-use search::{assert_absent, contains, git_grep, lines, listed, read};
+use search::{assert_absent, contains, git_grep, lines, listed, read, rg};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode, Output, Stdio};
@@ -68,6 +68,15 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("release_workflow_is_automated_and_hosted", workflows::release_workflow_is_automated_and_hosted),
             case("guest_image_job_is_complete", workflows::guest_image_job_is_complete),
             case("candidate_job_runs_hosted_validation", workflows::candidate_job_runs_hosted_validation),
+            case(
+                "release_candidates_embed_the_attested_boot_kit",
+                workflows::release_candidates_embed_the_attested_boot_kit,
+            ),
+            case("ci_tests_the_service_init_on_arm64_linux", workflows::ci_tests_the_service_init_on_arm64_linux),
+            case(
+                "ci_tests_the_connection_helper_on_both_linux_architectures",
+                workflows::ci_tests_the_connection_helper_on_both_linux_architectures,
+            ),
             case(
                 "publish_job_promotes_a_keyless_immutable_release",
                 workflows::publish_job_promotes_a_keyless_immutable_release,
@@ -223,13 +232,34 @@ fn build_configuration_has_no_removed_source_trees() {
 
 fn networking_is_shared_nat_only() {
     assert_absent(
-        r"(?i)bridged|network_mode|network_interface|network-mode|network-interface|guest_ip_report|ip_reporter|VZVirtioSocketDeviceConfiguration|com\.apple\.vm\.networking",
+        r"(?i)bridged|network_mode|network_interface|network-mode|network-interface|guest_ip_report|ip_reporter|com\.apple\.vm\.networking",
         &["host", "Makefile", "guest/agent", "guest/Makefile"],
         "runtime still exposes a non-shared-NAT network selection path",
     );
     assert!(
         contains("host/vz/vz_config.m", "VZNATNetworkDeviceAttachment"),
         "Virtualization configuration no longer attaches shared NAT"
+    );
+    // Only a VM that boots its own kernel, a service VM, has a vsock device.
+    // The built configurations are checked by tests/host/test_vz_disk_config.m.
+    assert_eq!(
+        rg("VZVirtioSocketDeviceConfiguration", &["host", "Makefile", "guest/agent", "guest/Makefile"]).len(),
+        1,
+        "a vsock device is configured in more than one place, or in none"
+    );
+    let config = read("host/vz/vz_config.m");
+    let service_devices = config
+        .split_once("static BOOL add_service_devices(")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map_or("", |(body, _)| body);
+    assert!(
+        service_devices.contains("VZVirtioSocketDeviceConfiguration"),
+        "the vsock device is configured outside of the service VM's own devices"
+    );
+    assert!(
+        config.matches("add_service_devices(").count() == 2
+            && config.contains("    if (spec->kernel)\n        return add_service_devices("),
+        "the service VM's own devices are added without its kernel"
     );
 }
 
@@ -365,15 +395,15 @@ fn binary_runs_and_help_describes_data_semantics() {
     assert!(output.status.success(), "hamn --help failed: {output:?}");
     let help = String::from_utf8(output.stdout).expect("UTF-8 help");
     assert!(
-        help.contains("vm delete preserves the VM disk and Docker data."),
+        help.contains("vm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk."),
         "help does not describe profile deletion semantics"
     );
     assert!(
-        help.contains("vm delete --purge permanently deletes one profile with its disk."),
+        help.contains("vm delete --purge permanently deletes one profile with every disk."),
         "help does not describe profile purge data deletion"
     );
     assert!(
-        help.contains("vm reset permanently deletes one profile's VM disk."),
+        help.contains("vm reset permanently deletes one profile's VM disk; a service keeps its data disk."),
         "help does not describe disk reset data deletion"
     );
     assert!(

@@ -26,6 +26,8 @@ int hamn_core_main(int argc, char **argv)
         return cmd_udp_forward(argc - 1, argv + 1);
     if (strcmp(cmd, "workspace-reclaim") == 0)
         return cmd_workspace_reclaim(argc - 1, argv + 1);
+    if (strcmp(cmd, "service-run") == 0)
+        return cmd_service_run(argc - 1, argv + 1);
     logerr("unknown internal process mode");
     return 2;
 }

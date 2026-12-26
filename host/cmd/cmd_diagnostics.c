@@ -16,6 +16,7 @@
 #include "core/log.h"
 #include "core/control.h"
 #include "core/profile.h"
+#include "service/observe.h"
 #include "util/fs.h"
 
 #define DIAGNOSTIC_LOG_TAIL_BYTES (128U * 1024U)
@@ -406,6 +407,23 @@ static cJSON *query_snapshot(const struct profile *profile)
     return snapshot;
 }
 
+/* What can be told of a service whose status failed for the recorded reason:
+ * what vm list has for it. A reason of the reader of definitions holds no
+ * value (service/definition.h). NULL without a reason or memory. */
+static cJSON *unreadable_service(const struct profile *profile)
+{
+    cJSON *service = log_last_error()[0] ? cJSON_CreateObject() : NULL;
+    if (cJSON_AddStringToObject(service, "configurationError",
+                                log_last_error()) &&
+        cJSON_AddStringToObject(service, "kind", "Service") &&
+        cJSON_AddStringToObject(service, "name", profile->name) &&
+        cJSON_AddStringToObject(service, "state",
+                                service_state_word(profile)))
+        return service;
+    cJSON_Delete(service);
+    return NULL;
+}
+
 /* Replaces the free-form string item name of object, when there is one,
  * with its text redacted like a log line. Returns 0, or -1 when memory
  * runs out. */
@@ -430,6 +448,36 @@ static int redact_string_item(cJSON *object, const char *name)
         return -1;
     }
     return 0;
+}
+
+/* The status of a service: what vm status tells, with the text that can quote
+ * the guest redacted. It names settings that can hold a credential, and none
+ * of their values (service/observe.h). */
+static char *build_service_status_json(const struct profile *profile,
+                                       const cJSON *snapshot)
+{
+    cJSON *service = cJSON_Duplicate(snapshot, 1);
+    /* It is in operation.json. */
+    cJSON_DeleteItemFromObjectCaseSensitive(service, "lastOperation");
+    cJSON *result = cJSON_GetObjectItemCaseSensitive(service, "lastResult");
+    cJSON *root = cJSON_CreateObject(), *logs = NULL;
+    char *text = NULL;
+    if (service && root && redact_string_item(result, "detail") == 0 &&
+        redact_string_item(result, "message") == 0 &&
+        cJSON_AddNumberToObject(root, "schemaVersion", 1) &&
+        cJSON_AddStringToObject(root, "hamnVersion", HAMN_VERSION) &&
+        cJSON_AddStringToObject(root, "profile", profile->name) &&
+        cJSON_AddItemToObject(root, "service", service)) {
+        service = NULL;
+        logs = cJSON_AddObjectToObject(root, "logs");
+        if (logs && cJSON_AddNumberToObject(logs, "tailBytes",
+                                            DIAGNOSTIC_LOG_TAIL_BYTES) &&
+            cJSON_AddBoolToObject(logs, "redacted", 1))
+            text = cJSON_PrintUnformatted(root);
+    }
+    cJSON_Delete(service);
+    cJSON_Delete(root);
+    return text;
 }
 
 static char *build_status_json(const struct profile *profile,
@@ -736,6 +784,19 @@ static int default_output_path(char *path, size_t capacity)
     return 0;
 }
 
+/* Whether name is a service that has a directory, which *profile then names;
+ * its other settings stay 0. One that lost its kind counts: its config.yaml
+ * still holds values, which the reader of Docker profiles would quote. */
+static int locate_service(const char *name, struct profile *profile)
+{
+    if (!hamn_control_is_service(name))
+        return 0;
+    memset(profile, 0, sizeof(*profile));
+    profile->kind = PROFILE_KIND_SERVICE;
+    snprintf(profile->name, sizeof(profile->name), "%s", name);
+    return profile_locate(profile) == 0;
+}
+
 int hamn_control_diagnostics(const char *profile_name, const char *requested_path,
                               char **output)
 {
@@ -743,8 +804,9 @@ int hamn_control_diagnostics(const char *profile_name, const char *requested_pat
     *output = NULL;
     struct profile profile;
     char failure[PROFILE_FAILURE_CAP];
-    if (profile_read_existing_explained(&profile, profile_name,
-                                        failure) != 0) {
+    int service = locate_service(profile_name, &profile);
+    if (!service && profile_read_existing_explained(&profile, profile_name,
+                                                    failure) != 0) {
         logerr("%s", failure);
         return 1;
     }
@@ -761,31 +823,44 @@ int hamn_control_diagnostics(const char *profile_name, const char *requested_pat
         return 1;
     }
 
-    struct text_buffer serial = { 0 }, serial_previous = { 0 }, vmrun = { 0 };
-    struct text_buffer observer = { 0 };
+    /* What a service printed (logs/service.log) is left out: it can hold the
+     * secrets that the service was given. So are config.yaml and the
+     * replacement record, which hold them for certain. */
+    static const char *const docker_logs[] = {
+        "serial.log", "serial.previous.log", "vmrun.log", "port-observer.log" };
+    static const char *const service_logs[] = { "serial.log",
+                                                "service-run.log" };
+    const char *const *logs = service ? service_logs : docker_logs;
+    size_t log_count = service ? 2 : 4, member_count = 2;
+    struct text_buffer texts[4] = { { 0 } };
+    char names[4][64];
+    struct archive_member members[6];
     char *manifest = NULL, *status = NULL, *operation = NULL;
     cJSON *snapshot = NULL;
     int rc = 1;
-    if (read_log_tail(&profile, "serial.log", &serial) != 0 ||
-        read_log_tail(&profile, "serial.previous.log", &serial_previous) != 0 ||
-        read_log_tail(&profile, "vmrun.log", &vmrun) != 0 ||
-        read_log_tail(&profile, "port-observer.log", &observer) != 0 ||
-        !(snapshot = query_snapshot(&profile)) ||
-        !(status = build_status_json(&profile, snapshot)) ||
+    for (size_t index = 0; index < log_count; index++) {
+        if (read_log_tail(&profile, logs[index], &texts[index]) != 0) {
+            logerr("cannot build redacted diagnostic data");
+            goto out;
+        }
+        snprintf(names[index], sizeof(names[index]), "logs/%s", logs[index]);
+        members[member_count++] = (struct archive_member){
+            names[index], texts[index].data, texts[index].length };
+    }
+    snapshot = query_snapshot(&profile);
+    if (!snapshot && service)
+        snapshot = unreadable_service(&profile);
+    if (!snapshot ||
+        !(status = service ? build_service_status_json(&profile, snapshot) :
+                             build_status_json(&profile, snapshot)) ||
         !(operation = build_operation_json(snapshot))) {
         logerr("cannot build redacted diagnostic data");
         goto out;
     }
-    const struct archive_member members[] = {
-        { "status.json", status, strlen(status) },
-        { "operation.json", operation, strlen(operation) },
-        { "logs/serial.log", serial.data, serial.length },
-        { "logs/serial.previous.log", serial_previous.data,
-          serial_previous.length },
-        { "logs/vmrun.log", vmrun.data, vmrun.length },
-        { "logs/port-observer.log", observer.data, observer.length },
-    };
-    size_t member_count = sizeof(members) / sizeof(members[0]);
+    members[0] = (struct archive_member){ "status.json", status,
+                                          strlen(status) };
+    members[1] = (struct archive_member){ "operation.json", operation,
+                                          strlen(operation) };
     if (!(manifest = build_manifest_json(members, member_count))) {
         logerr("cannot build redacted diagnostic data");
         goto out;
@@ -826,9 +901,7 @@ out:
     cJSON_free(status);
     cJSON_free(operation);
     cJSON_Delete(snapshot);
-    buffer_free(&serial);
-    buffer_free(&serial_previous);
-    buffer_free(&vmrun);
-    buffer_free(&observer);
+    for (size_t index = 0; index < log_count; index++)
+        buffer_free(&texts[index]);
     return rc;
 }

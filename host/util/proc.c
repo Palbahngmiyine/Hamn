@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,12 +23,23 @@ extern char **environ;
 
 static const int forwarded_signals[] = { SIGINT, SIGTERM, SIGHUP };
 static volatile sig_atomic_t supervised_process_group = -1;
-static volatile sig_atomic_t cancellation_requested;
+/* Set by a signal handler and read by any thread. */
+static atomic_int cancellation_requested;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "a handler may not wait for a lock");
 static volatile sig_atomic_t cancellation_enabled;
 /* The last SIGINT/SIGTERM/SIGHUP a run_supervised() supervisor child
  * received from its owner's forwarding, or 0. Only that child sets it. */
 static volatile sig_atomic_t supervisor_signal;
 static int cleanup_depth;
+/* nohup and the like start a program with SIGHUP ignored, so that it outlives
+ * its terminal. Whoever handles the signals here leaves it so, and so does a
+ * command that inherits it. */
+static int stays_ignored(int number)
+{
+    struct sigaction present;
+    return number == SIGHUP && sigaction(number, NULL, &present) == 0 &&
+           present.sa_handler == SIG_IGN;
+}
 static void request_cancellation(int number)
 {
     (void)number;
@@ -39,7 +51,8 @@ int proc_cancel_install(void)
     struct sigaction action = { .sa_handler = request_cancellation };
     sigemptyset(&action.sa_mask);
     for (size_t i = 0; i < sizeof(forwarded_signals) / sizeof(forwarded_signals[0]); i++)
-        if (sigaction(forwarded_signals[i], &action, NULL) != 0) return -1;
+        if (!stays_ignored(forwarded_signals[i]) &&
+            sigaction(forwarded_signals[i], &action, NULL) != 0) return -1;
     return 0;
 }
 int proc_cancelled(void) { return cancellation_requested && !cleanup_depth; }
@@ -219,7 +232,9 @@ static int signal_forwarding_install(pid_t process_group,
     size_t installed = 0;
     for (; installed < sizeof(forwarded_signals) /
                            sizeof(forwarded_signals[0]); installed++) {
-        if (sigaction(forwarded_signals[installed], &action,
+        const struct sigaction *handler =
+            stays_ignored(forwarded_signals[installed]) ? NULL : &action;
+        if (sigaction(forwarded_signals[installed], handler,
                       &forwarding->previous[installed]) != 0)
             break;
     }
@@ -323,7 +338,7 @@ static int run_guarded(const char *const argv[], char *out, size_t cap,
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGINT, &action, NULL) != 0 ||
             sigaction(SIGTERM, &action, NULL) != 0 ||
-            sigaction(SIGHUP, &action, NULL) != 0 ||
+            (!stays_ignored(SIGHUP) && sigaction(SIGHUP, &action, NULL) != 0) ||
             sigaction(SIGPIPE, &action, NULL) != 0 ||
             sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0)
             _exit(127);
@@ -648,7 +663,7 @@ static int run_supervised(const char *const argv[], char *out, size_t cap,
         if (setpgid(0, 0) != 0 ||
             sigaction(SIGINT, &noted, NULL) != 0 ||
             sigaction(SIGTERM, &noted, NULL) != 0 ||
-            sigaction(SIGHUP, &noted, NULL) != 0 ||
+            (!stays_ignored(SIGHUP) && sigaction(SIGHUP, &noted, NULL) != 0) ||
             sigaction(SIGPIPE, &ignored, NULL) != 0 ||
             sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0)
             _exit(1);
