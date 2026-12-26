@@ -2,11 +2,12 @@
 //! Hamn does at that moment, it waits, and can be killed there.
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where a request is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,16 +23,23 @@ pub struct Hold {
     reached: Receiver<String>,
     _release: SyncSender<()>,
 }
+/// Longer than any command or client that a scenario waits for.
+const REACHED: Duration = Duration::from_secs(300);
 impl Hold {
     /// The first line of the request, or `None` when `is_over` before it came.
-    pub fn reached(&self, mut is_over: impl FnMut() -> bool) -> Option<String> {
+    pub fn reached(&self, is_over: impl FnMut() -> bool) -> Option<String> {
+        self.reached_within(REACHED, is_over)
+    }
+    fn reached_within(&self, limit: Duration, mut is_over: impl FnMut() -> bool) -> Option<String> {
+        let began = Instant::now();
         loop {
             // The order matters: it can come while `is_over` is asked.
             let over = is_over();
             match self.reached.recv_timeout(Duration::from_millis(if over { 200 } else { 20 })) {
                 Ok(line) => return Some(line),
                 Err(_) if over => return None,
-                Err(_) => {}
+                Err(RecvTimeoutError::Timeout) => assert!(began.elapsed() < limit, "no request to hold in {limit:?}"),
+                Err(RecvTimeoutError::Disconnected) => panic!("the proxy of this request is gone"),
             }
         }
     }
@@ -57,6 +65,8 @@ pub struct Proxy {
     /// Where each new connection goes.
     engine: Arc<Mutex<PathBuf>>,
     seen: Arc<Mutex<Seen>>,
+    /// The thread that listens ends when this is closed.
+    _open: UnixStream,
 }
 
 impl Proxy {
@@ -64,8 +74,9 @@ impl Proxy {
         let listener = UnixListener::bind(socket).unwrap_or_else(|error| panic!("{}: {error}", socket.display()));
         let (seen, engine) = (Arc::new(Mutex::new(Seen::default())), Arc::new(Mutex::new(engine.to_owned())));
         let (shared, target) = (seen.clone(), engine.clone());
+        let (open, closed) = UnixStream::pair().expect("two ends");
         std::thread::spawn(move || {
-            for client in listener.incoming().flatten() {
+            while let Some(client) = next(&listener, &closed) {
                 let (seen, engine) = (shared.clone(), target.lock().unwrap().clone());
                 std::thread::spawn(move || {
                     // Either side went away, which is what the other one sees.
@@ -73,7 +84,7 @@ impl Proxy {
                 });
             }
         });
-        Self { socket: socket.to_owned(), engine, seen }
+        Self { socket: socket.to_owned(), engine, seen, _open: open }
     }
     /// From now on another engine answers here.
     pub fn turn_to(&self, engine: &Path) {
@@ -94,11 +105,26 @@ impl Proxy {
 }
 impl Drop for Proxy {
     fn drop(&mut self) {
-        // The thread that listens stays until this process ends; nobody finds it.
         let _ = std::fs::remove_file(&self.socket);
     }
 }
 
+/// The next client, or `None` once the other end of `closed` is gone.
+fn next(listener: &UnixListener, closed: &UnixStream) -> Option<UnixStream> {
+    loop {
+        let mut both = [listener.as_raw_fd(), closed.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        // SAFETY: the array outlives the call, and both descriptors are open.
+        if unsafe { libc::poll(both.as_mut_ptr(), both.len() as libc::nfds_t, -1) } < 1 {
+            continue;
+        }
+        if both[1].revents != 0 {
+            return None;
+        }
+        if let Ok((client, _)) = listener.accept() {
+            return Some(client);
+        }
+    }
+}
 fn pass(mut client: UnixStream, engine: &Path, seen: &Mutex<Seen>) -> io::Result<()> {
     let request = request(&mut client)?;
     let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_owned();
@@ -223,6 +249,40 @@ mod tests {
         proxy.turn_to(&directories[0].path().join("engine"));
         get();
         assert_eq!((first.lock().unwrap().len(), second.lock().unwrap().len()), (2, 1));
+    }
+
+    #[test]
+    fn a_request_that_never_comes_is_a_failure() {
+        let directory = TempDir::new("hamn-proxy-");
+        let (proxy, _, _) = between(&directory);
+        let failure = |hold: Hold| {
+            let (sender, failed) = mpsc::channel();
+            std::thread::spawn(move || {
+                let reached = || hold.reached_within(Duration::from_millis(100), || false);
+                let _ = sender.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(reached)).is_err());
+            });
+            failed.recv_timeout(Duration::from_secs(20)).expect("it still waits")
+        };
+        assert!(failure(proxy.hold(1, At::Request, "/a")));
+        let hold = proxy.hold(1, At::Request, "/a");
+        proxy.seen.lock().unwrap().wanted.clear();
+        assert!(failure(hold));
+    }
+
+    #[test]
+    fn nobody_listens_after_a_proxy() {
+        let directory = TempDir::new("hamn-proxy-");
+        let (proxy, _, socket) = between(&directory);
+        // Another name, which is there when the first one is removed.
+        let name = directory.path().join("name");
+        std::fs::rename(&socket, &name).unwrap();
+        UnixStream::connect(&name).unwrap();
+        drop(proxy);
+        let began = Instant::now();
+        while UnixStream::connect(&name).is_ok() {
+            assert!(began.elapsed().as_secs() < 20, "it still listens");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

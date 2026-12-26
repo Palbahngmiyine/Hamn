@@ -7,6 +7,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// For each read and each write of a request.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 #[derive(Clone)]
 pub struct Engine {
     pub socket: PathBuf,
@@ -36,7 +39,8 @@ impl Engine {
     }
     fn try_send(&self, method: &str, path: &str, content: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
         let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_read_timeout(Some(PATIENCE))?;
+        stream.set_write_timeout(Some(PATIENCE))?;
         let length = body.len();
         write!(
             stream,
@@ -79,7 +83,13 @@ impl Engine {
             |row: &Value| Container { id: text(&row["Id"]), name: text(&row["Names"][0]), state: text(&row["State"]) };
         rows.iter().map(row).collect()
     }
-    /// Everything that a home has in the engine, and what of it is left.
+    /// Everything that a home has in the engine.
+    pub fn all_of(&self, home: &str) -> Vec<String> {
+        let lists = ["/containers/json?all=true&", "/networks?", "/volumes?"].map(|list| self.labelled(list, home));
+        let rows = lists.into_iter().flatten().map(|row| row.to_string());
+        rows.chain(self.tags(home)).chain(self.helper_tags(home)).collect()
+    }
+    /// Removes it, and gives what of it is left.
     pub fn remove_all_of(&self, home: &str) -> Vec<String> {
         for container in self.containers(home) {
             self.change("DELETE", &format!("/containers/{}?force=true&v=true", container.id));
@@ -90,12 +100,10 @@ impl Engine {
         for volume in self.labelled("/volumes?", home) {
             self.change("DELETE", &format!("/volumes/{}", volume["Name"].as_str().unwrap_or_default()));
         }
-        let tags = || self.tags(home).into_iter().chain(self.helper_tags(home));
-        for tag in tags() {
+        for tag in self.tags(home).into_iter().chain(self.helper_tags(home)) {
             self.change("DELETE", &format!("/images/{tag}?noprune=true"));
         }
-        let lists = ["/containers/json?all=true&", "/networks?", "/volumes?"].map(|list| self.labelled(list, home));
-        lists.into_iter().flatten().map(|row| row.to_string()).chain(tags()).collect()
+        self.all_of(home)
     }
     /// The tags that keep the images of a home's services.
     pub fn tags(&self, home: &str) -> Vec<String> {
@@ -125,5 +133,26 @@ impl Engine {
         let images = self.get("/images/json").expect("a list");
         let tags = images.as_array().into_iter().flatten().flat_map(|image| image["RepoTags"].as_array());
         tags.flatten().filter_map(Value::as_str).filter(|tag| tag.starts_with(repository)).map(str::to_owned).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::support::tmp::TempDir;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn an_engine_that_reads_nothing_is_a_failure() {
+        let directory = TempDir::new("hamn-engine-");
+        let engine = Engine::new(&directory.path().join("engine"));
+        // The connection is made and nobody takes it.
+        let _listener = UnixListener::bind(&engine.socket).unwrap();
+        let (sender, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(engine.try_send("POST", "/images/create", "application/x-tar", &vec![0; 16 << 20]).is_err());
+        });
+        assert!(ended.recv_timeout(Duration::from_secs(20)).expect("it still writes"));
     }
 }
