@@ -221,7 +221,7 @@ pub fn ci_workflow_runs_gates_in_nix_shells() {
             "        run: nix flake check --print-build-logs",
             "        run: nix develop .#ci --command make -j1 test-portable",
             r"          nix develop .#ci --command cargo test --locked -p hamn-dev -- \",
-            r#"            release::publish:: release::hosted:: release::files:: 2>&1 | tee "$log""#,
+            r#"            release::publish:: release::hosted:: release::files:: suites::service_linux::proxy:: 2>&1 | tee "$log""#,
             "          grep -Fxq 'test release::publish::tests::without_the_client_the_accepted_record_is_required_byte_for_byte ... ok' \"$log\"",
             "      - name: Build release tooling as release publication does",
             "        if: matrix.runner == 'ubuntu-24.04'",
