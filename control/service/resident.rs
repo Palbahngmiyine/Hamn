@@ -296,6 +296,9 @@ impl Host {
             tokio::select! {
                 () = stop.cancelled() => break None,
                 () = self.answered.notified() => {}
+                // A command that was killed can have taken the last entry away
+                // and not said so.
+                () = sleep(AGAIN), if self.open.lock().unwrap().is_empty() => {}
             }
         };
         self.ending.cancel();
@@ -329,7 +332,7 @@ async fn keep(
     never_sleeps: bool,
     mut left: bool,
 ) {
-    let mut again = never_sleeps && !rests(&host.store, &context.name);
+    let mut again = never_sleeps;
     loop {
         if left {
             // Who waits for a start must not take it for one that sleeps: the
@@ -345,15 +348,17 @@ async fn keep(
         while let Ok(poke) = pokes.try_recv() {
             again = matches!(poke, Poke::Wake);
         }
+        // `vm stop <distribution>` writes it down before it tells it. Only a
+        // connection takes it back here; a `vm start` has done so.
+        again = again && !rests(&host.store, &context.name);
         if !again {
             tokio::select! {
                 () = stop.cancelled() => return,
-                _ = listener.next(Listening::Watch) => {}
+                _ = listener.next(Listening::Watch) => wakes(&host.store, &context.name).await,
                 Some(poke) = pokes.recv() => if matches!(poke, Poke::Rest) { continue },
                 () = sleep(AGAIN), if left => continue,
             }
         }
-        wakes(&host.store, &context.name).await;
         again = never_sleeps;
         let run = stop.child_token();
         let ended = driver::run(context.clone(), &mut listener, &host.limits, &status, &run);
@@ -380,6 +385,8 @@ async fn cleaned(context: &Context) -> bool {
         Ok(Err(failure)) => failure.message,
         Err(_) => "the engine took more than 60 s".into(),
     };
+    // An engine can repeat what it was given.
+    let failure = switch::without_secrets(context.service(), &failure);
     eprintln!("hamn: clean up service {}: {failure}", context.name);
     false
 }
@@ -387,7 +394,7 @@ async fn cleaned(context: &Context) -> bool {
 fn rests(store: &Store, name: &str) -> bool {
     listed(store).is_ok_and(|list| list.open.get(name).is_some_and(|entry| entry.do_not_wake))
 }
-/// Clears it, when it is set: a connection or a `vm start` came.
+/// Clears it, when it is set: a connection came.
 async fn wakes(store: &Store, name: &str) {
     if !rests(store, name) {
         return;

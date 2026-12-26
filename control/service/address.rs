@@ -4,7 +4,7 @@ use super::{
     driver::Report,
     resident::{self, Command},
     spec::Spec,
-    store::{Kind, LockName, Service, Store},
+    store::{Holdings, Kind, LockName, Service, Store},
     systemd,
 };
 use crate::{
@@ -77,11 +77,20 @@ impl Openers {
         }
     }
     /// Those that may have opened this service: the recorded one, which fails
-    /// later when it cannot be reached; none when no start was ever recorded;
+    /// later when it cannot be reached; none when no start was ever recorded and
+    /// nothing is open;
     /// every one that can have done it when the record cannot be read or is gone.
     pub fn of(&self, service: Service<'_>, store: &Arc<Store>) -> Vec<Opener> {
         let kinds: Vec<Kind> = match service.recorded() {
-            Ok(Some(holdings)) => holdings.opener.into_iter().collect(),
+            Ok(Some(Holdings { opener: Some(kind), .. })) => vec![kind],
+            // Before the first start. An address that is open all the same has one
+            // that the record does not name.
+            Ok(Some(_)) => {
+                let is_listed = resident::listed(store).is_ok_and(|list| list.open.contains_key(service.name));
+                let has_units = !cfg!(windows) && systemd::Manager::here().has_files(service);
+                let kinds = [(is_listed, Kind::Resident), (has_units, Kind::Systemd)];
+                kinds.into_iter().filter_map(|(is_so, kind)| is_so.then_some(kind)).collect()
+            }
             Ok(None) if matches!(service.lost_holdings(), Ok(None)) => Vec::new(),
             #[cfg(test)]
             _ if self.instead.is_some() => return self.instead.iter().cloned().collect(),
@@ -242,7 +251,7 @@ impl Opener {
             return manager.sweep(store).await;
         }
         for name in resident::listed(store)?.open.into_keys() {
-            let service = store.service(&name)?;
+            let Ok(service) = store.service(&name) else { continue };
             if service.is_registered()? {
                 continue;
             }
@@ -280,11 +289,14 @@ pub async fn status_of(dir: &Path) -> Option<Report> {
 pub struct Door(tokio::net::UnixListener);
 #[cfg(unix)]
 impl Door {
-    /// The caller knows that the process has ended whose file is there.
+    /// The caller knows that the process has ended whose socket is there. Any
+    /// other file is not of Hamn, and stays.
     pub fn open(path: &Path) -> io::Result<Self> {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(found) if std::os::unix::fs::FileTypeExt::is_socket(&found.file_type()) => std::fs::remove_file(path)?,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a file that is no socket is there; remove it")),
         }
         let listener = tokio::net::UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -411,6 +423,49 @@ mod tests {
             answer
         };
         tokio::join!(told, answer(theirs, async |command| body(command))).0
+    }
+
+    /// Only the socket of a process that has ended is taken away.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_in_the_place_of_a_channel_stays() {
+        let home = TestHome::new("a-door");
+        let path = home.path.join("run.sock");
+        std::fs::write(&path, "mine").unwrap();
+        let failure = Door::open(&path).err().map(|error| error.to_string()).unwrap_or_default();
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), "mine");
+        assert!(failure.contains("remove it"), "{failure}");
+        std::fs::remove_file(&path).unwrap();
+        drop(Door::open(&path).unwrap());
+        assert!(path.exists());
+        Door::open(&path).unwrap();
+    }
+
+    /// The record does not say who opened it, and the open list does.
+    #[tokio::test]
+    async fn an_open_service_whose_record_names_no_opener_has_one() {
+        let home = TestHome::new("a-unnamed");
+        home.add("web", TestHome::CONFIG);
+        let (store, service) = (&home.store, home.store.service("web").unwrap());
+        let kinds = || Openers::default().of(service, store).iter().map(Opener::kind).collect::<Vec<_>>();
+        assert_eq!(service.recorded().unwrap().unwrap().opener, None);
+        assert_eq!(kinds(), [], "before the first start");
+        resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
+        assert_eq!(kinds(), [Kind::Resident]);
+    }
+
+    /// The list is a file, and one name of it is none that a service can have.
+    #[tokio::test]
+    async fn a_name_that_no_service_has_does_not_end_a_sweep() {
+        let home = TestHome::new("a-sweep");
+        let store = &home.store;
+        let all = |open: &mut std::collections::BTreeMap<String, Opened>| {
+            open.extend(["../x", "gone"].map(|name| (name.to_owned(), Opened::default())));
+        };
+        resident::change_list(store, all).await.unwrap();
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        opener.sweep(store).await.unwrap();
+        assert_eq!(resident::listed(store).unwrap().open.into_keys().collect::<Vec<_>>(), ["../x"]);
     }
 
     #[tokio::test]
