@@ -86,8 +86,9 @@ impl Home {
              'buildx version '*) [ -e \"$D/no-buildx\" ] || exit 0; echo \"docker: 'buildx' is not a docker command.\" >&2; exit 1;;\n\
              *' --call check,format=json '*) [ -e \"$D/check\" ] && . \"$D/check\"; echo '{{\"warnings\":null,\"sources\":[]}}';;\n\
              'buildx build '*) [ -e \"$D/build\" ] && . \"$D/build\"; exit 0;;\n\
+             'image inspect '*RepoTags*) for tag; do :; done; echo \"$tag\"; [ -e \"$D/names\" ] && cat \"$D/names\"; exit 0;;\n\
              'image inspect '*) echo {IMAGE_ID};;\n\
-             'image ls '*) [ -e \"$D/nameless\" ] && cat \"$D/nameless\"; exit 0;;\n\
+             'image ls '*) [ -e \"$D/earlier\" ] && cat \"$D/earlier\"; exit 0;;\n\
              'image rm '*) [ -e \"$D/rm\" ] && . \"$D/rm\"; exit 0;;\n\
              *) echo \"unexpected: $*\" >&2; exit 99;;\nesac\n", home.display()));
         // The master is there, the image is described, and its disk is empty.
@@ -261,8 +262,9 @@ fn a_built_image_becomes_the_service() {
     // The arguments of the build come in the order of their names or as they
     // are written; each has its own flag.
     let dockerfile = format!("{context}/Dockerfile");
-    // What was there without a name is not Hamn's to remove.
-    assert_eq!(calls[1], ["image", "ls", "--all", "--no-trunc", "--filter", "dangling=true", "--filter", "label=dev.hamn.build=1", "--format", "{{.ID}}"]);
+    // What was there is not Hamn's to remove, with or without a name: it can
+    // lose its name during the build.
+    assert_eq!(calls[1], ["image", "ls", "--all", "--no-trunc", "--filter", "label=dev.hamn.build=1", "--format", "{{.ID}}"]);
     assert_eq!(calls[2][..9], ["buildx", "build", "--builder", "default", "--platform", "linux/arm64", "--progress", "plain", "--file"]);
     assert_eq!(calls[2][9], dockerfile);
     let mut flags: Vec<_> = calls[2][10..14].chunks(2).map(|pair| pair.join(" ")).collect();
@@ -291,26 +293,32 @@ fn a_built_image_becomes_the_service() {
 
 /// Requirement 12.17. Docker knows an image by its contents, and one that the user
 /// built of the same files from an image of Hamn's has the label too. Without a
-/// name of its own it would go with the tag of the build.
+/// name of its own at the end it would go with the tag of the build.
 fn an_image_of_the_user_without_a_name_is_not_removed() {
     let home = Home::new();
-    let there = home.path().join("docker/nameless");
+    let there = home.path().join("docker/earlier");
     let removed = |home: &Home| home.calls().iter().any(|call| call[1] == "rm");
     fs::write(&there, format!("sha256:{}\n{IMAGE_ID}\n", "0".repeat(64))).unwrap();
     let value = home.apply("web");
     assert_eq!(value["ok"], true, "{value}");
     let warnings = value["data"]["warnings"].to_string();
-    assert!(warnings.contains("the temporary tag hamn.invalid/build:") && warnings.contains("was there before without a name"), "{value}");
+    assert!(warnings.contains("the temporary tag hamn.invalid/build:") && warnings.contains("was there before, has no other name and would go with it"), "{value}");
     assert!(!removed(&home), "{:?}", home.calls());
     // Also when the build had an image and failed all the same.
     home.forget_calls();
     home.at("build", "echo 'ERROR: late' >&2\nexit 1\n");
     failed(&home.apply("web"), "operationFailed", "the image was not built: late");
     assert!(!removed(&home), "{:?}", home.calls());
+    // With another name it stays without the tag.
+    home.forget_calls();
+    home.at("build", "");
+    home.at("names", "mine:1\n");
+    assert!(home.apply("web")["data"].get("warnings").is_none());
+    home.removed_tag();
+    fs::remove_file(home.path().join("docker/names")).unwrap();
     // Another one is no reason to keep the tag.
     home.forget_calls();
     fs::write(there, format!("sha256:{}\n", "0".repeat(64))).unwrap();
-    home.at("build", "");
     assert!(home.apply("web")["data"].get("warnings").is_none());
     home.removed_tag();
 }
