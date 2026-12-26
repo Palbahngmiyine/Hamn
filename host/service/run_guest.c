@@ -57,6 +57,18 @@ static int printable(const char *text, size_t length)
     return 1;
 }
 
+/* Whether init can have written line: printable ASCII, and no escapes but \"
+ * and \\. cJSON is lax about control characters, and lets \u0000 end a
+ * string. */
+static int plain(const char *line, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+        if (line[i] == '\\' &&
+            (++i == length || (line[i] != '"' && line[i] != '\\')))
+            return 0;
+    return printable(line, length);
+}
+
 static int take_hello(const cJSON *object, struct service_guest_message *out)
 {
     static const char *const keys[] = { "type", "protocol" };
@@ -204,9 +216,8 @@ int service_guest_parse(const char *line, size_t length,
     memset(message, 0, sizeof(*message));
     if (length > SERVICE_GUEST_LINE_MAX)
         return refuse_line(reason, "a line is too long");
-    /* init writes nothing else, and cJSON is lax about control characters. */
-    if (!printable(line, length))
-        return refuse_line(reason, "a line is not printable ASCII");
+    if (!plain(line, length))
+        return refuse_line(reason, "a line is not plain ASCII");
     memcpy(text, line, length);
     text[length] = '\0';
     cJSON *object = cJSON_ParseWithOpts(text, NULL, 1);

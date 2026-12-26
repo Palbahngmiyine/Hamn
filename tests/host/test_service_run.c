@@ -2211,6 +2211,7 @@ static void lines_of_the_guest(void)
         "", "{}", "[]", "null", "{\"type\":1}", "{\"type\":\"ready\"} x",
         "{\"type\":\"ready\",\"type\":\"ready\"}",
         "{\"type\":\"ready\",\"x\":1}", "{\"type\":\"config\"}",
+        "{\"type\":\"ready\\u0000x\"}", "{\"type\\u0000x\":\"ready\"}",
         "{\"type\":\"hello\"}", "{\"type\":\"hello\",\"protocol\":\"1\"}",
         "{\"type\":\"failed\",\"stage\":\"other\",\"detail\":\"\"}",
         "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"\\u0007\"}",
@@ -2256,6 +2257,11 @@ static void lines_of_the_guest(void)
             CHECK(service_guest_parse(good[i], cut, &connects, &message,
                                       &reason) == -1);
     }
+    static const char escaped[] = "{\"type\":\"failed\",\"stage\":\"exec\","
+                                  "\"detail\":\"\\\\u0041\"}";
+    CHECK(service_guest_parse(escaped, sizeof(escaped) - 1, &connects,
+                              &message, &reason) == 0 &&
+          strcmp(message.detail, "\\u0041") == 0);
     CHECK(service_guest_parse(good[5], strlen(good[5]), &connects, &message,
                               &reason) == 0);
     CHECK(message.refused_count == 2 && message.refused[0].target == 1 &&
