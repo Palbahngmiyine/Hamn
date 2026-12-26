@@ -72,8 +72,8 @@ static const char *description(const char *key)
           "that RUN --mount=type=secret,id=NAME can read." },
         { "image.reference", SERVICE_WORDS(
           "An image that the Docker VM has already, such as postgres:17.",
-          "An image such as postgres:17. vm apply pulls it when the Docker "
-          "Engine does not have it.") },
+          "An image that the Docker Engine has already, such as postgres:17; "
+          "docker pull gets it.") },
         { "command", "Replaces the image's ENTRYPOINT and CMD." },
         { "args", "Replaces the image's CMD." },
         { "port", "The TCP port in the " SERVICE_WORDS("VM", "container")
@@ -82,8 +82,12 @@ static const char *description(const char *key)
           "127.0.0.1 in the " SERVICE_WORDS("VM", "container") ": listen there or on 0.0.0.0." },
         { "listen", "The address on this "
           SERVICE_WORDS("Mac", "computer") ", 127.0.0.1:<port> or "
-          "[::1]:<port> with a port up to 65535. Left out, only services that "
-          "name this one in connects can reach it." },
+          "[::1]:<port> with a port up to 65535. Left out, "
+          SERVICE_WORDS("only services that name this one in connects can "
+          "reach it.",
+          "only services that name this one in connects can reach it, and on "
+          "Linux every program of this computer, by the IP address of the "
+          "container.") },
         { "protocol", "Required with listen. http: a connection that cannot "
           "be served gets a 503 answer; tcp: it is closed." },
         { "idleSeconds", SERVICE_WORDS("Turn the VM off", "Stop the "
@@ -103,8 +107,9 @@ static const char *description(const char *key)
           "change of the image, rootGiB, env, secretEnv, command, args, "
           "connects or the place of data.") },
         { "data", SERVICE_WORDS("A second disk", "A Docker volume")
-          " that a new image, vm reset and vm delete keep. Its folder starts empty and, as long as it is, belongs to "
-          "the USER of the image." },
+          " that a new image, vm reset and vm delete keep. Its folder starts "
+          "empty and belongs to the USER of the first image, other than root, "
+          "that finds it empty; a later USER does not get it." },
         { "data.mountPoint", "Absolute and normalized path in the "
           SERVICE_WORDS("VM", "container") "; not /, nor in /dev, /proc or /sys." },
         { "data.sizeGiB", SERVICE_WORDS("Fixed once the disk exists.",
