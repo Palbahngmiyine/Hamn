@@ -495,14 +495,36 @@ static int taken_over(const struct wake *wake)
     return other;
 }
 
+/* The part of undo under the lifecycle lock. */
+static void undo_locked(struct wake *wake)
+{
+    char reason[SERVICE_REASON_CAP];
+    if (taken_over(wake))
+        return;
+    if (wake->token[0])
+        (void)service_start_request_clear(wake->handle.dir);
+    if (!wake->registered_here)
+        return;
+    if (service_job_unregister(&wake->job) != 0)
+        logmsg("service %s may still be registered; use vm stop --profile %s",
+               wake->job.name, wake->job.name);
+    else if (service_registered_remove(wake->job.name, reason) != 0)
+        logmsg("%s", reason);
+}
+
 /* After a failure: takes the request back, and ends the registration if this
  * call made it, but not what another vm start made since. Runs also after a
- * cancellation, and keeps the reason of the failure. */
-static void undo(struct wake *wake)
+ * cancellation, and keeps the reason of the failure. held: this call still has
+ * the lifecycle lock, for which a process that launchd has started may wait. */
+static void undo(struct wake *wake, int held)
 {
-    char failure[2048], reason[SERVICE_REASON_CAP];
+    char failure[2048];
     snprintf(failure, sizeof(failure), "%s", log_last_error());
     proc_cleanup_begin();
+    if (held) {
+        undo_locked(wake);
+        goto out;
+    }
     /* That process may hold the lifecycle lock, so this comes before the lock.
      * While it lives, launchd registers the service for nobody else. */
     if (wake->registered_here && registration(wake) == REGISTRATION_STAYS &&
@@ -512,23 +534,14 @@ static void undo(struct wake *wake)
     if (vm_lifecycle_lock_acquire_within(wake->job.name, &lock,
             &(struct vm_wait){ .timeout_ms = wake->registered_here ?
                                    UNDO_LOCK_MS : 0 }) == 0) {
-        if (!taken_over(wake)) {
-            if (wake->token[0])
-                (void)service_start_request_clear(wake->handle.dir);
-            if (wake->registered_here) {
-                if (service_job_unregister(&wake->job) != 0)
-                    logmsg("service %s may still be registered; use vm stop "
-                           "--profile %s", wake->job.name, wake->job.name);
-                else if (service_registered_remove(wake->job.name, reason) != 0)
-                    logmsg("%s", reason);
-            }
-        }
+        undo_locked(wake);
         vm_lifecycle_lock_release(&lock);
     } else if (wake->registered_here) {
         /* Another command works on the service, or a connection wakes it. */
         logmsg("service %s is in use by another command and stays as it is",
                wake->job.name);
     }
+out:
     proc_cleanup_end();
     log_set_error("%s", failure);
 }
@@ -740,6 +753,12 @@ static int open_service(const char *name, enum purpose purpose,
     if (operation_finish(rc, 1) < 0 && rc == OK)
         logmsg("warning: the operation record of service %s was not written",
                name);
+    /* launchd has started a process already, which this call cannot name when
+     * kick has failed, and which would have the lock next. */
+    if (rc != OK && wake.token[0] && purpose != TO_CONNECT) {
+        undo(&wake, 1);
+        wake.token[0] = '\0';
+    }
 unlock:
     if (mutation >= 0)
         profile_mutation_unlock(mutation);
@@ -760,7 +779,7 @@ unlock:
     if (purpose == TO_CONNECT)
         wake.registered_here = 0;
     if (rc != OK && wake.token[0])
-        undo(&wake);
+        undo(&wake, 0);
     if (opened)
         *opened = wake.opened;
     wake_release(&wake);

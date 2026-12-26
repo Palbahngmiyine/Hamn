@@ -2020,6 +2020,24 @@ static void an_answer_during_a_reset_counts(void)
     REQUIRE(is_version("two") && !has_record());
 }
 
+/* launchd starts the process at the registration, and does not say which one it
+ * is afterwards. The process has the lifecycle lock as soon as the start gives
+ * it back, and keeps it until the service has answered. */
+static void a_start_that_knows_no_process_undoes_itself(void)
+{
+    define("one", "  # idleSeconds\n");
+    EXPECT(run_apply, "web", OK, NULL);
+    plan("one", "hold");
+    put(at("kickstart-rc"), "5");
+    /* If the start asks for the lock again, the process has it by then. */
+    stand_before("vm_lifecycle_lock_acquire_within", "service_job_start", 1);
+    steps.until = "holds-web";
+    pid_t start = begin_standing(run_start_with_steps);
+    REQUIRE(finish(start) == FAILED &&
+            strstr(why, "launchd did not start service web"));
+    NOT_OPEN("web");
+}
+
 /* A service that never sleeps, and has no VM all the same, gets back what it
  * had: launchd, which tries it again and again. */
 static void a_version_that_did_not_answer_before_is_no_failed_return(void)
@@ -2553,6 +2571,7 @@ static const struct world_case cases[] = {
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
     CASE(an_answer_during_a_reset_counts),
+    CASE(a_start_that_knows_no_process_undoes_itself),
     CASE(a_version_that_did_not_answer_before_is_no_failed_return),
     CASE(a_dry_run_tells_what_becomes_of_the_root_disk),
     CASE(a_start_ends_only_the_replacement_that_it_looked_at),
