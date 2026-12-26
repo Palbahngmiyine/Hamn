@@ -1997,6 +1997,29 @@ static void a_reset_does_not_take_back_a_stop(void)
     }
 }
 
+/* two answers while vm reset makes the new root disk, and only the version that
+ * is stored then has that answer. */
+static void an_answer_during_a_reset_counts(void)
+{
+    begin_with_one(STATE_AWAKE);
+    two_is_interrupted("");
+    ending = hamn_control_reset;
+    stand_before("root disk", NULL, 1);
+    steps.until = "made";
+    pid_t reset = begin_standing(run_ending);
+    wait_for(at("step"), 1);
+    put(at("go"), "");
+    let_it_settle();
+    REQUIRE(is_awake() && has_record());
+    put(at("made"), "");
+    REQUIRE(finish(reset) == OK);
+    REQUIRE(!has_record() && root_disks("web") == 1);
+    plan("three", "failed");
+    define("three", "");
+    EXPECT(run_replace, "web", FAILED, "stopped, as it was");
+    REQUIRE(is_version("two") && !has_record());
+}
+
 /* A service that never sleeps, and has no VM all the same, gets back what it
  * had: launchd, which tries it again and again. */
 static void a_version_that_did_not_answer_before_is_no_failed_return(void)
@@ -2529,6 +2552,7 @@ static const struct world_case cases[] = {
     CASE(the_last_failed_start_leaves_nothing_registered),
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
+    CASE(an_answer_during_a_reset_counts),
     CASE(a_version_that_did_not_answer_before_is_no_failed_return),
     CASE(a_dry_run_tells_what_becomes_of_the_root_disk),
     CASE(a_start_ends_only_the_replacement_that_it_looked_at),

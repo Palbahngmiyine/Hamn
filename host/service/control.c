@@ -551,6 +551,9 @@ static int replace_root_disk(const struct profile *handle,
     int rc = end_and_lock(handle, &lifecycle, &mutation);
     if (rc != OK)
         return rc;
+    /* A version can have answered while the disk was made, and that is noted
+     * for the config.yaml that is about to be replaced. */
+    (void)service_replacement_settle(handle->name, 1);
     char *name = strdup(disk);
     if (!name) {
         logerr("%s", strerror(ENOMEM));
