@@ -114,8 +114,12 @@ async fn changed(
     // Of the two that a crash can leave, an entry that opens nothing is the
     // harmless one.
     #[cfg(windows)]
-    if at_login == Some(true) {
-        login::set(store, &std::env::current_exe().unwrap_or_default())?;
+    if at_login == Some(true)
+        && let Err(failure) = login::set(store, &std::env::current_exe().unwrap_or_default())
+        // One that is there serves as before, and a `vm stop` does not fail for it.
+        && !login::is_set(store)
+    {
+        return Err(failure);
     }
     store.set_open_list(&list, &held)?;
     #[cfg(windows)]
