@@ -206,7 +206,7 @@ fn failure_notes(details: &Value, container: bool) -> String {
         note(what.into());
     }
     if details["dataDiskNotRolledBack"] == true {
-        note("What the new version wrote to the data disk stays".into());
+        note(format!("What the new version wrote to the data {} stays", if container { "volume" } else { "disk" }));
     }
     let output: Vec<_> = details["output"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !output.is_empty() {
@@ -1894,10 +1894,11 @@ mod tests {
         let unknown = notes(serde_json::json!({"stage": "start", "rolledBack": false, "exitSignal": 9, "waitedForPort": 80, "listening": []}));
         assert!(unknown.contains("not known to be back; vm status") && unknown.contains("signal 9") && unknown.contains("open in the VM: none"), "{unknown}");
         let container = failure_notes(&serde_json::json!({"stage": "start", "rolledBack": null, "exitCode": 137, "exitSignal": 9, "oom": true,
-            "waitedForPort": 80, "listening": []}), true);
+            "waitedForPort": 80, "listening": [], "dataDiskNotRolledBack": true}), true);
         assert_eq!(container, "Failed step: start\nNothing was replaced\nWaited for port 80; open in the container: none\n\
             The service ended with exit code 137\nThe service was perhaps ended by signal 9\n\
-            A process in the container was ended for lack of memory\n");
+            A process in the container was ended for lack of memory\n\
+            What the new version wrote to the data volume stays\n");
         // The details of another failure have no step.
         assert_eq!(notes(serde_json::json!({"startedTargets": []})), "");
     }
