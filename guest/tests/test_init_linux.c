@@ -1202,6 +1202,27 @@ static void test_hostile_image(void)
     CHECK(strstr(next_line(&g, WAIT_MS), "\"failed\",\"stage\":\"mount\""));
     guest_end(&g);
 
+    /* The disk would be there, but below the /dev that the service sees: what
+     * it writes would be gone with the VM. */
+    static const char *const covered[] = { "/dev/shm", "/dev", "/proc/data",
+                                           "/sys" };
+    for (size_t i = 0; i < sizeof(covered) / sizeof(covered[0]); i++) {
+        guest_prepare(&g, "a data directory behind a link into /dev or the like");
+        snprintf(path, sizeof(path), "%s/host/image/store", g.directory);
+        must(symlink(covered[i], path) == 0, path);
+        /* As in an image: a link to nowhere is refused earlier. */
+        must(run("mkdir -p %s/host/image%s", g.directory, covered[i]) == 0,
+             "mkdir");
+        guest_go(&g);
+        configure(&g, "[\"/svc\",\"keep\",\"/store\"]", "", "[]", 1000,
+                  ",\"dataMount\":\"/store\"");
+        CHECK(strstr(next_line(&g, WAIT_MS),
+                     "\"failed\",\"stage\":\"mount\""));
+        snprintf(path, sizeof(path), "%s/host/data/kept", g.directory);
+        CHECK(access(path, F_OK) != 0);
+        guest_end(&g);
+    }
+
     guest_prepare(&g, "a link in place of /proc");
     snprintf(path, sizeof(path), "%s/host/image/proc", g.directory);
     must(symlink("/etc", path) == 0, path);
