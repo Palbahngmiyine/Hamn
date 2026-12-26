@@ -766,11 +766,33 @@ impl Service<'_> {
         let path = self.dir().join(CONFIG);
         private_files::read(&path, TEXT_CAP).map_err(|error| failed("read", &path, error))
     }
-    /// Lifecycle lock held, unless no config.yaml is there yet.
+    /// Lifecycle lock held, unless no config.yaml is there yet. After a failure the
+    /// one of before is there: what is swept next goes by it.
     pub fn set_config(&self, text: &str) -> Result<()> {
+        self.set_config_by(text, private_files::replace)
+    }
+    /// `replace` can fail when the new file is in its place already and only the
+    /// folder was not synced.
+    fn set_config_by(&self, text: &str, replace: impl Fn(&Path, &[u8]) -> io::Result<()>) -> Result<()> {
         let path = self.dir().join(CONFIG);
         self.store.make_root()?;
-        private_files::replace(&path, text.as_bytes()).map_err(|error| failed("write", &path, error))
+        let before = self.config_bytes();
+        replace(&path, text.as_bytes()).map_err(|error| {
+            let failure = failed("write", &path, error);
+            let is_back = || matches!((&before, self.config_bytes()), (Ok(before), Ok(now)) if *before == now);
+            if !is_back() {
+                // This can fail in the same way, with its file in place all the same.
+                let _ = match &before {
+                    Ok(Some(before)) => replace(&path, before),
+                    Ok(None) => private_files::remove(&path),
+                    Err(_) => Ok(()),
+                };
+            }
+            if is_back() {
+                return failure;
+            }
+            Failure { code: "outcomeUnknown".into(), message: format!("{}; it may have its new contents", failure.message), ..failure }
+        })
     }
     /// Whether it has a config.yaml, readable or not, and is not deleted: what
     /// has to be so for every command but a registration and `vm delete`.
@@ -1260,6 +1282,33 @@ mod tests {
         web.set_deleted(false).unwrap();
         web.set_deleted(false).unwrap();
         assert!(web.is_registered().unwrap());
+    }
+
+    /// The folder cannot be synced on a full or broken disk, and then the new file
+    /// has the name already.
+    #[test]
+    fn a_config_that_was_not_written_for_certain_gives_way_to_the_one_before() {
+        let home = TestHome::new("half");
+        let web = home.store.service("web").unwrap();
+        fs::create_dir_all(web.dir()).unwrap();
+        let half = |path: &Path, bytes: &[u8]| {
+            private_files::replace(path, bytes)?;
+            Err(io::Error::other("no space for the folder"))
+        };
+        let failure = web.set_config_by("one", half).unwrap_err();
+        assert!(failure.message.contains("no space for the folder"), "{}", failure.message);
+        assert_eq!(web.config().unwrap(), None);
+        web.set_config("one").unwrap();
+        assert_eq!(code(web.set_config_by("two", half)), "operationFailed");
+        assert_eq!(web.config().unwrap().as_deref(), Some("one"));
+        // Nothing can be put back any more.
+        let writes = AtomicUsize::new(0);
+        let once = |path: &Path, bytes: &[u8]| match writes.fetch_add(1, Ordering::Relaxed) {
+            0 => half(path, bytes),
+            _ => Err(io::Error::other("read-only")),
+        };
+        assert_eq!(code(web.set_config_by("two", once)), "outcomeUnknown");
+        assert_eq!(web.config().unwrap().as_deref(), Some("two"));
     }
 
     #[test]
