@@ -1155,8 +1155,9 @@ static int is_settled(const struct service_replacement *replacement)
 {
     char *config = service_process_alive(&replacement->process) ? NULL :
         answered_config(replacement);
+    int settled = config != NULL;
     free(config);
-    return config != NULL;
+    return settled;
 }
 
 int service_replacement_settle(const char *name, int registration_held)

@@ -1478,7 +1478,8 @@ enum service_image_status service_image_convert(
     }
     logmsg("converting image %.19s to a disk of %u GiB in the Docker VM %s ...",
            image->id, root_gib, docker_profile);
-    status = receive_disk(&call, cache.lock, docker_profile, image->id, root_gib, disk, digest);
+    status = receive_disk(&call, cache.lock, docker_profile, image->id, root_gib,
+                          disk, digest);
     if (status == SERVICE_IMAGE_OK &&
         (fchmod(disk, 0400) != 0 || fsync(disk) != 0 ||
          write_metadata(directory, image, root_gib, digest) != 0 ||
@@ -1683,7 +1684,8 @@ enum service_image_status service_image_data_disk(
     staged = 1;
     logmsg("making a data disk of %u GiB in the Docker VM %s ...", data_gib,
            docker_profile);
-    status = receive_disk(&call, cache.lock, docker_profile, "", data_gib, disk, digest);
+    status = receive_disk(&call, cache.lock, docker_profile, "", data_gib, disk,
+                          digest);
     if (status == SERVICE_IMAGE_OK &&
         (fsync(disk) != 0 ||
          renameatx_np(target, DATA_STAGE, target, SERVICE_DATA_DISK,
