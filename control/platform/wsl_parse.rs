@@ -165,17 +165,17 @@ where
 /// Turns the distribution off, and gives its row. It is looked at now, since its
 /// services can have turned it on while they were told to stop. What the row
 /// says is what the last list said.
-pub async fn stop(
+pub async fn stop<L: Future<Output = Result<Vec<Distro>>>>(
     name: &str,
-    mut list: impl AsyncFnMut() -> Result<Vec<Distro>>,
-    terminate: impl AsyncFnOnce() -> Result<()>,
+    list: impl Fn() -> L,
+    terminate: impl Future<Output = Result<()>>,
 ) -> Result<Value> {
     let distros = list().await?;
     let distro = find(&distros, name)?;
     if distro.stopped() {
         return Ok(distro.row());
     }
-    terminate().await?;
+    terminate.await?;
     Ok(find(&list().await?, name)?.row())
 }
 
@@ -838,17 +838,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_ends_a_distribution_that_its_services_turned_on() {
+        use std::future::ready;
         for (state, asked) in [("Running", true), ("Exporting", true), ("Stopped", false)] {
             let terminated = std::cell::Cell::new(false);
-            let list = async || Ok(dotted(if terminated.get() { "Stopped" } else { state }));
-            let row = stop(DOTTED, list, async || Ok(terminated.set(true))).await.unwrap();
+            let list = || ready(Ok(dotted(if terminated.get() { "Stopped" } else { state })));
+            let terminate = async {
+                terminated.set(true);
+                Ok(())
+            };
+            let row = stop(DOTTED, list, terminate).await.unwrap();
             assert_eq!((row["state"].as_str(), terminated.get()), (Some("stopped"), asked), "{state}");
         }
         // Another program turned it on again: the row does not say that it is off.
-        let row = stop(DOTTED, async || Ok(dotted("Running")), async || Ok(())).await.unwrap();
+        let row = stop(DOTTED, || ready(Ok(dotted("Running"))), ready(Ok(()))).await.unwrap();
         assert_eq!(row["state"], "running");
-        let failure = || Failure::new("platformUnavailable", "no");
-        assert!(stop(DOTTED, async || Ok(dotted("Running")), async || Err(failure())).await.is_err());
+        let refused = ready(Err(Failure::new("platformUnavailable", "no")));
+        assert!(stop(DOTTED, || ready(Ok(dotted("Running"))), refused).await.is_err());
     }
 
     // The `34fc644` review's three findings.

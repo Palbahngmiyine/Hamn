@@ -219,9 +219,8 @@ async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) 
         _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
     };
-    let listed = async || list(deadline, Some(cancel)).await;
-    let terminate = async || run(&["--terminate", name], deadline, Some(cancel)).await.map(drop);
-    let mut row = wsl_parse::stop(name, listed, terminate).await?;
+    let terminate = async { run(&["--terminate", name], deadline, Some(cancel)).await.map(drop) };
+    let mut row = wsl_parse::stop(name, || list(deadline, Some(cancel)), terminate).await?;
     if !services.is_empty() {
         row["stoppedServices"] = services.into();
     }

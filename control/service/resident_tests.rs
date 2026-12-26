@@ -283,7 +283,7 @@ async fn a_list_closes_what_has_no_service() {
 mod process {
     use super::*;
     use crate::service::{
-        address::{Opener, Openers, Run},
+        address::{Opener, Openers},
         fake_engine::App,
         view,
     };
@@ -399,6 +399,7 @@ mod process {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_process_that_answers_nothing_is_not_one_that_has_ended() {
+        use crate::service::address::Run;
         let home = TestHome::new("r-deaf");
         home.add("web", TestHome::CONFIG);
         let store = &home.store;
