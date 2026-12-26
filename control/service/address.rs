@@ -269,7 +269,8 @@ impl Opener {
         resident::change_list(service.store, |open| { open.remove(service.name); }).await?;
         self.ask(false, Command::Sync { service: service.name.to_owned() }).await.map(drop)
     }
-    /// Within 300 ms for the run, 2 s for systemd. Reads only.
+    /// Within 300 ms for the run, 2 s for systemd. Reads only. A process that is
+    /// there and was not heard is a failure: whether it is open is not known.
     pub async fn seen(&self, service: Service<'_>, spec: &Spec) -> Result<Seen> {
         if let Self::Systemd(manager) = self {
             return manager.seen(service, spec).await;
@@ -277,15 +278,16 @@ impl Opener {
         if !resident::listed(service.store)?.open.contains_key(service.name) {
             return Ok(Seen::Closed);
         }
-        let status = self.ask(false, Command::Status { service: service.name.to_owned() });
+        let status = self.tell(false, Command::Status { service: service.name.to_owned() });
         Ok(match tokio::time::timeout(LOOK, status).await {
-            Ok(Ok(Some(answer))) => match serde_json::from_value::<Report>(answer) {
+            Ok(Ok(Some(Ok(answer)))) => match serde_json::from_value::<Report>(answer) {
                 Ok(report) if report.state.is_empty() => Seen::Open(Run::Asleep),
                 Ok(report) => Seen::Open(Run::On(report)),
                 Err(_) => Seen::Open(Run::Silent),
             },
             Ok(Ok(None)) => Seen::Lost("hamn service-host has ended, and no connection wakes a service of it".into()),
-            Ok(Err(failure)) => Seen::Lost(failure.message),
+            Ok(Ok(Some(Err(failure)))) => Seen::Lost(failure.message),
+            Ok(Err(failure)) => return Err(failure),
             Err(_) => Seen::Open(Run::Silent),
         })
     }

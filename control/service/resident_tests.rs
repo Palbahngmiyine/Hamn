@@ -394,6 +394,29 @@ mod process {
         assert_eq!(state(&bench, "web").await.0, "running");
     }
 
+    /// It may hold the address, and `vm start` does not open a closed one then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_that_answers_nothing_is_not_one_that_has_ended() {
+        let home = TestHome::new("r-deaf");
+        home.add("web", TestHome::CONFIG);
+        let store = &home.store;
+        change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+        let _life = store.try_lock(LockName::Host).unwrap().unwrap();
+        let door = tokio::net::UnixListener::bind(channel(store)).unwrap();
+        let process = tokio::spawn(async move {
+            loop {
+                drop(door.accept().await);
+            }
+        });
+        let service = store.service("web").unwrap();
+        let opener = Opener::Resident(Client::new(store.clone()));
+        let seen = opener.seen(service, &service.spec().unwrap().unwrap()).await;
+        process.abort();
+        // A busy computer is still asking when the time of a look is over.
+        assert!(matches!(seen, Err(_) | Ok(Seen::Open(Run::Silent))));
+    }
+
     /// Row 17-13.
     #[tokio::test]
     async fn opens_what_counts() {
