@@ -560,8 +560,9 @@ mod of_systemd {
     async fn who_waits_for_a_wake_is_served_beside_a_start() {
         let (bench, web, fake) = asleep_in_the_process("s-wakes").await;
         bench.engine.fail("POST /containers/create", 1, When::Before, How::Hold);
+        let asked = bench.engine.requests().len();
         let waits = tokio::spawn(client(web));
-        let is_held = || bench.engine.requests().iter().any(|request| request.starts_with("POST /containers/create"));
+        let is_held = || bench.engine.requests()[asked..].iter().any(|request| request.starts_with("POST /containers/create"));
         until("the container is made", async || is_held()).await;
         starts_to_run(&bench).await;
         let mut start = std::pin::pin!(bench.start("web"));
@@ -588,6 +589,37 @@ mod of_systemd {
         served.unwrap().expect("the client was cut");
         started.unwrap();
         stays_in_the_process(&bench, &fake);
+    }
+
+    /// A start that looked twice for its opener and still finds a run of the other kind.
+    #[tokio::test]
+    async fn a_run_that_a_connection_began_is_never_ended_by_a_start() {
+        let (bench, web, fake) = asleep_in_the_process("s-twice").await;
+        client(web).await.unwrap();
+        let context = bench.context("web");
+        let settings = admission::recorded(context.service()).unwrap();
+        let systemd = Opener::Systemd(fake.manager.clone());
+        let mut started = Started { launched: false, address: None, targets: Vec::new(), warnings: Vec::new() };
+        let purpose = (Purpose::Start, LastStop::of(context.service()));
+        let never = CancellationToken::new();
+        let tried = bring_itself_up(&context, &bench.openers, &systemd, true, purpose, &settings, &mut started, &never).await;
+        assert_eq!(tried.unwrap_err().code, "conflict");
+        assert!(bench.container("web").0, "it was ended");
+        client(web).await.unwrap();
+        stays_in_the_process(&bench, &fake);
+    }
+
+    /// A target with `atLogin` that the opener of a start cannot have.
+    #[tokio::test]
+    async fn an_opener_that_cannot_open_it_leaves_an_address_as_it_was() {
+        let (fake, context, openers) = open("s-login").await;
+        let spec = Spec { at_login: true, ..context.service().spec().unwrap().unwrap() };
+        let resident = Opener::Resident(Client::new(context.store.clone()));
+        let settings = admission::recorded(context.service()).unwrap();
+        let failure = open_address(&context, &openers, &resident, &spec, &settings).await.err().unwrap();
+        assert_eq!(failure.code, "unsupportedOnPlatform", "{}", failure.message);
+        assert!(fake.is_open(), "it was closed");
+        assert_eq!(context.service().holdings().unwrap().unwrap().opener, Some(Kind::Systemd));
     }
 
     /// It can have connections. That it is slow does not say that it has not.

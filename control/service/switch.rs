@@ -95,7 +95,7 @@ pub async fn bring_up(
     let last_stop = LastStop::of(service);
     allowed(service, purpose)?;
     let mut opener = who_opens(context, openers).await?;
-    let mut may_move = false;
+    let (mut is_last, mut before) = (false, Vec::new());
     loop {
         let (targets, untold) = open_targets(context, openers, &opener, settings, cancel).await;
         let mut started = Started { launched: false, address: None, targets, warnings: Vec::new() };
@@ -107,7 +107,7 @@ pub async fn bring_up(
             None => {}
         }
         let purpose = (purpose, last_stop);
-        match bring_itself_up(context, openers, &opener, may_move, purpose, settings, &mut started, cancel).await {
+        match bring_itself_up(context, openers, &opener, is_last, purpose, settings, &mut started, cancel).await {
             Ok(true) => return Ok(started),
             // The targets have to be with the opener that it stays with.
             Ok(false) => match who_opens(context, openers).await {
@@ -118,18 +118,18 @@ pub async fn bring_up(
         }
         // Once: a client that wakes it between every look and the lock must not
         // keep this start for ever.
-        may_move = true;
+        is_last = true;
     }
 }
 /// `bring_up` without the targets. Adds to `started`. `false`: the other kind has
-/// a run of this service now, and the service was left as it is. With `may_move`
-/// that run is ended instead.
+/// a run of this service now, and the service was left as it is. With `is_last`
+/// that is a failure.
 #[expect(clippy::too_many_arguments, reason = "all of them are what a start has")]
 async fn bring_itself_up(
     context: &Context,
     openers: &Openers,
     opener: &Opener,
-    may_move: bool,
+    is_last: bool,
     (purpose, last_stop): (Purpose, LastStop),
     settings: &Settings,
     started: &mut Started,
@@ -144,12 +144,21 @@ async fn bring_itself_up(
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
     started.address = spec.listen.map(|listen| address(&listen));
     started.warnings.extend(too_much_memory(context, &spec, &started.targets).await);
+    // Nothing that takes long comes between the look below and the launch: who
+    // connects meanwhile waits at an address that a move closes.
+    let logout = after_a_logout(opener, &spec).await;
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     let mut was_open = false;
     for other in openers.of(service, &context.store) {
         match seen_clearly(&other, service, &spec, cancel).await? {
             // A connection woke it since the opener was chosen.
-            seen if other.kind() != opener.kind() && has_a_run(&seen) && !may_move => return Ok(false),
+            seen if other.kind() != opener.kind() && has_a_run(&seen) => {
+                if !is_last {
+                    return Ok(false);
+                }
+                let why = format!("service {} is being started in another way; nothing of it was changed; try again", context.name);
+                return Err(Failure::new("conflict", why));
+            }
             // One of the other kind has begun since: its targets are not there.
             Seen::Open(Run::On(run)) if other.kind() == opener.kind() && is_done(&run, &spec) => {
                 // The start that began it may be cancelled before it has seen its
@@ -167,7 +176,7 @@ async fn bring_itself_up(
             seen => was_open |= matches!(seen, Seen::Open(_)),
         }
     }
-    started.warnings.extend(after_a_logout(opener, &spec).await);
+    started.warnings.extend(logout);
     // Only one of the same kind keeps the queue of its address.
     was_open &= recorded == Some(opener.kind());
     let launch = Launch {
@@ -380,6 +389,8 @@ async fn open_address(
     settings: &Settings,
 ) -> Result<()> {
     let service = Service { store: &context.store, name: &spec.name };
+    // What another one has open stays then.
+    opener.can_open(&spec.name, spec.at_login)?;
     for other in openers.of(service, &context.store) {
         if other.kind() != opener.kind() {
             other.close(service).await?;
