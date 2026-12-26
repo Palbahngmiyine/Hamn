@@ -1713,6 +1713,18 @@ fn wrap_lines(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
+/// On Windows one name can be that of a service and of a distribution. A command
+/// means the service while there is one, and otherwise ends the distribution with
+/// all that runs in it.
+pub fn still_confirmed(request: &Request, platform: Platform, is_service: impl Fn(&str) -> bool) -> Result<()> {
+    let Some(name) = request.profile.as_deref().filter(|_| platform == Platform::Wsl) else { return Ok(()) };
+    if matches!(request.operation().as_str(), "vm start" | "vm stop") && request.service != is_service(name) {
+        let [confirmed, now] = if request.service { ["service", "distribution"] } else { ["distribution", "service"] };
+        let text = format!("{name} was confirmed as a {confirmed} and would now be a {now}; look at the list again");
+        return Err(Failure::new("conflict", text));
+    }
+    Ok(())
+}
 pub fn confirmation_visible(request: &Request, area: ratatui::layout::Rect) -> bool {
     area.width >= 20
         && area.height >= 8
@@ -3385,6 +3397,24 @@ mod tests {
         state.filter = "db".into();
         state.accept(Ok(answer));
         assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("web"));
+    }
+    #[test]
+    fn a_confirmed_stop_of_a_service_never_ends_a_distribution() {
+        let request = |action: &str, service| Request {
+            words: vec!["vm".into(), action.into()],
+            profile: Some("Debian".into()),
+            service,
+            ..Request::default()
+        };
+        for action in ["start", "stop"] {
+            for (confirmed, now) in [(true, true), (false, false), (true, false), (false, true)] {
+                let told = still_confirmed(&request(action, confirmed), Platform::Wsl, |_| now);
+                assert_eq!(told.map_err(|failure| failure.code), if confirmed == now { Ok(()) } else { Err("conflict".into()) });
+            }
+        }
+        // `vm delete` also ends what a service has left, and never a distribution.
+        assert!(still_confirmed(&request("delete", false), Platform::Wsl, |_| true).is_ok());
+        assert!(still_confirmed(&request("stop", true), Platform::MacVm, |_| false).is_ok());
     }
     #[test]
     fn a_service_of_kubernetes_is_found_by_its_name() {

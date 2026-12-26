@@ -2,7 +2,7 @@ use super::*;
 use crate::service::{
     fake_engine::{App, FakeEngine, How, When},
     policy::identity::Object,
-    store::TestHome,
+    store::{Outcome, TestHome},
     switch::{self, Purpose},
     wake::{
         self,
@@ -673,6 +673,28 @@ async fn two_services_are_not_promised_the_same_memory_of_windows() {
             assert_eq!(refusal["runningProfiles"], json!([row("web", 128, true)]));
         }
     }
+    bench.stop("web").await.unwrap();
+}
+
+/// The machine asks for no judgement while it lets time pass after a failure.
+#[tokio::test]
+async fn a_refusal_of_windows_is_for_one_attempt() {
+    let (bench, _wsl) = Bench::in_wsl("m-wsl-again").await;
+    let address = bench.add("web", &bench.app, IDLE).await;
+    let last_failure_ms = Some(crate::service::clock::wall_ms());
+    let last = Outcome { schema_version: 1, failures: 2, last_failure_ms, ..Outcome::default() };
+    bench.store.service("web").unwrap().write(Record::Outcome, &last).unwrap();
+    windows_has(&bench, 100);
+    bench.open("web").await;
+    assert!(client(address).await.is_err());
+    assert_ne!(bench.outcome("web").unwrap().result, "refused", "it came too late for this");
+    windows_has(&bench, 4096);
+    until("it answers", async || {
+        let answers = client(address).await.is_ok();
+        assert_ne!(bench.outcome("web").unwrap().result, "refused");
+        answers
+    })
+    .await;
     bench.stop("web").await.unwrap();
 }
 

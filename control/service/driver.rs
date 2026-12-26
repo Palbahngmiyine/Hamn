@@ -300,7 +300,11 @@ impl Driver<'_> {
                 }
                 self.lock = None;
             }
-            Action::Prepare => self.begin(async move { Done::Prepared(wake::prepare(&context).await) }),
+            Action::Prepare => {
+                // That of an earlier attempt, which the machine may not have asked for.
+                self.refused = None;
+                self.begin(async move { Done::Prepared(wake::prepare(&context).await) })
+            }
             Action::Admit if self.refused.is_some() => {
                 let refusal = self.refused.take().expect("just seen");
                 self.begin(async move { Done::Admitted(Ok(Err(refusal))) })
