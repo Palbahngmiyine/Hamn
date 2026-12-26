@@ -30,7 +30,7 @@ use super::{
     wake::{self, Context},
 };
 use crate::{
-    build_text::{patterns, redacted},
+    build_text::patterns,
     docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
@@ -66,10 +66,22 @@ pub async fn apply(
     cancel: &CancellationToken,
     events: Option<&Events>,
 ) -> Result<Value> {
+    let service = context.service();
+    let mut hidden = switch::secrets_of(service);
+    hidden.extend(given(&context.store, &request.definition));
     let answer = applied(context, openers, request, cancel, events).await;
     // This process may end now, and nobody else knows of them.
     let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
-    answer.map_err(|failure| at("definition", failure))
+    hidden.extend(switch::secrets_of(service));
+    switch::cleaned(answer.map_err(|failure| at("definition", failure)), &hidden)
+}
+/// The values that this environment has for the secrets of a definition file.
+fn given(store: &Store, text: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(definition) = Definition::parse(wake::host(store), text) else { return Vec::new() };
+    let mut values = spec::secrets(&definition);
+    let names = definition.entries(field("secretEnv")).map(|(_, name)| name);
+    values.extend(names.filter_map(std::env::var_os).map(std::ffi::OsString::into_encoded_bytes));
+    patterns(values)
 }
 async fn applied(
     context: &Context,
@@ -142,13 +154,9 @@ async fn applied(
     if (settings.is_none() || moves) && present.definition.as_ref().map_or(Ok(false), changes)? {
         stopped(context, openers).await?;
     }
-    let mut hidden: Vec<_> = source.build.iter().flat_map(|build| &build.secrets).filter_map(std::env::var_os).collect();
-    hidden.extend([Some(&next), present.definition.as_ref()].into_iter().flatten().flat_map(secrets).map(Into::into));
-    let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
-
     let recorded = built_images(store, &context.name, &described.id)?;
     let chosen = image::choose(&engine, &source, &recorded, cancel, events).await?;
-    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
+    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: switch::secrets_of(service) };
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();
     let changed = match usable(&chosen.image, &described, &next) {
@@ -169,7 +177,7 @@ async fn applied(
         }
         Err(mut failure) => {
             switch::warn(&mut failure, left);
-            Err(without_secrets(failure, &hidden))
+            Err(failure)
         }
     }
 }
@@ -188,20 +196,6 @@ pub fn at(stage: &str, mut failure: Failure) -> Failure {
     }
     failure.details = Some(details);
     failure
-}
-/// What the service printed may hold what it was given, and so may what the engine
-/// says.
-fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
-    failure.message = switch::hidden_in(&failure.message, hidden);
-    let output = failure.details.as_mut().and_then(|details| details["output"].as_array_mut());
-    for line in output.into_iter().flatten() {
-        *line = redacted(line.as_str().unwrap_or_default().as_bytes(), hidden, usize::MAX).into();
-    }
-    failure
-}
-fn secrets(definition: &Definition) -> Vec<String> {
-    let names = definition.entries(field("secretEnv"));
-    names.filter_map(|(_, name)| Some(definition.secret(name)?.expose().to_owned())).collect()
 }
 
 /// The file or the environment has to change, and not what is stored.
@@ -495,10 +489,16 @@ struct Work<'a> {
     settings: Option<Settings>,
     until: Instant,
     cancel: &'a CancellationToken,
+    /// What the service kept secret until now.
+    hidden: Vec<Vec<u8>>,
 }
 impl Work<'_> {
     fn service(&self) -> Service<'_> {
         self.context.service()
+    }
+    /// For standard error, also without what only the version before kept secret.
+    fn report(&self, failure: &Failure) {
+        switch::report(self.service(), &switch::hidden_in(&failure.message, &self.hidden));
     }
     /// `seen`: what the checks were about.
     async fn change(

@@ -5,7 +5,7 @@ use crate::service::{
     store::{Store, TestHome},
     wake::bench::{Bench, HURRY, client, until},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn seconds(count: u64) -> App {
@@ -29,6 +29,26 @@ async fn looks_again_under_the_lock() {
     // The same version runs: nothing to do.
     assert!(!bench.start("web").await.unwrap().launched);
     assert_eq!(bench.container("web").1.len(), 1);
+}
+
+/// A short secret can be a part of a name or a state, on which a script goes.
+#[test]
+fn a_result_hides_a_secret_in_what_is_told_in_words_only() {
+    let secrets = [b"run".to_vec()];
+    let answer = json!({
+        "name": "run", "state": "running", "version": "run", "error": "run", "reason": "run", "warnings": ["it run"],
+        "lastResult": {"message": "run it", "reason": "running"}, "wake": {"reason": "no run here"},
+        "details": {"output": ["run"], "stage": "run"},
+    });
+    let hidden = json!({
+        "name": "run", "state": "running", "version": "run", "error": "run", "reason": "run", "warnings": ["it [redacted]"],
+        "lastResult": {"message": "[redacted] it", "reason": "running"}, "wake": {"reason": "no [redacted] here"},
+        "details": {"output": ["[redacted]"], "stage": "run"},
+    });
+    assert_eq!(cleaned(Ok(answer.clone()), &secrets).unwrap(), hidden);
+    let failure = Failure { details: Some(answer), ..Failure::new("conflict", "a run") };
+    let told = cleaned(Err(failure), &secrets).unwrap_err();
+    assert_eq!((told.code.as_str(), told.message.as_str(), told.details), ("conflict", "a [redacted]", Some(hidden)));
 }
 
 /// The codes and texts of `operation_finish` in host/core/operation.c.

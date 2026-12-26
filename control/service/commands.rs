@@ -91,7 +91,14 @@ async fn obey(
 ) -> Result<Value> {
     let operation = request.operation();
     if operation == "vm list" {
-        return super::view::list(&store, engines, openers).await;
+        let mut rows = super::view::list(&store, engines, openers).await?;
+        for row in rows.as_array_mut().into_iter().flatten() {
+            let name = row["name"].as_str().unwrap_or_default().to_owned();
+            if let Ok(service) = store.service(&name) {
+                switch::clean(row, "", &switch::secrets_of(service));
+            }
+        }
+        return Ok(rows);
     }
     let context = |name: &str| {
         store.service(name)?;
@@ -123,6 +130,8 @@ async fn obey(
         let message = format!("service {name} takes its resources from its definition; change it with vm apply");
         return Err(Failure::new("operationFailed", message));
     }
+    // This is where every result passes, and `apply::apply` for its own.
+    let mut secrets = switch::secrets_of(service);
     let answer = match operation.as_str() {
         "vm status" => super::view::status(&context, openers, None).await,
         "vm start" => start(&context, openers, cancel).await,
@@ -133,7 +142,8 @@ async fn obey(
         "vm logs" => logs(service, request.tail as usize),
         _ => Err(Failure::new("unsupportedOperation", format!("{operation} is not for a service in a container engine"))),
     };
-    answer.map_err(|failure| Failure { message: switch::without_secrets(service, &failure.message), ..failure })
+    secrets.extend(switch::secrets_of(service));
+    switch::cleaned(answer, &secrets)
 }
 /// Without the values of `secretEnv` (requirement 12.13), so that they have to be
 /// known. What it hides, its refusal and the code of that are those of
@@ -202,13 +212,13 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
         if service.settle()?.is_none() {
             let mut left = Vec::new();
             let swept = objects::sweep(&wake::reach(context).await?.0, service, None, &mut left).await;
-            left.into_iter().for_each(crate::query_process::report);
+            left.iter().for_each(|text| switch::report(service, text));
             swept?;
         }
         Result::Ok(())
     };
     if let Err(failure) = work.await {
-        crate::query_process::report(failure.message);
+        switch::report(service, &failure.message);
     }
 }
 
@@ -219,7 +229,7 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
 pub async fn stop(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
     let service = context.service();
     if let Err(failure) = switch::note(service, "vm stop", "stopping") {
-        crate::query_process::report(failure.message);
+        switch::report(service, &failure.message);
     }
     let off = match switch::end(context, openers, cancel).await {
         Ok(_lifecycle) => switch::note(service, "vm stop", "stopped").map_err(|failure| {
@@ -339,7 +349,7 @@ pub async fn delete(
         ));
     }
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
-        crate::query_process::report(failure.message);
+        switch::report(service, &failure.message);
     }
     let mut left = Vec::new();
     let done = async {

@@ -12,9 +12,9 @@ use super::{
     engine::{self, CUT},
     objects::{GRACE, Probes},
     output,
-    policy::Listen,
+    policy::{Definition, Listen},
     spec::{self, Spec},
-    store::{End, LockName, Outcome, Record, Service, Start},
+    store::{End, LockName, Outcome, Record, Replacement, Service, Start},
     wake::{self, Context},
 };
 use crate::{
@@ -616,9 +616,58 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
 /// can repeat what it was given. It gets them only after the definition was read, so
 /// a text about one that cannot be read has none.
 pub fn without_secrets(service: Service<'_>, text: &str) -> String {
-    let definition = service.definition().ok().flatten();
-    let secrets = patterns(definition.map(|definition| spec::secrets(&definition)).unwrap_or_default());
-    hidden_in(text, &secrets)
+    hidden_in(text, &secrets_of(service))
+}
+/// For standard error, as `without_secrets`.
+pub fn report(service: Service<'_>, text: &str) {
+    crate::query_process::report(without_secrets(service, text));
+}
+/// What no text about this service may show: the values of its config.yaml, also of
+/// one that is marked deleted, and those of the version that a replacement leads back
+/// to. A command that changes or removes the two asks before and after.
+pub fn secrets_of(service: Service<'_>) -> Vec<Vec<u8>> {
+    let left = service.read::<Replacement>(Record::Replacement).ok().flatten().map(|left| left.previous_config);
+    let texts = service.config().ok().flatten().into_iter().chain(left);
+    let host = wake::host(service.store);
+    let read = |text: String| Definition::parse_stored(host, service.name, text.as_bytes()).ok();
+    patterns(texts.filter_map(read).flat_map(|definition| spec::secrets(&definition)).collect())
+}
+/// The result of a command without `secrets`, in all that is told in words. A name, a
+/// state or an ID stays as it is, since a short secret can be a part of one.
+pub fn cleaned(answer: Result<Value>, secrets: &[Vec<u8>]) -> Result<Value> {
+    if secrets.is_empty() {
+        return answer;
+    }
+    match answer {
+        Ok(mut answer) => {
+            clean(&mut answer, "", secrets);
+            Ok(answer)
+        }
+        Err(mut failure) => {
+            failure.message = hidden_in(&failure.message, secrets);
+            failure.details.iter_mut().for_each(|details| clean(details, "", secrets));
+            Err(failure)
+        }
+    }
+}
+/// `member`: where `value` is.
+pub fn clean(value: &mut Value, member: &str, secrets: &[Vec<u8>]) {
+    match value {
+        Value::Object(members) => members.iter_mut().for_each(|(member, value)| clean(value, member, secrets)),
+        Value::Array(values) => values.iter_mut().for_each(|value| clean(value, member, secrets)),
+        Value::String(text) => {
+            let is_told = match member {
+                "warnings" | "message" | "detail" | "output" | "recordError" | "configurationError" => true,
+                // These have a word for a program as well.
+                "error" | "reason" => text.contains(' '),
+                _ => false,
+            };
+            if is_told {
+                *text = hidden_in(text, secrets);
+            }
+        }
+        _ => {}
+    }
 }
 /// `text` without `secrets`, also where it has words of an engine: those can end in
 /// the middle of a secret, and have a blank for each control character of it.
@@ -648,7 +697,7 @@ pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
     if let Err(failure) =
         service.update_operation(|record| (record.status, record.end) = (status.into(), Some(End { exit_code, error })))
     {
-        crate::query_process::report(failure.message);
+        report(service, &failure.message);
     }
 }
 pub fn missing(name: &str) -> Failure {

@@ -1110,6 +1110,14 @@ async fn secret_is_kept_or_named() {
     bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no kept-value here"));
     let failure = applied(&bench, &file(&format!("  {secrets}\n  env: {{A: c}}\n"))).await.unwrap_err();
     says(&failure.message, &["no [redacted] here"]);
+    // Nor when the new definition has it no more: the old container has it.
+    let name = containers(&bench).into_iter().find(|name| name.contains(".service.")).unwrap();
+    let engine = bench.docker("web").await;
+    let id = engine.container(&name).await.unwrap().unwrap().id;
+    bench.engine.fail(&format!("DELETE /containers/{id}"), 1, When::Before, How::Status(409, "no kept-value here"));
+    let answer = applied(&bench, &file("  env: {A: c}\n")).await;
+    let told = answer.map_or_else(|failure| failure.message, |answer| answer.to_string());
+    assert!(!told.contains("kept-value"), "{told}");
 }
 
 /// Requirements 6.7 and 12.18.

@@ -645,3 +645,21 @@ async fn a_forget_says_that_the_end_of_the_last_name_is_that_of_the_image() {
     let told = answer["warnings"].to_string();
     assert!(told.contains("docker image rm hamn-service/") && told.contains("removes the image as well"), "{told}");
 }
+
+/// Requirement 12.13. A `vm delete` marks the service first, and what fails after
+/// that is told with the same care.
+#[tokio::test]
+async fn a_delete_that_fails_does_not_show_a_secret() {
+    let life = Life::new("l-gone", false).await;
+    let config = life.service().config().unwrap().unwrap();
+    let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]").replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk");
+    life.service().set_config(&config).unwrap();
+    life.bench.engine.fail("DELETE /networks/", 1, When::Before, How::Status(500, "no such KEY=hunter2 here"));
+    let answer = life.run("delete").await;
+    assert!(life.service().is_deleted().unwrap() && answer.is_err());
+    let record = std::fs::read_to_string(life.service().dir().join("operation.json")).unwrap();
+    for told in [text(&answer), record] {
+        assert!(told.contains("no such KEY=[redacted] here"), "{told}");
+    }
+}
+
