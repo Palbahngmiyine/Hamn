@@ -103,8 +103,10 @@ pub(super) async fn call_control(
         // nobody has is no failure.
         "vm delete" if is_a_name_for_a_service(request)? => services(request, cancel, events).await,
         "vm delete" | "vm reset" => Err(distributions::no_service(&operation, profile(request)?)),
-        "vm start" => start(request, deadline, cancel).await,
-        "vm stop" => stop(request, deadline, cancel).await,
+        "vm start" | "vm stop" => {
+            distributions::is_meant(request, profile(request)?)?;
+            if operation == "vm start" { start(request, deadline, cancel).await } else { stop(request, deadline, cancel).await }
+        }
         _ => Err(not_on_windows(&operation)),
     }
 }

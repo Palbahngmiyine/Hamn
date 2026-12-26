@@ -10,7 +10,7 @@ use super::{
     wsl::{self, Windows},
 };
 use crate::{
-    model::{Failure, Result},
+    model::{Failure, Request, Result},
     platform::wsl_parse::Distro,
     query_process,
 };
@@ -36,6 +36,13 @@ pub fn is_service(store: &Store, operation: &str, name: &str) -> Result<bool> {
 /// For what only a service has, with a name that none has.
 pub fn no_service(operation: &str, name: &str) -> Failure {
     Failure::new("notFound", format!("{operation} is for a service, and none is named {name}; vm list shows them"))
+}
+
+/// Before a distribution is started or stopped: not for a command that was
+/// confirmed for a service (`Request::service`), which can be gone since. The stop
+/// of a distribution ends all that runs in it.
+pub fn is_meant(request: &Request, name: &str) -> Result<()> {
+    if request.service { Err(no_service(&request.operation(), name)) } else { Ok(()) }
 }
 
 /// `vm list`: the services and then the distributions. Without a service, what
@@ -146,6 +153,16 @@ mod tests {
     fn installed(names: &[&str]) -> Vec<Distro> {
         let rows: String = names.iter().map(|name| format!("  {name}    Running    2\n")).collect();
         parse_list_verbose(&format!("  NAME    STATE    VERSION\n{rows}")).unwrap()
+    }
+
+    #[test]
+    fn what_was_confirmed_for_a_service_reaches_no_distribution() {
+        for (action, service) in [("start", false), ("start", true), ("stop", false), ("stop", true)] {
+            let request = Request { words: vec!["vm".into(), action.into()], service, ..Request::default() };
+            let told = is_meant(&request, "Debian").map_err(|failure| (failure.code, failure.message));
+            let refused = format!("vm {action} is for a service, and none is named Debian; vm list shows them");
+            assert_eq!(told, if service { Err(("notFound".into(), refused)) } else { Ok(()) });
+        }
     }
 
     #[test]
