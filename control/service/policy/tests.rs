@@ -580,6 +580,11 @@ fn the_texts_name_what_this_system_has() {
         for setting in ["image", "rootGiB", "env", "secretEnv", "command", "args", "connects", "data"] {
             assert!(text.contains(setting), "{setting}: {text}");
         }
+        let spec = &schema["schema"]["properties"]["spec"]["properties"];
+        let text = spec["image"]["properties"]["reference"]["description"].as_str().unwrap();
+        assert!(text.contains("has already") && !text.contains("pulls"), "{text}");
+        let text = spec["listen"]["description"].as_str().unwrap();
+        assert!(text.contains("on Linux every program of this computer"), "{text}");
     }
 }
 

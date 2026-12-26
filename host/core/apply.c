@@ -618,28 +618,6 @@ static int service_storable(const struct service_definition *desired)
     return APPLY_OK;
 }
 
-/* On a volume that ignores case, `Web` finds the directory of `web`. The two
- * would be one VM with two names. */
-static int service_directory_spelling(const struct service_definition *desired)
-{
-    char path[PATH_MAX];
-    int fd = open(desired->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    int found = fd >= 0 && fcntl(fd, F_GETPATH, path) == 0;
-    int error = errno;
-    if (fd >= 0)
-        close(fd);
-    if (!found) {
-        logerr("cannot inspect profile %s: %s", desired->name, strerror(error));
-        return APPLY_FAILED;
-    }
-    const char *slash = strrchr(path, '/');
-    if (slash && strcmp(slash + 1, desired->name) == 0)
-        return APPLY_OK;
-    logerr("profile %s has the directory of profile %s, whose name differs only "
-           "in case", desired->name, slash ? slash + 1 : path);
-    return APPLY_CONFLICT;
-}
-
 /* An existing data disk is never resized, even if the service did not use it
  * for a while; so the file itself is what counts. */
 static int service_data_disk(const struct service_definition *desired)
@@ -702,9 +680,12 @@ static int service_stored(const struct service_definition *desired,
         logerr("cannot inspect profile %s: %s", desired->name, strerror(errno));
         return APPLY_FAILED;
     }
-    int rc = service_directory_spelling(desired);
-    if (rc != APPLY_OK)
-        return rc;
+    char reason[SERVICE_REASON_CAP] = "";
+    if (service_name_spelled(desired->name, desired->dir, reason) != 0) {
+        int other = errno == EEXIST;
+        logerr("%s", reason);
+        return other ? APPLY_CONFLICT : APPLY_FAILED;
+    }
     char marker[PROFILE_PATH_CAP + sizeof("/deleted")];
     snprintf(marker, sizeof(marker), "%s/deleted", desired->dir);
     plan->deleted = lstat(marker, &status) == 0;
@@ -713,7 +694,6 @@ static int service_stored(const struct service_definition *desired,
         return APPLY_FAILED;
     }
     enum profile_kind kind;
-    char reason[SERVICE_REASON_CAP] = "";
     if (profile_kind_read(desired->name, &kind, reason) == 0) {
         if (service_kind_lost(desired->name, reason)) {
             logerr(PROFILE_UNREADABLE_FORMAT, desired->name, reason);

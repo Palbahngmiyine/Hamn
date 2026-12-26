@@ -20,6 +20,36 @@
 #include <unistd.h>
 
 #include "service/record.h"
+#include "util/fs.h"
+
+/* The nth call from the module, counted from now, fails; none while 0. */
+static struct { int read_config, write_file; } fails;
+
+static int faulty_config_read(const struct profile *profile, char **text,
+                              size_t *length, char *why)
+{
+    if (fails.read_config && --fails.read_config == 0) {
+        errno = EIO;
+        return -1;
+    }
+    return profile_config_read(profile, text, length, why);
+}
+
+static int faulty_write(const char *path, const char *data, size_t length,
+                        mode_t mode)
+{
+    if (fails.write_file && --fails.write_file == 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return fs_write_file_atomic(path, data, length, mode);
+}
+
+#define profile_config_read faulty_config_read
+#define fs_write_file_atomic faulty_write
+#include "../../host/service/record.c"
+#undef profile_config_read
+#undef fs_write_file_atomic
 
 static char reason[SERVICE_REASON_CAP];
 static char home[64];
@@ -906,6 +936,24 @@ static void a_replacement_remembers_the_last_version_that_answered(void)
     REQUIRE(strcmp(contents(REPLACEMENT), "{\"schemaVersion\":1}") == 0);
     REQUIRE(service_replacement_finish(dir) == 0);
 
+    /* Nor is what comes after an escaped NUL lost without a word, while a
+     * backslash of the definition is none. */
+    char hidden[2048];
+    snprintf(hidden, sizeof(hidden), "%s# \\u0000\n", stored_config);
+    write_text(CONFIG, hidden);
+    REQUIRE(service_replacement_begin("web", 0, reason) == 0);
+    REQUIRE(service_replacement_read("web", &replacement, reason) == 1 &&
+            strcmp(replacement.config, hidden) == 0);
+    service_replacement_free(&replacement);
+    snprintf(hidden, sizeof(hidden), "%s", contents(REPLACEMENT));
+    char *escape = strstr(hidden, "\\\\u0000");
+    REQUIRE(escape);
+    memmove(escape, escape + 1, strlen(escape));
+    write_text(REPLACEMENT, hidden);
+    REQUIRE(service_replacement_read("web", &replacement, reason) == -1 &&
+            errno == EINVAL);
+    REQUIRE(service_replacement_finish(dir) == 0);
+
     /* The largest config.yaml fits, even if every byte needs two. */
     size_t length = strlen(stored_config);
     char *large = malloc(PROFILE_DEFINITION_CAP + 1);
@@ -1000,9 +1048,29 @@ static void a_version_that_answered_ends_the_replacement(void)
     it_ended(SERVICE_RESULT_READY);
     REQUIRE(read_result() == 1 && service_replacement_settle("web", 0) == 0);
     REQUIRE(rmdir(in_hamn(ANSWERED)) == 0);
+    /* When the result could be written after all, so can the note. */
+    fails.write_file = 1;
     it_ended(SERVICE_RESULT_READY);
+    REQUIRE(fails.write_file == 0 && read_result() == 1);
     REQUIRE(service_replacement_settle("web", 0) == 1);
     REQUIRE(unlink(in_hamn(RESULT)) == 0 && unlink(in_hamn(CONFIG)) == 0);
+}
+
+/* The interrupted version answers while the next vm apply --start stops it. When
+ * its config.yaml can be read once, it is the one to go back to. */
+static void an_answer_is_not_lost_to_a_second_read(void)
+{
+    int advanced;
+    a_replacement_is_left("root-second.img");
+    REQUIRE(service_replacement_begin("web", 0, reason) == 0);
+    it_ended(SERVICE_RESULT_READY);
+    fails.read_config = 2;
+    REQUIRE(service_replacement_update("web", 0, &advanced, reason) == 0);
+    fails.read_config = 0;
+    REQUIRE(advanced);
+    previous_is("root-second.img", 0);
+    REQUIRE(service_replacement_finish(dir) == 0 &&
+            unlink(in_hamn(RESULT)) == 0 && unlink(in_hamn(CONFIG)) == 0);
 }
 
 int main(int argc, char **argv)
@@ -1031,6 +1099,7 @@ int main(int argc, char **argv)
         what_a_killed_writer_left_beside_the_list_is_removed();
         a_replacement_remembers_the_last_version_that_answered();
         a_version_that_answered_ends_the_replacement();
+        an_answer_is_not_lost_to_a_second_read();
         files_that_no_writer_made_are_refused();
         mutated_files_never_break_a_reader(seed);
         exit(0);

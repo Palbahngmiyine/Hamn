@@ -607,6 +607,26 @@ static void a_service_that_others_use_is_not_deleted(void)
     EXPECT(hamn_control_delete, "db", OK, NULL);
 }
 
+/* On a volume that ignores case, DB finds the directory of db, but nothing
+ * that connects to db. */
+static void a_service_is_not_changed_under_another_spelling(void)
+{
+    apply("db", SLEEPS);
+    apply("web", SLEEPS "  connects: [db]\n");
+    EXPECT(run_start, "web", OK, NULL);
+    if (!there(HAMN("DB"))) /* a volume that tells them apart */
+        return;
+    static int (*const commands[])(const char *) = {
+        hamn_control_delete, run_purge, hamn_control_stop, hamn_control_reset,
+        run_start };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        forget_calls();
+        EXPECT(commands[i], "DB", FAILED, "differs only in case");
+        REQUIRE(calls("bootout") == 0 && registered("db") &&
+                there(root_disk("db")) && !there(HAMN("db/deleted")));
+    }
+}
+
 static void a_deleted_service_keeps_its_data_and_comes_back(void)
 {
     char disk[PATH_MAX];
@@ -1168,6 +1188,7 @@ static const struct world_case cases[] = {
     CASE(a_stop_ends_a_registration_that_came_after_its_first_look),
     CASE(what_is_not_known_to_be_stopped_is_not_touched),
     CASE(a_service_that_others_use_is_not_deleted),
+    CASE(a_service_is_not_changed_under_another_spelling),
     CASE(a_deleted_service_keeps_its_data_and_comes_back),
     CASE(a_service_that_cannot_be_read_can_be_stopped_and_purged),
     CASE(a_service_is_known_without_its_kind),

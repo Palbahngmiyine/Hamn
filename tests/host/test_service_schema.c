@@ -631,7 +631,8 @@ static void the_texts_say_what_a_service_has_to_do(void)
              (unsigned long long)limits.ready_ms / 1000);
     REQUIRE(strstr(description_of("port"), time) &&
             strstr(description_of("port"), "127.0.0.1 in the VM") &&
-            strstr(description_of("data"), "belongs to the USER"));
+            strstr(description_of("data"), "belongs to the USER") &&
+            strstr(description_of("data"), "a later USER does not get it"));
 }
 
 int main(void)
