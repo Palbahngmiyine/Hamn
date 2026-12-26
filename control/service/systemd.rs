@@ -386,11 +386,15 @@ impl Manager {
             if spec.at_login { (&self.config, &self.runtime) } else { (&self.runtime, &self.config) };
 
         let shown = self.show(&names).await?;
-        let has = |folder: &Path, unit: &Unit| fs::read(folder.join(&unit.name));
-        let written = units.iter().all(|unit| has(folder, unit).is_ok_and(|text| text == unit.text.as_bytes()));
+        let is_written = |unit: &Unit| {
+            let path = folder.join(&unit.name);
+            // A pipe in its place would never end.
+            path.metadata().is_ok_and(|found| found.is_file() && found.len() == unit.text.len() as u64)
+                && fs::read(path).is_ok_and(|text| text == unit.text.as_bytes())
+        };
         let [socket, run, _] = &shown;
-        if written
-            && units.iter().all(|unit| has(other, unit).is_err())
+        if units.iter().all(is_written)
+            && units.iter().all(|unit| other.join(&unit.name).symlink_metadata().is_err())
             && shown.iter().all(|unit| unit.loaded && !unit.outdated)
             && socket.active == "active"
             && !socket.job
@@ -1104,6 +1108,26 @@ Unit=hamn-0a1b-web.socket
         assert!(unit.symlink_metadata().unwrap().is_file());
         assert_eq!(fs::read_to_string(&unit).unwrap(), "text");
         assert!(home.path.join(".a.socket.new").symlink_metadata().is_err());
+    }
+
+    /// Nobody writes to a pipe there, and to read it would take for ever.
+    #[tokio::test]
+    async fn a_pipe_in_the_place_of_a_unit_is_not_read() {
+        let fake = Arc::new(Fake::new("pipe", TestHome::CONFIG));
+        fake.open().await.unwrap();
+        let unit = fake.manager.runtime.join(format!("hamn-{}-web.socket", fake.home.store.home));
+        fs::remove_file(&unit).unwrap();
+        let path = std::ffi::CString::new(unit.to_str().unwrap()).unwrap();
+        // SAFETY: the path ends with a NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (sender, opened) = std::sync::mpsc::channel();
+        let again = fake.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _ = sender.send(runtime.block_on(again.open()));
+        });
+        opened.recv_timeout(Duration::from_secs(20)).expect("it waits for the pipe").unwrap();
+        assert!(unit.symlink_metadata().unwrap().is_file());
     }
     const RUNTIME: [&str; 3] = ["run/hamn-H-web-reopen.timer", "run/hamn-H-web.service", "run/hamn-H-web.socket"];
 
