@@ -37,7 +37,7 @@ impl Here {
         Self { home, fake, engine }
     }
     async fn choose(&self, source: &Source, cancel: &CancellationToken) -> Result<Chosen> {
-        choose(&self.engine, source, &[], cancel, None).await
+        choose(&self.engine, source, &[], &[], cancel, None).await
     }
     fn said(&self) -> String {
         fs::read_to_string(self.home.path.join("said")).unwrap_or_default()
@@ -155,8 +155,22 @@ async fn a_failed_build_shows_its_end_without_a_secret() {
     assert!(failure.message.ends_with("has no HAMN_NO_SUCH") && here.said().is_empty(), "{}", failure.message);
     let engines = Engines { program: "/no/such/docker".into(), ..here.fake.engines() };
     let none = engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
-    let failure = choose(&none, &build(&here.home.path, &[]), &[], &CancellationToken::new(), None).await.err().unwrap();
+    let failure = choose(&none, &build(&here.home.path, &[]), &[], &[], &CancellationToken::new(), None).await.err().unwrap();
     assert_eq!(failure.code, "cliUnavailable");
+}
+
+/// A definition keeps a secret that this environment has no more, and a file of the
+/// build can hold the same value.
+#[tokio::test]
+async fn a_build_does_not_show_a_stored_secret() {
+    let here = Here::new("i-stored", "echo 'uses kept-value here' >&2; exit 1").await;
+    let (source, never) = (build(&here.home.path, &[]), CancellationToken::new());
+    let secrets = [b"kept-value".to_vec()];
+    let failure = choose(&here.engine, &source, &[], &secrets, &never, None).await.err().unwrap();
+    assert_eq!(failure.details.unwrap()["output"], json!(["uses [redacted] here"]));
+    let here = Here::new("i-stored-check", r#"echo '{"buildError":{"message":"bad kept-value"}}'; exit 1"#).await;
+    let found = check(&here.engine, source.build.as_ref().unwrap(), &secrets, Duration::from_secs(30), &never).await;
+    assert_eq!(found["error"]["message"], "bad [redacted]", "{found}");
 }
 
 /// Requirement 12.20: the child and what it started are gone within 5 s, also
@@ -188,11 +202,11 @@ async fn a_cancelled_build_ends_with_its_group() {
 async fn a_check_tells_what_docker_finds_and_builds_nothing() {
     let here = Here::new("i-check", r#"echo '{"warnings":[],"buildError":{"message":"bad fast thing"}}'; exit 1"#).await;
     let source = build(&here.home.path, &[]);
-    let found = check(&here.engine, source.build.as_ref().unwrap(), Duration::from_secs(30), &CancellationToken::new()).await;
+    let found = check(&here.engine, source.build.as_ref().unwrap(), &[], Duration::from_secs(30), &CancellationToken::new()).await;
     assert_eq!((&found["checked"], &found["error"]["message"]), (&json!(true), &json!("bad [redacted] thing")));
     assert!(here.said().contains("--call check,format=json") && !here.said().contains("--tag"), "{}", here.said());
     assert!(!here.fake.requests().iter().any(|text| text.starts_with("POST")), "{:?}", here.fake.requests());
     let slow = Here::new("i-slow", "sleep 60").await;
-    let found = check(&slow.engine, build(&slow.home.path, &[]).build.as_ref().unwrap(), Duration::from_secs(2), &CancellationToken::new()).await;
+    let found = check(&slow.engine, build(&slow.home.path, &[]).build.as_ref().unwrap(), &[], Duration::from_secs(2), &CancellationToken::new()).await;
     assert_eq!((&found["checked"], &found["reason"]), (&json!(false), &json!("the check did not end within 1 s")));
 }
