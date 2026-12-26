@@ -121,7 +121,8 @@ async fn helper(context: &Context, engine: &Engine, described: &Described) -> Re
 }
 /// After the last service of this home: takes its name from the helper image,
 /// which goes unless another home has given it a name too. Registration lock held.
-/// A name that stays is no failure.
+/// A name that stays is no failure, and one that somebody has given to another
+/// image is not ours: the engine would remove that image with its last name.
 pub async fn forget_helper(context: &Context, engine: &Engine) {
     let is_there = |name: &String| context.store.service(name).and_then(|service| service.is_registered()).unwrap_or(true);
     if context.store.services().is_ok_and(|names| names.iter().any(is_there)) {
@@ -132,10 +133,14 @@ pub async fn forget_helper(context: &Context, engine: &Engine) {
         let image = image(kit(architecture.info.architecture))?;
         let wait = Duration::from_secs(5);
         let _one = context.store.lock(LockName::Helper, wait, &CancellationToken::new()).await?;
-        match engine.untag(&format!("{}:{}", context.store.home.helper_repository(), image.tag())).await {
-            Ok(()) | Err(Fault::Missing(_)) => Ok(()),
-            Err(fault) => Err(fault.failure("remove the image of the helper")),
-        }
+        let tag = format!("{}:{}", context.store.home.helper_repository(), image.tag());
+        let removed = async {
+            match engine.image(&tag).await? {
+                Some(there) if image.ids().contains(&there.id) => engine.untag(&tag).await,
+                _ => Ok(()),
+            }
+        };
+        removed.await.map_err(|fault| fault.failure("remove the image of the helper"))
     };
     if let Err(failure) = left.await {
         crate::query_process::report(failure.message);

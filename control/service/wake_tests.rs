@@ -17,6 +17,26 @@ async fn helper_is_loaded_again() {
     assert_eq!(bench.engine.snapshot().tags, there);
 }
 
+/// The engine removes an image with its last name.
+#[tokio::test]
+async fn a_helper_tag_that_somebody_gave_to_another_image_stays() {
+    let bench = Bench::new("w-taken").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let engine = bench.docker("web").await;
+    let tag = bench.engine.snapshot().tags.into_iter().find(|tag| tag.starts_with("hamn-helper/")).unwrap();
+    let ours = engine.image(&tag).await.unwrap().unwrap().id;
+    let theirs = bench.engine.image("theirs", Default::default());
+    engine.tag(&theirs, &tag).await.unwrap();
+    engine.untag("theirs:latest").await.unwrap();
+    bench.store.service("web").unwrap().set_deleted(true).unwrap();
+    forget_helper(&bench.context("web"), &engine).await;
+    assert_eq!(engine.image(&tag).await.unwrap().map(|image| image.id), Some(theirs));
+
+    engine.tag(&ours, &tag).await.unwrap();
+    forget_helper(&bench.context("web"), &engine).await;
+    assert!(engine.image(&tag).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn other_engine_confirms_nothing() {
     let (bench, web) = Bench::on("w-other").await;
