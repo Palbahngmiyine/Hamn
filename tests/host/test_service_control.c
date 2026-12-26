@@ -1293,8 +1293,8 @@ static int run_diagnostics(const char *archive)
     return hamn_control_diagnostics("web", archive, &command_output);
 }
 
-/* A log that is another name of config.yaml would bring its secrets along, and
- * a pipe is no log. */
+/* A log that is another name of config.yaml would bring its secrets along, also
+ * once a vm apply has put a new config.yaml in place, and a pipe is no log. */
 static void only_a_file_of_its_own_is_a_log(void)
 {
     static char bytes[256 * 1024];
@@ -1316,6 +1316,16 @@ static void only_a_file_of_its_own_is_a_log(void)
         REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
         REQUIRE(memmem(bytes, (size_t)length, "(log unavailable)", 17));
     }
+    char archive[PATH_MAX];
+    snprintf(archive, sizeof(archive), "%s", at("replaced.tar"));
+    apply("web", SLEEPS "  env: {A: b}\n");
+    REQUIRE(strstr(text_of(HAMN("web/logs/service-run.log")), "violet42"));
+    EXPECT(run_diagnostics, archive, OK, NULL);
+    int fd = open(archive, O_RDONLY);
+    ssize_t length = read(fd, bytes, sizeof(bytes));
+    close(fd);
+    REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
+    REQUIRE(memmem(bytes, (size_t)length, "kind: Service", 13));
 }
 
 static const struct world_case cases[] = {
