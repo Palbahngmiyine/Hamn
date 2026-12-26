@@ -426,7 +426,7 @@ fn last_result(service: Service<'_>, port: u16, detailed: bool) -> Value {
         "result": outcome.result,
         "reason": outcome.reason.as_deref().unwrap_or("none"),
         "timeMs": outcome.time_ms,
-        "message": sentence(&outcome, Some(port).filter(|_| !is_defined_after(service, outcome.time_ms))),
+        "message": sentence(&outcome, (!is_defined_after(service, outcome.time_ms)).then_some(port)),
         "exitCode": outcome.exit_code,
         "signal": outcome.signal,
         "outOfMemory": outcome.out_of_memory,
