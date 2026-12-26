@@ -1875,15 +1875,26 @@ static void a_stop_of_a_version_that_only_sleeps_needs_no_record(void)
 
 /* ---- A vm start that fails, and is no vm stop ---- */
 
+/* A vm start of web, whose process is late, has given the lock back and waits
+ * for the result. */
+static void it_waits_for_the_result(void)
+{
+    struct vm_lifecycle_lock lock;
+    wait_for(at("late-web"), 1);
+    REQUIRE(vm_lifecycle_lock_acquire("web", &lock) == 0);
+    vm_lifecycle_lock_release(&lock);
+}
+
 /* While the replacement, or another vm start, wakes what two connects to, the
- * user starts two. The Mac has no room for it, and that vm start stands before
- * it ends the registration that it made, which the first command can find. */
+ * user starts two. That vm start is cancelled before two has answered, and
+ * stands before it ends the registration that it made, which the first command
+ * can find. The Mac has no room for two. */
 static void two_connects(void)
 {
     write_definition("db", "  # idleSeconds\n  atLogin: true\n");
     EXPECT(run_apply, "db", OK, NULL);
     put(at("plan-db"), "hold");
-    plan("two", "refused");
+    plan("two", "late refused");
     define("two", "  connects: [db]\n  atLogin: true\n");
 }
 
@@ -1897,6 +1908,8 @@ static pid_t a_failed_start_that_ends_later(pid_t *command,
     stand_before("service_job_unregister", "service_job_start", 1);
     steps.until = "undo";
     pid_t start = begin_standing(run_start_with_steps);
+    it_waits_for_the_result();
+    REQUIRE(kill(start, SIGTERM) == 0);
     wait_for(at("step"), 1);
     return start;
 }
@@ -1958,16 +1971,18 @@ static void the_last_failed_start_leaves_nothing_registered(void)
             !there(job("web").login_plist));
 }
 
-/* The Mac had no room for the first vm start, whose process stays a while. The
- * second one restarts it when the first is about to end the registration. */
+/* The first vm start is cancelled before its process has the lock. The second
+ * one restarts that when the first is about to end the registration. */
 static void a_failed_start_leaves_the_next_one_alone(void)
 {
     begin_with_one(STATE_STOPPED);
-    plan("one", "refused");
+    plan("one", "late");
     /* After its own registration it looks again to undo that. */
     stand_before(LOOK_AT_PLIST, NULL, 2);
     steps.until = "look";
     pid_t first = begin_standing(run_start_with_steps);
+    it_waits_for_the_result();
+    REQUIRE(kill(first, SIGTERM) == 0);
     wait_for(at("step"), 1);
     plan("one", "ready");
     put(at("kickstart-waits"), "");
@@ -1975,10 +1990,56 @@ static void a_failed_start_leaves_the_next_one_alone(void)
     wait_for(at("kickstart-stands"), 1);
     put(at("look"), "");
     put(at("go"), "");
-    REQUIRE(finish(first) == REFUSED && strstr(why, "no room"));
+    REQUIRE(finish(first) == CANCELLED);
     REQUIRE(finish(second) == OK);
     REQUIRE(is_awake() && registered("web") && listed("web") &&
             there(HAMN("web/service.plist")));
+}
+
+/* The Mac had no room for the first vm start. The second one has the lock by
+ * then, and nothing says so yet. */
+static void a_failed_start_waits_for_the_one_with_the_lock(void)
+{
+    int status;
+    begin_with_one(STATE_STOPPED);
+    plan("one", "late refused");
+    stand_before("vm_lifecycle_lock_acquire_within", "service_job_start", 1);
+    steps.until = "undo";
+    pid_t first = begin_standing(run_start_with_steps);
+    it_waits_for_the_result();
+    REQUIRE(kill(first, SIGSTOP) == 0);
+    REQUIRE(waitpid(first, &status, WUNTRACED) == first && WIFSTOPPED(status));
+    put(at("go"), "");
+    wait_for(HAMN("web/service-result.json"), 1);
+    plan("one", "ready");
+    stand_before("operation_begin", NULL, 1);
+    steps.until = "second";
+    pid_t second = begin_standing(run_start_with_steps);
+    wait_for(at("step"), 1);
+    unlink(at("step"));
+    REQUIRE(kill(first, SIGCONT) == 0);
+    wait_for(at("step"), 1);
+    REQUIRE(registered("web") && there(HAMN("web/service.plist")));
+    put(at("second"), "");
+    REQUIRE(finish(second) == OK);
+    put(at("undo"), "");
+    REQUIRE(finish(first) == REFUSED && strstr(why, "no room"));
+    REQUIRE(is_awake() && registered("web") && listed("web"));
+}
+
+/* vm apply without --start refuses this one, and says to use --start. */
+static void a_service_that_only_the_login_opens_is_replaced(void)
+{
+    define("one", "  atLogin: true\n");
+    EXPECT(run_apply, "web", OK, NULL);
+    EXPECT(run_start, "web", OK, NULL);
+    fall_asleep();
+    REQUIRE(unlink(at("job-%s", job("web").label)) == 0);
+    REQUIRE(there(job("web").login_plist));
+    define("two", "");
+    EXPECT(run_apply, "web", CONFLICT, "the next login opens it");
+    EXPECT(run_replace, "web", OK, NULL);
+    REQUIRE(is_version("two") && !there(job("web").login_plist));
 }
 
 /* A vm start after the stop that ended the start is the last word, unless it
@@ -2604,6 +2665,8 @@ static const struct world_case cases[] = {
     CASE(the_undoing_before_the_look_for_a_result_is_no_stop),
     CASE(the_last_failed_start_leaves_nothing_registered),
     CASE(a_failed_start_leaves_the_next_one_alone),
+    CASE(a_failed_start_waits_for_the_one_with_the_lock),
+    CASE(a_service_that_only_the_login_opens_is_replaced),
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
     CASE(an_answer_during_a_reset_counts),

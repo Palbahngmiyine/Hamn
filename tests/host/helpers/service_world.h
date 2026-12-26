@@ -323,7 +323,8 @@ static void leave_traces(const struct service_definition *definition,
  *   refused  refuses, and stays as after a refusal
  *   failed   fails, and ends
  *   silent   ends without a result
- *   late     waits for FAKE/go before it asks for the lifecycle lock
+ *   late     waits for FAKE/go before it asks for the lifecycle lock; "late
+ *            refused" and so on: does the other thing then
  *   hold     waits for FAKE/go with the lock, then answers
  *   asked    ends without a result when it was asked, and else is ready
  *   killed   ends at once by signal 9, without memory
@@ -346,11 +347,13 @@ static int play_service(const char *name)
     put(at("began-%s", name), asked ? "asked" : "not asked");
     if (!asked && !getenv("FAKE_ALWAYS"))
         return 0;
-    if (strcmp(plan, "late") == 0) {
+    if (strncmp(plan, "late", 4) == 0) {
         /* The next one is an ordinary one. */
         put(at("plan-%s", name), "ready");
         put(at("late-%s", name), "");
         wait_for(at("go"), 1);
+        if (plan[4])
+            memmove(plan, plan + 5, strlen(plan + 5) + 1);
     }
     REQUIRE(vm_lifecycle_lock_acquire(name, &lock) == 0);
     REQUIRE(service_start_request_take(definition.dir, token) >= 0);

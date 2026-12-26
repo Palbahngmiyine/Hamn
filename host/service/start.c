@@ -84,6 +84,7 @@ struct wake {
     char token[SERVICE_START_TOKEN_CAP];
     struct stat request;
     struct service_process process; /* what launchctl named; pid 0: none */
+    int answered; /* it has written its result, and gives the lock back */
 };
 
 enum opened {
@@ -477,8 +478,9 @@ static int lock_failed(const struct wake *wake)
 }
 
 /* Under the lifecycle lock, for a sure answer: whether a later vm start has
- * taken the service over. It has registered it anew, its request waits, or its result is there;
- * for a service that it opened to sleep there is only the first. */
+ * taken the service over. It has registered it anew, its request waits, or its
+ * result is there; for a service that it opened to sleep there is only the
+ * first. */
 static int taken_over(const struct wake *wake)
 {
     char path[PROFILE_PATH_CAP + 32], reason[SERVICE_REASON_CAP];
@@ -526,10 +528,11 @@ static void undo(struct wake *wake, int held)
         goto out;
     }
     /* That process may hold the lifecycle lock, so this comes before the lock.
-     * While it lives, launchd registers the service for nobody else; but after
-     * a failure it has given the lock back, and another vm start that has the
-     * lock by now may be about to restart it. */
-    if (wake->registered_here && registration(wake) == REGISTRATION_STAYS &&
+     * While it lives, launchd registers the service for nobody else; but once
+     * it has answered, another vm start may have the lock and be about to
+     * restart it. */
+    if (wake->registered_here && !wake->answered &&
+        registration(wake) == REGISTRATION_STAYS &&
         service_process_alive(&wake->process) && !taken_over(wake))
         (void)service_job_unregister(&wake->job);
     struct vm_lifecycle_lock lock;
@@ -682,8 +685,10 @@ static int wait_for_result(struct wake *wake, struct service_outcome *failed)
         int own = found == 1 && strcmp(outcome.request, wake->token) == 0;
         int rc = own ? judge(wake, &outcome, failed) : FAILED;
         service_outcome_free(&outcome);
-        if (own)
+        if (own) {
+            wake->answered = 1;
             return rc;
+        }
         if (!alive)
             return without_result(wake, failed);
         if (proc_cancelled()) {
