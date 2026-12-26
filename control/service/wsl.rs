@@ -85,6 +85,16 @@ impl Windows {
         let names = decode(&output.stdout)?;
         Ok(names.lines().any(|name| name.trim_matches(['\r', '\0', ' ']).eq_ignore_ascii_case(distribution)))
     }
+    /// Whether one is installed that has this name, for when `distributions` fails:
+    /// WSL can know the names all the same. False also without WSL.
+    pub async fn has(&self, name: &str) -> Result<bool> {
+        let names = match self.output(wsl_parse::LIST_QUIET, LOOK).await {
+            Err(failure) if failure.code == "platformUnavailable" => return Ok(false),
+            output => output?,
+        };
+        Ok(names.status.success()
+            && decode(&names.stdout)?.lines().any(|found| found.trim_matches(['\r', '\0', ' ']).eq_ignore_ascii_case(name)))
+    }
     /// Whether the distribution of this place is no longer installed, and with
     /// it everything that was in its engine (requirement 15.11).
     pub async fn is_gone(&self, place: &Place) -> Result<bool> {
@@ -273,12 +283,12 @@ pub fn namesake<'a>(service: &str, distributions: &'a [Distro]) -> Option<&'a Di
 /// Requirement 15.4, for a service that is not registered yet.
 pub fn name_is_free(service: &str, distributions: &[Distro]) -> Result<()> {
     match namesake(service, distributions) {
-        Some(found) => Err(Failure::new(
-            "conflict",
-            format!("a WSL distribution is named {}; a service needs a name of its own", found.name),
-        )),
+        Some(found) => Err(is_taken(&found.name)),
         None => Ok(()),
     }
+}
+pub fn is_taken(distribution: &str) -> Failure {
+    Failure::new("conflict", format!("a WSL distribution is named {distribution}; a service needs a name of its own"))
 }
 /// The same for one that was registered before the distribution was installed.
 pub fn beside(distribution: &Distro) -> String {

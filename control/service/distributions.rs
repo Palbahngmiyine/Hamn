@@ -79,15 +79,17 @@ pub async fn admits(windows: &Windows, store: &Store, name: &str) -> Result<()> 
     if store.system != System::Windows || store.service(name)?.is_registered()? {
         return Ok(());
     }
-    let distributions = match windows.distributions().await {
+    let is_named = match windows.distributions().await {
         // Without WSL there are none.
-        Err(failure) if failure.code == "platformUnavailable" => Vec::new(),
-        distributions => distributions.map_err(|failure| Failure {
-            message: format!("cannot tell whether a WSL distribution is named {name}: {}", failure.message),
-            ..failure
-        })?,
+        Err(failure) if failure.code == "platformUnavailable" => windows.has(name).await,
+        Err(failure) => Err(failure),
+        Ok(distributions) => return wsl::name_is_free(name, &distributions),
     };
-    wsl::name_is_free(name, &distributions)
+    let is_named = is_named.map_err(|failure| Failure {
+        message: format!("cannot tell whether a WSL distribution is named {name}: {}", failure.message),
+        ..failure
+    })?;
+    if is_named { Err(wsl::is_taken(name)) } else { Ok(()) }
 }
 
 /// How long a run has to end before its distribution does.
@@ -222,6 +224,14 @@ mod tests {
         // No WSL on this computer.
         wsl.fails(true);
         assert_eq!(told("web").await, Ok(()));
+        // WSL has the names, and does not say more of them.
+        let names = |arguments: &[&str]| match arguments {
+            ["--list", "--all", "--quiet"] => Ok("Ubuntu\r\nDebian\r\n".into()),
+            _ => Err("Error code: Wsl/0x80070422\r\n".into()),
+        };
+        let some = Windows { instead: Some(Arc::new(wsl::Fake { available_bytes: Default::default(), wsl: Box::new(names) })) };
+        assert_eq!(admits(&some, &home.store, "debian").await.unwrap_err().code, "conflict");
+        admits(&some, &home.store, "web").await.unwrap();
         // Elsewhere nobody is asked.
         let mut linux = TestHome::new("d-linux");
         std::sync::Arc::get_mut(&mut linux.store).expect("just made").system = System::Linux;
