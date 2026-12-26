@@ -147,8 +147,28 @@ async fn a_login_takes_nothing_from_a_process_that_runs() {
     assert!(!starts_for_login(store).await.unwrap());
     assert_eq!(open_ones(store), ["login", "web"]);
     drop(process);
+    // Of the login before, where a login has a name.
+    let before = OpenList { session: clock::session().map(|_| named("another")), ..store.open_list().unwrap() };
+    store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
     assert!(starts_for_login(store).await.unwrap());
     assert_eq!(open_ones(store), ["login"]);
+}
+
+/// The user starts a service while Windows starts what the login opens.
+#[tokio::test]
+async fn a_login_takes_nothing_from_a_process_that_begins_beside_it() {
+    let home = TestHome::new("r-beside");
+    home.add("web", TestHome::CONFIG);
+    let store = &home.store;
+    change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+    let held = store.try_lock(LockName::OpenList).unwrap().unwrap();
+    let login = starts_for_login(store);
+    tokio::pin!(login);
+    assert!(futures_util::poll!(&mut login).is_pending(), "it waits for the list");
+    let _process = store.try_lock(LockName::Host).unwrap().unwrap();
+    drop(held);
+    assert!(!login.await.unwrap());
+    assert_eq!(open_ones(store), ["web"]);
 }
 
 /// `vm stop` of one command and `vm start` of another: the address is closed

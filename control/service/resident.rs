@@ -667,11 +667,18 @@ async fn after_login(store: &Arc<Store>) -> Result<i32> {
 /// Leaves in the open list what a login opens; `false` when a process runs
 /// already, whose services they are.
 async fn starts_for_login(store: &Store) -> Result<bool> {
-    let is_free = store.try_lock(LockName::Host)?.is_some();
-    if is_free {
-        change_list(store, |open| open.retain(|name, _| opens_at_login(store, name))).await?;
-    }
-    Ok(is_free)
+    let mut is_free = Ok(false);
+    change_list(store, |open| {
+        // Under the lock of the list: a process that began before it was given
+        // has what the list says. Where the session is known, `change_list` has
+        // left what a login opens, and what is there besides was opened since.
+        is_free = store.try_lock(LockName::Host).map(|held| held.is_some());
+        if matches!(is_free, Ok(true)) && clock::session().is_none() {
+            open.retain(|name, _| opens_at_login(store, name));
+        }
+    })
+    .await?;
+    is_free
 }
 /// Before anything of this process is open: closes what the command had that
 /// started it, such as the pipe of a script that waits for its end. All services
