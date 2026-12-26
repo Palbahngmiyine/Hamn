@@ -36,9 +36,9 @@
 //!   runs on this Mac: a definition can come from elsewhere.
 //! - No value of `image.build.secrets` or `secretEnv` is on a command line.
 //!   One of `image.build.args` is. Output of the build is redacted with the
-//!   values of the secrets that are in this environment, before it is cut to
-//!   size: the whole value and, since Docker prints line by line, each of its
-//!   lines, but not one of brackets and commas alone. A build argument is no
+//!   values of the secrets that are in this environment or stored for the
+//!   service, before it is cut to size: the whole value and, since Docker prints
+//!   line by line, each of its lines, but not one of brackets and commas alone. A build argument is no
 //!   secret: Docker shows it in the names of the steps that use it, and so does
 //!   this output. A dry run hides it, also in what Docker's check says.
 //! - A failure of a service has `details` with its `stage`: "build" for what is
@@ -48,6 +48,7 @@ use crate::{
     core,
     docker_build::{self, Cli},
     model::{BuiltImage, Failure, Request, Result, is_service, no_docker},
+    service::policy::{Definition, Field, Host},
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -55,6 +56,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
+    path::Path,
     process::ExitStatus,
     time::Duration,
 };
@@ -109,7 +111,7 @@ pub async fn apply(
         change.timeout = limit.remaining().map_err(|failure| failed("definition", failure, &VecDeque::new()))?;
         return core::call_control(&change, cancel, events).await;
     }
-    let mut log = Log::new(patterns(secret_values(&plan["definition"])));
+    let mut log = Log::new(patterns(secret_values(&plan)));
     let not_built = |failure, output: &VecDeque<String>| failed("build", untouched(failure, &plan), output);
     let build = match Build::prepare(&plan["definition"], &limit, &mut log).await {
         Ok(build) => build,
@@ -213,7 +215,7 @@ pub async fn plan(request: &Request) -> Result<Value> {
     let definition = plan["definition"].clone();
     if definition["image"]["build"].is_object() {
         // Docker puts the value of an argument into what it says of a line.
-        let mut hidden = secret_values(&definition);
+        let mut hidden = secret_values(&plan);
         hidden.extend(definition["image"]["build"]["args"].as_object().into_iter().flat_map(|args| args.values())
             .filter_map(Value::as_str).map(|value| value.as_bytes().to_vec()));
         let mut log = Log::new(patterns(hidden));
@@ -285,10 +287,31 @@ fn service_plan(mut plan: Value, state: Option<&str>) -> Value {
     plan
 }
 
-/// Every value that output may not show, from this environment.
-fn secret_values(definition: &Value) -> Vec<Vec<u8>> {
-    names(&definition["image"]["build"]["secrets"]).chain(names(&definition["secretEnv"]))
-        .filter_map(std::env::var_os).map(|value| value.as_bytes().to_vec()).collect()
+/// Every value that output may not show: from this environment, and what Hamn
+/// has stored for the service, which a file of the build can have too.
+fn secret_values(plan: &Value) -> Vec<Vec<u8>> {
+    let definition = &plan["definition"];
+    let given = names(&definition["image"]["build"]["secrets"]).chain(names(&definition["secretEnv"]))
+        .filter_map(std::env::var_os).map(|value| value.as_bytes().to_vec());
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    given.chain(stored_secrets(Path::new(&home), plan["profile"].as_str().unwrap_or_default())).collect()
+}
+
+/// The values of `secretEnv` in config.yaml, and in the version to which an
+/// interrupted replacement goes back. None of a file that is not there or that
+/// is not valid, which the C core judges.
+fn stored_secrets(home: &Path, service: &str) -> Vec<Vec<u8>> {
+    let read = |name: &str| std::fs::read_to_string(home.join(".hamn").join(service).join(name)).ok();
+    let before = read("service-replacement.json").and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|record| record["previousConfig"].as_str().map(String::from));
+    let secret_env = Field::named("secretEnv").expect("a setting of every service");
+    let mut values = Vec::new();
+    for text in read("config.yaml").into_iter().chain(before) {
+        let Ok(stored) = Definition::parse_stored(Host::Posix, service, text.as_bytes()) else { continue };
+        let names = stored.entries(secret_env).map(|(_, name)| name.to_owned()).collect::<Vec<_>>();
+        values.extend(names.iter().filter_map(|name| Some(stored.secret(name)?.expose().into())));
+    }
+    values
 }
 
 fn names(list: &Value) -> impl Iterator<Item = &str> {
@@ -486,6 +509,36 @@ mod tests {
         ];
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(told.iter().all(|text| text.contains("no [redacted] here")), "{told:?}");
+    }
+
+    /// Also when the environment of this command has them no more.
+    #[test]
+    fn the_stored_secrets_are_hidden_in_a_build() {
+        let home = std::env::temp_dir().join(format!("hamn-stored-secrets-{}", std::process::id()));
+        let folder = home.join(".hamn/web");
+        std::fs::create_dir_all(&folder).unwrap();
+        let config = |value: &str| {
+            let text = "apiVersion: hamn/v1\nkind: Service\nmetadata: {name: web}\nspec:\n  image: {profile: default, reference: nginx}\n  \
+                port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n  secretEnv: [KEY]\n";
+            let mut web = Definition::parse(Host::Posix, text.as_bytes()).unwrap();
+            for (key, value) in [("stored.imageId", format!("sha256:{}", "0a".repeat(32))), ("stored.rootDisk", "root-1.img".into())] {
+                web.set(Field::named(key).unwrap(), &value).unwrap();
+            }
+            web.set_secret("KEY", value).unwrap();
+            String::from_utf8(web.text().unwrap().as_bytes().to_vec()).unwrap()
+        };
+        let none = stored_secrets(&home, "web");
+        std::fs::write(folder.join("config.yaml"), config("canary-now")).unwrap();
+        let one = stored_secrets(&home, "web");
+        std::fs::write(folder.join("service-replacement.json"), json!({"previousConfig": config("canary-before")}).to_string()).unwrap();
+        let both = stored_secrets(&home, "web");
+        std::fs::write(folder.join("config.yaml"), "kind: [").unwrap();
+        let damaged = stored_secrets(&home, "web");
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(none.is_empty(), "{}", none.len());
+        assert_eq!(one, [b"canary-now"]);
+        assert_eq!(both, [&b"canary-now"[..], b"canary-before"]);
+        assert_eq!(damaged, [b"canary-before"]);
     }
 
     #[test]
