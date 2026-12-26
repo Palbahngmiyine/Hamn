@@ -841,6 +841,37 @@ async fn a_headless_build_reports_no_event() {
     }
 }
 
+/// Requirement 12.13: a build can print a value that only the stored definition has,
+/// and its lines are shown while it runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_progress_of_a_build_hides_a_stored_secret() {
+    let bench = Bench::new("a-progress").await;
+    bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+    let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/Dockerfile"), "FROM scratch\n").unwrap();
+    let builds = BUILDS.replacen("exit 0\n", "exit 0\necho '#1 it says hunter2' >&2\n", 1);
+    std::fs::write(folder.join("docker"), builds).unwrap();
+    std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    applied(&bench, &file("")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let text = service.config().unwrap().unwrap().replace("cpus: 1", "cpus: 1\nsecretEnv: [HAMN_TEST_IS_NOT_SET]");
+    service.set_config(&text.replace("  rootDisk", "  secrets: {HAMN_TEST_IS_NOT_SET: hunter2}\n  rootDisk")).unwrap();
+    let mut context = bench.context("web");
+    context.engines.program = folder.join("docker").into();
+    let text = file("  secretEnv: [HAMN_TEST_IS_NOT_SET]\n").replace("reference: app", "build: {context: src}");
+    let request = Request { folder: folder.clone(), ..request(&text) };
+    let (events, mut told) = tokio::sync::mpsc::channel(100);
+    apply(&context, &bench.openers, request, &CancellationToken::new(), Some(&events)).await.unwrap();
+    drop(events);
+    let mut lines = String::new();
+    while let Some(event) = told.recv().await {
+        lines += &event.to_string();
+    }
+    assert!(lines.contains("it says [redacted]") && !lines.contains("hunter2"), "{lines}");
+}
+
 /// Requirement 12.17. An image that Hamn built goes with the service. One that was
 /// there before the build is the user's, though it is the same image: Docker knows
 /// them by their contents, and the label is inherited.

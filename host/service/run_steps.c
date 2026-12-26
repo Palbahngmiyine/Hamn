@@ -15,6 +15,7 @@
 #include "core/log.h"
 #include "service/image.h"
 #include "service/launchd.h"
+#include "service/record.h"
 #include "service/redact.h"
 #include "service/run_guest.h"
 #include "util/proc.h"
@@ -223,6 +224,27 @@ static int read_config(const struct service_definition *definition,
     return rc;
 }
 
+/* What the service prints is looked through for the secrets of definition, and
+ * of the version that it replaces, whose values its data disk can have. */
+static int fill_redactors(const struct service_definition *definition,
+                          struct service_boot *boot)
+{
+    struct service_replacement replaced;
+    char reason[SERVICE_REASON_CAP];
+    int found = service_replacement_read(definition->name, &replaced, reason);
+    const struct service_map *const secrets[] = {
+        &definition->secrets, &replaced.previous.secrets };
+    size_t count = found == 1 ? 2 : 1;
+    boot->redactor = service_redactor_create(secrets, count);
+    boot->console_redactor = service_redactor_create(secrets, count);
+    boot->text_redactor = service_redactor_create(secrets, count);
+    service_replacement_free(&replaced);
+    if (!boot->redactor || !boot->console_redactor || !boot->text_redactor)
+        return -1;
+    service_redactor_ascii(boot->text_redactor); /* init and the scan do that */
+    return 0;
+}
+
 static int fill_boot(const struct service_steps *steps,
                      const struct service_definition *definition,
                      struct service_boot *boot, char *reason)
@@ -231,12 +253,8 @@ static int fill_boot(const struct service_steps *steps,
     boot->mem_mib = definition->mem_mib;
     boot->port = definition->port;
     boot->idle_seconds = definition->idle_seconds;
-    boot->redactor = service_redactor_create(&definition->secrets);
-    boot->console_redactor = service_redactor_create(&definition->secrets);
-    boot->text_redactor = service_redactor_create(&definition->secrets);
-    if (!boot->redactor || !boot->console_redactor || !boot->text_redactor)
+    if (fill_redactors(definition, boot) != 0)
         return fail(reason, "out of memory");
-    service_redactor_ascii(boot->text_redactor); /* init and the scan do that */
     if (check_address(steps, definition, reason) != 0)
         return -1;
     if (!definition->image_id || !definition->root_disk)

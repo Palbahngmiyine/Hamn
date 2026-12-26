@@ -268,8 +268,13 @@ fn service_plan(mut plan: Value, state: Option<&str>) -> Value {
     // registered, so that vm apply alone is refused.
     if plan["action"] != "none" && let Some(state) = state.filter(|state| *state != "stopped") {
         let is = if state == "unknown" { "in an unknown state" } else { state };
+        let more = if names(&plan["definition"]["connects"]).next().is_some() {
+            ", and longer when a service of connects has to start first"
+        } else {
+            ""
+        };
         warnings.push(format!("the service is {is}: vm apply --start stops the present version once the new one can be started, and open connections end. \
-            If the new version does not answer, it can take up to {AWAY_SECONDS} s until the previous one answers again. Without --start vm apply is refused until vm stop"));
+            If the new version does not answer, it can take up to {AWAY_SECONDS} s until the previous one answers again{more}. Without --start vm apply is refused until vm stop"));
     }
     if !created && let Some(folder) = plan["definition"]["data"]["mountPoint"].as_str() {
         warnings.push(format!("the data disk is not rolled back: what a new version writes in {folder} stays, also when vm apply --start goes back to the previous version"));
@@ -551,6 +556,10 @@ mod tests {
                 let said = warnings(&plan).pop().unwrap();
                 assert!(said.starts_with(&format!("the service is {is}: vm apply --start stops")) && said.contains("up to 220 s"), "{plan}");
             }
+        }
+        for (connects, is_told) in [(json!(["db"]), true), (json!([]), false)] {
+            let plan = with(&json!({"action":"configure", "definition":{"connects":connects}}), "running");
+            assert_eq!(warnings(&plan).pop().unwrap().contains("longer when a service of connects has to start first"), is_told, "{plan}");
         }
         for (changes, state) in [(json!({"action":"configure"}), "stopped"), (json!({"action":"none"}), "running")] {
             assert!(with(&changes, state).get("warnings").is_none(), "{changes} {state}");

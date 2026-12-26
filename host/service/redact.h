@@ -49,9 +49,10 @@ struct service_redactor;
 typedef void (*service_redacted_fn)(void *context, const void *bytes,
                                     size_t length);
 
-/* Copies what it needs of secrets. NULL when memory runs out. */
+/* Copies what it needs of the count maps of secrets. NULL when memory runs
+ * out. */
 struct service_redactor *service_redactor_create(
-    const struct service_map *secrets);
+    const struct service_map *const secrets[], size_t count);
 void service_redactor_next(struct service_redactor *redactor,
                            const void *bytes, size_t length,
                            service_redacted_fn write, void *context);

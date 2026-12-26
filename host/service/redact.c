@@ -131,14 +131,24 @@ static void copy(void *context, const char *pattern, size_t length)
     redactor->copied += length;
 }
 
+static void each_secret(const struct service_map *const secrets[],
+                        size_t count,
+                        void (*visit)(void *context, const char *pattern,
+                                      size_t length),
+                        void *context)
+{
+    for (size_t map = 0; map < count; map++)
+        for (size_t i = 0; i < secrets[map]->count; i++)
+            each_pattern(secrets[map]->items[i].value, visit, context);
+}
+
 struct service_redactor *service_redactor_create(
-    const struct service_map *secrets)
+    const struct service_map *const secrets[], size_t count)
 {
     struct service_redactor *redactor = calloc(1, sizeof(*redactor));
     if (!redactor)
         return NULL;
-    for (size_t i = 0; i < secrets->count; i++)
-        each_pattern(secrets->items[i].value, measure, redactor);
+    each_secret(secrets, count, measure, redactor);
     redactor->patterns = calloc(redactor->count + 1,
                                 sizeof(*redactor->patterns));
     redactor->copies = malloc(redactor->copied + 1);
@@ -150,8 +160,7 @@ struct service_redactor *service_redactor_create(
         return NULL;
     }
     redactor->count = redactor->copied = 0;
-    for (size_t i = 0; i < secrets->count; i++)
-        each_pattern(secrets->items[i].value, copy, redactor);
+    each_secret(secrets, count, copy, redactor);
     return redactor;
 }
 

@@ -277,6 +277,13 @@ static void write_down(void *context, const void *bytes, size_t length)
 }
 
 /* The cases of control/build_text.rs, which has the same rule. */
+static struct service_redactor *redactor_of(
+    const struct service_definition *definition)
+{
+    const struct service_map *secrets = &definition->secrets;
+    return service_redactor_create(&secrets, 1);
+}
+
 static void a_secret_that_comes_in_pieces_is_hidden(void)
 {
     static const struct {
@@ -297,7 +304,7 @@ static void a_secret_that_comes_in_pieces_is_hidden(void)
         size_t length = strlen(cases[i].text);
         for (size_t piece = 1; piece <= length + 1; piece++) {
             struct service_redactor *redactor =
-                service_redactor_create(&owner.secrets);
+                redactor_of(&owner);
             REQUIRE(redactor);
             written[0] = '\0';
             for (size_t at = 0; at < length; at += piece) {
@@ -311,7 +318,7 @@ static void a_secret_that_comes_in_pieces_is_hidden(void)
         }
     }
     /* Nothing waits that cannot be the beginning of a value. */
-    struct service_redactor *redactor = service_redactor_create(&owner.secrets);
+    struct service_redactor *redactor = redactor_of(&owner);
     REQUIRE(redactor);
     static const char *const steps[][2] = {
         { "listening", "listening" }, { " hunte", " " }, { "d", "hunted" },
@@ -347,7 +354,7 @@ static void a_text_that_became_ascii_hides_secrets(void)
     char shown[32];
     give_secret("WORD", "pa\xc3\x9fwort");
     give_secret("LINES", "one\ntwo");
-    struct service_redactor *redactor = service_redactor_create(&owner.secrets);
+    struct service_redactor *redactor = redactor_of(&owner);
     REQUIRE(redactor);
     service_redactor_ascii(redactor);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -405,7 +412,7 @@ static void pieces_give_what_the_whole_text_gives(uint32_t seed)
                 collect(&expected, SERVICE_REDACTED, strlen(SERVICE_REDACTED));
         }
         struct service_redactor *redactor =
-            service_redactor_create(&owner.secrets);
+            redactor_of(&owner);
         REQUIRE(redactor);
         size_t most = 1 + draw(round % 10 ? 9 : 9000);
         for (size_t at = 0, count; at < length; at += count) {

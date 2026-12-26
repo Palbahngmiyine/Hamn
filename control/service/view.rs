@@ -426,7 +426,7 @@ fn last_result(service: Service<'_>, port: u16, detailed: bool) -> Value {
         "result": outcome.result,
         "reason": outcome.reason.as_deref().unwrap_or("none"),
         "timeMs": outcome.time_ms,
-        "message": sentence(&outcome, port),
+        "message": sentence(&outcome, Some(port).filter(|_| !is_defined_after(service, outcome.time_ms))),
         "exitCode": outcome.exit_code,
         "signal": outcome.signal,
         "outOfMemory": outcome.out_of_memory,
@@ -440,11 +440,20 @@ fn last_result(service: Service<'_>, port: u16, detailed: bool) -> Value {
     }
     last
 }
-/// `say_result` of host/service/observe.c for a container.
-fn sentence(outcome: &Outcome, port: u16) -> String {
+/// The result does not say of which definition it is. After a `vm apply` the port
+/// of the present one need not be the port that was waited for.
+fn is_defined_after(service: Service<'_>, time_ms: i64) -> bool {
+    let written = service.dir().join("config.yaml").symlink_metadata().and_then(|file| file.modified());
+    let since_1970 = written.ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    since_1970.is_some_and(|at| at.as_millis() as i64 > time_ms)
+}
+/// `say_result` of host/service/observe.c for a container. `port`: `None` when it
+/// is not known any more.
+fn sentence(outcome: &Outcome, port: Option<u16>) -> String {
     let ready = outcome.result == "ready";
+    let port = port.map_or_else(|| "its port".into(), |port| format!("port {port}"));
     let mut text = match outcome.reason.as_deref() {
-        None if ready => format!("answered on port {port}"),
+        None if ready => format!("answered on {port}"),
         Some("lock") => "another command held the service for too long".into(),
         Some("prepare") => "what it needs could not be prepared".into(),
         Some("admission") if outcome.result == "refused" => "this computer had no room for it".into(),
@@ -460,7 +469,7 @@ fn sentence(outcome: &Outcome, port: u16) -> String {
                 1 => format!("{} is open", ports[0]),
                 _ => format!("{} are open", ports.join(", ")),
             };
-            format!("waited for port {port}, but {found}")
+            format!("waited for {port}, but {found}")
         }
         Some("exited") => "the service ended by itself".into(),
         _ => "ended without a reason".into(),
@@ -906,6 +915,30 @@ mod tests {
 
     /// The sentences of `say_result`, with a container in place of the VM.
     #[test]
+    fn a_result_older_than_the_definition_is_told_without_a_port() {
+        let home = TestHome::new("v-port");
+        home.add("web", TestHome::CONFIG);
+        let web = home.store.service("web").unwrap();
+        let now = crate::service::clock::wall_ms();
+        for (time_ms, port) in [(now + 60_000, "port 80"), (now - 60_000, "its port")] {
+            for (result, reason, expected) in [
+                ("ready", None, format!("answered on {port}")),
+                ("failed", Some("notReady"), format!("waited for {port}, but 3000 is open")),
+            ] {
+                let outcome = Outcome {
+                    schema_version: 1,
+                    result: result.into(),
+                    reason: reason.map(str::to_owned),
+                    time_ms,
+                    listening_ports: Some(vec![3000]),
+                    ..Outcome::default()
+                };
+                web.write(Record::Outcome, &outcome).unwrap();
+                assert_eq!(last_result(web, 80, false)["message"], expected);
+            }
+        }
+    }
+    #[test]
     fn the_last_result_is_a_sentence() {
         let outcome = |result: &str, reason: Option<&str>| Outcome {
             result: result.into(),
@@ -927,11 +960,11 @@ mod tests {
             ("failed", Some("notReady"), "waited for port 80, but nothing answered there: why"),
             ("failed", Some("exited"), "the service ended by itself: why"),
         ] {
-            assert_eq!(sentence(&outcome(result, reason), 80), expected);
+            assert_eq!(sentence(&outcome(result, reason), Some(80)), expected);
         }
         let ports = |ports: &[u16]| Outcome { listening_ports: Some(ports.into()), ..outcome("failed", Some("notReady")) };
-        assert_eq!(sentence(&ports(&[3000]), 80), "waited for port 80, but 3000 is open: why");
-        assert_eq!(sentence(&ports(&[3000, 9000]), 80), "waited for port 80, but 3000, 9000 are open: why");
+        assert_eq!(sentence(&ports(&[3000]), Some(80)), "waited for port 80, but 3000 is open: why");
+        assert_eq!(sentence(&ports(&[3000, 9000]), Some(80)), "waited for port 80, but 3000, 9000 are open: why");
         // Requirement 6.4: the engine tells the code. A signal is a guess, and
         // what it does not say of the memory proves nothing.
         let lack = "while it ran, a process in its container was ended for lack of memory";
@@ -949,7 +982,7 @@ mod tests {
                 message: None,
                 ..outcome("failed", Some("exited"))
             };
-            assert_eq!(sentence(&exited, 80), format!("the service ended by itself, {expected}"));
+            assert_eq!(sentence(&exited, Some(80)), format!("the service ended by itself, {expected}"));
         }
     }
 
