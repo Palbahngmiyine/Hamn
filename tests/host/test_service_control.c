@@ -1215,6 +1215,12 @@ static void the_registered_program_is_the_link_that_an_upgrade_changes(void)
     program_is(two, link, expected);
     snprintf(expected, sizeof(expected), "1 %s", one);
     program_is(one, one, expected);
+    /* launchd takes no path that depends on a folder. */
+    REQUIRE(chdir(root) == 0 && setenv("PATH", "bin", 1) == 0);
+    snprintf(expected, sizeof(expected), "0 %s", link);
+    program_is(one, "hamn", expected);
+    REQUIRE(setenv("PATH", at("path"), 1) == 0);
+    snprintf(expected, sizeof(expected), "1 %s", one);
     /* A link that leads elsewhere is not the installation's. */
     REQUIRE(unlink(link) == 0 && symlink(program, link) == 0);
     program_is(one, link, expected);
