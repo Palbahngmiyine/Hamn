@@ -172,7 +172,8 @@ impl Listener {
             tokio::select! { biased; next = client => next, next = service => next }
         }
     }
-    /// Now, without waiting: asks the kernel, not tokio's memory of it.
+    /// Now, without waiting: asks the kernel, not tokio's memory of it. On Windows
+    /// it has only that: one that it misses waits in the queue for the next run.
     pub fn has_waiting(&mut self) -> bool {
         if self.held.is_some() {
             return true;
@@ -184,9 +185,12 @@ impl Listener {
         #[cfg(windows)]
         if let Some(client) = &self.client {
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            if let std::task::Poll::Ready(Ok((stream, _))) = client.poll_accept(&mut context) {
-                self.held = Conn::client(stream).ok().map(Incoming::Client);
-                return self.held.is_some();
+            while let std::task::Poll::Ready(Ok((stream, _))) = client.poll_accept(&mut context) {
+                // One that has gone already is not the last that waits.
+                if let Ok(conn) = Conn::client(stream) {
+                    self.held = Some(Incoming::Client(conn));
+                    return true;
+                }
             }
         }
         match &mut self.mesh {
