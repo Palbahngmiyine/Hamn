@@ -60,7 +60,7 @@
 #include "init/service.h"
 
 #define NEVER INT64_MAX
-#define PAUSE_MS 100        /* after accept ran out of kernel resources */
+#define PAUSE_MS 100        /* after the kernel ran out of resources */
 /* Two per connection, and room for init's own. */
 #define DESCRIPTORS_MAX (2 * INIT_CONNECTIONS_MAX + 256)
 
@@ -152,6 +152,7 @@ static struct {
     struct watch listening_watch;
     struct watch probe_watch;
     int probe_again;
+    int64_t probe_at;          /* NEVER, or when a failed probe is repeated */
 
     struct watch service_listener;
     struct watch target_listeners[INIT_TARGETS_MAX];
@@ -561,6 +562,14 @@ static void accept_connection(struct watch *listener)
 
 /* ---- readiness ---- */
 
+/* A refusal says that no listener serves 127.0.0.1, and only another listen()
+ * changes that. Anything else can pass, and no listen() need follow. */
+static void probe_failed(int error)
+{
+    if (error != ECONNREFUSED)
+        app.probe_at = now_ms() + PAUSE_MS;
+}
+
 static void probe_service(void)
 {
     if (app.probe_watch.fd >= 0) {
@@ -568,9 +577,12 @@ static void probe_service(void)
         return;
     }
     app.probe_again = 0;
+    app.probe_at = NEVER;
     app.probe_watch.fd = connect_service();
-    if (app.probe_watch.fd >= 0 && watch_set(&app.probe_watch, EPOLLOUT) != 0)
-        watch_close(&app.probe_watch);
+    if (app.probe_watch.fd >= 0 && watch_set(&app.probe_watch, EPOLLOUT) == 0)
+        return;
+    probe_failed(errno);
+    watch_close(&app.probe_watch);
 }
 
 static void probe_event(void)
@@ -587,8 +599,9 @@ static void probe_event(void)
         send_line(line, message_ready(line, sizeof(line)));
     } else if (app.probe_again) {
         probe_service();
+    } else {
+        probe_failed(error);
     }
-    /* Otherwise the listener does not serve 127.0.0.1; wait for another. */
 }
 
 static void listening_event(void)
@@ -878,6 +891,7 @@ static void end_connections(void)
     struct connection *next;
     watch_remove(&app.listening_watch);
     watch_close(&app.probe_watch);
+    app.probe_at = NEVER;
     watch_close(&app.service_listener);
     for (size_t i = 0; i < app.host.config.target_count; i++)
         watch_close(&app.target_listeners[i]);
@@ -1016,7 +1030,8 @@ static int64_t next_deadline(void)
 {
     const int64_t deadlines[] = { app.dhcp.deadline, app.network_deadline,
                                   app.stop_deadline, app.end_deadline,
-                                  app.resume_at, app.refusals_due };
+                                  app.resume_at, app.refusals_due,
+                                  app.probe_at };
     int64_t next = NEVER;
     for (size_t i = 0; i < sizeof(deadlines) / sizeof(deadlines[0]); i++)
         if (deadlines[i] < next)
@@ -1047,6 +1062,8 @@ static void run_deadlines(void)
         finish();
     if (now >= app.resume_at)
         resume_listeners();
+    if (now >= app.probe_at)
+        probe_service();
     if (now >= app.refusals_due) {
         say_refusals();
         app.refusals_said = now;
@@ -1102,6 +1119,7 @@ static void set_defaults(void)
     app.host_lines.limit = INIT_HOST_LINE_MAX;
     app.dhcp.deadline = app.network_deadline = NEVER;
     app.stop_deadline = app.end_deadline = app.resume_at = NEVER;
+    app.probe_at = NEVER;
     app.output.from = app.output.to = -1;
     app.control_watch = (struct watch){ .kind = WATCH_CONTROL, .fd = -1 };
     app.dhcp_watch = (struct watch){ .kind = WATCH_DHCP, .fd = -1 };

@@ -454,6 +454,13 @@ static const char *guest_file(const struct guest *guest, const char *name)
     return read_text(path);
 }
 
+static void make_file(const struct guest *guest, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
+    must(write_text(path, "") == 0, path);
+}
+
 static int console_has(const struct guest *guest, const char *text)
 {
     const char *console = guest_file(guest, "host/console");
@@ -861,6 +868,16 @@ static void test_ready(void)
     stop(&g, ENDED);
     guest_end(&g);
 
+    /* It listens once, so nothing but init itself can lead to another look. */
+    guest_prepare(&g, "the first looks at a service that listens fail");
+    make_file(&g, "failing-probes");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"shy\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
+    CHECK(echo_works(&g));
+    stop(&g, ENDED);
+    guest_end(&g);
+
     guest_run(&g, "both address families", "[\"/svc\",\"dual\",\"8080\"]");
     EXPECT(&g, READY);
     CHECK(echo_works(&g));
@@ -1030,13 +1047,6 @@ static void test_rights(void)
         CHECK(console_has(&g, wanted[i]));
     CHECK(!strstr(guest_file(&g, "host/console"), "descriptor 3"));
     guest_end(&g);
-}
-
-static void make_file(const struct guest *guest, const char *name)
-{
-    char path[512];
-    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
-    must(write_text(path, "") == 0, path);
 }
 
 /* A number without an entry would run with group 0, and own the disk so. */

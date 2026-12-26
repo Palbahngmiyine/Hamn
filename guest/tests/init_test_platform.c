@@ -13,6 +13,9 @@
  *   /host/connect-fails           connections for port 1026 fail after they
  *                                 began, as those of vsock do
  *   /host/small-control           the control connection takes some KiB
+ *   /host/failing-probes          init's first connection to the service cannot
+ *                                 be made, and the second one goes on only when
+ *                                 the service has reset it
  *   /host/unreadable-files        files of the image give one byte, then EIO
  *
  * Left out, because the machine that runs the test shares them: module
@@ -22,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -56,6 +60,30 @@ ssize_t __wrap_read(int fd, void *buffer, size_t size)
         return __real_read(fd, buffer, 1);
     errno = EIO;
     return -1;
+}
+
+int __real_connect(int fd, const struct sockaddr *to, socklen_t size);
+int __wrap_connect(int fd, const struct sockaddr *to, socklen_t size);
+
+int __wrap_connect(int fd, const struct sockaddr *to, socklen_t size)
+{
+    static int count;
+    int type = 0;
+    socklen_t length = sizeof(type);
+    if (to->sa_family != AF_INET ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0 ||
+        type != SOCK_STREAM || access("/host/failing-probes", F_OK) != 0 ||
+        ++count > 2)
+        return __real_connect(fd, to, size);
+    if (count == 1) {
+        errno = ENOBUFS;
+        return -1;
+    }
+    int result = __real_connect(fd, to, size), error = errno;
+    struct pollfd reset = { .fd = fd };
+    (void)poll(&reset, 1, 5000);
+    errno = error;
+    return result;
 }
 
 int platform_prepare(void)
