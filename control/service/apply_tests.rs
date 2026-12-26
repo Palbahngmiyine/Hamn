@@ -1586,7 +1586,10 @@ async fn while_replacing<T>(bench: &Bench, change: &str, meanwhile: impl Future<
     let before = service.config().unwrap();
     bench.engine.app(App { ready_after: None, ..App::default() });
     let mut change = Box::pin(started(bench, change));
-    let begun = until("the new version is registered", async || service.config().unwrap() != before);
+    // It runs too: a container that begins after the next `app` would answer.
+    let begun = until("the new version is registered and runs", async || {
+        service.config().unwrap() != before && bench.container("web").0
+    });
     tokio::select! {
         biased;
         () = begun => {}
