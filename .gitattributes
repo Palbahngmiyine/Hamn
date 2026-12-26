@@ -4,3 +4,5 @@ vendor/libyaml/** -whitespace
 # Written by a test and compared byte for byte, also in a Windows checkout; a
 # line of it can end with a blank.
 control/service/policy/reference.txt -text -whitespace
+# Read as text by tests that know no carriage return, also in a Windows checkout.
+guest/tests/helper_frame_golden.h -text
