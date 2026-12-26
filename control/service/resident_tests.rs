@@ -247,7 +247,8 @@ async fn an_open_service_is_closed_also_when_its_folder_is_renamed() {
 /// Requirement 12.13.
 #[tokio::test]
 async fn a_failed_clean_up_says_no_secret() {
-    let (bench, _) = Bench::on("r-secret").await;
+    let bench = Bench::new("r-secret").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
     let service = bench.store.service("web").unwrap();
     let config = std::fs::read_to_string(service.dir().join("config.yaml")).unwrap();
     let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
@@ -282,7 +283,7 @@ async fn a_list_closes_what_has_no_service() {
 mod process {
     use super::*;
     use crate::service::{
-        address::{Opener, Openers},
+        address::{Opener, Openers, Run},
         fake_engine::App,
         view,
     };
