@@ -437,7 +437,9 @@ mod tests {
         let program = folder.join("docker");
         std::fs::write(&program, format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$*\" >>asked\n{script}\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cli = Cli { program: program.to_str().unwrap().into(), endpoint: "unix:///none".into(), folder: "/".into() };
+        let cli = Cli {
+            program: program.to_str().unwrap().into(), before: Vec::new(), endpoint: "unix:///none".into(), folder: "/".into(),
+        };
         let docker = docker_build::Build {
             cli, platform: None, context: String::new(), dockerfile: String::new(), args: Vec::new(), secrets: Vec::new(),
         };
