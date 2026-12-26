@@ -1218,6 +1218,40 @@ static void the_registered_program_is_the_link_that_an_upgrade_changes(void)
     program_is(one, link, expected);
 }
 
+/* ---- vm diagnostics ---- */
+
+static int run_diagnostics(const char *archive)
+{
+    /* One that waits for a writer would wait for ever. */
+    alarm(20);
+    return hamn_control_diagnostics("web", archive, &command_output);
+}
+
+/* A log that is another name of config.yaml would bring its secrets along, and
+ * a pipe is no log. */
+static void only_a_file_of_its_own_is_a_log(void)
+{
+    static char bytes[256 * 1024];
+    REQUIRE(setenv("PIN", "violet42", 1) == 0);
+    apply("web", SLEEPS "  secretEnv: [PIN]\n");
+    unsetenv("PIN");
+    REQUIRE(fs_mkdirs(HAMN("web/logs"), 0700) == 0);
+    REQUIRE(link(HAMN("web/config.yaml"), HAMN("web/logs/service-run.log")) ==
+            0);
+    for (int pipe = 0; pipe < 2; pipe++) {
+        char archive[PATH_MAX];
+        snprintf(archive, sizeof(archive), "%s", at("%d.tar", pipe));
+        if (pipe)
+            REQUIRE(mkfifo(HAMN("web/logs/serial.log"), 0600) == 0);
+        EXPECT(run_diagnostics, archive, OK, NULL);
+        int fd = open(archive, O_RDONLY);
+        ssize_t length = read(fd, bytes, sizeof(bytes));
+        close(fd);
+        REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
+        REQUIRE(memmem(bytes, (size_t)length, "(log unavailable)", 17));
+    }
+}
+
 static const struct world_case cases[] = {
 #define CASE(function) { #function, function }
     CASE(a_new_service_is_registered_and_answers),
@@ -1263,6 +1297,7 @@ static const struct world_case cases[] = {
     CASE(docker_profiles_never_ask_launchd),
     CASE(a_size_for_a_service_is_refused),
     CASE(the_registered_program_is_the_link_that_an_upgrade_changes),
+    CASE(only_a_file_of_its_own_is_a_log),
 #undef CASE
 };
 
