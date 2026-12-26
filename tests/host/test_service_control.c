@@ -1058,6 +1058,8 @@ static void all_services_end_before_an_uninstall(void)
     REQUIRE(registered("web"));
     put(at("print-rc"), "1");
     EXPECT(run_end_all, "", FAILED, "cannot tell whether service");
+    EXPECT(run_uninstall, "", FAILED, "cannot safely stop every service; "
+           "nothing was removed: launchctl cannot tell whether service");
     unlink(at("print-rc"));
     REQUIRE(registered("web") && registered("db"));
     EXPECT(run_end_all, "", OK, NULL);
