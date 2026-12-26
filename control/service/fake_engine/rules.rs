@@ -151,7 +151,13 @@ impl On {
     }
     async fn open(&self) -> Box<dyn Stream> {
         match &self.to {
-            To::Tcp(address) => Box::new(TcpStream::connect(address).await.unwrap()),
+            // With a small buffer, so that a client that does not read is noticed
+            // after little on each system: Windows lets it grow to many MiB.
+            To::Tcp(address) => {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(64 << 10).unwrap();
+                Box::new(socket.connect(*address).await.unwrap())
+            }
             #[cfg(unix)]
             To::Socket(path) => Box::new(tokio::net::UnixStream::connect(path).await.unwrap()),
             #[cfg(not(unix))]
@@ -672,7 +678,7 @@ async fn an_unread_attachment_keeps_a_container(on: On) {
     let kept = async |what: &str, method: &'static str, change: &str| {
         let name = on.name(what);
         on.service(&name, &App { prints: vec![b'x'; 32 << 20], ..Default::default() }, json!({})).await;
-        let attachment = on.attach(&name).await;
+        let mut attachment = on.attach(&name).await;
         on.start(&name).await;
         // Until all that is between the two is full: what fits there does not
         // keep it.
@@ -680,7 +686,10 @@ async fn an_unread_attachment_keeps_a_container(on: On) {
         let (asked, path) = (on.clone(), format!("/containers/{name}{change}"));
         let change = tokio::spawn(async move { asked.ask(method, &path, Value::Null).await });
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!change.is_finished(), "{name}: {:?}", change.await);
+        if change.is_finished() {
+            attachment.rest().await;
+            panic!("{name}: {:?} with {} bytes that nobody had read", change.await, attachment.out.len());
+        }
         // Nothing about this container is answered, and lists say that it runs.
         let paths =
             ["json", "stats?stream=0&one-shot=1", "archive?path=/"].map(|path| format!("/containers/{name}/{path}"));
