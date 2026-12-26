@@ -325,6 +325,22 @@ static struct vm_lifecycle_lock take_lock(const char *name)
     return lock;
 }
 
+/* A vm start of name that stands still while it waits for the result, until it
+ * gets SIGCONT. */
+static pid_t a_start_that_stands(const char *name)
+{
+    put(at("plan-%s", name), "late");
+    pid_t start = begin(run_start, name);
+    wait_for(at("late-%s", name), 1);
+    /* From then on it waits for the result. */
+    struct vm_lifecycle_lock lock = take_lock(name);
+    REQUIRE(kill(start, SIGSTOP) == 0);
+    int status;
+    REQUIRE(waitpid(start, &status, WUNTRACED) == start && WIFSTOPPED(status));
+    vm_lifecycle_lock_release(&lock);
+    return start;
+}
+
 /* db is stopped and opened again, as a target that sleeps, while its first
  * start stands still. Nothing but the property list tells the two
  * registrations apart: an idle target has neither a request nor a result. */
@@ -332,15 +348,7 @@ static void a_start_does_not_undo_a_later_registration(void)
 {
     apply("db", SLEEPS);
     apply("web", SLEEPS "  connects: [db]\n");
-    put(at("plan-db"), "late");
-    pid_t first = begin(run_start, "db");
-    wait_for(at("late-db"), 1);
-    /* From then on it waits for the result. */
-    struct vm_lifecycle_lock lock = take_lock("db");
-    REQUIRE(kill(first, SIGSTOP) == 0);
-    int status;
-    REQUIRE(waitpid(first, &status, WUNTRACED) == first && WIFSTOPPED(status));
-    vm_lifecycle_lock_release(&lock);
+    pid_t first = a_start_that_stands("db");
     EXPECT(hamn_control_stop, "db", OK, NULL);
     EXPECT(run_start, "web", OK, NULL);
     REQUIRE(strstr(said, "{\"name\":\"db\",\"result\":\"registered\""));
@@ -348,6 +356,21 @@ static void a_start_does_not_undo_a_later_registration(void)
     REQUIRE(finish(first) == FAILED &&
             strstr(why, "was stopped while it started"));
     REQUIRE(registered("db") && listed("db") && there(job("db").plist));
+}
+
+/* web is stopped, changed and started again meanwhile: the answer is that of
+ * a version which the first start did not start. */
+static void an_answer_of_another_version_is_not_that_of_the_start(void)
+{
+    apply("web", SLEEPS);
+    pid_t first = a_start_that_stands("web");
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    apply("web", SLEEPS "  args: [other]\n");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(kill(first, SIGCONT) == 0);
+    REQUIRE(finish(first) == FAILED &&
+            strstr(why, "was stopped while it started"));
+    REQUIRE(registered("web") && listed("web") && there(vm_file("web")));
 }
 
 /* Also for the commands that were begun meanwhile and inherited it. */
@@ -1178,6 +1201,7 @@ static const struct world_case cases[] = {
     CASE(a_second_start_shares_the_result_of_the_first),
     CASE(a_start_that_was_taken_over_does_not_undo_the_other),
     CASE(a_start_does_not_undo_a_later_registration),
+    CASE(an_answer_of_another_version_is_not_that_of_the_start),
     CASE(targets_are_opened_first_and_stay),
     CASE(a_target_that_is_refused_does_not_stop_the_start),
     CASE(a_start_waits_for_a_target_that_wakes_slowly),

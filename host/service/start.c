@@ -596,6 +596,17 @@ static int judge(const struct wake *wake, struct service_outcome *outcome,
         REFUSED : FAILED;
 }
 
+/* Whether config.yaml of service name is that version. */
+static int is_stored(const char *name, const char *version)
+{
+    char reason[SERVICE_REASON_CAP], present[SERVICE_VERSION_CAP];
+    struct service_definition definition;
+    int same = service_definition_read(name, &definition, present, reason) ==
+            0 && strcmp(version, present) == 0;
+    service_definition_free(&definition);
+    return same;
+}
+
 /* The process has ended and left no result with the token of this call. */
 static int without_result(struct wake *wake, struct service_outcome *failed)
 {
@@ -613,11 +624,17 @@ static int without_result(struct wake *wake, struct service_outcome *failed)
         struct service_outcome outcome;
         int found = service_outcome_read(wake->handle.dir, &outcome, reason);
         /* Its own can have come at the last moment. The result of a vm start
-         * that restarted the service is as good as an own one. */
+         * that restarted the service is as good as an own one, unless the
+         * service was stopped and changed in between. */
         if (found == 1 && outcome.request[0]) {
-            if (strcmp(outcome.request, wake->token) != 0)
+            int own = strcmp(outcome.request, wake->token) == 0, rc = FAILED;
+            if (!own)
                 wake->registered_here = 0;
-            int rc = judge(wake, &outcome, failed);
+            if (own || is_stored(wake->job.name, wake->opened.version))
+                rc = judge(wake, &outcome, failed);
+            else
+                logerr("service %s was stopped while it started",
+                       wake->job.name);
             service_outcome_free(&outcome);
             vm_lifecycle_lock_release(&lock);
             return rc;
@@ -855,17 +872,14 @@ static void warn_of_memory(const struct service_set *set,
 static void finish_replacement(const char *name,
                                const struct opened_version *opened)
 {
-    char reason[SERVICE_REASON_CAP], version[SERVICE_VERSION_CAP];
+    char reason[SERVICE_REASON_CAP];
     struct service_replacement record;
-    struct service_definition present;
     struct service_registration_lock lock;
     const struct service_process *replaces = &opened->replaces;
     if (replaces->pid == 0 || service_process_alive(replaces) ||
         service_registration_lock_acquire(&lock) != 0)
         return;
-    int same = service_definition_read(name, &present, version, reason) == 0 &&
-        strcmp(version, opened->version) == 0;
-    service_definition_free(&present);
+    int same = is_stored(name, opened->version);
     int left = service_replacement_read(name, &record, reason) == 1 && same &&
         record.process.pid == replaces->pid &&
         record.process.start_sec == replaces->start_sec &&

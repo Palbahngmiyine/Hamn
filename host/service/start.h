@@ -50,10 +50,11 @@ void service_start_report_release(struct service_start_report *report);
  *        not answer.
  * After a failure a service that this call registered is not registered any
  * more, unless another vm start took it over meanwhile: one that restarted it,
- * whose result then is this call's too, or, after a vm stop, one that has
- * registered it anew, also only as a service that it connects to. One that was
- * registered before stays asleep. Services it connects to stay as they are
- * either way, and their failures do not stop this start.
+ * whose result then is this call's too if it is of the same version, or, after
+ * a vm stop, one that has registered it anew, also only as a service that it
+ * connects to. One that was registered before stays asleep. Services it
+ * connects to stay as they are either way, and their failures do not stop this
+ * start.
  *
  * A replacement of the service that was interrupted ends when the version that
  * it put in place, and that this call opened, has answered.
