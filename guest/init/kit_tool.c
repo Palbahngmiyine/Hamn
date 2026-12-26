@@ -72,6 +72,15 @@ static const char *base_name(const char *path)
     return slash ? slash + 1 : path;
 }
 
+/* DIRECTORY/NAME. A path that was cut could name another file. */
+static int join(struct kit *kit, char out[1024], const char *directory,
+                const char *name)
+{
+    int length = snprintf(out, 1024, "%s/%s", directory, name);
+    return length >= 0 && length < 1024
+               ? 0 : image_fail(&kit->error, "the path to %s is too long", name);
+}
+
 /*
  * The line of a depmod file whose module is NAME, whatever its directory and
  * compression; NULL when there is none.
@@ -212,9 +221,9 @@ static int build_archive(struct kit *kit, const char *init)
     for (size_t i = 0; i < kit->module_count; i++) {
         const struct module *module = &kit->modules[i];
         const char *file = base_name(module->path);
-        snprintf(path, sizeof(path), "%s/%s", kit->modules_dir, module->path);
         snprintf(name, sizeof(name), "modules/%s", file);
-        if (archive_add_file(kit, name, 0644, path) != 0)
+        if (join(kit, path, kit->modules_dir, module->path) != 0 ||
+            archive_add_file(kit, name, 0644, path) != 0)
             goto fail;
         snprintf(name, sizeof(name), "%s %s\n", module->group, file);
         if (json_buffer_append(&order, name, strlen(name)) != 0) {
@@ -323,14 +332,15 @@ static int depmod_file(struct kit *kit, const char *name, char **text)
 {
     char path[1024];
     size_t length;
-    snprintf(path, sizeof(path), "%s/%s", kit->modules_dir, name);
+    if (join(kit, path, kit->modules_dir, name) != 0)
+        return -1;
     return image_read_file(path, FILE_MAX, text, &length, &kit->error);
 }
 
 static int build(struct kit *kit, const char *output, const char *kernel_path,
                  const char *init)
 {
-    char path[1024], release[RELEASE_CAP], manifest[512];
+    char path[1024], last[1024], release[RELEASE_CAP], manifest[512];
     char kernel_digest[SHA256_HEX_CAP], initrd_digest[SHA256_HEX_CAP];
     size_t length;
     if (image_read_file(kernel_path, FILE_MAX, &kit->kernel, &length,
@@ -357,14 +367,14 @@ static int build(struct kit *kit, const char *output, const char *kernel_path,
         return image_fail(&kit->error, "out of memory");
     if (kit->initrd.length > INITRD_MAX)
         return image_fail(&kit->error, "the initrd is over 32 MiB");
-    snprintf(path, sizeof(path), "%s/kernel", output);
-    if (image_write_file(path, kit->kernel, length, &kit->error) != 0)
-        return -1;
-    snprintf(path, sizeof(path), "%s/initrd", output);
-    if (image_write_file(path, kit->initrd.data, kit->initrd.length,
+    /* The longest name first: nothing is written when it does not fit. */
+    if (join(kit, last, output, "manifest") != 0 ||
+        join(kit, path, output, "kernel") != 0 ||
+        image_write_file(path, kit->kernel, length, &kit->error) != 0 ||
+        join(kit, path, output, "initrd") != 0 ||
+        image_write_file(path, kit->initrd.data, kit->initrd.length,
                          &kit->error) != 0)
         return -1;
-    snprintf(path, sizeof(path), "%s/manifest", output);
     digest_of(kit->kernel, length, kernel_digest);
     digest_of(kit->initrd.data, kit->initrd.length, initrd_digest);
     int size = snprintf(manifest, sizeof(manifest),
@@ -372,7 +382,7 @@ static int build(struct kit *kit, const char *output, const char *kernel_path,
                         "initrd %zu %s\n",
                         release, length, kernel_digest, kit->initrd.length,
                         initrd_digest);
-    return image_write_file(path, manifest, (size_t)size, &kit->error);
+    return image_write_file(last, manifest, (size_t)size, &kit->error);
 }
 
 int main(int argc, char **argv)
