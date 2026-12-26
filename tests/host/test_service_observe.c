@@ -239,6 +239,16 @@ static const char *shown(const cJSON *value, const char *path)
         }                                                                     \
     } while (0)
 
+/* When config.yaml of name was written, in seconds since 1970. */
+static void defined_at(const char *name, time_t second)
+{
+    char file[128];
+    struct timespec times[2] = { { second, 0 }, { second, 0 } };
+    snprintf(file, sizeof(file), ".hamn/%s/config.yaml", name);
+    REQUIRE(utimensat(AT_FDCWD, at(file), times, 0) == 0);
+}
+
+/* The end of a wake with the definition that is there. */
 static void outcome(const char *name, struct service_outcome outcome)
 {
     char file[64];
@@ -246,6 +256,7 @@ static void outcome(const char *name, struct service_outcome outcome)
     outcome.time_ms = 1797900000000;
     outcome.process = (struct service_process){ 4242, 1797900000, 1 };
     REQUIRE(service_outcome_write(at(file), &outcome, 1) == 0);
+    defined_at(name, 1797900000 - 60);
 }
 
 /* ---- Cases ---- */
@@ -640,6 +651,25 @@ static void a_result_is_told_in_a_sentence(void)
         cJSON_Delete(value);
         cJSON_Delete(list);
     }
+    /* A definition that was applied after the wake may have another port. */
+    static const struct {
+        struct service_outcome outcome;
+        const char *message;
+    } earlier[] = {
+        { { .result = SERVICE_RESULT_READY }, "\"answered on its port\"" },
+        { { .result = SERVICE_RESULT_FAILED,
+            .reason = SERVICE_REASON_NOT_READY, .listening = { 3000 },
+            .listening_count = 1 },
+          "\"waited for its port, but 3000 is open\"" },
+    };
+    for (size_t index = 0; index < 2; index++) {
+        outcome("web", earlier[index].outcome);
+        defined_at("web", 1797900000 + 60);
+        cJSON *changed = query("web");
+        SHOWS(changed, "lastResult.message", earlier[index].message);
+        cJSON_Delete(changed);
+    }
+    outcome("web", cases[sizeof(cases) / sizeof(*cases) - 1].outcome);
     cJSON *value = query("web");
     SHOWS(value, "lastResult.refusal.reasons", "[\"memory\"]");
     SHOWS(value, "lastResult.exitCode", "null");
