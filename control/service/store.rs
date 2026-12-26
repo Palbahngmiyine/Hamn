@@ -851,7 +851,7 @@ impl Service<'_> {
         Ok(Some(Spec { version, ..spec::spec(&definition)? }))
     }
     /// The definition and the version of the very bytes that it was read from.
-    fn stored(&self) -> Result<Option<(Definition, String)>> {
+    pub fn stored(&self) -> Result<Option<(Definition, String)>> {
         if !self.is_registered()? {
             return Ok(None);
         }

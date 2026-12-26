@@ -218,10 +218,24 @@ pub struct Present {
     pub definition: Option<Definition>,
     pub version: Option<String>,
     is_deleted: bool,
+    /// The engine of the record.
+    engine: Option<(Place, String)>,
 }
 impl Present {
     fn read(service: Service<'_>) -> Result<Self> {
-        Ok(Self { definition: service.definition()?, version: service.version()?, is_deleted: service.is_deleted()? })
+        let is_deleted = service.is_deleted()?;
+        let engine = service.holdings()?.map(|holdings| (holdings.place, holdings.engine_id));
+        // Of the same bytes: another command can write it between two reads, and a
+        // version that this definition does not have would hide that.
+        let (definition, version) = match service.stored()? {
+            Some((definition, version)) => (Some(definition), Some(version)),
+            None => (None, service.version()?),
+        };
+        Ok(Self { definition, version, is_deleted, engine })
+    }
+    /// Whether `other` was read before anything of this changed.
+    fn is_same(&self, other: &Self) -> bool {
+        (&self.version, self.is_deleted, &self.engine) == (&other.version, other.is_deleted, &other.engine)
     }
 }
 pub fn field(key: &str) -> Field {
@@ -516,13 +530,16 @@ impl Work<'_> {
         }
         let registration = store.lock(LockName::Registration, Duration::from_secs(60), self.cancel).await?;
         let present = Present::read(service)?;
-        if (&present.version, present.is_deleted) != (&seen.version, seen.is_deleted) {
+        if !present.is_same(&seen) {
             return Err(Failure::new(
                 "conflict",
                 format!("service {} was changed by another command in the meantime; nothing was written", service.name),
             ));
         }
         fits_beside(store, &definition)?;
+        if !moves {
+            fits_volume(service, &present, definition.number(field("data.sizeGiB")))?;
+        }
         let is_left = self.settings.is_some() && replace::is_left(service)?;
         definition.set(field("stored.imageId"), &chosen.image.id).map_err(wake::not_valid)?;
         let is_new = present.definition.is_none();

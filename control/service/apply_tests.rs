@@ -1013,6 +1013,62 @@ async fn clears_lost() {
     assert!(lost().is_some());
 }
 
+/// The failure of a `vm apply`, and `meanwhile` while it looks for its image.
+async fn while_it_looks(bench: &Bench, change: &str, meanwhile: &dyn Fn()) -> Failure {
+    bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
+    let asked = bench.engine.requests().len();
+    let (answer, ()) = tokio::join!(applied(bench, change), async {
+        let looks = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with("GET /images/app/json"));
+        until("it looks for the image", looks).await;
+        meanwhile();
+        bench.engine.release();
+    });
+    answer.expect_err("it was applied")
+}
+/// Another registration and another `vm delete` came between: config.yaml can be the
+/// same then, and the record tells of another volume or another engine.
+#[tokio::test]
+async fn the_record_is_checked_again_under_the_lock() {
+    let bench = with_data("a-recheck").await;
+    deleted(&bench, false).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let volume_of = |size: u32| {
+        service.update_holdings(|holdings| holdings.volume.as_mut().unwrap().size_gib = size).unwrap();
+    };
+    let failure = while_it_looks(&bench, &file(DATA), &|| volume_of(2)).await;
+    says(&failure.message, &["from 2 to 1", "vm delete --purge"]);
+    assert_eq!(service.holdings().unwrap().unwrap().volume.unwrap().size_gib, 2);
+    volume_of(1);
+    let failure = while_it_looks(&bench, &file(DATA), &|| {
+        service.update_holdings(|holdings| holdings.engine_id = "another".into()).unwrap();
+    })
+    .await;
+    says(&failure.message, &["changed by another command", "nothing was written"]);
+    assert_eq!((failure.code.as_str(), containers(&bench).len()), ("conflict", 0));
+}
+
+/// Two reads of config.yaml can have another command between them.
+#[tokio::test]
+async fn a_definition_and_its_version_are_of_the_same_bytes() {
+    let bench = Bench::new("a-read").await;
+    applied(&bench, &file("")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let one = service.config().unwrap().unwrap();
+    let texts = [one.clone(), one.replace("memoryMiB: 128", "memoryMiB: 129")];
+    let versions: Vec<_> = texts.iter().map(|text| {
+        service.set_config(text).unwrap();
+        service.version().unwrap()
+    }).collect();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| (0..400).for_each(|turn| service.set_config(&texts[turn % 2]).unwrap()));
+        while !writer.is_finished() {
+            let present = Present::read(service).unwrap();
+            let memory = present.definition.unwrap().number(field("memoryMiB")).unwrap();
+            assert_eq!(present.version, versions[usize::from(memory == 129)], "it is of {memory} MiB");
+        }
+    });
+}
+
 /// Requirement 12.8: what another command does while an image is looked for.
 #[tokio::test]
 async fn changed_meanwhile() {
@@ -1020,18 +1076,7 @@ async fn changed_meanwhile() {
     applied(&bench, &file("")).await.unwrap();
     let service = bench.store.service("web").unwrap();
     let there = containers(&bench);
-    let while_it_looks = async |change: &str, meanwhile: &dyn Fn()| {
-        bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
-        let asked = bench.engine.requests().len();
-        let change = file(change);
-        let (answer, ()) = tokio::join!(applied(&bench, &change), async {
-            let looks = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with("GET /images/app/json"));
-            until("it looks for the image", looks).await;
-            meanwhile();
-            bench.engine.release();
-        });
-        answer.unwrap_err()
-    };
+    let while_it_looks = async |change: &str, meanwhile: &dyn Fn()| while_it_looks(&bench, &file(change), meanwhile).await;
     let other = service.config().unwrap().unwrap().replace("memoryMiB: 128", "memoryMiB: 129");
     assert_ne!(Some(&other), service.config().unwrap().as_ref());
     let failure = while_it_looks("  env: {A: b}\n", &|| service.set_config(&other).unwrap()).await;
