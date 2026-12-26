@@ -247,7 +247,7 @@ async fn an_open_service_is_closed_also_when_its_folder_is_renamed() {
 /// Requirement 12.13.
 #[tokio::test]
 async fn a_failed_clean_up_says_no_secret() {
-    let bench = Bench::new("r-secret").await;
+    let bench = Bench::new("r-cleaned").await;
     bench.add("web", &bench.app, "idleSeconds: 60").await;
     let service = bench.store.service("web").unwrap();
     let config = std::fs::read_to_string(service.dir().join("config.yaml")).unwrap();
