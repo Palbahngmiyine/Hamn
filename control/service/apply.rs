@@ -31,11 +31,10 @@ use super::{
     wsl,
 };
 use crate::{
-    build_text::{patterns, redacted},
+    build_text::patterns,
     docker_build,
     model::{Failure, Result},
     platform::{self, Platform},
-    query_process,
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -67,11 +66,15 @@ pub async fn apply(
     cancel: &CancellationToken,
     events: Option<&Events>,
 ) -> Result<Value> {
+    let service = context.service();
+    let mut hidden = switch::secrets_of(service);
+    hidden.extend(given(&context.store, &request.definition));
     let mut remarks = Vec::new();
     let answer = applied(context, openers, request, cancel, events, &mut remarks).await;
     // This process may end now, and nobody else knows of them.
     let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
-    match answer {
+    hidden.extend(switch::secrets_of(service));
+    let answer = match answer {
         Ok(mut answer) => {
             warn(&mut answer, remarks);
             Ok(answer)
@@ -81,7 +84,8 @@ pub async fn apply(
             switch::warn(&mut failure, remarks);
             Err(failure)
         }
-    }
+    };
+    switch::cleaned(answer, &hidden)
 }
 /// To the `warnings` of an answer, which has none when there is nothing to tell.
 pub fn warn(answer: &mut Value, more: Vec<String>) {
@@ -93,6 +97,14 @@ pub fn warn(answer: &mut Value, more: Vec<String>) {
         Some(warnings) => warnings.extend(more),
         None => answer["warnings"] = more.collect(),
     }
+}
+/// The values that this environment has for the secrets of a definition file.
+fn given(store: &Store, text: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(definition) = Definition::parse(wake::host(store), text) else { return Vec::new() };
+    let mut values = spec::secrets(&definition);
+    let names = definition.entries(field("secretEnv")).map(|(_, name)| name);
+    values.extend(names.filter_map(std::env::var_os).map(std::ffi::OsString::into_encoded_bytes));
+    patterns(values)
 }
 async fn applied(
     context: &Context,
@@ -177,13 +189,14 @@ async fn applied(
     if (settings.is_none() || moves) && present.definition.as_ref().map_or(Ok(false), changes)? {
         stopped(context, openers).await?;
     }
-    let mut hidden: Vec<_> = source.build.iter().flat_map(|build| &build.secrets).filter_map(std::env::var_os).collect();
-    hidden.extend([Some(&next), present.definition.as_ref()].into_iter().flatten().flat_map(secrets).map(Into::into));
-    let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
-
     let recorded = built_images(store, &context.name, &described.id)?;
+<<<<<<< HEAD
     let chosen = image::choose(&engine, &context.engines.windows, &source, &recorded, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
+=======
+    let chosen = image::choose(&engine, &source, &recorded, cancel, events).await?;
+    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: switch::secrets_of(service) };
+>>>>>>> origin/fix/5
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();
     let changed = match usable(&chosen.image, &described, &next) {
@@ -205,7 +218,7 @@ async fn applied(
         }
         Err(mut failure) => {
             switch::warn(&mut failure, left);
-            Err(without_secrets(failure, &hidden))
+            Err(failure)
         }
     }
 }
@@ -224,20 +237,6 @@ pub fn at(stage: &str, mut failure: Failure) -> Failure {
     }
     failure.details = Some(details);
     failure
-}
-/// What the service printed may hold what it was given, and so may what the engine
-/// says.
-fn without_secrets(mut failure: Failure, hidden: &[Vec<u8>]) -> Failure {
-    failure.message = switch::hidden_in(&failure.message, hidden);
-    let output = failure.details.as_mut().and_then(|details| details["output"].as_array_mut());
-    for line in output.into_iter().flatten() {
-        *line = redacted(line.as_str().unwrap_or_default().as_bytes(), hidden, usize::MAX).into();
-    }
-    failure
-}
-fn secrets(definition: &Definition) -> Vec<String> {
-    let names = definition.entries(field("secretEnv"));
-    names.filter_map(|(_, name)| Some(definition.secret(name)?.expose().to_owned())).collect()
 }
 
 /// The file or the environment has to change, and not what is stored.
@@ -260,10 +259,24 @@ pub struct Present {
     pub definition: Option<Definition>,
     pub version: Option<String>,
     is_deleted: bool,
+    /// The engine of the record.
+    engine: Option<(Place, String)>,
 }
 impl Present {
     fn read(service: Service<'_>) -> Result<Self> {
-        Ok(Self { definition: service.definition()?, version: service.version()?, is_deleted: service.is_deleted()? })
+        let is_deleted = service.is_deleted()?;
+        let engine = service.holdings()?.map(|holdings| (holdings.place, holdings.engine_id));
+        // Of the same bytes: another command can write it between two reads, and a
+        // version that this definition does not have would hide that.
+        let (definition, version) = match service.stored()? {
+            Some((definition, version)) => (Some(definition), Some(version)),
+            None => (None, service.version()?),
+        };
+        Ok(Self { definition, version, is_deleted, engine })
+    }
+    /// Whether `other` was read before anything of this changed.
+    fn is_same(&self, other: &Self) -> bool {
+        (&self.version, self.is_deleted, &self.engine) == (&other.version, other.is_deleted, &other.engine)
     }
 }
 pub fn field(key: &str) -> Field {
@@ -609,10 +622,16 @@ struct Work<'a> {
     settings: Option<Settings>,
     until: Instant,
     cancel: &'a CancellationToken,
+    /// What the service kept secret until now.
+    hidden: Vec<Vec<u8>>,
 }
 impl Work<'_> {
     fn service(&self) -> Service<'_> {
         self.context.service()
+    }
+    /// For standard error, also without what only the version before kept secret.
+    fn report(&self, failure: &Failure) {
+        switch::report(self.service(), &switch::hidden_in(&failure.message, &self.hidden));
     }
     /// `seen`: what the checks were about.
     async fn change(
@@ -630,13 +649,16 @@ impl Work<'_> {
         }
         let registration = store.lock(LockName::Registration, Duration::from_secs(60), self.cancel).await?;
         let present = Present::read(service)?;
-        if (&present.version, present.is_deleted) != (&seen.version, seen.is_deleted) {
+        if !present.is_same(&seen) {
             return Err(Failure::new(
                 "conflict",
                 format!("service {} was changed by another command in the meantime; nothing was written", service.name),
             ));
         }
         fits_beside(store, &definition)?;
+        if !moves {
+            fits_volume(service, &present, definition.number(field("data.sizeGiB")))?;
+        }
         let is_left = self.settings.is_some() && replace::is_left(service)?;
         definition.set(field("stored.imageId"), &chosen.image.id).map_err(wake::not_valid)?;
         let is_new = present.definition.is_none();
@@ -651,7 +673,7 @@ impl Work<'_> {
         let change = match change {
             _ if moves => Change::NewContainer,
             // The container is there: only its limits can differ.
-            Change::NewContainer if replace::takes_the_number(service, &mut definition)? => Change::Resources,
+            Change::NewContainer if !is_new && replace::takes_the_number(service, &mut definition)? => Change::Resources,
             change => change,
         };
         if change == Change::NewContainer {
@@ -786,6 +808,12 @@ impl Work<'_> {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+            if service.is_registered()? {
+                service.settle()?;
+            } else {
+                // Of a `vm delete` that was interrupted: it leads to nothing.
+                service.forget_replacement()?;
+            }
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
             earlier = objects::own(engine, service).await?;
@@ -904,6 +932,8 @@ impl Work<'_> {
         told: &mut Told,
     ) -> Result<Option<Went>> {
         let (context, engine, service) = (self.context, self.engine, self.service());
+        let before = service.version()?;
+        let not_applied = service.holdings()?.map(|holdings| holdings.not_applied).unwrap_or_default();
         // Another address of the same engine.
         service.update_holdings(|holdings| holdings.place = place)?;
         // Before the sweep: an earlier tag can be the last name of this image.
@@ -935,6 +965,9 @@ impl Work<'_> {
                 return Err(Failure::new("cancelled", "nothing was changed"));
             }
             let Some(settings) = self.settings.as_ref().filter(|_| replaces) else {
+                // What answered is the version to go back to, and with another
+                // config.yaml nothing would tell that it has.
+                service.settle()?;
                 return service.set_config(&next.text).map(|()| None);
             };
             drop(lifecycle);
@@ -947,7 +980,14 @@ impl Work<'_> {
         // The old container after a change, the new one after a failure: what
         // neither config.yaml nor a replacement names.
         if let Err(failure) = objects::sweep(engine, service, None, &mut told.left).await {
-            query_process::report(failure.message);
+            self.report(&failure);
+        }
+        // A new container was made with other limits than the one that stays.
+        if !matches!(changed, Ok(None | Some(Went::Forward(_)))) && !service.version().is_ok_and(|now| now != before) {
+            let put_back = service.update_holdings(|holdings| holdings.not_applied = not_applied);
+            if let Err(failure) = put_back {
+                self.report(&failure);
+            }
         }
         changed
     }
@@ -1106,7 +1146,7 @@ impl Work<'_> {
             if service.settle()?.is_none() { objects::sweep(self.engine, service, None, left).await } else { Ok(()) }
         };
         if let Err(failure) = work.await {
-            query_process::report(failure.message);
+            self.report(&failure);
         }
     }
     /// A loss of before is told until this registration; one of its own start
@@ -1136,9 +1176,10 @@ impl Work<'_> {
     }
 }
 /// Requirement 7.10, for a container that is made: the `volumes` of its image that
-/// `data` does not hold, and what makes the next one (row 12.18).
+/// `data` does not hold, and what makes the next one (row 12.18). The engine gives a
+/// folder below that of `data` a volume of its own.
 pub fn unkept(volumes: &[String], spec: &Spec) -> impl Iterator<Item = String> {
-    let is_lost = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
+    let is_lost = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| Path::new(folder) != Path::new(mount));
     volumes.iter().filter(is_lost).map(|folder| {
         // The path comes from the image and goes to a terminal.
         let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };

@@ -128,9 +128,14 @@ pub async fn plan(
             Err(_) => Some("in an unknown state"),
         };
         if let Some(is) = is {
+            let more = if !spec.connects.is_empty() {
+                ", and longer when a service of connects has to start first"
+            } else {
+                ""
+            };
             warnings.push(format!(
                 "the service is {is}: vm apply --start stops the present version once the new one can be started, and open connections end. \
-                 If the new version does not answer, it can take up to {AWAY_SECONDS} s until the previous one answers again. Without --start vm apply is refused until vm stop"
+                 If the new version does not answer, it can take up to {AWAY_SECONDS} s until the previous one answers again{more}. Without --start vm apply is refused until vm stop"
             ));
         }
     }

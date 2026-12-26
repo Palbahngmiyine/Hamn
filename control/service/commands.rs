@@ -94,7 +94,14 @@ async fn obey(
 ) -> Result<Value> {
     let operation = request.operation();
     if operation == "vm list" {
-        return super::view::list(&store, engines, openers).await;
+        let mut rows = super::view::list(&store, engines, openers).await?;
+        for row in rows.as_array_mut().into_iter().flatten() {
+            let name = row["name"].as_str().unwrap_or_default().to_owned();
+            if let Ok(service) = store.service(&name) {
+                switch::clean(row, "", &switch::secrets_of(service));
+            }
+        }
+        return Ok(rows);
     }
     let context = |name: &str| {
         store.service(name)?;
@@ -130,6 +137,8 @@ async fn obey(
         let message = format!("service {name} takes its resources from its definition; change it with vm apply");
         return Err(Failure::new("operationFailed", message));
     }
+    // This is where every result passes, and `apply::apply` for its own.
+    let mut secrets = switch::secrets_of(service);
     let answer = match operation.as_str() {
         "vm status" => super::view::status(&context, openers, None).await,
         "vm start" => start(&context, openers, cancel).await,
@@ -145,7 +154,8 @@ async fn obey(
         "vm logs" => told_namesake(&context, wsl::beside, logs(service, request.tail as usize)).await,
         _ => Err(Failure::new("unsupportedOperation", format!("{operation} is not for a service in a container engine"))),
     };
-    answer.map_err(|failure| Failure { message: switch::without_secrets(service, &failure.message), ..failure })
+    secrets.extend(switch::secrets_of(service));
+    switch::cleaned(answer, &secrets)
 }
 /// Requirement 15.4, for an answer that has no row of `vm status` in it.
 async fn told_namesake(context: &Context, tell: fn(&Distro) -> String, answer: Result<Value>) -> Result<Value> {
@@ -179,7 +189,14 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     // the file.
     let path = std::path::absolute(file).map_err(unreadable)?;
     let mut definition = Vec::new();
-    let opened = std::fs::File::open(&path).map_err(unreadable)?;
+    let mut options = std::fs::OpenOptions::new();
+    // Else the open of a FIFO waits for who writes to it, and no limit ends that.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let opened = options.read(true).open(&path).map_err(unreadable)?;
+    if !opened.metadata().map_err(unreadable)?.is_file() {
+        return Err(invalid(format!("{file} is not a regular file")));
+    }
     opened.take(TEXT_CAP as u64 + 1).read_to_end(&mut definition).map_err(unreadable)?;
     if definition.len() > TEXT_CAP {
         return Err(invalid(format!("{file} has more than {TEXT_CAP} bytes")));
@@ -226,13 +243,13 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
         if service.settle()?.is_none() && !wake::distribution_is_off(context).await {
             let mut left = Vec::new();
             let swept = objects::sweep(&wake::reach(context).await?.0, service, None, &mut left).await;
-            left.into_iter().for_each(crate::query_process::report);
+            left.iter().for_each(|text| switch::report(service, text));
             swept?;
         }
         Result::Ok(())
     };
     if let Err(failure) = work.await {
-        crate::query_process::report(failure.message);
+        switch::report(service, &failure.message);
     }
 }
 
@@ -243,7 +260,7 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
 pub async fn stop(context: &Context, openers: &Openers, cancel: &CancellationToken) -> Result<Value> {
     let service = context.service();
     if let Err(failure) = switch::note(service, "vm stop", "stopping") {
-        crate::query_process::report(failure.message);
+        switch::report(service, &failure.message);
     }
     let off = match switch::end(context, openers, cancel).await {
         Ok(_lifecycle) => switch::note(service, "vm stop", "stopped").map_err(|failure| {
@@ -389,14 +406,11 @@ pub async fn delete(
         return if purge { absent(context).await } else { gone(context).await };
     }
     is_unused(service)?;
-    if purge && !is_known(service) {
-        return Err(Failure::new(
-            "conflict",
-            format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
-        ));
+    if !is_known(service) {
+        return Err(unknown(service));
     }
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
-        crate::query_process::report(failure.message);
+        switch::report(service, &failure.message);
     }
     let (mut left, mut is_purged) = (Vec::new(), true);
     let done = async {
@@ -591,8 +605,11 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
     let service = context.service();
     let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
     is_unused(service)?;
-    if is_gone(service) || !is_known(service) {
+    if is_gone(service) {
         return Err(switch::missing(&context.name));
+    }
+    if !is_known(service) {
+        return Err(unknown(service));
     }
     let left = maybe_left(context);
     let docker = service.recorded().ok().flatten().map_or_else(|| "docker".into(), |holdings| holdings.place.docker());
@@ -672,10 +689,20 @@ fn is_unused(service: Service<'_>) -> Result<()> {
         ),
     ))
 }
-/// Whether its folder is one of ours, before all of it is removed.
+/// Whether its folder is one of ours, before all of it is removed or anything is
+/// written there. A config.yaml alone does not say so: a home that comes from a Mac has
+/// one for each Docker VM, beside its disks.
 fn is_known(service: Service<'_>) -> bool {
-    let is_there = |found: Result<bool>| found.unwrap_or(false);
-    !matches!(service.recorded(), Ok(None)) || is_there(service.is_registered()) || is_there(service.is_deleted())
+    let is_ours = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("service-");
+    std::fs::read_dir(service.dir()).is_ok_and(|dir| dir.flatten().any(is_ours))
+        || service.is_deleted().unwrap_or(false)
+        || matches!(service.definition(), Ok(Some(_)))
+}
+fn unknown(service: Service<'_>) -> Failure {
+    Failure::new(
+        "conflict",
+        format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
+    )
 }
 pub fn schema(host: Host) -> Result<Value> {
     let failed = |why: String| Failure::new("operationFailed", why);
