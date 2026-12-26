@@ -70,7 +70,12 @@ pub enum Poke {
 /// address, and only what has `atLogin` is opened again by a login (requirement
 /// 13.21). A definition that cannot be read closes nothing.
 pub fn listed(store: &Store) -> Result<OpenList> {
-    counted(store, false)
+    let mut list = counted(store, false)?;
+    // Without an entry there may be no folder for the lock either.
+    if !list.open.is_empty() {
+        logged_in_again(store, false, &mut list, clock::session())?;
+    }
+    Ok(list)
 }
 /// `begins`: for the process that has just taken `LockName::Host`.
 fn counted(store: &Store, begins: bool) -> Result<OpenList> {
@@ -102,7 +107,7 @@ async fn changed(
 ) -> Result<OpenList> {
     let held = store.lock(LockName::OpenList, Duration::from_secs(5), &CancellationToken::new()).await?;
     let mut list = counted(store, begins)?;
-    logged_in_again(store, &mut list, clock::session())?;
+    logged_in_again(store, begins, &mut list, clock::session())?;
     change(&mut list.open);
     #[cfg(windows)]
     let at_login = login::is_wanted(store, &list);
@@ -121,11 +126,14 @@ async fn changed(
 }
 /// Windows ends the process with the session of the user, and a new login is as
 /// a restart (requirement 13.21). Only looked at while there is no process:
-/// commands also come from other sessions, as those of ssh are.
-fn logged_in_again(store: &Store, list: &mut OpenList, session: Option<String>) -> Result<()> {
-    let Some(session) = session else { return Ok(()) };
-    let Some(_none) = store.try_lock(LockName::Host)? else { return Ok(()) };
-    if list.session.as_ref().is_some_and(|before| *before != session) {
+/// commands also come from other sessions, as those of ssh are. `begins`: as in
+/// `counted`.
+fn logged_in_again(store: &Store, begins: bool, list: &mut OpenList, session: Option<String>) -> Result<()> {
+    let Some(session) = session.filter(|now| list.session.as_ref() != Some(now)) else { return Ok(()) };
+    if !begins && store.try_lock(LockName::Host)?.is_none() {
+        return Ok(());
+    }
+    if list.session.is_some() {
         list.open.retain(|name, _| opens_at_login(store, name));
     }
     list.session = Some(session);

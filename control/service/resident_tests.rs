@@ -110,7 +110,7 @@ async fn a_new_login_leaves_what_a_login_opens() {
     let mut list = OpenList::default();
     list.open.extend(["web", "login", "broken"].map(|name| (named(name), Opened::default())));
     let comes = |list: &mut OpenList, session: Option<&str>| {
-        logged_in_again(store, list, session.map(named)).unwrap();
+        logged_in_again(store, false, list, session.map(named)).unwrap();
         (list.open.keys().cloned().collect::<Vec<_>>().join(" "), list.session.clone())
     };
     let all = "broken login web";
@@ -124,6 +124,12 @@ async fn a_new_login_leaves_what_a_login_opens() {
     drop(process);
     // The number of the session is used again.
     assert_eq!(comes(&mut list, Some("1-30")), (named("broken login"), Some(named("1-30"))));
+
+    // The process of the new session has the lock itself when it begins.
+    list.open.insert(named("web"), Opened::default());
+    let _process = store.try_lock(LockName::Host).unwrap().unwrap();
+    logged_in_again(store, true, &mut list, Some(named("1-40"))).unwrap();
+    assert_eq!(list.open.into_keys().collect::<Vec<_>>(), ["broken", "login"]);
 }
 
 /// `service-host --login` on Windows.

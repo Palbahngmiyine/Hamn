@@ -261,7 +261,9 @@ impl Opener {
             return manager.close(service).await;
         }
         self.halt(service).await?;
-        if !resident::listed(service.store)?.open.contains_key(service.name) {
+        // Also one that does not count here and now: it can count again for a
+        // command of the session that it is of.
+        if !service.store.open_list()?.open.contains_key(service.name) {
             return Ok(());
         }
         resident::change_list(service.store, |open| { open.remove(service.name); }).await?;
@@ -589,6 +591,21 @@ mod tests {
         assert_eq!(kinds(), [], "before the first start");
         resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
         assert_eq!(kinds(), [Kind::Resident]);
+    }
+
+    /// What a restart or a new login has closed goes from the file as well.
+    #[tokio::test]
+    async fn an_entry_that_does_not_count_is_removed_with_its_service() {
+        let home = TestHome::new("a-stale");
+        home.add("web", TestHome::CONFIG);
+        let store = &home.store;
+        resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
+        let before = crate::service::store::OpenList { boot: "another".into(), ..store.open_list().unwrap() };
+        store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
+        assert!(resident::listed(store).unwrap().open.is_empty());
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        opener.close(store.service("web").unwrap()).await.unwrap();
+        assert!(store.open_list().unwrap().open.is_empty());
     }
 
     /// The list is a file, and one name of it is none that a service can have.
