@@ -2,7 +2,8 @@
 //! data above all.
 use super::app;
 use super::engine::Engine;
-use super::home::{DATA, Got, Home, Lab, clean_up, error};
+use super::home::{DATA, Got, Home, Lab, clean_up, data, error};
+use super::proxy::At;
 use super::{REPOSITORY, Scenario, When, scenario};
 use serde_json::{Value, json};
 use std::fs;
@@ -12,6 +13,9 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("reset_delete/data_stays", When::Shared, reset_delete),
         scenario("reset_delete/without_the_image", When::Shared, reset_without_the_image),
         scenario("reset_delete/dry_run", When::Shared, dry_run),
+        scenario("volume_of_somebody_else", When::Shared, volume_of_somebody_else),
+        scenario("list_beside_a_first_start/at_each_request", When::Shared, lists_at_each_request),
+        scenario("list_beside_a_first_start/all_the_time", When::Shared, lists_all_the_time),
         scenario("two_homes", When::Shared, two_homes),
         scenario("stop_signal_of_the_image", When::Shared, stop_signal_of_the_image),
     ]
@@ -55,6 +59,83 @@ fn text(got: &str) -> Got {
 /// Warnings of an answer, as one text.
 fn warnings(answer: &Value) -> String {
     answer["warnings"].to_string()
+}
+
+/// Requirement 13.16: nothing records a volume that has the name of the data of
+/// `web`, and nothing on it says that it is Hamn's. It is neither used nor
+/// removed, and `web` is not registered.
+fn volume_of_somebody_else(lab: &Lab) {
+    let home = Home::new(lab, "foreign", "serve 80", true);
+    // Only for the hash of this home.
+    home.define("caller", "serve 80", true, "");
+    home.done_of("caller", "apply");
+    let name = format!("hamn.{}.web.data", home.hash().expect("a registered service"));
+    let body = json!({"Name": name, "Labels": {"of": "somebody else"}}).to_string();
+    let (status, said) = home.engine.send("POST", "/volumes/create", "application/json", body.as_bytes());
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&said));
+    let there = || home.engine.get(&format!("/volumes/{name}"));
+    let before = there();
+    home.define("web", "serve 80", true, DATA);
+    let answers = [home.vm("apply"), home.begin_apply(&["--start"]).end()];
+    let after = there();
+    // Before anything can fail: it has no label of this home.
+    home.engine.change("DELETE", &format!("/volumes/{name}"));
+    for answer in answers {
+        let error = error(answer);
+        let message = error["message"].as_str().expect("a message");
+        assert!(error["code"] == "conflict" && message.contains(&name), "{error}");
+        assert!(message.contains("is not the data of service web"), "{error}");
+    }
+    assert!(before.is_some() && before == after, "{before:?} {after:?}");
+    assert!(!home.folder().exists(), "web is registered");
+    assert!(!home.containers().iter().any(|container| container.name.contains(".web.")), "{:?}", home.containers());
+    // With the name free it is made.
+    home.done("apply");
+    assert_eq!(home.volumes(), [name]);
+}
+
+/// `vm list` removes units whose service is not registered (requirement 5.6).
+/// Those that a first `vm apply --start` has just made are not such ones,
+/// wherever it is.
+fn lists_at_each_request(lab: &Lab) {
+    let home = Home::behind_proxy(lab, "listed", "serve 80", true);
+    let mut hold = home.proxy().hold(1, At::Request, "");
+    let mut apply = home.begin_apply(&["--start"]);
+    let (mut lists, mut with_units) = (0, 0);
+    while let Some(line) = hold.reached(|| apply.is_over()) {
+        let units = home.units();
+        data(home.begin(&["vm", "list"]).end());
+        assert!(units.iter().all(|unit| unit.exists()), "{line}: of {units:?} only {:?} are left", home.units());
+        lists += 1;
+        with_units += usize::from(!units.is_empty());
+        // The next one is wanted before this one goes on.
+        hold = home.proxy().hold(1, At::Request, "");
+    }
+    data(apply.end());
+    eprintln!("   {lists} lists, {with_units} of them beside the units");
+    assert!(lists > with_units && with_units > 5);
+    is_open_and_answers(&home);
+}
+fn is_open_and_answers(home: &Home) {
+    assert!(home.listens() && home.units().len() >= 3, "{:?}", home.units());
+    assert_eq!(home.get("/").start(), 1);
+}
+/// Also between two requests, as when the units are written.
+fn lists_all_the_time(lab: &Lab) {
+    let (mut lists, mut with_units) = (0, 0);
+    for _ in 0..5 {
+        let home = Home::new(lab, "listing", "serve 80", true);
+        let mut apply = home.begin_apply(&["--start"]);
+        while !apply.is_over() {
+            let is_there = !home.units().is_empty();
+            data(home.begin(&["vm", "list"]).end());
+            (lists, with_units) = (lists + 1, with_units + usize::from(is_there));
+        }
+        data(apply.end());
+        is_open_and_answers(&home);
+    }
+    eprintln!("   {lists} lists beside 5 first starts, {with_units} of them beside the units");
+    assert!(lists > with_units && with_units > 5);
 }
 
 fn reset_delete(lab: &Lab) {
