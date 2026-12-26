@@ -100,6 +100,7 @@ jobs:
           grep -Fxq 'test release::publish::tests::only_macos_runs_the_candidate_client ... ok' "$log"
           grep -Fxq 'test release::publish::tests::without_the_client_the_accepted_record_is_required_byte_for_byte ... ok' "$log"
           grep -Fxq 'test release::publish::tests::the_candidate_client_runs_and_a_present_record_must_match_too ... ok' "$log"
+          grep -Fxq 'test release::publish::tests::a_child_forked_as_the_client_is_created_cannot_make_it_busy ... ok' "$log"
       # On publication's runner, outside Nix as publication runs: its tooling
       # through the runner's rustup (rust-toolchain.toml), then the guest
       # image tool that checks the size evidence, with the runner's compiler.

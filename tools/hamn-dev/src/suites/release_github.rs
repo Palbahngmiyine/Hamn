@@ -47,6 +47,16 @@ pub fn main(filters: &[String]) -> ExitCode {
                 stranded_release_branch_names_the_actions_setting,
             ),
             case(
+                "merged_published_release_branch_at_main_is_not_stranded",
+                merged_published_release_branch_at_main_is_not_stranded,
+            ),
+            case(
+                "merged_published_release_branch_behind_main_is_not_stranded",
+                merged_published_release_branch_behind_main_is_not_stranded,
+            ),
+            case("unreleased_release_branch_stays_stranded", unreleased_release_branch_stays_stranded),
+            case("unreadable_release_proof_is_an_error", unreadable_release_proof_is_an_error),
+            case(
                 "release_pr_is_found_by_branch_beside_unrelated_prs",
                 release_pr_is_found_by_branch_beside_unrelated_prs,
             ),
@@ -305,14 +315,42 @@ fn release_pr() -> Value {
     json!({"number": 55, "headRefName": BRANCH, "headRefOid": HEAD})
 }
 
+/// The head commit of the release branch left behind with no open PR.
+const TIP: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+/// `git/matching-refs` naming the release branch at `TIP`.
+fn release_branch() -> Value {
+    json!([{"ref": format!("refs/heads/{BRANCH}"), "object": {"sha": TIP, "type": "commit"}}])
+}
+
+/// The PR that merged the release branch at `TIP` into `main` as `MERGE`.
+fn merged_release_pr() -> Value {
+    json!({"number": 107, "headRefOid": TIP, "mergeCommit": {"oid": MERGE}})
+}
+
+/// `v0.1.0` as a stable, immutable, published release.
+fn published_release_body() -> Value {
+    json!({"tag_name": "v0.1.0", "draft": false, "prerelease": false, "immutable": true})
+}
+
 struct Report {
     open: Value,
     /// `commits/HEAD/check-suites`.
     suites: Value,
     /// `git/matching-refs` under the release branch prefix.
     branches: Value,
-    /// `compare/main...BRANCH`.
+    /// `compare/main...TIP`: how the release branch's head relates to `main`.
     status: Value,
+    /// `pr list --state merged` for the release branch.
+    merged: Value,
+    /// `compare/main...MERGE`: whether `main` contains the merge commit.
+    merge_status: Value,
+    /// `.release-please-manifest.json` as it is at `TIP`.
+    manifest: String,
+    /// `releases/tags/v0.1.0`; `None`, and every other tag, answers 404.
+    release: Option<Value>,
+    /// A command whose arguments contain this fails as `gh` does on HTTP 502.
+    failing: Option<String>,
 }
 
 impl Default for Report {
@@ -322,7 +360,48 @@ impl Default for Report {
             suites: json!({"check_suites": [{"conclusion": "action_required"}]}),
             branches: json!([]),
             status: json!("ahead"),
+            merged: json!([]),
+            merge_status: json!("identical"),
+            manifest: "{\n  \".\": \"0.1.0\"\n}\n".into(),
+            release: Some(published_release_body()),
+            failing: None,
         }
+    }
+}
+
+/// No release PR is open, and the release branch at `TIP` is diverged from
+/// `main` after its PR was squash merged as `MERGE` and `v0.1.0` published.
+/// `merge_status` says how `main` relates to that merge commit.
+fn released(merge_status: &str) -> Report {
+    Report {
+        open: json!([]),
+        branches: release_branch(),
+        status: json!("diverged"),
+        merged: json!([merged_release_pr()]),
+        merge_status: json!(merge_status),
+        ..Default::default()
+    }
+}
+
+/// Asserts that a report ran something and that every command only reads.
+/// Approving a held run, starting a run, or writing anything is a
+/// maintainer's decision and must never happen here.
+fn assert_only_reads(ran: &[Vec<String>]) {
+    // Without this the loop below would pass on an empty recording.
+    assert!(!ran.is_empty());
+    for args in ran {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(
+            matches!(
+                words.as_slice(),
+                ["pr", "list", ..]
+                    | ["api", _]
+                    | ["api", "--include", _]
+                    | ["api", "-H", "Accept: application/vnd.github.raw+json", _]
+            ),
+            "reporting must only read, but ran {words:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "-X" || arg == "--method" || arg.contains("approve")), "{words:?}");
     }
 }
 
@@ -330,9 +409,34 @@ impl Report {
     /// Runs the report; returns its result and every command it ran.
     fn exercise(self) -> (Result<Option<String>, String>, Vec<Vec<String>>) {
         let commands = Recorded::new(|program: &str, args: &[String]| {
+            if self.failing.as_ref().is_some_and(|failing| args.join(" ").contains(failing.as_str())) {
+                return Ok(exited(1, "", "gh: Server Error (HTTP 502)"));
+            }
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
             match (program, words.as_slice()) {
+                ("gh", ["pr", "list", "--repo", "example/hamn", "--state", "merged", rest @ ..]) => {
+                    let fields = "number,headRefOid,mergeCommit";
+                    assert_eq!(rest, ["--base", "main", "--head", BRANCH, "--limit", "1000", "--json", fields]);
+                    Ok(exited(0, &self.merged.to_string(), ""))
+                }
                 ("gh", ["pr", "list", ..]) => Ok(exited(0, &self.open.to_string(), "")),
+                ("gh", ["api", path]) if path.ends_with(&format!("/compare/main...{MERGE}")) => {
+                    assert_eq!(*path, format!("repos/example/hamn/compare/main...{MERGE}"));
+                    Ok(exited(0, &json!({"status": self.merge_status}).to_string(), ""))
+                }
+                ("gh", ["api", "-H", "Accept: application/vnd.github.raw+json", path]) => {
+                    assert_eq!(*path, format!("repos/example/hamn/contents/.release-please-manifest.json?ref={TIP}"));
+                    Ok(exited(0, &self.manifest, ""))
+                }
+                ("gh", ["api", "--include", path]) => {
+                    assert!(path.starts_with("repos/example/hamn/releases/tags/v"), "{path}");
+                    Ok(match &self.release {
+                        Some(body) if *path == "repos/example/hamn/releases/tags/v0.1.0" => {
+                            exited(0, &gh_include(200, &body.to_string()), "")
+                        }
+                        _ => exited(1, &gh_include(404, "{\"message\":\"Not Found\"}"), "gh: Not Found (HTTP 404)"),
+                    })
+                }
                 ("gh", ["api", path]) if path.ends_with("/check-suites") => {
                     assert_eq!(*path, format!("repos/example/hamn/commits/{HEAD}/check-suites"));
                     Ok(exited(0, &self.suites.to_string(), ""))
@@ -342,7 +446,7 @@ impl Report {
                     Ok(exited(0, &self.branches.to_string(), ""))
                 }
                 ("gh", ["api", path]) if path.contains("/compare/") => {
-                    assert_eq!(*path, format!("repos/example/hamn/compare/main...{BRANCH}"));
+                    assert_eq!(*path, format!("repos/example/hamn/compare/main...{TIP}"));
                     Ok(exited(0, &json!({"status": self.status}).to_string(), ""))
                 }
                 _ => panic!("unexpected command {program} {args:?}"),
@@ -363,16 +467,8 @@ fn reporting_the_release_pr_only_reads() {
     ] {
         let (result, ran) = report.exercise();
         assert_eq!(result, Ok(Some(BRANCH.to_owned())));
-        // Without this the loop below would pass on an empty recording.
         assert_eq!(ran.len(), 2, "{ran:?}");
-        for args in &ran {
-            let words: Vec<&str> = args.iter().map(String::as_str).collect();
-            assert!(
-                matches!(words.as_slice(), ["pr", "list", ..] | ["api", _]),
-                "reporting must only read, but ran {words:?}"
-            );
-            assert!(!args.iter().any(|arg| arg == "-X" || arg.contains("approve")), "{words:?}");
-        }
+        assert_only_reads(&ran);
     }
 }
 
@@ -386,18 +482,115 @@ fn no_release_pr_reports_nothing_due() {
 /// the repository is left in when Actions may not create pull requests. Say
 /// which setting that is instead of reporting that nothing was due.
 fn stranded_release_branch_names_the_actions_setting() {
-    let branches = json!([{"ref": format!("refs/heads/{BRANCH}")}]);
     for status in ["ahead", "diverged"] {
         let report =
-            Report { open: json!([]), branches: branches.clone(), status: json!(status), ..Default::default() };
+            Report { open: json!([]), branches: release_branch(), status: json!(status), ..Default::default() };
         let error = report.exercise().0.unwrap_err();
         assert!(error.contains(BRANCH) && error.contains("create pull requests"), "{status}: {error}");
     }
-    // A merged branch outliving its PR is not a stranded release.
+    // A branch `main` already contains, as a merge commit leaves it, holds
+    // nothing left to release.
     for status in ["identical", "behind"] {
         let report =
-            Report { open: json!([]), branches: branches.clone(), status: json!(status), ..Default::default() };
+            Report { open: json!([]), branches: release_branch(), status: json!(status), ..Default::default() };
         assert_eq!(report.exercise().0, Ok(None), "{status}");
+    }
+}
+
+/// Release Please opens every release PR from the same branch, and a squash
+/// merge copies its commit onto `main` under a new hash, so with branch
+/// deletion off the merged branch stays diverged from `main` until the next
+/// release rewrites it. Right after a release `main` is exactly that merge
+/// commit, and the branch is finished, not stranded: the Release Please runs
+/// after v0.4.0, v0.4.1 and v0.4.2 (41656409448, 43037079082, 49505641427)
+/// each failed by calling it stranded.
+fn merged_published_release_branch_at_main_is_not_stranded() {
+    let (result, ran) = released("identical").exercise();
+    assert_eq!(result, Ok(None));
+    assert_only_reads(&ran);
+}
+
+/// v0.4.2 was published only after #130 and #131 landed on top of its merge
+/// commit, so `main` was past the merge when the branch was checked. A merge
+/// `main` still contains is just as finished.
+fn merged_published_release_branch_behind_main_is_not_stranded() {
+    let (result, ran) = released("behind").exercise();
+    assert_eq!(result, Ok(None));
+    assert_only_reads(&ran);
+}
+
+/// Only that whole proof clears a diverged release branch. A branch rewritten
+/// for a newer version after an older merge, a PR closed without merging
+/// (`--state merged` leaves it out of the listing), a merge `main` does not
+/// contain, or a version not published (missing, draft, or newer than the
+/// published one) still leaves commits nobody released.
+fn unreleased_release_branch_stays_stranded() {
+    // Every other step would call this older PR finished; only its head,
+    // which is not the branch's head, says it does not speak for the branch.
+    let older = json!([{"number": 105, "headRefOid": COMMIT, "mergeCommit": {"oid": MERGE}}]);
+    let draft = json!({"tag_name": "v0.1.0", "draft": true, "prerelease": false, "immutable": false});
+    for (case, report) in [
+        ("no merged PR", Report { merged: json!([]), ..released("identical") }),
+        ("rewritten after an older merge", Report { merged: older, ..released("identical") }),
+        ("merge only on the branch side", Report { merge_status: json!("ahead"), ..released("identical") }),
+        ("merge diverged from main", Report { merge_status: json!("diverged"), ..released("identical") }),
+        ("version not published", Report { release: None, ..released("identical") }),
+        ("version still a draft", Report { release: Some(draft), ..released("identical") }),
+        ("newer version", Report { manifest: "{\".\": \"0.2.0\"}".into(), ..released("identical") }),
+        ("ahead with no merged PR", Report { merged: json!([]), status: json!("ahead"), ..released("identical") }),
+    ] {
+        let (result, ran) = report.exercise();
+        let error = result.unwrap_err();
+        assert!(error.contains(BRANCH) && error.contains("create pull requests"), "{case}: {error}");
+        assert_only_reads(&ran);
+    }
+}
+
+/// An unreadable answer at any step of the proof is an error of its own: it
+/// neither clears the branch nor blames the Actions setting.
+fn unreadable_release_proof_is_an_error() {
+    let merged = |pr: Value| Report { merged: json!([pr]), ..released("identical") };
+    let release = |key: &str, value: Value| {
+        let mut body = published_release_body();
+        body[key] = value;
+        Report { release: Some(body), ..released("identical") }
+    };
+    let failing = |part: String| Report { failing: Some(part), ..released("identical") };
+    for (case, report) in [
+        (
+            "branch head missing",
+            Report { branches: json!([{"ref": format!("refs/heads/{BRANCH}")}]), ..released("identical") },
+        ),
+        (
+            "branch head short",
+            Report {
+                branches: json!([{"ref": format!("refs/heads/{BRANCH}"), "object": {"sha": "d"}}]),
+                ..released("identical")
+            },
+        ),
+        ("merged listing not a list", Report { merged: json!({}), ..released("identical") }),
+        // A listing filled to its limit may hide the matching PR.
+        ("merged listing full", Report { merged: json!(vec![merged_release_pr(); 1000]), ..released("identical") }),
+        ("merged PR number", merged(json!({"number": 0, "headRefOid": TIP, "mergeCommit": {"oid": MERGE}}))),
+        ("merged PR head", merged(json!({"number": 107, "headRefOid": "d", "mergeCommit": {"oid": MERGE}}))),
+        ("merge commit missing", merged(json!({"number": 107, "headRefOid": TIP, "mergeCommit": null}))),
+        ("merge commit short", merged(json!({"number": 107, "headRefOid": TIP, "mergeCommit": {"oid": "b"}}))),
+        ("merge comparison unknown", Report { merge_status: json!("unknown"), ..released("identical") }),
+        ("merge comparison missing", Report { merge_status: Value::Null, ..released("identical") }),
+        ("manifest not JSON", Report { manifest: "0.1.0".into(), ..released("identical") }),
+        ("manifest without a version", Report { manifest: "{}".into(), ..released("identical") }),
+        ("manifest version invalid", Report { manifest: "{\".\": \"../x\"}".into(), ..released("identical") }),
+        ("release is a prerelease", release("prerelease", json!(true))),
+        ("release is mutable", release("immutable", json!(false))),
+        ("merged listing fails", failing("--state merged".into())),
+        ("merge comparison fails", failing(format!("compare/main...{MERGE}"))),
+        ("manifest read fails", failing("contents/".into())),
+        ("release lookup fails", failing("releases/tags/".into())),
+    ] {
+        let (result, ran) = report.exercise();
+        let error = result.unwrap_err();
+        assert!(!error.contains("create pull requests"), "{case}: {error}");
+        assert_only_reads(&ran);
     }
 }
 
@@ -447,8 +640,8 @@ fn ambiguous_or_invalid_release_pr_cannot_be_reported() {
     for (branches, status) in [
         (json!({}), json!("ahead")),
         (json!([{"ref": "refs/tags/v0.1.0"}]), json!("ahead")),
-        (json!([{"ref": format!("refs/heads/{BRANCH}")}]), json!("unknown")),
-        (json!([{"ref": format!("refs/heads/{BRANCH}")}]), Value::Null),
+        (release_branch(), json!("unknown")),
+        (release_branch(), Value::Null),
     ] {
         let report = Report { open: json!([]), branches: branches.clone(), status, ..Default::default() };
         assert!(report.exercise().0.is_err(), "{branches}");
