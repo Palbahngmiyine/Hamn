@@ -135,8 +135,13 @@ async fn socket_path() {
     };
     let long = 107 - context.service().dir().join("mesh.sock").as_os_str().len() + 1;
     for (name, fits) in [("w".repeat(long), true), ("w".repeat(long + 1), false)] {
+        // On Windows a service has pipes, whose names have no folder in them.
+        let fits = fits || cfg!(windows);
         assert_eq!(fits_sockets(context.store.service(&name).unwrap()).is_ok(), fits, "{long}");
         context.name = name;
+    }
+    if cfg!(windows) {
+        return;
     }
     let file = file("").replace("name: web", &format!("name: {}", context.name));
     let failure = apply(&context, &Openers::default(), request(&file), &CancellationToken::new(), None).await.unwrap_err();
@@ -153,6 +158,12 @@ async fn at_login_needs_a_manager() {
     let openers = Openers { instead: Some(process) };
     let login = file("  atLogin: true\n");
     let answer = apply(&bench.context("web"), &openers, request(&login), &CancellationToken::new(), None).await;
+    // Windows itself starts that process at the login (requirement 15.5).
+    if cfg!(windows) {
+        assert_eq!(answer.unwrap()["action"], "create");
+        assert!(bench.store.service("web").unwrap().spec().unwrap().unwrap().at_login);
+        return;
+    }
     let failure = answer.unwrap_err();
     assert_eq!(failure.code, "unsupportedOnPlatform", "{}", failure.message);
     says(&failure.message, &["systemd user manager"]);
@@ -411,6 +422,7 @@ async fn a_dry_run_makes_and_writes_nothing() {
 
 /// Requirement 12.4: also a mere question would start an engine whose socket
 /// systemd holds.
+#[cfg_attr(windows, ignore = "no pipe starts its engine; a distribution does: a_service_is_registered_in_the_engine_of_a_distribution")]
 #[tokio::test]
 async fn an_engine_that_is_off_is_not_started() {
     let bench = Bench::new("a-asleep").await;
@@ -522,8 +534,8 @@ async fn a_dry_run_of_a_build_says_what_only_the_build_tells() {
 
     // As if it had been built once.
     applied(&bench, &file("")).await.unwrap();
-    let mut stored = Definition::parse(Host::Posix, text.as_bytes()).unwrap();
-    folders::resolve(&mut stored, folder.parent().unwrap(), Some(&bench.store.root), System::Linux).unwrap();
+    let mut stored = Definition::parse(wake::host(&bench.store), text.as_bytes()).unwrap();
+    folders::resolve(&mut stored, folder.parent().unwrap(), Some(&bench.store.root), bench.store.system).unwrap();
     stored.set(field("stored.imageId"), &bench.app).unwrap();
     stored.set(field("stored.rootDisk"), "root-7.img").unwrap();
     context.service().set_config(&replace::text(&stored).unwrap()).unwrap();
@@ -1667,7 +1679,10 @@ async fn while_replacing<T>(bench: &Bench, change: &str, meanwhile: impl Future<
     let before = service.config().unwrap();
     bench.engine.app(App { ready_after: None, ..App::default() });
     let mut change = Box::pin(started(bench, change));
-    let begun = until("the new version is registered", async || service.config().unwrap() != before);
+    // It runs too: a container that begins after the next `app` would answer.
+    let begun = until("the new version is registered and runs", async || {
+        service.config().unwrap() != before && bench.container("web").0
+    });
     tokio::select! {
         biased;
         () = begun => {}
