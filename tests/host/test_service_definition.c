@@ -1533,6 +1533,20 @@ static void a_directory_without_a_configuration_is_no_profile(void)
             rmdir(at_home(".hamn/backup")) == 0);
 }
 
+/* A directory of which the volume says nothing for now is no missing one:
+ * whoever removes unused disks would take its disks for unused. */
+static void a_profile_that_cannot_be_looked_at_is_not_left_out(void)
+{
+    struct service_set set;
+    REQUIRE(chmod(at_home(".hamn"), 0600) == 0);
+    int rc = service_set_read(&set, reason);
+    REQUIRE(chmod(at_home(".hamn"), 0700) == 0);
+    REQUIRE(rc == 0 && entry_of(&set, "web") &&
+            entry_of(&set, "web")->state == SERVICE_ENTRY_UNREADABLE &&
+            strcmp(entry_of(&set, "web")->reason, strerror(EACCES)) == 0);
+    service_set_free(&set);
+}
+
 static void a_long_directory_has_no_room_for_sockets(void)
 {
     /* sun_path holds 104 bytes with the NUL; "/vmrun.sock" takes 11. */
@@ -1640,6 +1654,7 @@ static void cases(uint32_t seed)
     the_set_is_what_the_directories_hold();
     a_service_is_one_without_its_kind_too();
     a_directory_without_a_configuration_is_no_profile();
+    a_profile_that_cannot_be_looked_at_is_not_left_out();
     a_long_directory_has_no_room_for_sockets();
     the_registration_lock_excludes_and_can_be_cancelled();
     mutated_files_are_read_or_refused(seed);

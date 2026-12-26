@@ -281,17 +281,21 @@ static int read_entry(const char *name, struct service_entry *entry,
     if (profile_locate(&located) != 0)
         return fail(reason, errno, "%s", strerror(errno));
     struct stat status;
-    /* Every reader refuses a profile behind a link, and a file is none. */
-    if (lstat(located.dir, &status) != 0 || !S_ISDIR(status.st_mode))
+    int unseen = lstat(located.dir, &status) != 0 ? errno : 0;
+    /* Every reader refuses a profile behind a link, and a file is none. What
+     * cannot be looked at now may well be a service. */
+    if (unseen == ENOENT || (!unseen && !S_ISDIR(status.st_mode)))
         return 0;
     snprintf(entry->name, sizeof(entry->name), "%s", name);
     char marker[PROFILE_PATH_CAP + sizeof("/deleted")];
     snprintf(marker, sizeof(marker), "%s/deleted", located.dir);
-    if (lstat(marker, &status) == 0) {
+    if (!unseen && lstat(marker, &status) == 0) {
         entry->state = SERVICE_ENTRY_DELETED;
         *found = 1;
         return 0;
     }
+    if (unseen)
+        errno = unseen;
     enum profile_kind kind;
     char why[SERVICE_REASON_CAP] = "";
     int rc = -1;
