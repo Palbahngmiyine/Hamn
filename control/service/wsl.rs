@@ -137,10 +137,17 @@ impl Windows {
             Err(reason) => return Err(failed(reason.to_string())),
         };
         // What all distributions share is there, and the usual path can be a link to
-        // it. Without an answer the path is what it says.
-        let leads_to = self.inside(&distribution, &["readlink", "-f", &socket]).await;
-        let leads_to = leads_to.ok().filter(|output| output.status.success()).and_then(|output| decode(&output.stdout).ok());
-        if [Some(socket.as_str()), leads_to.as_deref()].into_iter().flatten().any(|path| path.starts_with("/mnt/wsl/")) {
+        // it.
+        let is_shared = |path: &str| path.starts_with("/mnt/wsl/");
+        let mut leads_to = socket.clone();
+        if !is_shared(&socket) {
+            let output = self.inside(&distribution, &["readlink", "-f", &socket]).await;
+            let output = output.map_err(|failure| failed(failure.message))?;
+            leads_to = decode(&output.stdout).ok().filter(|path| output.status.success() && path.starts_with('/')).ok_or_else(|| {
+                failed(format!("it cannot tell where its socket {socket} leads to; try again when the engine is on"))
+            })?;
+        }
+        if is_shared(&leads_to) {
             let refused = not_its_own(&distribution);
             let own = "its dockerd needs another socket outside /mnt/wsl, which all distributions share, and docker there a context for that one";
             let message = format!("{}; when the engine is in {distribution} all the same, {own}", refused.message);

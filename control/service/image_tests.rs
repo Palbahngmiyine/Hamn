@@ -248,6 +248,26 @@ async fn the_next_build_removes_the_secret_of_one_that_was_killed() {
     let _ = fs::remove_dir_all(from.parent().unwrap());
     assert!(!is_left && theirs.exists());
 }
+/// The folder of a user that only begins as those of Hamn do.
+#[test]
+fn a_folder_of_somebody_else_is_no_build_that_was_killed() {
+    let theirs = std::env::temp_dir().join(format!("hamn-build-cache-{}", std::process::id()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&theirs).unwrap();
+    drop(private_files::try_lock(&theirs.join(LOCK)).unwrap().unwrap());
+    let is_taken = Private::left().iter().any(|left| left.folder.0 == theirs);
+    let _ = fs::remove_dir_all(&theirs);
+    assert!(!is_taken);
+}
+#[tokio::test]
+async fn a_secret_is_not_written_into_the_context_of_its_build() {
+    let (here, _wsl) = in_a_distribution("i-inside", &format!("{TAKES}{BUILDS}")).await;
+    let mut source = build(&here.home.path, &["HOME"]);
+    source.build.as_mut().unwrap().context = std::env::temp_dir();
+    let failure = here.choose(&source, &CancellationToken::new()).await.err().expect("it was built");
+    assert_eq!(failure.code, "invalidRequest");
+    assert!(failure.message.contains("set TMP to another folder"), "{}", failure.message);
+    assert!(!here.home.path.join("got").exists());
+}
 /// Windows ends a process about 5 s after its console was closed, whatever it
 /// still does.
 #[tokio::test]

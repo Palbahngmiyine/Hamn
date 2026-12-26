@@ -72,8 +72,15 @@ pub async fn admits(windows: &Windows, store: &Store, name: &str) -> Result<()> 
     if store.system != System::Windows || store.service(name)?.is_registered()? {
         return Ok(());
     }
-    // Without WSL there are none.
-    wsl::name_is_free(name, &windows.distributions().await.unwrap_or_default())
+    let distributions = match windows.distributions().await {
+        // Without WSL there are none.
+        Err(failure) if failure.code == "platformUnavailable" => Vec::new(),
+        distributions => distributions.map_err(|failure| Failure {
+            message: format!("cannot tell whether a WSL distribution is named {name}: {}", failure.message),
+            ..failure
+        })?,
+    };
+    wsl::name_is_free(name, &distributions)
 }
 
 /// How long a run has to end before its distribution does.
@@ -192,6 +199,9 @@ mod tests {
         // Registered before the distribution was installed.
         home.add("ubuntu", TestHome::CONFIG);
         assert_eq!(told("ubuntu").await, Ok(()));
+        // The list breaks off, and what comes after that is not known.
+        wsl.install("Debian\n");
+        assert_eq!(told("debian").await, Err("coreProtocol".into()));
         // No WSL on this computer.
         wsl.fails(true);
         assert_eq!(told("web").await, Ok(()));

@@ -164,6 +164,14 @@ async fn an_engine_that_distributions_share_is_not_picked_by_one_of_them() {
     installed.says(CONTEXT, Ok("unix:///mnt/wsl/shared/docker.sock\n"));
     installed.says("readlink", Err("readlink: not found"));
     assert_eq!(refused().await.message, by_link.message);
+    // It can be a link to there, and nobody knows.
+    installed.says(CONTEXT, Ok("unix:///run/docker.sock\n"));
+    for answer in [Err("readlink: not found"), Ok(""), Ok("\n")] {
+        installed.says("readlink", answer);
+        let unknown = refused().await;
+        assert_eq!(unknown.code, "dockerUnreachable", "{answer:?}");
+        assert!(unknown.message.contains("where its socket /run/docker.sock leads to"), "{}", unknown.message);
+    }
 }
 
 #[tokio::test]

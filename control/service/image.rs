@@ -227,6 +227,13 @@ async fn prepared(
             return Ok((context, dockerfile, Vec::new()));
         }
         let folder = &private.insert(Private::new().map_err(no_folder)?).folder.0;
+        // `COPY . .` would put a secret into the image.
+        let [real, sent] = [folder, &build.context].map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
+        if real.starts_with(sent) {
+            let (folder, context) = (std::env::temp_dir(), build.context.display());
+            let why = format!("the secrets of a build are handed over in the folder for temporary files, {}, and that is in the build context {context}; set TMP to another folder", folder.display());
+            return Err(Failure::new("invalidRequest", why));
+        }
         Ok((context, dockerfile, wsl::secrets(windows, distribution, folder, &secrets).await?))
     };
     let found = tokio::select! {
@@ -281,8 +288,11 @@ impl Private {
     /// Those of processes that were killed.
     fn left() -> Vec<Self> {
         let all = std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten();
+        // A folder of somebody else can begin so too.
+        let is_random = |rest: &str| rest.len() == 32 && rest.bytes().all(|byte| byte.is_ascii_hexdigit());
         let ours = all.filter(|entry| {
-            entry.file_name().to_string_lossy().starts_with(FOLDER) && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            entry.file_name().to_string_lossy().strip_prefix(FOLDER).is_some_and(is_random)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
         });
         ours.filter_map(|entry| {
             let path = entry.path().join(LOCK);
