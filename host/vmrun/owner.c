@@ -209,20 +209,31 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
                           const char *panic_record, vm_owner_panic_fn on_panic,
                           void *context, char **err)
 {
+    return vm_owner_open_filtered_console(owner, serial_log, NULL, panic_record,
+                                          on_panic, context, err);
+}
+
+int vm_owner_open_filtered_console(struct vm_owner *owner,
+                                   const char *serial_log,
+                                   const struct console_filter *filter,
+                                   const char *panic_record,
+                                   vm_owner_panic_fn on_panic, void *context,
+                                   char **err)
+{
     assert(owner->name);
+    int pipe_fds[2] = { -1, -1 };
     int log_fd = open_serial_log(serial_log);
     if (log_fd < 0)
-        return fail(err, "cannot open serial log %s: %s", serial_log,
-                    strerror(errno));
-    int pipe_fds[2];
-    if (console_pipe(pipe_fds, err) != 0) {
-        close(log_fd);
-        return -1;
-    }
-    if (log_begins(owner, err) != 0) {
-        close(log_fd);
-        close(pipe_fds[0]);
-        close(pipe_fds[1]);
+        fail(err, "cannot open serial log %s: %s", serial_log, strerror(errno));
+    if (log_fd < 0 || console_pipe(pipe_fds, err) != 0 ||
+        log_begins(owner, err) != 0) {
+        for (int i = 0; i < 2; i++)
+            if (pipe_fds[i] >= 0)
+                close(pipe_fds[i]);
+        if (log_fd >= 0)
+            close(log_fd);
+        if (filter && filter->next)
+            filter->free(filter->self);
         return -1;
     }
     owner->panic_record = panic_record;
@@ -230,8 +241,8 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
     owner->on_panic = on_panic;
     atomic_store(&owner->panic_armed, 1);
     /* The relay owns its two descriptors from here on, started or not. */
-    if (console_relay_start(pipe_fds[0], log_fd, owner->name, on_console_panic,
-                            log_ended, owner) != 0) {
+    if (console_relay_start(pipe_fds[0], log_fd, owner->name, filter,
+                            on_console_panic, log_ended, owner) != 0) {
         log_ended(owner);
         close(pipe_fds[1]);
         return fail(err, "cannot relay the guest console to %s", serial_log);
@@ -261,7 +272,7 @@ static void close_service_log(struct vm_owner *owner)
     owner->service_log = NULL;
     if (owner->filter.next)
         owner->filter.free(owner->filter.self);
-    owner->filter = (struct vm_owner_filter){ .self = NULL };
+    owner->filter = (struct console_filter){ .self = NULL };
 }
 
 static void service_output_ended(void *context)
@@ -275,7 +286,7 @@ static void service_output_ended(void *context)
 
 int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
                               const char *previous,
-                              const struct vm_owner_filter *filter, char **err)
+                              const struct console_filter *filter, char **err)
 {
     assert(owner->name && !owner->service_log);
     owner->service_log = capped_log_open(path, previous,

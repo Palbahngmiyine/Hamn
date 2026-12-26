@@ -372,7 +372,7 @@ static struct observed relay_stream(const char *log_path, int log_flags,
     struct fd_identity log_end = fd_identity(log_fd);
     struct observed observed = { .ended = dispatch_semaphore_create(0),
                                  .closed = dispatch_semaphore_create(0) };
-    require(console_relay_start(pipe_fds[0], log_fd, "test", on_panic,
+    require(console_relay_start(pipe_fds[0], log_fd, "test", NULL, on_panic,
                                 on_closed, &observed) == 0,
             "the relay must start");
     for (size_t offset = 0; offset < length; offset += piece) {
@@ -477,7 +477,7 @@ static void test_relay_start_failure_closes_both(const char *dir)
         fail("open log");
     struct fd_identity log_end = fd_identity(log_fd);
     struct observed observed = { 0 };
-    require(console_relay_start(-1, log_fd, "test", on_panic, on_closed,
+    require(console_relay_start(-1, log_fd, "test", NULL, on_panic, on_closed,
                                 &observed) == -1,
             "an invalid console descriptor must fail");
     require(!fd_still_open(log_end), "a failed start must close the serial log");

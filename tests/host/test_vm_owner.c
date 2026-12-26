@@ -795,7 +795,7 @@ static void a_filter_has_the_last_word_and_is_freed_once(void)
 {
     static struct counting used, unused;
     static struct vm_owner owner = { .name = "test" }, none = { .name = "no" };
-    struct vm_owner_filter filter = { &used, in_brackets, with_a_last_word,
+    struct console_filter filter = { &used, in_brackets, with_a_last_word,
                                       count_free };
     char *output = at("service.log"), *previous = at("service.log.1");
     char *err = NULL, text[64];

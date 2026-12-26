@@ -37,25 +37,6 @@ typedef void (*vm_owner_panic_fn)(const char *reason, void *context);
 
 struct vm_owner;
 
-/*
- * What changes the output of a service before it is written to its log, such as
- * what hides secrets there. next is called with each piece in order and end
- * after the last; both hand on with write(context, ...) what is to be written,
- * any number of times during the call. free is the last call. All are for one
- * thread at a time, and none may wait: the guest's output waits for them. With
- * next NULL the output is written as it is.
- */
-struct vm_owner_filter {
-    void *self;
-    void (*next)(void *self, const void *bytes, size_t length,
-                 void (*write)(void *context, const void *bytes, size_t length),
-                 void *context);
-    void (*end)(void *self,
-                void (*write)(void *context, const void *bytes, size_t length),
-                void *context);
-    void (*free)(void *self);
-};
-
 /* A panic stage's reason, written once before its event is queued. */
 struct vm_owner_panic {
     struct vm_owner *owner;
@@ -85,7 +66,7 @@ struct vm_owner {
                                 * handled or the owner released */
 
     struct capped_log *service_log; /* its relay's, once that runs */
-    struct vm_owner_filter filter;  /* likewise */
+    struct console_filter filter;  /* likewise */
     dispatch_group_t logs;     /* entered for each console not at its end */
 };
 
@@ -133,6 +114,16 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
                           const char *panic_record, vm_owner_panic_fn on_panic,
                           void *context, char **err);
 
+/* The same through *filter (NULL for none), which only changes what is written
+ * to serial_log. It is copied and taken over in every case: after an error its
+ * free was called. */
+int vm_owner_open_filtered_console(struct vm_owner *owner,
+                                   const char *serial_log,
+                                   const struct console_filter *filter,
+                                   const char *panic_record,
+                                   vm_owner_panic_fn on_panic, void *context,
+                                   char **err);
+
 /*
  * Opens path (vmrun/capped_log.h: appended to, at most
  * VM_OWNER_SERVICE_LOG_CAP bytes, then renamed to previous) and starts the
@@ -144,7 +135,7 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
  */
 int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
                               const char *previous,
-                              const struct vm_owner_filter *filter, char **err);
+                              const struct console_filter *filter, char **err);
 
 /*
  * Calls ended(context) once, on the main queue, when both consoles are at

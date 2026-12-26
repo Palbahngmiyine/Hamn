@@ -252,6 +252,9 @@ vz_vm *fake_vz_vm_create(const vz_vm_spec *spec, vz_state_cb cb, void *ud,
     present->output = fcntl(spec->output_fd, F_DUPFD_CLOEXEC, 3);
     /* A service that prints its secret, and the rest of it at its end. */
     assert(dprintf(present->output, "key=%.9s", SECRET) == 13);
+    /* Root in the guest can print on the console of the kernel too. */
+    assert(dprintf(present->serial, "boot key=%.9s", SECRET) == 18 &&
+           dprintf(present->serial, "%s\n", &SECRET[9]) > 1);
     tell('C', (int)spec->cpus, -1);
     return present;
 }
@@ -1020,6 +1023,7 @@ static void expect_clean(void)
     free(state);
     CHECK(exists("mesh.sock"));
     expect_no_secret("logs/service-run.log");
+    expect_no_secret("logs/serial.log");
     expect_no_secret("service-result.json");
 }
 
@@ -1198,6 +1202,9 @@ static void a_connection_wakes_and_quiet_ends(void)
     expect_outcome(SERVICE_RESULT_READY, SERVICE_REASON_NONE, "", 0);
     char *printed = read_all(at("logs/service.log"));
     CHECK(strcmp(printed, "key=[redacted]\n") == 0);
+    free(printed);
+    printed = read_all(at("logs/serial.log"));
+    CHECK(strcmp(printed, "boot key=[redacted]\n") == 0);
     free(printed);
     CHECK(strcmp(process.seen, "PAICSNDR") == 0 ||
           strcmp(process.seen, "PAICSDNR") == 0);

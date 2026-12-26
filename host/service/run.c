@@ -586,17 +586,23 @@ static void free_redactor(void *redactor)
     service_redactor_free(redactor);
 }
 
+/* Takes *redactor over: the relay that uses it outlives the boot. */
+static struct console_filter redacted(struct service_redactor **redactor)
+{
+    struct console_filter filter = { *redactor, hide_secrets,
+                                     hide_the_last_secrets, free_redactor };
+    *redactor = NULL;
+    return filter;
+}
+
 static int open_logs(struct vm *vm, vz_vm_spec *spec, char **error)
 {
-    spec->serial_fd = vm_owner_open_console(&vm->owner, run.serial_log, NULL,
-                                            guest_panicked, vm, error);
+    const struct console_filter console = redacted(&vm->boot->console_redactor);
+    spec->serial_fd = vm_owner_open_filtered_console(
+        &vm->owner, run.serial_log, &console, NULL, guest_panicked, vm, error);
     if (spec->serial_fd < 0)
         return -1;
-    /* Taken over by the relay, which outlives the boot. */
-    const struct vm_owner_filter filter = { vm->boot->redactor, hide_secrets,
-                                            hide_the_last_secrets,
-                                            free_redactor };
-    vm->boot->redactor = NULL;
+    const struct console_filter filter = redacted(&vm->boot->redactor);
     spec->output_fd = vm_owner_open_service_log(&vm->owner, run.service_log,
                                                 run.previous_log, &filter,
                                                 error);

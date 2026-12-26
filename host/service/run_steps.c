@@ -43,6 +43,7 @@ void service_boot_free(struct service_boot *boot)
     if (boot) {
         free(boot->config);
         service_redactor_free(boot->redactor);
+        service_redactor_free(boot->console_redactor);
     }
     free(boot);
 }
@@ -230,7 +231,8 @@ static int fill_boot(const struct service_steps *steps,
     boot->port = definition->port;
     boot->idle_seconds = definition->idle_seconds;
     boot->redactor = service_redactor_create(&definition->secrets);
-    if (!boot->redactor)
+    boot->console_redactor = service_redactor_create(&definition->secrets);
+    if (!boot->redactor || !boot->console_redactor)
         return fail(reason, "out of memory");
     if (check_address(steps, definition, reason) != 0)
         return -1;
