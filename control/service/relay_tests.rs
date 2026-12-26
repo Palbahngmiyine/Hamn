@@ -321,6 +321,13 @@ async fn a_refused_http_client_is_told_why() {
     run.expect(Event::Closed).await;
     assert_eq!(ask(&mut client).await, "failed\n");
 
+    // Its places can be taken by connections that are over here.
+    let mut client = run.tcp_client().await;
+    helper.expect(OPEN, 2, b"").await;
+    helper.say(REFUSED, 2, &[5]).await;
+    run.expect(Event::Closed).await;
+    assert_eq!(ask(&mut client).await, "busy\n");
+
     let held: Vec<_> = (0..PLACES).map(|_| run.client()).collect();
     let mut client = run.tcp_client().await;
     run.expect(Event::Closed).await;
