@@ -227,7 +227,8 @@ $(INIT_FIXTURE): tests/init_service_fixture.c Makefile
 	$(CC) $(INIT_FLAGS) -static tests/init_service_fixture.c -o $@
 
 # The test's platform stands before these calls and lets them fail on demand.
-INIT_WATCHED := -Wl,--wrap=read -Wl,--wrap=connect -Wl,--wrap=epoll_ctl
+INIT_WATCHED := -Wl,--wrap=read -Wl,--wrap=__read_chk -Wl,--wrap=connect \
+                -Wl,--wrap=epoll_ctl
 
 $(INIT_UNDER_TEST): tests/init_test_platform.c $(INIT_LINUX_SRCS) \
 		$(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
