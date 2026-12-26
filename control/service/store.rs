@@ -1371,8 +1371,9 @@ mod tests {
     #[test]
     fn a_config_that_was_not_written_for_certain_gives_way_to_the_one_before() {
         let home = TestHome::new("half");
+        home.add("web", TestHome::CONFIG);
         let web = home.store.service("web").unwrap();
-        fs::create_dir_all(web.dir()).unwrap();
+        private_files::remove(&web.dir().join(CONFIG)).unwrap();
         let half = |path: &Path, bytes: &[u8]| {
             private_files::replace(path, bytes)?;
             Err(io::Error::other("no space for the folder"))
