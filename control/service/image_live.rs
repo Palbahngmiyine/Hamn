@@ -59,16 +59,16 @@ fn engine(program: &std::ffi::OsStr) -> Engine {
     let socket = std::env::var("HAMN_ENGINE_TEST_SOCKET").expect("HAMN_ENGINE_TEST_SOCKET is not set");
     Engines { program: program.into(), ..Default::default() }.engine(&Place::Unix(socket)).unwrap()
 }
+/// One at a time: both build the same image, and look for tags in the whole engine.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn builds(label: &str, engine: &Engine, windows: &Windows) {
+    let _alone = ALONE.lock().await;
     let home = TestHome::new(label);
     let never = CancellationToken::new();
     let mount = format!("RUN --mount=type=secret,id={IMAGE}");
 
     // The same files give the same image, and the last tag takes it along.
-    // It is of this test alone: the tag of another one beside it would keep it.
-    let own = format!("LABEL of={label}-{}", std::process::id());
-    let good = format!("{mount} test -s /run/secrets/{IMAGE} && test $MODE = fast\n{own}\nCMD [\"/bin/sh\"]");
-    let good = source(&home.path, &good);
+    let good = source(&home.path, &format!("{mount} test -s /run/secrets/{IMAGE} && test $MODE = fast\nCMD [\"/bin/sh\"]"));
     let first = choose(engine, windows, &good, &[], &[], &never, None).await.unwrap();
     let recorded = [Ours { id: first.image.id.clone(), tag: first.temporary.clone().unwrap() }];
     let again = choose(engine, windows, &good, &recorded, &[], &never, None).await.unwrap();
