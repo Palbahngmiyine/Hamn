@@ -24,10 +24,11 @@ use super::{
     probe::{self, Site},
     replace::{self, Before, Went},
     spec::{self, Spec},
-    store::{Holdings, LockName, Place, Service, Store},
+    store::{Holdings, LockName, On, Place, Record, Service, Store},
     switch::{self, Purpose},
     view,
     wake::{self, Context},
+    wsl,
 };
 use crate::{
     build_text::patterns,
@@ -68,11 +69,34 @@ pub async fn apply(
     let service = context.service();
     let mut hidden = switch::secrets_of(service);
     hidden.extend(given(&context.store, &request.definition));
-    let answer = applied(context, openers, request, &hidden, cancel, events).await;
+    let mut remarks = Vec::new();
+    let answer = applied(context, openers, request, &hidden, cancel, events, &mut remarks).await;
     // This process may end now, and nobody else knows of them.
     let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
     hidden.extend(switch::secrets_of(service));
-    switch::cleaned(answer.map_err(|failure| at("definition", failure)), &hidden)
+    let answer = match answer {
+        Ok(mut answer) => {
+            warn(&mut answer, remarks);
+            Ok(answer)
+        }
+        Err(failure) => {
+            let mut failure = at("definition", failure);
+            switch::warn(&mut failure, remarks);
+            Err(failure)
+        }
+    };
+    switch::cleaned(answer, &hidden)
+}
+/// To the `warnings` of an answer, which has none when there is nothing to tell.
+pub fn warn(answer: &mut Value, more: Vec<String>) {
+    if more.is_empty() {
+        return;
+    }
+    let more = more.into_iter().map(Value::from);
+    match answer["warnings"].as_array_mut() {
+        Some(warnings) => warnings.extend(more),
+        None => answer["warnings"] = more.collect(),
+    }
 }
 /// The values that this environment has for the secrets of a definition file.
 fn given(store: &Store, text: &[u8]) -> Vec<Vec<u8>> {
@@ -89,6 +113,7 @@ async fn applied(
     hidden: &[Vec<u8>],
     cancel: &CancellationToken,
     events: Option<&Events>,
+    remarks: &mut Vec<String>,
 ) -> Result<Value> {
     let (store, service) = (&context.store, context.service());
     let mut next = Definition::parse(wake::host(store), &request.definition).map_err(invalid)?;
@@ -111,24 +136,35 @@ async fn applied(
     fits_beside(store, &next)?;
     if next.number(field("atLogin")) == Some(1) {
         let recorded = service.recorded()?.and_then(|holdings| holdings.opener);
-        openers.choose(store, recorded).await?.can_open(service.name, true)?;
+        openers.choose(store, recorded).await?.can_open(service, true)?;
     }
     let settings = request.start.then(admission::settings).transpose()?;
 
-    let place = chosen(store.system)?;
-    // Requirement 12.4.
-    if context.engines.would_start(&place).await? {
-        return Err(Failure::new(
-            "dockerUnreachable",
-            format!("the Docker Engine at {place} is off, and vm apply does not start it; start it first, for example with docker version"),
-        ));
+    // Of one that runs `admission::look` counts what it gives back.
+    if settings.is_some() && !request.dry_run && matches!(service.read::<On>(Record::On), Ok(None)) {
+        let judged = admission::first_look(&context.engines.windows, service, &spec::spec(&next)?, Some(0))?;
+        judged.map_err(|refusal| {
+            let message =
+                format!("service {} was not started, and nothing was changed: {}", context.name, admission::sentence(&refusal));
+            at("stop", Failure { details: Some(refusal), ..Failure::new("admissionRefused", message) })
+        })?;
     }
+    let profile = next.string(field("image.profile")).unwrap_or("default").to_owned();
+    let place = tokio::select! {
+        place = engine_of(context, &profile, !request.dry_run, remarks) => place?,
+        () = cancel.cancelled() => return Err(Failure::new("cancelled", "cancelled, and the service was not changed")),
+    };
     let engine = context.engines.engine(&place)?;
     let described = engine.describe().await.map_err(|fault| fault.failure("ask the engine what it is"))?;
+    if let Place::Wsl { distribution, .. } = &place
+        && described.info.is_docker_desktop
+    {
+        return Err(wsl::not_its_own(distribution));
+    }
     if !described.info.abilities.memory {
         return Err(Failure::new("operationFailed", NoMemoryLimit));
     }
-    let moves = !same_engine(context, &place, &described.id).await?;
+    let moves = !same_engine(context, (&place, &engine), &described.id, remarks).await?;
     let size_gib = next.number(field("data.sizeGiB"));
     if !moves {
         fits_volume(service, &present, size_gib)?;
@@ -155,7 +191,7 @@ async fn applied(
         stopped(context, openers).await?;
     }
     let recorded = built_images(store, &context.name, &described.id)?;
-    let chosen = image::choose(&engine, &source, &recorded, hidden, cancel, events).await?;
+    let chosen = image::choose(&engine, &context.engines.windows, &source, &recorded, hidden, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: hidden.to_vec() };
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();
@@ -164,6 +200,7 @@ async fn applied(
         Err(failure) => Err(at("convert", failure)),
     };
     let Told { mut warnings, mut left, .. } = told;
+    left.extend(chosen.stays.clone());
     if let Some(temporary) = &chosen.temporary {
         // Somebody can have given it to another image since then.
         left.extend(image::forget(&engine, temporary, |id| chosen.is_ours && id == chosen.image.id).await);
@@ -354,6 +391,30 @@ fn fits_volume(service: Service<'_>, present: &Present, size_gib: Option<u32>) -
         _ => Ok(()),
     }
 }
+/// The engine that this `image.profile` means, which listens then: on Windows it can
+/// be that of a distribution (requirement 15.2). `may_start`: one that is off is
+/// started, and `remarks` says so.
+async fn engine_of(
+    context: &Context,
+    profile: &str,
+    may_start: bool,
+    remarks: &mut Vec<String>,
+) -> Result<Place> {
+    if context.store.system == System::Linux {
+        let place = chosen(System::Linux)?;
+        // Requirement 12.4.
+        if context.engines.would_start(&place).await? {
+            return Err(Failure::new(
+                "dockerUnreachable",
+                format!("the Docker Engine at {place} is off, and vm apply does not start it; start it first, for example with docker version"),
+            ));
+        }
+        return Ok(place);
+    }
+    let picked = context.engines.windows.pick(profile, may_start, remarks).await?;
+    wake::listens(&context.engines, &picked.place, picked.was_off).await?;
+    Ok(picked.place)
+}
 /// The engine that Docker's own command uses here.
 pub fn chosen(system: System) -> Result<Place> {
     let platform = match system {
@@ -394,11 +455,39 @@ fn not_stopped(name: &str) -> Failure {
 /// Requirement 13.17: a service that is not deleted is refused, with both
 /// addresses, unless the recorded engine is reached and has neither a container
 /// nor the volume of it.
-async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Result<bool> {
+async fn same_engine(
+    context: &Context,
+    (wanted, engine): (&Place, &Engine),
+    engine_id: &str,
+    remarks: &mut Vec<String>,
+) -> Result<bool> {
     let service = context.service();
-    let Some(holdings) = service.holdings()?.filter(|holdings| holdings.engine_id != engine_id) else {
-        return Ok(true);
-    };
+    let Some(holdings) = service.holdings()? else { return Ok(true) };
+    let is_gone = context.engines.windows.is_gone(&holdings.place);
+    if holdings.engine_id == engine_id {
+        // An imported copy of a distribution has the ID of the first, and data of
+        // its own. The first can be gone since: then this is it under another name.
+        let is_copy = matches!(
+            (&holdings.place, wanted),
+            (Place::Wsl { distribution, .. }, Place::Wsl { distribution: other, .. }) if !distribution.eq_ignore_ascii_case(other)
+        );
+        if !is_copy {
+            return Ok(true);
+        }
+        if is_gone.await? {
+            // The container of the record has gone along with a new name. The other
+            // one of two copies has its own, or none.
+            let mut is_there = holdings.containers.is_empty() && holdings.volume.is_none();
+            for made in holdings.containers.values() {
+                let found = engine.container(&made.id).await;
+                is_there |= found.map_err(|fault| fault.failure("look for the container of the service"))?.is_some();
+            }
+            if !is_there {
+                remarks.push(not_the_same(&context.name, &holdings.place, wanted));
+            }
+            return Ok(true);
+        }
+    }
     if service.is_deleted()? && holdings.containers.is_empty() && holdings.network_id.is_none() {
         return Ok(false);
     }
@@ -413,6 +502,22 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
             ),
         )
     };
+    // Requirement 15.11: only a reset or a delete may start it.
+    if let Place::Wsl { distribution, .. } = &holdings.place {
+        let told = |failure: Failure| refused(failure.message);
+        if context.engines.windows.is_gone(&holdings.place).await.map_err(told)? {
+            return Err(Failure::new(
+                "conflict",
+                format!(
+                    "service {0} was registered in the distribution {distribution}, which is gone, and so are its container and data unless it has another name now; use vm delete --profile {0} first",
+                    context.name
+                ),
+            ));
+        }
+        if context.engines.is_off(&holdings.place).await.map_err(told)? {
+            return Err(refused(format!("the distribution {distribution} is off, so that nobody can look for its container and data")));
+        }
+    }
     // Requirement 12.4, as for the engine that is chosen.
     if context.engines.would_start(&holdings.place).await.map_err(|failure| refused(failure.message))? {
         return Err(refused(format!(
@@ -428,6 +533,16 @@ async fn same_engine(context: &Context, wanted: &Place, engine_id: &str) -> Resu
         return Err(refused("its container or its data is there".into()));
     }
     Ok(false)
+}
+fn not_the_same(service: &str, first: &Place, wanted: &Place) -> String {
+    let named = |place: &Place| match place {
+        Place::Wsl { distribution, .. } => format!("the distribution {distribution}"),
+        place => Reach::Place(place.clone()).to_string(),
+    };
+    let (first, wanted) = (named(first), named(wanted));
+    format!(
+        "{first}, where service {service} was registered, is gone, and nothing shows that {wanted} is the same one under another name: the service goes on with what {wanted} has of it, and if they are two, what was written in {first} since the copy was made is gone"
+    )
 }
 /// What Hamn built for the services of this home in this engine. Records that
 /// cannot be read tell of none, and then the image stays.
@@ -576,7 +691,7 @@ impl Work<'_> {
         let replaces = !is_new && !moves && self.settings.is_some() && (change != Change::Same || is_left);
         let mut started = None;
         let changed = if is_new || moves {
-            self.register(first, was.as_ref(), &next, told).await.map(|()| None)
+            self.register(first, was.as_ref(), moves, &next, told).await.map(|()| None)
         } else {
             let changed = self.reconfigure(first.place, &next, definition, replaces, &registration, told).await;
             changed.map_err(|failure| self.with_volume(failure, was.as_ref()))
@@ -653,11 +768,12 @@ impl Work<'_> {
 
     /// A new service, from its tag to its config.yaml, or one that moves to this
     /// engine, stopped. The lifecycle lock is held throughout: nothing can wake
-    /// it before. `was`: its holdings until now.
+    /// it before. `was`: its holdings until now; `moves`: they are elsewhere.
     async fn register(
         &self,
         first: Holdings,
         was: Option<&Holdings>,
+        moves: bool,
         next: &Next,
         told: &mut Told,
     ) -> Result<()> {
@@ -665,7 +781,7 @@ impl Work<'_> {
         let had_folder = service.dir().is_dir();
         let _lifecycle =
             context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), self.cancel).await?;
-        let elsewhere = was.filter(|was| was.engine_id != first.engine_id);
+        let elsewhere = was.filter(|_| moves);
         let is_replaced = elsewhere.is_some_and(|other| other.place == first.place);
         if elsewhere.is_some() && service.is_registered()? {
             stopped(context, self.openers).await?;
@@ -725,15 +841,30 @@ impl Work<'_> {
             if let Some(elsewhere) = elsewhere.filter(|other| next.was_deleted && other.volume.is_some()) {
                 let (name, volume) = (service.name, service.names().name(&Object::Volume));
                 let place = Reach::Place(elsewhere.place.clone());
+                let has_found = next.size_gib.is_some() && !told.has_new_volume;
                 told.warnings.extend(if !is_replaced {
-                    Some(format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"))
+                    Some(match context.engines.windows.is_gone(&elsewhere.place).await {
+                        Ok(true) => {
+                            let gone = format!("the data of service {name} are gone with the distribution of {place}, unless that has another name now");
+                            if has_found {
+                                format!("{gone}: whether they are in the volume that the service uses now is not known")
+                            } else {
+                                format!("{gone}, and the service begins without them")
+                            }
+                        }
+                        Ok(false) => format!("the data of service {name} was not moved: volume {volume} stays in {place}, and vm delete --purge does not remove it there"),
+                        Err(failure) => format!(
+                            "the data of service {name} was not moved: volume {volume} may be in {place}, and vm delete --purge does not remove it there; whether its distribution is still installed is not known: {}",
+                            failure.message
+                        ),
+                    })
                 } else if next.size_gib.is_none() {
                     Some(format!("{place} is another engine than before vm delete: the earlier data of service {name} were in volume {volume} of the first one, and whether this one has it was not looked for, since the definition has no data"))
-                } else if told.has_new_volume {
-                    Some(format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one"))
-                } else {
+                } else if has_found {
                     // `make` has said that the volume was there: only the ID differs.
                     None
+                } else {
+                    Some(format!("{place} is another engine than before vm delete and does not have the earlier data of service {name}: they were in volume {volume} of the first one"))
                 });
             }
             return Ok(());
@@ -929,7 +1060,8 @@ impl Work<'_> {
                 service.name
             ));
         }
-        if !site.kernel.here {
+        // On Windows that is so of every engine.
+        if !site.kernel.here && service.store.system == System::Linux {
             warnings.push(
                 "the Docker Engine does not run on the kernel of this computer, but in a VM or on another one; its memory is what counts".into(),
             );

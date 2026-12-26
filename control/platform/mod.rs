@@ -13,9 +13,9 @@ mod linux;
 mod macos;
 mod policy;
 #[cfg(windows)]
-mod windows;
+pub mod windows;
 // Pure wsl.exe output parsing, compiled and tested on every OS (T4 fills it).
-mod wsl_parse;
+pub mod wsl_parse;
 
 #[cfg(target_os = "linux")]
 use linux as backend;
@@ -87,16 +87,28 @@ pub fn offers_services() -> bool {
 }
 
 /// Whether `profile` is a service (kind Service) of this user among the
-/// profiles of macOS, as far as its configuration can be read. Elsewhere no
-/// profile is a Docker VM, so nothing has to be told apart: `false`.
+/// profiles of macOS, as far as its configuration can be read, or a service
+/// and no distribution on Windows. On Linux there is nothing to tell apart:
+/// `false`.
 pub fn is_service_profile(profile: &str) -> bool {
     #[cfg(target_os = "macos")]
     return macos::is_service_profile(profile);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return windows::is_service_profile(profile);
+    #[cfg(target_os = "linux")]
     {
         let _ = profile;
         false
     }
+}
+
+/// Without a home folder, as in some containers, there can be no service, and
+/// a list of them is empty rather than a failure.
+#[cfg(not(target_os = "macos"))]
+pub fn has_home(home: Option<&std::ffi::OsStr>) -> bool {
+    home.map(std::path::Path::new).is_some_and(|home| {
+        home.is_absolute() && !matches!(home.metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Resolve the home for preferences and kubeconfig. Keep Unix HOME semantics.

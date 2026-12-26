@@ -6,12 +6,23 @@ use serde_json::{Value, json};
 const LONG_ABOUT: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on macOS: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it.\nvm stop keeps the disks and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.";
 /// The `vm` operations of Linux are those of a service.
 const LONG_ABOUT_LINUX: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on Linux: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it. A service is a container of this computer's Docker Engine; Hamn manages no VM here.\nvm stop keeps the contents and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the data volume and settings of a service, not its container. vm delete --purge permanently deletes one service with its data volume. vm delete --forget removes what Hamn keeps of a service whose Docker Engine is gone. vm reset permanently deletes every file outside the data volume.\nvm start refuses a service that the memory of this computer cannot take; HAMN_ADMISSION_MEMORY_RESERVE_MIB keeps some of it free.";
+const LONG_ABOUT_WINDOWS: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on Windows: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it. A service is a container of a Docker Engine: image.profile default is that of Windows, and the name of a WSL 2 distribution is that of the engine in it. vm list, status, start and stop are also for the WSL distributions; a name that a service has means the service.\nvm stop keeps the contents and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the data volume and settings of a service, not its container. vm delete --purge permanently deletes one service with its data volume. vm delete --forget removes what Hamn keeps of a service whose Docker Engine is gone. vm reset permanently deletes every file outside the data volume.\nvm start refuses a service that the memory of this computer cannot take; HAMN_ADMISSION_MEMORY_RESERVE_MIB keeps some of it free.";
 fn long_about(platform: Platform) -> &'static str {
-    if platform == Platform::LinuxHost { LONG_ABOUT_LINUX } else { LONG_ABOUT }
+    match platform {
+        Platform::MacVm => LONG_ABOUT,
+        Platform::LinuxHost => LONG_ABOUT_LINUX,
+        Platform::Wsl => LONG_ABOUT_WINDOWS,
+    }
 }
-/// The help of an argument that means only a service on Linux.
-fn help(linux: &'static str, others: &'static str) -> &'static str {
-    if CURRENT == Platform::LinuxHost { linux } else { others }
+/// The help of an argument that means only a service outside of macOS.
+fn help(container: &'static str, macos: &'static str) -> &'static str {
+    if CURRENT == Platform::MacVm { macos } else { container }
+}
+fn profile_help() -> &'static str {
+    if CURRENT == Platform::Wsl {
+        return "Name of the service or WSL distribution: the name in vm list";
+    }
+    help("Name of the service: the name in vm list", "Name of the VM, a Docker VM or a service: the name in vm list")
 }
 
 #[derive(Clone, Debug, Default, Parser, Serialize, Deserialize)]
@@ -30,7 +41,7 @@ pub struct Request {
     pub headless: bool,
     #[arg(num_args = 1..=4, help = "The operation, such as vm status; docker and k8s operations take the name of the resource after it")]
     pub words: Vec<String>,
-    #[arg(long, help = help("Name of the service: the name in vm list", "Name of the VM, a Docker VM or a service: the name in vm list"))]
+    #[arg(long, help = profile_help())]
     pub profile: Option<String>,
     #[cfg_attr(target_os = "macos", arg(skip))]
     #[cfg_attr(not(target_os = "macos"), arg(long, help = "Target the Docker Engine at DOCKER_HOST or the OS default endpoint"))]
@@ -315,7 +326,7 @@ impl Request {
     /// that on a Docker VM.
     pub fn service_impact(&self, platform: Platform) -> Option<&'static str> {
         let operation = self.operation();
-        if platform == Platform::LinuxHost {
+        if platform != Platform::MacVm {
             return Some(match operation.as_str() {
                 "vm apply" if self.start => "Build or find the image, then replace the service with this version and start it. The running version answers until then; at the replacement its open connections end. If the new version does not answer, the previous settings and container come back, and what the new one wrote to the data volume stays. If the image, rootGiB, command, args, connects, env, secretEnv or the place of the data is another one, the container is replaced: every file written outside the data volume is lost. The values of env and secretEnv can be read with docker inspect.",
                 "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker Engine of this computer builds or finds the image and must run. If the image, rootGiB, command, args, connects, env, secretEnv or the place of the data is another one, the container is replaced: every file written outside the data volume is lost. The values of env and secretEnv can be read with docker inspect. Without --start the service is not started, and a running one is refused; with --start a running one is replaced.",
@@ -326,6 +337,7 @@ impl Request {
                 "vm delete" if self.forget => "Close the address of the service and permanently delete its settings, stored secrets, logs and records, without asking the Docker Engine. Its open connections end. If that engine is still there, the container may go on running, and it, its network and its data volume stay; the answer names them.",
                 "vm delete" => "Stop the service and remove it from active listings, with its container: every file written outside the data volume is lost. Its open connections end. Its data volume and settings are kept, and vm apply brings it back.",
                 "vm reset" => "Stop the service and replace its container with a new one of its image: every file written outside the data volume is lost. Its open connections end. Its data volume and settings are kept.",
+                "vm list" if platform == Platform::Wsl => "List the services, and the installed WSL distributions with their versions. The address of a service that was removed without vm delete is closed first; nothing else changes.",
                 "vm list" => "List the services. The address of one that was removed without vm delete is closed first; nothing else changes.",
                 _ => return None,
             });
@@ -344,13 +356,14 @@ impl Request {
     }
     pub(crate) fn impact_for(&self, platform: Platform) -> String {
         use Platform::*;
-        if platform == LinuxHost && let Some(impact) = self.service_impact(platform) {
+        // What a distribution has too, `service_impact` says of a service.
+        let of_both = platform == Wsl && matches!(self.operation().as_str(), "vm start" | "vm stop" | "vm status");
+        if platform != MacVm && !of_both && let Some(impact) = self.service_impact(platform) {
             return impact.into();
         }
         match (platform, self.operation().as_str()) {
-            (Wsl, "vm list") => return "List installed WSL distributions and their versions.".into(),
             (Wsl, "vm start") => return "Start the WSL 2 distribution and leave a sleep process running until it stops.".into(),
-            (Wsl, "vm stop") => return "Terminate the selected WSL 2 distribution and all processes in it.".into(),
+            (Wsl, "vm stop") => return "Terminate the selected WSL 2 distribution and all processes in it. Services that run in it are stopped first, and stay off until the next connection or vm start.".into(),
             _ => {}
         }
         match self.operation().as_str() {
@@ -766,7 +779,25 @@ mod platform {
         assert!(forget.impact_for(LinuxHost).contains("without asking the Docker Engine"));
         // What Linux refuses, and other systems, keep their words.
         assert_eq!(impact("vm create", LinuxHost), impact("vm create", MacVm));
-        assert_eq!(impact("vm stop", Wsl), "Terminate the selected WSL 2 distribution and all processes in it.");
+    }
+
+    /// Requirements 15.4 and 15.9.
+    #[test]
+    fn windows_says_whom_an_operation_is_for() {
+        for operation in ["vm apply", "vm logs", "vm delete", "vm reset"] {
+            assert_eq!(impact(operation, Wsl), impact(operation, LinuxHost), "{operation}");
+        }
+        for (operation, distribution, service) in [
+            ("vm start", "leave a sleep process running", "open its address"),
+            ("vm stop", "stopped first, and stay off", "Its container, data volume and settings are kept"),
+        ] {
+            let request = Request { words: operation.split(' ').map(Into::into).collect(), ..Default::default() };
+            assert!(request.impact_on(Wsl).contains(distribution) && request.impact_on(Wsl).contains("WSL 2 distribution"));
+            let of_service = Request { service: true, ..request };
+            assert!(of_service.impact_on(Wsl).contains(service) && !of_service.impact_on(Wsl).contains("WSL"));
+        }
+        assert!(impact("vm list", Wsl).contains("the services, and the installed WSL distributions"));
+        assert!(!impact("vm list", LinuxHost).contains("WSL"));
     }
 
     /// Requirement 13.28.
@@ -782,7 +813,9 @@ mod platform {
             ..Default::default()
         };
         let delete = request("vm delete");
-        delete.validate_for(LinuxHost).unwrap();
+        for os in [LinuxHost, Wsl] {
+            delete.validate_for(os).unwrap();
+        }
         assert!(delete.validate_for(MacVm).unwrap_err().message.contains("only supported for vm delete"));
         assert!(request("vm stop").validate_for(LinuxHost).unwrap_err().message.contains("only supported for vm delete"));
         let both = Request { purge: true, ..delete.clone() };
@@ -796,9 +829,10 @@ mod platform {
         let place = |text: &str| help.find(text).unwrap_or_else(|| panic!("no {text}: {help}"));
         assert!(place("vm schema") < place("--start --yes") && place("--start --yes") < place("vm delete"));
         assert!(!help.contains("Docker VM") && !help.contains("system uninstall"), "{help}");
-        for os in [MacVm, Wsl] {
-            assert_eq!(long_about(os), LONG_ABOUT);
-        }
+        let windows = long_about(Wsl);
+        assert!(windows.contains("as a service on Windows") && windows.contains("a name that a service has means the service"));
+        assert!(!windows.contains("Linux") && !windows.contains("Docker VM") && !help.contains("WSL"));
+        assert_eq!(long_about(MacVm), LONG_ABOUT);
     }
 }
 

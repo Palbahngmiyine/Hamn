@@ -1337,7 +1337,9 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                     match key.code {
                         KeyCode::Char('y') if tui_state::confirmation_visible(state.pending.as_ref().unwrap(), terminal.get_frame().area()) => {
                             let request = state.pending.take().unwrap();
-                            if mutation_job.mutation.is_none() {
+                            if let Err(error) = tui_state::still_confirmed(&request, CURRENT, crate::platform::is_service_profile) {
+                                state.fail(error);
+                            } else if mutation_job.mutation.is_none() {
                                 state.operation_log.clear();
                                 state.operation_status = format!("{} in progress; ! shows logs", request.operation());
                                 mutation_job.start(request, &mut state);

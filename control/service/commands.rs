@@ -3,23 +3,26 @@
 //! CLI or TUI. The order of locks inside a start or an end is `switch`'s.
 use super::{
     address::Openers,
-    admission, apply,
-    engine::{Engine, Engines},
+    admission, apply, distributions,
+    engine::{Engine, Engines, Reach},
     mesh::Mesh,
     objects, output,
     policy::{
         self, Definition, Error, Host, TEXT_CAP,
         identity::{Number, Object},
+        system::System,
     },
     replace,
     spec::{Spec, secrets},
-    store::{LockName, Place, Record, Replacement, Service, Store},
+    store::{Holdings, LockName, Place, Record, Replacement, Service, Store},
     switch::{self, Purpose},
     wake::{self, Context},
+    wsl,
 };
 use crate::{
     build_text::patterns,
     model::{Failure, Request, Result},
+    platform::wsl_parse::Distro,
     stream::Events,
 };
 use serde_json::{Value, json};
@@ -107,7 +110,11 @@ async fn obey(
     };
     if operation == "vm apply" {
         let (request, name) = registration(request, until).map_err(|failure| apply::at("definition", failure))?;
-        return apply::apply(&context(&name)?, openers, request, cancel, events.as_ref()).await;
+        let admitted = distributions::admits(&engines.windows, &store, &name).await;
+        admitted.map_err(|failure| apply::at("definition", failure))?;
+        let context = context(&name)?;
+        let answer = apply::apply(&context, openers, request, cancel, events.as_ref()).await;
+        return told_namesake(&context, wsl::beside, answer).await;
     }
     let name = request.profile.as_deref().ok_or_else(|| Failure::new("invalidRequest", "--profile is required"))?;
     let context = context(name)?;
@@ -118,7 +125,7 @@ async fn obey(
     if !there {
         return match operation.as_str() {
             "vm delete" if request.purge => absent(&context).await,
-            "vm delete" if !request.forget => Ok(json!({"deleted": true})),
+            "vm delete" if !request.forget => nothing_to_delete(&context).await,
             "vm reset" | "vm start" if service.is_deleted()? => Err(Failure::new(
                 "notFound",
                 format!("service {name} is deleted; vm apply with its definition brings it back, with its data volume"),
@@ -137,13 +144,27 @@ async fn obey(
         "vm start" => start(&context, openers, cancel).await,
         "vm stop" => stop(&context, openers, cancel).await,
         "vm reset" => reset(&context, openers, cancel).await,
-        "vm delete" if request.forget => forget(&context, openers, cancel).await,
-        "vm delete" => delete(&context, openers, request.purge, cancel).await,
-        "vm logs" => logs(service, request.tail as usize),
+        "vm delete" => {
+            let deleted = match request.forget {
+                true => forget(&context, openers, cancel).await,
+                false => delete(&context, openers, request.purge, cancel).await,
+            };
+            told_namesake(&context, wsl::after, deleted).await
+        }
+        "vm logs" => told_namesake(&context, wsl::beside, logs(service, request.tail as usize)).await,
         _ => Err(Failure::new("unsupportedOperation", format!("{operation} is not for a service in a container engine"))),
     };
     secrets.extend(switch::secrets_of(service));
     switch::cleaned(answer, &secrets)
+}
+/// Requirement 15.4, for an answer that has no row of `vm status` in it.
+async fn told_namesake(context: &Context, tell: fn(&Distro) -> String, answer: Result<Value>) -> Result<Value> {
+    let mut answer = answer?;
+    if context.store.system == System::Windows {
+        let named = context.engines.windows.beside(&context.name, Instant::now() + Duration::from_secs(3)).await;
+        apply::warn(&mut answer, named.as_ref().map(tell).into_iter().collect());
+    }
+    Ok(answer)
 }
 /// Without the values of `secretEnv` (requirement 12.13), so that they have to be
 /// known. What it hides, its refusal and the code of that are those of
@@ -196,6 +217,8 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
         return Err(invalid(format!("{file} is the definition of service {name}, and --profile names another one")));
     }
     let folder = path.parent().unwrap_or(&path).to_owned();
+    // The form of a resolved path there takes no `/` and no `..` after it.
+    let folder = if cfg!(windows) { wsl::plain(&folder).map_or(folder, Into::into) } else { folder };
     Ok((apply::Request { definition, folder, dry_run: request.dry_run, start: request.start, until }, name))
 }
 
@@ -216,7 +239,8 @@ async fn settled(context: &Context, cancel: &CancellationToken) {
             return Ok(());
         }
         let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
-        if service.settle()?.is_none() {
+        // The next registration sweeps as well.
+        if service.settle()?.is_none() && !wake::distribution_is_off(context).await {
             let mut left = Vec::new();
             let swept = objects::sweep(&wake::reach(context).await?.0, service, None, &mut left).await;
             left.iter().for_each(|text| switch::report(service, text));
@@ -265,13 +289,33 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
     }
     let present = service.spec()?.ok_or_else(|| switch::missing(&context.name))?;
     let mut left = Vec::new();
-    // One that is not reached is told by `switch::end`, with the address closed.
-    if let Ok((engine, _)) = wake::reach(context).await {
-        can_be_made(&engine, service, &present).await?;
+    let is_on = async {
+        let Some(Holdings { place, .. }) = service.holdings()? else { return Ok(()) };
+        if context.engines.windows.is_gone(&place).await? {
+            let again = format!("use vm delete --profile {}, and then vm apply to begin again", context.name);
+            return Err(Failure::new("notFound", format!("{}; {again}", gone_with(context, &place, RENAMED).await.0)));
+        }
+        left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
+        Result::Ok(())
+    }
+    .await;
+    if let Err(failure) = &is_on
+        && failure.code == "cancelled"
+    {
+        return Err(failure.clone());
+    }
+    // One that is not reached is told with the address closed.
+    if is_on.is_ok()
+        && let Ok((engine, _)) = wake::reach(context).await
+        && let Err(mut failure) = can_be_made(&engine, service, &present).await
+    {
+        switch::warn(&mut failure, left);
+        return Err(failure);
     }
     switch::note(service, "vm reset", "stopping")?;
     let done = async {
         let _lifecycle = switch::end(context, openers, cancel).await?;
+        is_on?;
         let made = made_anew(context, &present, &mut left, cancel).await;
         // The lock is not given back before: a probe has the name of the next one.
         let _ = tokio::time::timeout(Duration::from_secs(20), wake::made(context)).await;
@@ -284,10 +328,23 @@ pub async fn reset(context: &Context, openers: &Openers, cancel: &CancellationTo
         return Err(failure);
     }
     let mut row = super::view::status(context, openers, None).await?;
-    if let Some(warnings) = row["warnings"].as_array_mut() {
-        warnings.extend(left.into_iter().map(Value::from));
-    }
+    apply::warn(&mut row, left);
     Ok(row)
+}
+/// For `gone_with`, while the records are kept.
+const RENAMED: &str = "vm apply with its name as image.profile goes on with them";
+/// Requirement 15.11, and whether everything is known to be gone. A distribution
+/// that was renamed, or imported under another name, still has it, and WSL tells no
+/// more than the names. `renamed`: what becomes of it then.
+async fn gone_with(context: &Context, place: &Place, renamed: &str) -> (String, bool) {
+    let place = Reach::Place(place.clone());
+    let gone = format!("{place} is gone with its distribution, and so are the container and the data of service {}", context.name);
+    let others = match context.engines.windows.distributions().await {
+        Ok(others) if others.is_empty() => return (gone, true),
+        Ok(others) => others.into_iter().map(|other| other.name).collect::<Vec<_>>().join(", "),
+        Err(failure) => format!("not known: {}", failure.message),
+    };
+    (format!("{gone}, unless the distribution has another name now, which was not looked for: then {renamed} (installed: {others})"), false)
 }
 /// Lifecycle lock held and nothing on. `left`: as from `objects::sweep`.
 async fn made_anew(
@@ -355,11 +412,30 @@ pub async fn delete(
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
         switch::report(service, &failure.message);
     }
-    let mut left = Vec::new();
+    let (mut left, mut is_purged) = (Vec::new(), true);
     let done = async {
         let ready = async {
             let lifecycle = switch::end(context, openers, cancel).await?;
-            let engine = if service.holdings()?.is_some() { Some(wake::reach(context).await?.0) } else { None };
+            // A distribution that was off had nobody to ask.
+            let engine = match service.holdings()? {
+                Some(Holdings { place, volume, .. }) if context.engines.windows.is_gone(&place).await? => {
+                    // A registration makes a container of its own, also there.
+                    let renamed = if volume.is_some() {
+                        "vm apply with its name as image.profile goes on with the data volume, but the old container is there only until then: vm apply removes it with the files that are only in it"
+                    } else {
+                        "the old container is there until vm apply with its name as image.profile removes it with the files that are only in it"
+                    };
+                    let (told, is_all) = gone_with(context, &place, renamed).await;
+                    left.push(told);
+                    is_purged = is_all;
+                    None
+                }
+                Some(Holdings { place, .. }) => {
+                    left.extend(wake::turned_on(&context.engines, &place, cancel).await?);
+                    Some(wake::reach(context).await?.0)
+                }
+                None => None,
+            };
             Ok((lifecycle, engine))
         };
         let (lifecycle, engine) = ready.await.map_err(|failure: Failure| {
@@ -371,9 +447,18 @@ pub async fn delete(
             Failure { message, ..failure }
         })?;
         service.set_deleted(true)?;
-        if let Some(engine) = engine {
-            objects::remove_all(&engine, service, purge, &mut left).await?;
-            wake::forget_helper(context, &engine).await;
+        match engine {
+            Some(engine) => {
+                objects::remove_all(&engine, service, purge, &mut left).await?;
+                wake::forget_helper(context, &engine).await;
+            }
+            None if service.holdings()?.is_some() => {
+                service.update_holdings(|holdings| {
+                    holdings.containers.clear();
+                    (holdings.network_id, holdings.volume) = (None, None);
+                })?;
+            }
+            None => {}
         }
         service.forget_run()?;
         if purge {
@@ -388,10 +473,8 @@ pub async fn delete(
         return Err(failure);
     }
     let mut answer =
-        if purge { json!({"deleted": true, "purged": true, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
-    if !left.is_empty() {
-        answer["warnings"] = json!(left);
-    }
+        if purge { json!({"deleted": true, "purged": is_purged, "alreadyAbsent": false}) } else { json!({"deleted": true}) };
+    apply::warn(&mut answer, left);
     Ok(answer)
 }
 /// Whether there is no folder of it. An empty one is what a `vm delete --forget`
@@ -403,26 +486,54 @@ fn is_gone(service: Service<'_>) -> bool {
 /// `vm delete --purge` of a service without a folder. After a `vm delete
 /// --forget` its container and its data are still in an engine, and only the one
 /// that is chosen here can be asked for them. Nothing is removed there: nothing
-/// records whose they are.
+/// records whose they are. No distribution is asked: each of them could be the
+/// one.
 async fn absent(context: &Context) -> Result<Value> {
     let service = context.service();
-    match unrecorded(context).await {
+    let (unasked, named) = distributions_unasked(context).await;
+    if let Some(named) = named {
+        return Err(distributions::no_service("vm delete", &named));
+    }
+    let mut answer = match unrecorded(context).await {
         // It can have been registered since the caller looked, and then this would
         // name what it has now.
-        _ if service.dir().is_dir() => Err(Failure::new(
-            "conflict",
-            format!("service {} was registered in the meantime, and nothing of it was removed", service.name),
-        )),
+        _ if service.dir().is_dir() => {
+            return Err(Failure::new(
+                "conflict",
+                format!("service {} was registered in the meantime, and nothing of it was removed", service.name),
+            ));
+        }
         Ok((place, None)) => {
             let told = format!(
                 "nothing records service {}, and only {place} was asked, for what home {} has made; what vm delete --forget left in another Docker Engine, or before the folder, the user or the system of this home changed, is not looked for: docker volume ls --filter name=.{}.data shows it there",
                 service.name, context.store.home, service.name
             );
-            Ok(json!({"deleted": true, "purged": true, "alreadyAbsent": true, "warnings": [told]}))
+            json!({"deleted": true, "purged": unasked.is_none(), "alreadyAbsent": true, "warnings": [told]})
         }
-        Ok((_, Some(left))) => Err(Failure::new("conflict", left)),
-        Err(unknown) => Ok(json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [unknown]})),
+        Ok((_, Some(left))) => return Err(Failure::new("conflict", left)),
+        Err(unknown) => json!({"deleted": true, "purged": false, "alreadyAbsent": true, "warnings": [unknown]}),
+    };
+    apply::warn(&mut answer, unasked.into_iter().collect());
+    Ok(answer)
+}
+/// `vm delete` of a name that no service has. A distribution of this name is there
+/// and stays, so then it is a failure (requirement 15.4).
+async fn nothing_to_delete(context: &Context) -> Result<Value> {
+    let mut answer = json!({"deleted": true});
+    if context.store.system == System::Windows {
+        match context.engines.windows.distributions().await {
+            Ok(found) => {
+                if let Some(named) = wsl::namesake(&context.name, &found) {
+                    return Err(distributions::no_service("vm delete", &named.name));
+                }
+            }
+            Err(failure) => {
+                let told = format!("whether a WSL distribution has this name is not known, and none was removed: {}", failure.message);
+                apply::warn(&mut answer, vec![told]);
+            }
+        }
     }
+    Ok(answer)
 }
 /// A `vm delete` that waited for the command that took the folder away: a
 /// `--forget` asks no engine whether anything still runs.
@@ -431,7 +542,27 @@ async fn gone(context: &Context) -> Result<Value> {
     if let Ok((_, Some(left))) | Err(left) = unrecorded(context).await {
         answer["warnings"] = json!([left]);
     }
+    apply::warn(&mut answer, distributions_unasked(context).await.0.into_iter().collect());
     Ok(answer)
+}
+/// Where else a service that nothing records can have left something, and the name
+/// of a distribution that is called like it. Linux: `None` both.
+async fn distributions_unasked(context: &Context) -> (Option<String>, Option<String>) {
+    if context.store.system == System::Linux {
+        return (None, None);
+    }
+    let volume = context.service().names().name(&Object::Volume);
+    let (why, named) = match context.engines.windows.distributions().await {
+        Ok(found) if found.is_empty() => return (None, None),
+        Ok(found) => {
+            let named = wsl::namesake(&context.name, &found).map(|named| named.name.clone());
+            let names: Vec<_> = found.into_iter().map(|found| found.name).collect();
+            (format!("the distributions {} were not asked for it", names.join(", ")), named)
+        }
+        // Not known to be without a distribution.
+        Err(failure) => (format!("the distributions of WSL are not known: {}", failure.message), None),
+    };
+    (Some(format!("{why}; docker volume ls --filter name={volume} shows its data in a distribution that has them")), named)
 }
 /// The engine that is chosen here, and what it has of a service that nothing
 /// records, with the commands that remove it; or why that was not checked. An
@@ -481,20 +612,21 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
         return Err(unknown(service));
     }
     let left = maybe_left(context);
+    let docker = service.recorded().ok().flatten().map_or_else(|| "docker".into(), |holdings| holdings.place.docker());
     let _lifecycle = switch::close(context, openers, cancel).await?;
     service.remove_all()?;
     let (place, names) = (&left["engine"], &left["filter"]);
     let place = place.as_str().map_or_else(|| "the Docker Engine, whose address is not known".into(), |place| format!("the Docker Engine at {place}"));
     let mut warnings = vec![format!(
-        "no engine was asked: in {place} the container of service {0} may still run, and its network and data volume may be there; docker ps --all --filter {1}, docker network ls --filter {1} and docker volume ls --filter {1} show them",
+        "no engine was asked: in {place} the container of service {0} may still run, and its network and data volume may be there; {docker} ps --all --filter {1}, {docker} network ls --filter {1} and {docker} volume ls --filter {1} show them",
         context.name,
         names.as_str().unwrap_or_default()
     )];
     // No name leads to these.
     let more = |member: &str| -> Vec<&str> { left[member].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
     for (member, what, remove, and) in [
-        ("anonymousVolumes", "volumes without a name", "docker volume rm", ""),
-        ("imageTags", "images", "docker image rm", ", which removes the image as well when it has no other name"),
+        ("anonymousVolumes", "volumes without a name", format!("{docker} volume rm"), ""),
+        ("imageTags", "images", format!("{docker} image rm"), ", which removes the image as well when it has no other name"),
     ] {
         if !more(member).is_empty() {
             warnings.push(format!("the {what} of service {} may be there as well; to remove them: {remove} {}{and}", context.name, more(member).join(" ")));

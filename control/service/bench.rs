@@ -9,6 +9,7 @@ use crate::service::{
     resident::{self, Host as Resident},
     store::{Kind, On, Outcome, Place, TestHome},
     switch::{self, Purpose, Started},
+    wsl::tests::Installed,
 };
 use std::{
     net::SocketAddr,
@@ -46,8 +47,10 @@ pub struct Bench {
     pub store: Arc<Store>,
     pub openers: Openers,
     pub host: Arc<Resident>,
-    engines: Engines,
-    home: TestHome,
+    pub engines: Engines,
+    pub home: TestHome,
+    /// Of what is registered; `None`: that of `TestHome::add`.
+    pub place: Option<Place>,
 }
 fn second_place() -> Place {
     Place::Unix("/second/docker.sock".into())
@@ -81,13 +84,29 @@ impl Bench {
         let engines = Engines { besides: vec![(second_place(), second.address())], ..engine.engines() };
         Self::of(label, driver::LIMITS.ready_ms, engine, engines)
     }
+    /// On Windows, in the engine of the distribution `Ubuntu`, which is on.
+    pub async fn in_wsl(label: &str) -> (Self, Arc<Installed>) {
+        Self::in_wsl_beside(label, Vec::new()).await
+    }
+    /// The same with other places, which its resident process reaches as well.
+    pub async fn in_wsl_beside(label: &str, besides: Vec<(Place, SocketAddr)>) -> (Self, Arc<Installed>) {
+        let engine = FakeEngine::start().await;
+        let (installed, windows) = Installed::new(&[("Ubuntu", 2)]);
+        installed.turn("Ubuntu", true);
+        let engines = Engines { windows, besides, ..engine.engines() };
+        let mut bench = Self::at(TestHome::of_windows(label), driver::LIMITS.ready_ms, engine, engines);
+        bench.place = Some(Place::Wsl { distribution: "Ubuntu".into(), socket: "/var/run/docker.sock".into() });
+        (bench, installed)
+    }
     fn of(label: &str, ready_ms: u64, engine: FakeEngine, engines: Engines) -> Self {
-        let home = TestHome::new(label);
+        Self::at(TestHome::new(label), ready_ms, engine, engines)
+    }
+    fn at(home: TestHome, ready_ms: u64, engine: FakeEngine, engines: Engines) -> Self {
         let app = engine.image("app", Image::default());
         let store = home.store.clone();
         let host = Resident::new(store.clone(), engines.clone(), limits(ready_ms));
         let openers = Openers { instead: Some(Opener::Here(host.clone())) };
-        Self { engine, app, store, openers, host, engines, home }
+        Self { engine, app, store, openers, host, engines, home, place: None }
     }
     pub fn context(&self, name: &str) -> Context {
         Context {
@@ -121,7 +140,7 @@ impl Bench {
     }
     /// The records alone, with nothing in the engine.
     pub async fn register(&self, name: &str, id: &str, lines: &str) -> SocketAddr {
-        self.record(None, name, id, lines).await
+        self.record(self.place.clone(), name, id, lines).await
     }
     async fn record(&self, place: Option<Place>, name: &str, id: &str, lines: &str) -> SocketAddr {
         let free = free_address();

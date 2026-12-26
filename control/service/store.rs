@@ -297,6 +297,16 @@ impl Store {
         let machine = if cfg!(target_os = "linux") { machine_id(Path::new("/etc/machine-id"))? } else { None };
         Self::at(home, &user, machine.as_deref())
     }
+    /// Whether a program finds this home that Windows starts at the login of the
+    /// user, which has no HOME of a shell.
+    pub fn is_found_at_login(&self) -> bool {
+        // Those of the tests are nowhere else.
+        if cfg!(any(not(windows), test)) {
+            return true;
+        }
+        let home = crate::platform::config_home(true, |name| std::env::var_os(name).filter(|_| name != "HOME"));
+        Self::at(home, "", None).is_ok_and(|found| found.root == self.root)
+    }
     fn at(home: Option<OsString>, user: &str, machine_id: Option<&str>) -> Result<Self> {
         let unusable = |why: String| Failure::new("operationFailed", format!("no home folder: {why}"));
         let home = PathBuf::from(home.unwrap_or_default());
@@ -318,17 +328,30 @@ impl Store {
             root,
         })
     }
-    /// `invalidRequest` for a name that no service can have.
+    /// `invalidRequest` for a name that no service can have, and on Windows for
+    /// one that differs from that of another service only in its case: both
+    /// would have one folder, but labels, containers and entries of the
+    /// open list of their own.
     pub fn service<'a>(&'a self, name: &'a str) -> Result<Service<'a>> {
+        let is_windows = self.system == System::Windows;
         // ~/.hamn/cache is Hamn's own.
-        if name == "cache" || self.home.service(name).is_none() {
+        let is_cache = name == "cache" || is_windows && name.eq_ignore_ascii_case("cache");
+        if is_cache || self.home.service(name).is_none() {
             return Err(Failure::new("invalidRequest", "invalid service name"));
+        }
+        if is_windows && let Some(there) = self.spelled(name)?.filter(|there| there != name) {
+            let why = format!("the folder of {name} is that of {there} on Windows, which does not tell them apart");
+            return Err(Failure::new("invalidRequest", why));
         }
         Ok(Service { store: self, name })
     }
-    /// Every directory with a config.yaml, sorted, also of a deleted service;
-    /// each may be unreadable.
-    pub fn services(&self) -> Result<Vec<String>> {
+    /// How the folder is written that Windows finds under `name`.
+    pub fn spelled(&self, name: &str) -> Result<Option<String>> {
+        let entries = self.entries()?;
+        Ok(entries.into_iter().find(|there| there.eq_ignore_ascii_case(name)))
+    }
+    /// What `~/.hamn` holds, but for names that are no text.
+    fn entries(&self) -> Result<Vec<String>> {
         let failed = |error| failed("list", &self.root, error);
         let entries = match fs::read_dir(&self.root) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -336,14 +359,17 @@ impl Store {
         };
         let mut names = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(failed)?;
-            if let Ok(name) = entry.file_name().into_string()
-                && self.service(&name).is_ok()
-                && exists(&entry.path().join(CONFIG)).unwrap_or(true)
-            {
-                names.push(name);
-            }
+            names.extend(entry.map_err(failed)?.file_name().into_string());
         }
+        Ok(names)
+    }
+    /// Every directory with a config.yaml, sorted, also of a deleted service;
+    /// each may be unreadable.
+    pub fn services(&self) -> Result<Vec<String>> {
+        let mut names = self.entries()?;
+        names.retain(|name| {
+            self.service(name).is_ok_and(|service| exists(&service.dir().join(CONFIG)).unwrap_or(true))
+        });
         names.sort();
         Ok(names)
     }
@@ -665,6 +691,15 @@ impl Service<'_> {
             _ => Ok(holdings),
         }
     }
+    /// Where its containers run: when service-engine.json does not tell, as its
+    /// last start has written it down. `Ok(None)`: no engine is recorded yet.
+    pub fn place(&self) -> Result<Option<Place>> {
+        let lost = match self.lost_holdings().and_then(|lost| Ok((lost, self.holdings()?))) {
+            Ok((None, holdings)) => return Ok(holdings.map(|holdings| holdings.place)),
+            Ok((Some(lost), _)) | Err(lost) => lost,
+        };
+        self.read::<On>(Record::On).ok().flatten().map(|on| Some(on.place)).ok_or(lost)
+    }
     /// Reads again, changes and writes under `LockName::Records`, held for this
     /// call only (innermost, waits at most 5 s). The change must set members
     /// and not put back what the caller read earlier. Compares as `holdings`;
@@ -900,6 +935,12 @@ impl TestHome {
         let store = Self::store_at(&path);
         Self { path: fs::canonicalize(path).unwrap(), store }
     }
+    /// The same with the rules of Windows, on every system.
+    pub fn of_windows(label: &str) -> Self {
+        let mut home = Self::new(label);
+        Arc::get_mut(&mut home.store).expect("just made").system = System::Windows;
+        home
+    }
     /// For a folder that the test makes and removes itself.
     pub fn store_at(home: &Path) -> Arc<Store> {
         Arc::new(Store::at(Some(home.into()), "1000", None).unwrap())
@@ -1029,6 +1070,47 @@ mod tests {
             assert_eq!(code(home.store.try_lock(LockName::Lifecycle(name.into()))), "invalidRequest", "{name:?}");
         }
         assert!(!home.path.join(".hamn").exists());
+    }
+
+    /// Windows ignores the case of a file name, and these stand for devices there
+    /// in a path that is not one of the `\\?\` form.
+    #[test]
+    fn a_service_can_have_the_name_of_a_device() {
+        let home = TestHome::new("device");
+        let names = ["AUX", "COM1", "con", "nul", "prn"];
+        for name in names {
+            home.add(name, TestHome::CONFIG);
+            let service = home.store.service(name).unwrap();
+            service.write(Record::Replacement, &replacement(name)).unwrap();
+            drop(home.store.try_lock(LockName::Lifecycle(name.into())).unwrap().expect("nobody has it"));
+        }
+        assert_eq!(home.store.services().unwrap(), names);
+        for name in names {
+            let service = home.store.service(name).unwrap();
+            assert_eq!(service.definition().unwrap().unwrap().name(), name);
+            assert_eq!(service.read::<Replacement>(Record::Replacement).unwrap().unwrap().previous_config, name);
+            service.remove(Record::Replacement).unwrap();
+            assert!(service.read::<Replacement>(Record::Replacement).unwrap().is_none());
+            assert!(fs::metadata(service.dir().join(CONFIG)).unwrap().is_file());
+        }
+    }
+
+    /// `vm stop --profile Web` would find the records of `web`, stop a container
+    /// that is not there and call `web` stopped.
+    #[test]
+    fn on_windows_one_folder_has_one_name() {
+        let home = TestHome::of_windows("case");
+        home.add("web", TestHome::CONFIG);
+        let linux = Store { root: home.store.root.clone(), home: home.store.home.clone(), system: System::Linux };
+        let windows = &home.store;
+        for name in ["Web", "WEB", "Cache", "cache"] {
+            assert_eq!(code(windows.service(name)), "invalidRequest", "{name}");
+        }
+        assert!(windows.service("Web").err().unwrap().message.contains("that of web"));
+        assert_eq!(windows.spelled("WEB").unwrap().as_deref(), Some("web"));
+        assert!(windows.service("web").is_ok() && windows.service("webs").is_ok());
+        assert_eq!(windows.services().unwrap(), ["web"]);
+        assert!(linux.service("Web").is_ok());
     }
 
     #[test]

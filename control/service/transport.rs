@@ -5,6 +5,7 @@
 //!
 //! Dropping a request, its answer or its stream closes the connection.
 use super::{engine::Reach, store::Place};
+use crate::platform::wsl_parse;
 use bollard::{BollardRequest, ClientVersion, Docker, body_full, errors::Error};
 use hyper::{
     Request, Response, StatusCode,
@@ -28,9 +29,10 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     process::{ChildStdin, ChildStdout, Command},
 };
+use tokio_util::task::AbortOnDropHandle;
 
 /// The API of all requests: that of Docker 25.
 pub const API: ClientVersion = ClientVersion { major_version: 1, minor_version: 44 };
@@ -61,6 +63,17 @@ impl std::fmt::Display for NoConnection {
 }
 impl std::error::Error for NoConnection {}
 
+/// What a child said instead of an answer, where that does not show whether the
+/// request had been sent. At most `SAID_MAX` characters, all printable.
+#[derive(Debug)]
+struct Said(String);
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Said {}
+
 /// The answer has more than `ANSWER_MAX` bytes; the rest was not read.
 #[derive(Debug)]
 struct TooLarge;
@@ -74,6 +87,11 @@ impl std::error::Error for TooLarge {}
 /// The `NoConnection` in an error of bollard.
 pub fn unreached(error: &Error) -> Option<&NoConnection> {
     marked(error)
+}
+/// The words of `wsl.exe` or of `docker` in the distribution, in an error of
+/// bollard that is not `unreached`.
+pub fn said(error: &Error) -> Option<&str> {
+    marked::<Said>(error).map(|said| said.0.as_str())
 }
 /// Whether an answer came, but not all of it was read because of its size.
 pub fn too_large(error: &Error) -> bool {
@@ -229,38 +247,102 @@ fn wsl(distribution: &str, socket: &str) -> Command {
     command
 }
 
-/// The standard streams of a child as one connection.
+/// The standard streams of a child as one connection. A child that ends without
+/// an answer has said why, `wsl.exe` on standard output and all others on
+/// standard error: the first read gives that as its error.
 struct Child {
     input: Option<ChildStdin>,
     output: ChildStdout,
+    /// Until the first bytes of an answer have been handed on.
+    beginning: Option<Beginning>,
+    /// Reads all of standard error for as long as the child runs, so that nothing
+    /// there can block or end it, and gives its first `SAID_BYTES`.
+    errors: AbortOnDropHandle<Vec<u8>>,
     _process: tokio::process::Child,
 }
+struct Beginning {
+    /// Not handed on yet.
+    output: Vec<u8>,
+    /// `output` began with `HTTP`.
+    is_answer: bool,
+}
+/// How every answer begins.
+const HTTP: &[u8] = b"HTTP/";
+/// The most bytes of each stream that are kept to find out why there is no
+/// answer.
+const SAID_BYTES: usize = 4096;
+/// The most characters of that in a message.
+const SAID_MAX: usize = 300;
 impl Child {
     fn start(mut command: Command) -> io::Result<Self> {
         let mut process =
-            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
         let output = process.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        Ok(Self { input: process.stdin.take(), output, _process: process })
+        let mut errors = process.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let errors = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            let _ = (&mut errors).take(SAID_BYTES as u64).read_to_end(&mut kept).await;
+            let _ = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await;
+            kept
+        });
+        let beginning = Some(Beginning { output: Vec::new(), is_answer: false });
+        Ok(Self { input: process.stdin.take(), output, beginning, errors: AbortOnDropHandle::new(errors), _process: process })
     }
 }
 impl AsyncRead for Child {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.output).poll_read(context, buffer)
+        let this = self.get_mut();
+        while let Some(beginning) = &mut this.beginning {
+            let (mut bytes, said) = ([0; 512], &mut beginning.output);
+            // It may have come in pieces, and `buffer` may be smaller.
+            beginning.is_answer |= said.starts_with(HTTP);
+            if beginning.is_answer {
+                let count = said.len().min(buffer.remaining());
+                buffer.put_slice(&said[..count]);
+                said.drain(..count);
+                if said.is_empty() {
+                    this.beginning = None;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            let mut piece = ReadBuf::new(&mut bytes);
+            ready!(Pin::new(&mut this.output).poll_read(context, &mut piece))?;
+            if piece.filled().is_empty() {
+                let errors = ready!(Pin::new(&mut this.errors).poll(context)).unwrap_or_default();
+                return Poll::Ready(Err(no_answer(said, &errors)));
+            }
+            let room = SAID_BYTES.saturating_sub(said.len());
+            said.extend_from_slice(&piece.filled()[..piece.filled().len().min(room)]);
+        }
+        Pin::new(&mut this.output).poll_read(context, buffer)
+    }
+}
+impl Child {
+    /// A child that ended at once does not read the request. Why it ended is
+    /// what the next read tells.
+    fn unless_it_ended<T>(&self, written: Poll<io::Result<T>>, all: T) -> Poll<io::Result<T>> {
+        match written {
+            Poll::Ready(Err(error)) if self.beginning.is_some() && error.kind() == io::ErrorKind::BrokenPipe => {
+                Poll::Ready(Ok(all))
+            }
+            written => written,
+        }
     }
 }
 impl AsyncWrite for Child {
     fn poll_write(mut self: Pin<&mut Self>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        match &mut self.input {
-            Some(input) => Pin::new(input).poll_write(context, bytes),
-            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-        }
+        let Some(input) = &mut self.input else { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())) };
+        let written = Pin::new(input).poll_write(context, bytes);
+        self.unless_it_ended(written, bytes.len())
     }
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.input.as_mut().map_or(Poll::Ready(Ok(())), |input| Pin::new(input).poll_flush(context))
+        let Some(input) = &mut self.input else { return Poll::Ready(Ok(())) };
+        let flushed = Pin::new(input).poll_flush(context);
+        self.unless_it_ended(flushed, ())
     }
     /// Closed is a pipe only when it is dropped.
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -269,6 +351,40 @@ impl AsyncWrite for Child {
         Poll::Ready(Ok(()))
     }
 }
+/// Why a child gave no answer. `NoConnection` only for the words that `wsl.exe`
+/// and `docker system dial-stdio` have before they are connected: after those the
+/// engine may have done what it was asked for. `docker` speaks English always, and
+/// of the words of `wsl.exe` only the code in the last line is not translated.
+pub fn no_answer(output: &[u8], errors: &[u8]) -> io::Error {
+    let text = |bytes| wsl_parse::decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned());
+    let (output, errors) = (text(output), text(errors));
+    let has = |words: &str| output.contains(words) || errors.contains(words);
+    let (kind, why) = if has("execvpe(docker) failed: No such file") || has("could not be found in this WSL") {
+        (io::ErrorKind::NotFound, "it has no docker command; install Docker Engine in the distribution")
+    } else if has("connect: permission denied") || has("permission denied while trying to connect") {
+        let why = "its user has no permission for this socket; add the user to the group docker there, then stop the distribution once";
+        (io::ErrorKind::PermissionDenied, why)
+    } else if ["connect: no such file or directory", "connect: connection refused", "Is the docker daemon running"].into_iter().any(has) {
+        let why = "the engine is not on; start it in the distribution, for example with: sudo systemctl enable --now docker";
+        (NOT_ON, why)
+    } else if has("WSL_E_DISTRO_NOT_FOUND") {
+        (io::ErrorKind::NotFound, "WSL has no distribution of this name")
+    } else {
+        let said = if errors.trim().is_empty() { &output } else { &errors };
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said: String = said.chars().filter(|letter| !letter.is_control()).take(SAID_MAX).collect();
+        // Before anything runs in the distribution.
+        if has("Wsl/Service/CreateInstance/") {
+            let why = format!("the distribution does not start: {said}");
+            return io::Error::other(NoConnection(io::Error::other(why)));
+        }
+        return if said.is_empty() { io::ErrorKind::UnexpectedEof.into() } else { io::Error::other(Said(said)) };
+    };
+    io::Error::new(kind, NoConnection(io::Error::new(kind, why)))
+}
+/// The kind of a `NoConnection` where nobody listens at the socket. An engine
+/// whose distribution was just started says so for a while.
+pub const NOT_ON: io::ErrorKind = io::ErrorKind::ConnectionRefused;
 
 /// Gives at most `left` bytes, then an error.
 struct Counted {
@@ -306,7 +422,7 @@ impl AsyncWrite for Counted {
 pub mod small {
     use super::*;
     use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
     };
 
@@ -367,7 +483,7 @@ mod tests {
     use super::{small::*, *};
     use std::sync::Mutex;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::AsyncWriteExt,
         sync::mpsc,
         time::timeout,
     };
@@ -563,6 +679,102 @@ mod tests {
             }
         };
         timeout(SOON, gone).await.expect("the child outlived its connection");
+    }
+
+    /// Requirement 15.7. The words of `docker` are those of its version 29; those
+    /// of `wsl.exe` are from its source and its messages.
+    #[test]
+    fn why_there_is_no_answer_from_a_distribution() {
+        let raw = "failed to open the raw stream connection: dial unix /var/run/docker.sock: connect: ";
+        let dialed = |words: &str| format!("{raw}{words}\n");
+        let wsl = |code: &str| {
+            let text = format!("Die angeforderte Aktion ist fehlgeschlagen.\r\nFehlercode: {code}\r\n");
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+        };
+        let missing = "<3>WSL (9) ERROR: CreateProcessCommon:640: execvpe(docker) failed: No such file or directory\n";
+        for (output, errors, kind, words) in [
+            (vec![], missing.to_owned(), io::ErrorKind::NotFound, "no docker command"),
+            // Docker Desktop has such a command for every distribution.
+            (
+                b"\nThe command 'docker' could not be found in this WSL 2 distro.\n".to_vec(),
+                String::new(),
+                io::ErrorKind::NotFound,
+                "no docker command",
+            ),
+            (vec![], dialed("permission denied"), io::ErrorKind::PermissionDenied, "group docker"),
+            (vec![], dialed("no such file or directory"), NOT_ON, "not on"),
+            (vec![], dialed("connection refused"), NOT_ON, "not on"),
+            (vec![], format!("wsl: a warning\n{}", dialed("connection refused")), NOT_ON, "not on"),
+            (wsl("Wsl/Service/WSL_E_DISTRO_NOT_FOUND"), String::new(), io::ErrorKind::NotFound, "no distribution"),
+            (
+                wsl("Wsl/Service/CreateInstance/MountVhd/ERROR_FILE_NOT_FOUND"),
+                String::new(),
+                io::ErrorKind::Other,
+                "does not start: Die angeforderte",
+            ),
+        ] {
+            let error = Error::from(no_answer(&output, errors.as_bytes()));
+            let why = unreached(&error).unwrap_or_else(|| panic!("{errors} {error:?}"));
+            assert_eq!(why.0.kind(), kind, "{why}");
+            assert!(why.to_string().contains(words), "{why}");
+        }
+        // The request may have been carried out.
+        for (output, errors) in [
+            (vec![], "write unix @->/var/run/docker.sock: write: broken pipe\u{7}\n".to_owned()),
+            (wsl("Wsl/Service/E_UNEXPECTED"), String::new()),
+            (vec![], String::new()),
+        ] {
+            let error = Error::from(no_answer(&output, errors.as_bytes()));
+            assert!(unreached(&error).is_none(), "{error:?}");
+            let words = said(&error).unwrap_or_default();
+            assert!(!words.contains(char::is_control) && words.is_empty() == (output.is_empty() && errors.is_empty()));
+        }
+    }
+
+    /// Whether it still takes the request or is gone before, and also where
+    /// `wsl.exe` says it on standard output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_without_an_answer_says_why() {
+        let ask = async |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let child = Box::new(Child::start(command).unwrap());
+            // More than a pipe holds.
+            let request = Request::post("/info").body(body_full(vec![b' '; 1 << 20].into())).unwrap();
+            timeout(SOON, send(child, request)).await.expect("in time").unwrap_err()
+        };
+        let refused = "echo 'dial unix /a: connect: connection refused' >&2";
+        for script in [
+            refused.to_owned(),
+            format!("read -r line; {refused}"),
+            format!("sleep 0.2; {refused}"),
+            "echo Wsl/Service/WSL_E_DISTRO_NOT_FOUND".into(),
+            format!("head -c 200000 /dev/zero | tr '\\0' x; {refused}"),
+        ] {
+            let error = ask(&script).await;
+            assert!(unreached(&error).is_some(), "{script}: {error:?}");
+        }
+        let error = ask("echo 'it broke' >&2").await;
+        assert!(unreached(&error).is_none(), "{error:?}");
+        assert_eq!(said(&error), Some("it broke"));
+    }
+
+    /// The first bytes decide, and none of them is lost.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_of_a_child_can_come_in_any_pieces() {
+        let script = "printf HT; sleep 0.1; printf 'TP/1.1 200 OK\\r\\nContent-Le'; sleep 0.1; printf 'ngth: 2\\r\\n\\r\\n[]'; \
+                      head -c 200000 /dev/zero >&2 && printf '{}'";
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let mut child = Child::start(command).unwrap();
+        let mut answer = Vec::new();
+        let mut byte = [0];
+        while timeout(SOON, child.read(&mut byte)).await.expect("in time").unwrap() == 1 {
+            answer.push(byte[0]);
+        }
+        assert_eq!(answer, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]{}");
     }
 
     #[test]

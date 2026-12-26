@@ -172,7 +172,10 @@ impl Services {
     async fn prepare(&self, name: &str) -> std::result::Result<(), String> {
         let context = self.context(name);
         let begun = Instant::now();
-        let prepared = wake::prepare(&context).await;
+        let prepared = wake::prepare(&context).await.map(|ready| match ready {
+            wake::Ready::Prepared(prepared) => prepared,
+            wake::Ready::Refused { refusal, .. } => panic!("{refusal}"),
+        });
         println!("{name}: {:?} ms, {:?}", begun.elapsed().as_millis(), prepared.as_ref().err());
         assert_eq!(self.passed(name).as_ref(), prepared.as_ref().ok().map(|prepared| &prepared.isolation));
         let (engine, _) = wake::reach(&context).await.unwrap();

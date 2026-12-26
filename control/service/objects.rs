@@ -128,7 +128,8 @@ fn other_data(service: Service<'_>, labels: &BTreeMap<String, String>) -> Result
     let mut text = format!("volume {} is not the data of service {}", data_place(service)?, service.name);
     if labels.is_empty() {
         let name = service.names().name(&Object::Volume);
-        text += &format!("; Docker makes such a one when the volume of a container is missing; to remove it: docker volume rm {name}");
+        let docker = service.place()?.map_or_else(|| "docker".into(), |place| place.docker());
+        text += &format!("; Docker makes such a one when the volume of a container is missing; to remove it: {docker} volume rm {name}");
     }
     Ok(Failure::new("conflict", text))
 }
@@ -669,7 +670,10 @@ pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool, left
     }
     // Their record goes with the folder.
     for tag in holdings.built_images.iter().filter_map(|id| service.names().image_tag(id)) {
-        left.push(format!("the image {tag} is used by another container and stays; when nothing needs it: docker image rm {tag}"));
+        left.push(format!(
+            "the image {tag} is used by another container and stays; when nothing needs it: {} image rm {tag}",
+            engine.by_hand()
+        ));
     }
     let name = service.names().name(&Object::Volume);
     if let Some(labels) = data_labels(engine, service).await? {
@@ -679,7 +683,11 @@ pub async fn remove_all(engine: &Engine, service: Service<'_>, purge: bool, left
             let place = data_place(service)?;
             return Err(Failure::new(
                 "conflict",
-                format!("volume {place} stays: nothing records that it is the data of service {}; to remove it: docker volume rm {name}", service.name),
+                format!(
+                    "volume {place} stays: nothing records that it is the data of service {}; to remove it: {} volume rm {name}",
+                    service.name,
+                    holdings.place.docker()
+                ),
             ));
         }
     }
@@ -808,7 +816,8 @@ async fn forget(engine: &Engine, service: Service<'_>, number: &str, left: &mut 
         match engine.remove_volume(volume).await {
             Ok(()) | Err(Fault::Missing(_)) => {}
             Err(Fault::Refused { status: 409, .. }) => left.push(format!(
-                "the volume {volume} of the removed container is used by another container and stays; when nothing needs it: docker volume rm {volume}"
+                "the volume {volume} of the removed container is used by another container and stays; when nothing needs it: {} volume rm {volume}",
+                engine.by_hand()
             )),
             Err(fault) => return Err(fault.failure("remove a volume of the container")),
         }

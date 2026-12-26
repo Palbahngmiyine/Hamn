@@ -177,6 +177,9 @@ pub struct Info {
     /// refused there.
     pub abilities: Abilities,
     pub rootless: bool,
+    /// That of Docker Desktop, which a WSL distribution can have a socket of and
+    /// which goes on without it.
+    pub is_docker_desktop: bool,
     /// The user and the group that files of root in a container have for the
     /// engine: 0 and 0, but with `userns-remap` the first of those that it maps
     /// its containers to. It names them only in its folder
@@ -248,6 +251,8 @@ pub fn read_info(answer: &[u8]) -> Result<Info, Unusable> {
         options.iter().filter_map(Value::as_str).any(|option| option.split(',').any(|part| part == name))
     };
     let rootless = has("name=rootless");
+    // Not seen on a device: what `docker info` shows there by its documentation.
+    let is_docker_desktop = answer.get("OperatingSystem").and_then(Value::as_str) == Some("Docker Desktop");
     let root_owner = if has("name=userns") {
         answer.get("DockerRootDir").and_then(Value::as_str).and_then(first_ids)
     } else {
@@ -257,7 +262,7 @@ pub fn read_info(answer: &[u8]) -> Result<Info, Unusable> {
     if firewall.as_ref().is_some_and(|firewall| firewall.len() > FIREWALL_MAX) {
         return Err(answer.bad("FirewallBackend"));
     }
-    Ok(Info { architecture, total_memory_bytes: answer.positive("MemTotal")?, abilities, rootless, root_owner, firewall })
+    Ok(Info { architecture, total_memory_bytes: answer.positive("MemTotal")?, abilities, rootless, is_docker_desktop, root_owner, firewall })
 }
 
 /// Of the folder `.../<user>.<group>`.
@@ -513,6 +518,9 @@ mod tests {
         assert!(!rootless(json!(["name=rootlesskit", "rootless", 5])));
         assert!(!rootless(json!([])));
         assert!(!rootless(json!(null)));
+        for (system, expected) in [(json!("Docker Desktop"), true), (json!("Ubuntu 24.04.4 LTS"), false), (json!(null), false)] {
+            assert_eq!(read_info(&changed(INFO, "OperatingSystem", system)).unwrap().is_docker_desktop, expected);
+        }
     }
 
     /// Docker 29.1.3 with `userns-remap` has both in its answer.

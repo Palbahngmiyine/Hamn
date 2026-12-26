@@ -2,7 +2,7 @@ use super::*;
 use crate::service::{
     fake_engine::{App, FakeEngine, How, When},
     policy::identity::Object,
-    store::TestHome,
+    store::{Outcome, TestHome},
     switch::{self, Purpose},
     wake::{
         self,
@@ -451,14 +451,19 @@ async fn another_kernel_has_its_own_memory() {
     let bench = far_and_db("m-kernel", &second).await;
     has(&bench.engine, HERE, 128);
     total(&bench.engine, 128);
-    assert!(asked(&bench, "db").await.unwrap().is_ok());
-    second.off(false);
-    assert!(asked(&bench, "db").await.unwrap().is_ok());
-    second.on();
+    assert_eq!(asked(&bench, "db").await.unwrap(), Ok(()));
     // Which kernel it is was not recorded: it may be this one.
-    bench.store.service("far").unwrap().remove(Record::On).unwrap();
-    let refusal = asked(&bench, "db").await.unwrap().unwrap_err();
+    let far = bench.store.service("far").unwrap();
+    let on = far.read::<On>(Record::On).unwrap().unwrap();
+    far.remove(Record::On).unwrap();
+    let Err(refusal) = asked(&bench, "db").await.unwrap() else {
+        panic!("far was not counted: {:?} after {:?}", second.snapshot().containers, second.requests())
+    };
     assert_eq!(refusal["runningProfiles"], json!([row("far", 128, true)]));
+    far.write(Record::On, &on).unwrap();
+    // Last: the run of far, which has lost its engine, ends far once it is back.
+    second.off(false);
+    assert_eq!(asked(&bench, "db").await.unwrap(), Ok(()));
 }
 
 /// The engine lists `web`, which then goes to sleep.
@@ -589,19 +594,28 @@ async fn an_outlook_changes_nothing() {
     let engines = bench.context("db").engines;
     let (before, containers) = (files(&bench), bench.engine.snapshot().containers);
     let asked = bench.engine.requests().len();
-    let _starts = bench.store.try_lock(LockName::Admission).unwrap().unwrap();
+    let starts = bench.store.try_lock(LockName::Admission).unwrap().unwrap();
     let Outlook { wakes: seen, running } = outlook(&engines, &bench.store, &names).await;
+    // Windows lets nobody read a file that is locked.
+    drop(starts);
     assert_eq!((files(&bench), bench.engine.snapshot().containers), (before, containers));
     let requests = bench.engine.requests().split_off(asked);
     assert!(requests.iter().all(|one| one.starts_with("GET ")), "{requests:?}");
-    assert_eq!(requests.iter().filter(|one| one.starts_with("GET /containers/json")).count(), 1, "{requests:?}");
+    // On Windows a question could start an engine or keep it on, so none is asked.
+    let asks = usize::from(!cfg!(windows));
+    assert_eq!(requests.iter().filter(|one| one.starts_with("GET /containers/json")).count(), asks, "{requests:?}");
+    assert!(asks > 0 || requests.is_empty(), "{requests:?}");
     // Found with the same look, and also where the memory cannot be judged.
     let web = bench.store.service("web").unwrap();
     let runs = web.names().name(&Object::Service(web.spec().unwrap().unwrap().number));
     let nothing = |name: &str| (name.to_owned(), Vec::new());
     assert_eq!(running, BTreeMap::from([nothing("db"), nothing("far"), nothing("other")]));
-    let of_web = outlook(&engines, &bench.store, &["web".into()]).await.running.remove("web").unwrap();
-    assert!(of_web.contains(&runs), "{runs} is not in {of_web:?}");
+    let of_web = outlook(&engines, &bench.store, &["web".into()]).await.running.remove("web");
+    if cfg!(windows) {
+        assert_eq!(of_web, None, "it is on by its record, and nobody was asked what runs");
+    } else {
+        assert!(of_web.as_ref().is_some_and(|names| names.contains(&runs)), "{runs} is not in {of_web:?}");
+    }
     assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "far", "other"]);
     if !is_linux {
         assert!(seen.values().all(|told| told.as_ref().is_err_and(|why| why.contains("another kernel"))), "{seen:?}");
@@ -645,4 +659,173 @@ fn files(bench: &Bench) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
         }
     }
     found
+}
+
+fn windows_has(bench: &Bench, mib: u64) {
+    *bench.engines.windows.instead.as_ref().unwrap().available_bytes.lock().unwrap() = Some(mib << 20);
+}
+
+/// Requirement 15.12: both have passed the first look at the same memory.
+#[tokio::test]
+async fn two_services_are_not_promised_the_same_memory_of_windows() {
+    let (bench, _wsl) = Bench::in_wsl("m-wsl-two").await;
+    uses(&bench.engine, 28);
+    for name in ["web", "db"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    bench.start("web").await.unwrap();
+    // web may still take 100 MiB.
+    for (mib, fits) in [(228, true), (227, false)] {
+        windows_has(&bench, mib);
+        let db = bench.store.service("db").unwrap();
+        let spec = db.spec().unwrap().unwrap();
+        assert_eq!(first_look(&bench.engines.windows, db, &spec, Some(0)).unwrap(), Ok(()));
+        let judged = asked(&bench, "db").await.unwrap();
+        assert_eq!(judged.is_ok(), fits, "{mib}");
+        if let Err(refusal) = judged {
+            assert_eq!(refusal["reasons"], json!(["memoryPressure"]));
+            assert_eq!(refusal["runningProfiles"], json!([row("web", 128, true)]));
+        }
+    }
+    bench.stop("web").await.unwrap();
+}
+
+/// The machine asks for no judgement while it lets time pass after a failure.
+#[tokio::test]
+async fn a_refusal_of_windows_is_for_one_attempt() {
+    let (bench, _wsl) = Bench::in_wsl("m-wsl-again").await;
+    let address = bench.add("web", &bench.app, IDLE).await;
+    let last_failure_ms = Some(crate::service::clock::wall_ms());
+    let last = Outcome { schema_version: 1, failures: 2, last_failure_ms, ..Outcome::default() };
+    bench.store.service("web").unwrap().write(Record::Outcome, &last).unwrap();
+    windows_has(&bench, 100);
+    bench.open("web").await;
+    assert!(client(address).await.is_err());
+    assert_ne!(bench.outcome("web").unwrap().result, "refused", "it came too late for this");
+    windows_has(&bench, 4096);
+    until("it answers", async || {
+        let answers = client(address).await.is_ok();
+        assert_ne!(bench.outcome("web").unwrap().result, "refused");
+        answers
+    })
+    .await;
+    bench.stop("web").await.unwrap();
+}
+
+/// What a replacement ends gives its memory back; what cannot be read refuses.
+#[tokio::test]
+async fn a_first_look_counts_what_a_replacement_frees() {
+    let (bench, _wsl) = Bench::in_wsl("m-wsl-first").await;
+    bench.register("web", &bench.app, IDLE).await;
+    let web = bench.store.service("web").unwrap();
+    let spec = web.spec().unwrap().unwrap();
+    windows_has(&bench, 100);
+    let look = |used| first_look(&bench.engines.windows, web, &spec, used).unwrap();
+    assert!(look(Some(28 << 20)).is_ok());
+    let refusal = look(Some((28 << 20) - 1)).unwrap_err();
+    assert_eq!((&refusal["measured"]["memoryPressure"], &refusal["request"]["memoryMiB"]), (&json!("critical"), &json!(128)));
+    assert_eq!(look(None).unwrap_err()["reasons"], json!(["measurementFailed"]));
+    let linux = Store { root: bench.store.root.clone(), home: bench.store.home.clone(), system: System::Linux };
+    let web = linux.service("web").unwrap();
+    assert!(first_look(&Windows::default(), web, &spec, None).unwrap().is_ok(), "Linux has no such look");
+}
+
+/// Design 17.7: all distributions have one kernel, and whatever ran under
+/// another one ended when WSL did. The record of it can still be there while its
+/// engine does not answer.
+#[tokio::test]
+async fn a_service_from_before_wsl_was_started_again_counts_no_more() {
+    let (mut bench, wsl) = Bench::in_wsl("m-wsl-kernel").await;
+    has(&bench.engine, HERE, 8192);
+    for name in ["web", "far"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    asked(&bench, "web").await.unwrap().unwrap();
+    let place = Place::Wsl { distribution: "Debian".into(), socket: "/var/run/docker.sock".into() };
+    bench.engines.besides.push((place.clone(), ([127, 0, 0, 1], 9).into()));
+    wsl.turn("Debian", true);
+    let far = bench.store.service("far").unwrap();
+    far.update_holdings(|holdings| (holdings.place, holdings.engine_id) = (place.clone(), "debian".into())).unwrap();
+    total(&bench.engine, 255);
+    for (boot_id, fits) in [(HERE, false), (THERE, true)] {
+        let on = On {
+            schema_version: 1,
+            place: place.clone(),
+            engine_id: "debian".into(),
+            memory_mib: 128,
+            boot_id: boot_id.into(),
+            host_boot: boot().unwrap(),
+        };
+        far.write(Record::On, &on).unwrap();
+        assert_eq!(asked(&bench, "web").await.unwrap().is_ok(), fits, "{boot_id}");
+    }
+}
+
+/// An imported copy has the ID of the first distribution and runs beside it.
+#[tokio::test]
+async fn a_copy_of_a_distribution_is_an_engine_of_its_own() {
+    let copy = FakeEngine::start().await;
+    let second = Place::Wsl { distribution: "Copy".into(), socket: "/var/run/docker.sock".into() };
+    let (mut bench, wsl) = Bench::in_wsl_beside("m-wsl-copy", vec![(second.clone(), copy.address())]).await;
+    for engine in [&bench.engine, &copy] {
+        has(engine, HERE, 8192);
+        engine.info("ID", "both".into());
+    }
+    let app = copy.image("app", crate::service::fake_engine::Image::default());
+    let first = bench.place.clone();
+    wsl.turn("Copy", true);
+    for name in ["web", "db"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    bench.place = Some(second);
+    bench.add("far", &app, IDLE).await;
+    bench.place = first;
+    for name in ["web", "far"] {
+        bench.start(name).await.unwrap();
+    }
+    for is_answering in [true, false] {
+        if !is_answering {
+            copy.off(false);
+        }
+        for (mib, fits) in [(384, true), (383, false)] {
+            total(&bench.engine, mib);
+            let judged = asked(&bench, "db").await.unwrap();
+            assert_eq!(judged.is_ok(), fits, "{mib} {is_answering}");
+            if let Err(refusal) = judged {
+                assert_eq!(refusal["runningProfiles"], json!([row("far", 128, is_answering), row("web", 128, true)]));
+            }
+        }
+    }
+}
+/// The copy has the containers of the first as well, with their IDs.
+#[tokio::test]
+async fn the_same_container_runs_in_a_distribution_and_in_its_copy() {
+    let (mut bench, wsl) = Bench::in_wsl("m-wsl-ids").await;
+    has(&bench.engine, HERE, 8192);
+    let second = Place::Wsl { distribution: "Copy".into(), socket: "/var/run/docker.sock".into() };
+    bench.engines.besides.push((second.clone(), bench.engine.address()));
+    wsl.turn("Copy", true);
+    for name in ["web", "db", "far"] {
+        bench.add(name, &bench.app, IDLE).await;
+    }
+    bench.start("web").await.unwrap();
+    // One that is off there, so that the copy is known.
+    bench.store.service("far").unwrap().update_holdings(|holdings| holdings.place = second).unwrap();
+    for (mib, fits) in [(384, true), (383, false)] {
+        total(&bench.engine, mib);
+        assert_eq!(asked(&bench, "db").await.unwrap().is_ok(), fits, "{mib}");
+    }
+}
+
+/// Requirement 15.8: `vm list` and `vm status` ask no distribution.
+#[tokio::test]
+async fn an_outlook_on_windows_asks_nobody() {
+    let (bench, wsl) = Bench::in_wsl("m-asks").await;
+    bench.add("web", &bench.app, IDLE).await;
+    let (requests, asked) = (bench.engine.requests().len(), wsl.asked.lock().unwrap().len());
+    let told = outlook(&bench.engines, &bench.store, &["web".into()]).await;
+    let Err(why) = &told.wakes["web"] else { panic!("nobody can judge it") };
+    assert!(why.contains("whose memory only a container there can read"), "{why}");
+    assert!(told.running["web"].is_empty(), "no on-record: nothing runs");
+    assert_eq!((bench.engine.requests().len(), wsl.asked.lock().unwrap().len()), (requests, asked));
 }

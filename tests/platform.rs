@@ -44,6 +44,34 @@ mod platform {
         }
     }
 
+    /// Without a service the resident process has nothing to hold, and what only
+    /// a service has is not looked for among the distributions of Windows.
+    #[tokio::test]
+    async fn a_home_without_services_keeps_no_process() {
+        let path = std::env::temp_dir().join(format!("hamn-no-services-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let home = Home(path);
+        for (args, code) in [
+            (&["service-host"][..], 0),
+            (&["--headless", "vm", "logs", "--profile", "web"], 1),
+            // As on macOS, for scripts that clean up.
+            (&["--headless", "vm", "delete", "--profile", "web", "--yes"], 0),
+            (&["--headless", "vm", "schema"], 0),
+        ] {
+            let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hamn"));
+            cmd.env("HOME", &home.0).env("USERPROFILE", &home.0).args(args).kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                .await
+                .unwrap_or_else(|_| panic!("{args:?} did not exit"))
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+            if code == 1 {
+                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(response["error"]["code"], "notFound", "{args:?} {response}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn headless_host_requests_reach_only_the_selected_engine() {
         let id = std::process::id();

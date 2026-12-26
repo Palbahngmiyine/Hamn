@@ -602,6 +602,30 @@ async fn the_logs_do_not_show_a_secret_of_an_earlier_version() {
     }
 }
 
+/// Requirement 15.4: the distribution was installed after the service was
+/// registered, and WSL ignores the case.
+#[tokio::test]
+async fn the_answers_tell_of_a_distribution_with_the_name_of_the_service() {
+    let (bench, wsl) = Bench::in_wsl("l-named").await;
+    let life = Life { bench, files: TestHome::new("l-named-f"), web: free_address(), count: AtomicUsize::new(0) };
+    let first = life.request("replace");
+    let text = std::fs::read_to_string(first.file.as_ref().unwrap()).unwrap();
+    std::fs::write(first.file.as_ref().unwrap(), text.replace("profile: default", "profile: Ubuntu")).unwrap();
+    wsl.says("docker context inspect", Ok("unix:///var/run/docker.sock\n"));
+    let asked = async |request: Request| life.ask(&request, &CancellationToken::new()).await.unwrap()["warnings"].to_string();
+    assert!(!asked(first.clone()).await.contains("too"));
+    wsl.install("Web");
+    let looks = Request { dry_run: true, start: false, ..first.clone() };
+    for request in [looks, first, life.request("logs"), life.request("status"), life.request("stop"), life.request("start"), life.request("reset")] {
+        let (operation, told) = (request.operation(), asked(request).await);
+        assert!(told.contains("a WSL distribution is named Web too") && told.contains("means the service"), "{operation}: {told}");
+    }
+    // From now on the name means the other one.
+    let told = asked(life.request("delete")).await;
+    assert!(told.contains("a WSL distribution is named Web too") && told.contains("without the service this name means it"), "{told}");
+    assert!(!wsl.asked.lock().unwrap().iter().any(|asked| asked.starts_with("--distribution Web")));
+}
+
 /// Requirement 12.13. The words of an engine are cut and lose their control
 /// characters before anybody looks for a secret in them.
 #[tokio::test]
