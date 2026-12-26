@@ -68,7 +68,7 @@ pub async fn apply(
     let service = context.service();
     let mut hidden = switch::secrets_of(service);
     hidden.extend(given(&context.store, &request.definition));
-    let answer = applied(context, openers, request, cancel, events).await;
+    let answer = applied(context, openers, request, &hidden, cancel, events).await;
     // This process may end now, and nobody else knows of them.
     let _ = tokio::time::timeout(PROBES, wake::made(context)).await;
     hidden.extend(switch::secrets_of(service));
@@ -86,6 +86,7 @@ async fn applied(
     context: &Context,
     openers: &Openers,
     request: Request,
+    hidden: &[Vec<u8>],
     cancel: &CancellationToken,
     events: Option<&Events>,
 ) -> Result<Value> {
@@ -154,7 +155,7 @@ async fn applied(
         stopped(context, openers).await?;
     }
     let recorded = built_images(store, &context.name, &described.id)?;
-    let chosen = image::choose(&engine, &source, &recorded, cancel, events).await?;
+    let chosen = image::choose(&engine, &source, &recorded, hidden, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: switch::secrets_of(service) };
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();

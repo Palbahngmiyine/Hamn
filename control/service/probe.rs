@@ -81,7 +81,13 @@ pub async fn reaches_loopback(engine: &Engine, service: Service<'_>, helper: &st
     // Something else can listen at that address: only a connection that came
     // here is one.
     let is_connected = said.is_some_and(|said| said.code == 0 && reached_in(&said.output) == Some(true));
-    Ok(is_connected && tokio::time::timeout(Duration::from_secs(1), here.accept()).await.is_ok())
+    if !is_connected {
+        return Ok(false);
+    }
+    match tokio::time::timeout(Duration::from_secs(1), here.accept()).await {
+        Ok(accepted) => accepted.map(|_| true).map_err(failed),
+        Err(_) => Ok(false),
+    }
 }
 pub struct Machine {
     pub boot_id: String,

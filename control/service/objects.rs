@@ -11,7 +11,7 @@
 use super::{
     clock,
     data_owner,
-    engine::{Answer, Container, Engine, Fault, Network, Reach},
+    engine::{Answer, Container, Engine, Fault, Image, Network, Reach},
     policy::{
         addresses::{Subnet, link_local, service_range},
         identity::{LABEL_VOLUME, Number, Object},
@@ -246,8 +246,14 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
         },
         Err(fault) => return Err(fault.failure("make the container")),
     };
+    let made = present(engine, &id).await;
+    if let Ok(made) = &made
+        && !is(service, &Object::Service(spec.number.clone()), &made.name, &made.labels, false)
+    {
+        return Err(Failure::new("invalidResponse", "the Docker Engine gave the ID of another container for the one that it made"));
+    }
     let checked = async {
-        let container = present(engine, &id).await?;
+        let container = made?;
         kept(&limits, &container)?;
         if !shares_data(service, spec)? {
             finish(site, service, spec, &container).await?;
@@ -575,9 +581,10 @@ async fn round(
         Object::ProbeReader,
     ];
     let wanted = known.iter().cloned().map(Object::Service).chain(fixed);
-    let mut asked: Vec<String> = wanted.map(|object| names.name(&object)).collect();
-    asked.extend(recorded.iter().cloned());
-    asked.retain(|asked| !there.iter().any(|container| container.id == *asked || bare(&container.name) == asked));
+    let mut expected: Vec<String> = wanted.map(|object| names.name(&object)).collect();
+    expected.extend(recorded.iter().cloned());
+    let is_it = |container: &Container, name: &String| container.id == *name || bare(&container.name) == name;
+    let asked: Vec<_> = expected.iter().filter(|name| !there.iter().any(|one| is_it(one, name))).collect();
     for answer in join_all(asked.iter().map(|asked| engine.container(asked))).await {
         there.extend(answer?);
     }
@@ -593,7 +600,7 @@ async fn round(
             Some((_, object)) if object.is_probe() && probes == Probes::Leave => {}
             Some(_) => helpers.push(&container.id),
             // Not ours, but in the way of something that is.
-            None if asked.iter().any(|asked| bare(&container.name) == asked) => strangers.push(&container.name),
+            None if expected.iter().any(|name| is_it(container, name)) => strangers.push(&container.name),
             None => {}
         }
     }
@@ -747,7 +754,15 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec], left: &mu
     let removing = |fault: Fault| fault.failure("remove the tag of an image");
     let mut kept_tags: Vec<_> = keep.iter().filter_map(|spec| names.image_tag(&spec.image_id)).collect();
     for tag in engine.tags(&names.image_repository()).await.map_err(removing)? {
-        if names.owns_image_tag(&tag) && !kept_tags.contains(&tag) && drop_tag(engine, &tag, &built, left).await? {
+        if !names.owns_image_tag(&tag) || kept_tags.contains(&tag) {
+            continue;
+        }
+        // Anyone can give a tag of this form, and give this one to another image.
+        let there = engine.image(&tag).await.map_err(removing)?;
+        let is_its = |image: Image| image.is_empty_of_hamn || names.image_tag(&image.id).as_ref() == Some(&tag);
+        if !there.is_none_or(is_its) {
+            left.push(format!("the tag {tag} stays: Hamn did not give it to the image that has it"));
+        } else if drop_tag(engine, &tag, &built, left).await? {
             kept_tags.push(tag);
         }
     }
@@ -786,7 +801,9 @@ async fn drop_tag(engine: &Engine, tag: &str, built: &BTreeSet<String>, left: &m
 async fn forget(engine: &Engine, service: Service<'_>, number: &str, left: &mut Vec<String>) -> Result<()> {
     let made = service.holdings()?.and_then(|mut holdings| holdings.containers.remove(number));
     let Some(made) = made else { return Ok(()) };
-    for volume in &made.anonymous_volumes {
+    // The engine's own names; the data volume and those of the user have others.
+    let is_nameless = |name: &&String| name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+    for volume in made.anonymous_volumes.iter().filter(is_nameless) {
         match engine.remove_volume(volume).await {
             Ok(()) | Err(Fault::Missing(_)) => {}
             Err(Fault::Refused { status: 409, .. }) => left.push(format!(

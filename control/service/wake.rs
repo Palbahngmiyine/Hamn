@@ -41,9 +41,9 @@ pub struct Context {
     pub engines: Engines,
     pub mesh: Mesh,
     pub name: String,
-    /// Helpers that an engine was asked to make, and probes to their removal. It
-    /// goes on when the step that asked is dropped, and finds no name for them
-    /// before it is done.
+    /// Helpers that an engine was asked to make, probes to their removal, and the
+    /// start of the service. It goes on when the step that asked is dropped, and
+    /// finds no name for them before it is done.
     pub making: TaskTracker,
 }
 impl Context {
@@ -248,9 +248,15 @@ pub async fn start(
     let secrets = service.definition()?.map(|definition| spec::secrets(&definition)).unwrap_or_default();
     *output.lock().await = Some(Output::follow(attached, service.dir().join("logs"), patterns(secrets)));
     probe::still(engine, &prepared.isolation).await?;
-    engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
-    drop(promise);
     let (engine, id) = (engine.clone(), prepared.container.clone());
+    // The engine can still do it after this step was dropped, and then nobody
+    // would stop it: the end of the run waits for the answer first.
+    let asked = (engine.clone(), id.clone());
+    let started = context.making.spawn(async move { asked.0.start(&asked.1).await }).await;
+    started
+        .unwrap_or_else(|error| Err(Fault::Unknown(error.to_string())))
+        .map_err(|fault| fault.failure("start the service"))?;
+    drop(promise);
     tokio::spawn(async move { watched(watch(&engine, &id).await) });
     Ok(())
 }
@@ -395,7 +401,7 @@ pub async fn force(context: &Context, relay: &Relay, output: &output::Shared, st
     is_off
 }
 /// Until the engine has made each helper that a dropped step asked for, so that
-/// it can be found; a probe is removed as well.
+/// it can be found, and has answered a start; a probe is removed as well.
 pub async fn made(context: &Context) {
     context.making.close();
     context.making.wait().await;

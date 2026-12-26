@@ -84,6 +84,7 @@ pub async fn plan(
         change => change,
     };
     let spec = spec::spec(&next)?;
+    let secrets = spec::secrets(&next);
     drop(next);
     let version = present.version;
 
@@ -105,7 +106,7 @@ pub async fn plan(
     let mut check = Value::Null;
     if let Some(build) = &source.build {
         let time = CHECK.min(about.until.saturating_duration_since(Instant::now()));
-        check = image::check(about.engine, build, time, cancel).await;
+        check = image::check(about.engine, build, &secrets, time, cancel).await;
         if let Some(error) = check["error"]["message"].as_str() {
             warnings.push(format!("the build would fail: {error}"));
         }
