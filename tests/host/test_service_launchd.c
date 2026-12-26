@@ -6,6 +6,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -30,10 +31,24 @@ enum { SHORT_MS = 300 };
 static int fake_launch_activate_socket(const char *name, int **fds,
                                        size_t *count);
 
+/* The readdir call, from 1, that fails with EIO; 0: none does. */
+static int failing_readdir;
+
+static struct dirent *fake_readdir(DIR *directory)
+{
+    if (failing_readdir && --failing_readdir == 0) {
+        errno = EIO;
+        return NULL;
+    }
+    return readdir(directory);
+}
+
 #define PROCESS_END_MS process_end_ms
 #define MESH_SOCKET_MS mesh_socket_ms
 #define launch_activate_socket fake_launch_activate_socket
+#define readdir fake_readdir
 #include "../../host/service/launchd.c"
+#undef readdir
 
 static char root[PATH_MAX];
 
@@ -409,7 +424,33 @@ static void login_files_of_this_home_name_their_services(void)
     assert(service_job_login_names(&names) == 0 && names.count == 1 &&
            strcmp(names.items[0], job.name) == 0);
     service_list_free(&names);
+    /* A folder that cannot be read to its end is not one without services. */
+    for (int call = 1; call <= 9; call++) {
+        failing_readdir = call;
+        errno = 0;
+        assert(service_job_login_names(&names) == -1 && errno == EIO);
+        assert(names.count <= 1);
+        service_list_free(&names);
+    }
+    failing_readdir = 0;
     expect_calls("");
+}
+
+/* A profile folder that is a link is no profile, and what it leads to is not
+ * the service's: only the registration ends. */
+static void an_unregistration_removes_nothing_behind_a_link(void)
+{
+    begin("home");
+    char dir[PATH_MAX], elsewhere[PATH_MAX], list[PATH_MAX + 16];
+    *strrchr(strcpy(dir, job.plist), '/') = '\0';
+    snprintf(elsewhere, sizeof(elsewhere), "%s/elsewhere", root);
+    snprintf(list, sizeof(list), "%s/service.plist", elsewhere);
+    assert(rename(dir, elsewhere) == 0 && symlink(elsewhere, dir) == 0);
+    write_text(list, "of somebody else");
+    assert(fs_mkdirs(fake(""), 0700) == 0);
+    write_text(fake("registered"), "");
+    assert(service_job_unregister(&job) == 0);
+    assert(!exists(fake("registered")) && exists(list));
 }
 
 static void a_registration_replaces_what_is_left(void)
@@ -811,6 +852,7 @@ static const struct {
     CASE(a_hamn_directory_that_others_can_write_is_named),
     CASE(the_property_list_says_what_was_meant),
     CASE(login_files_of_this_home_name_their_services),
+    CASE(an_unregistration_removes_nothing_behind_a_link),
     CASE(a_registration_replaces_what_is_left),
     CASE(nothing_but_a_socket_is_replaced),
     CASE(a_refused_registration_is_undone),

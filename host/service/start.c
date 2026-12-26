@@ -84,6 +84,7 @@ struct wake {
     char token[SERVICE_START_TOKEN_CAP];
     struct stat request;
     struct service_process process; /* what launchctl named; pid 0: none */
+    int answered; /* it has written its result, and gives the lock back */
 };
 
 enum opened {
@@ -476,9 +477,10 @@ static int lock_failed(const struct wake *wake)
     return cancelled ? CANCELLED : FAILED;
 }
 
-/* Under the lifecycle lock: whether a later vm start has taken the service
- * over. It has registered it anew, its request waits, or its result is there;
- * for a service that it opened to sleep there is only the first. */
+/* Under the lifecycle lock, for a sure answer: whether a later vm start has
+ * taken the service over. It has registered it anew, its request waits, or its
+ * result is there; for a service that it opened to sleep there is only the
+ * first. */
 static int taken_over(const struct wake *wake)
 {
     char path[PROFILE_PATH_CAP + 32], reason[SERVICE_REASON_CAP];
@@ -495,40 +497,56 @@ static int taken_over(const struct wake *wake)
     return other;
 }
 
+/* The part of undo under the lifecycle lock. */
+static void undo_locked(struct wake *wake)
+{
+    char reason[SERVICE_REASON_CAP];
+    if (taken_over(wake))
+        return;
+    if (wake->token[0])
+        (void)service_start_request_clear(wake->handle.dir);
+    if (!wake->registered_here)
+        return;
+    if (service_job_unregister(&wake->job) != 0)
+        logmsg("service %s may still be registered; use vm stop --profile %s",
+               wake->job.name, wake->job.name);
+    else if (service_registered_remove(wake->job.name, reason) != 0)
+        logmsg("%s", reason);
+}
+
 /* After a failure: takes the request back, and ends the registration if this
  * call made it, but not what another vm start made since. Runs also after a
- * cancellation, and keeps the reason of the failure. */
-static void undo(struct wake *wake)
+ * cancellation, and keeps the reason of the failure. held: this call still has
+ * the lifecycle lock, for which a process that launchd has started may wait. */
+static void undo(struct wake *wake, int held)
 {
-    char failure[2048], reason[SERVICE_REASON_CAP];
+    char failure[2048];
     snprintf(failure, sizeof(failure), "%s", log_last_error());
     proc_cleanup_begin();
+    if (held) {
+        undo_locked(wake);
+        goto out;
+    }
     /* That process may hold the lifecycle lock, so this comes before the lock.
-     * While it lives, launchd registers the service for nobody else. */
-    if (wake->registered_here && registration(wake) == REGISTRATION_STAYS &&
-        service_process_alive(&wake->process))
+     * While it lives, launchd registers the service for nobody else; but once
+     * it has answered, another vm start may have the lock and be about to
+     * restart it. */
+    if (wake->registered_here && !wake->answered &&
+        registration(wake) == REGISTRATION_STAYS &&
+        service_process_alive(&wake->process) && !taken_over(wake))
         (void)service_job_unregister(&wake->job);
     struct vm_lifecycle_lock lock;
     if (vm_lifecycle_lock_acquire_within(wake->job.name, &lock,
             &(struct vm_wait){ .timeout_ms = wake->registered_here ?
                                    UNDO_LOCK_MS : 0 }) == 0) {
-        if (!taken_over(wake)) {
-            if (wake->token[0])
-                (void)service_start_request_clear(wake->handle.dir);
-            if (wake->registered_here) {
-                if (service_job_unregister(&wake->job) != 0)
-                    logmsg("service %s may still be registered; use vm stop "
-                           "--profile %s", wake->job.name, wake->job.name);
-                else if (service_registered_remove(wake->job.name, reason) != 0)
-                    logmsg("%s", reason);
-            }
-        }
+        undo_locked(wake);
         vm_lifecycle_lock_release(&lock);
     } else if (wake->registered_here) {
         /* Another command works on the service, or a connection wakes it. */
         logmsg("service %s is in use by another command and stays as it is",
                wake->job.name);
     }
+out:
     proc_cleanup_end();
     log_set_error("%s", failure);
 }
@@ -583,6 +601,17 @@ static int judge(const struct wake *wake, struct service_outcome *outcome,
         REFUSED : FAILED;
 }
 
+/* Whether config.yaml of service name is that version. */
+static int is_stored(const char *name, const char *version)
+{
+    char reason[SERVICE_REASON_CAP], present[SERVICE_VERSION_CAP];
+    struct service_definition definition;
+    int same = service_definition_read(name, &definition, present, reason) ==
+            0 && strcmp(version, present) == 0;
+    service_definition_free(&definition);
+    return same;
+}
+
 /* The process has ended and left no result with the token of this call. */
 static int without_result(struct wake *wake, struct service_outcome *failed)
 {
@@ -600,11 +629,17 @@ static int without_result(struct wake *wake, struct service_outcome *failed)
         struct service_outcome outcome;
         int found = service_outcome_read(wake->handle.dir, &outcome, reason);
         /* Its own can have come at the last moment. The result of a vm start
-         * that restarted the service is as good as an own one. */
+         * that restarted the service is as good as an own one, unless the
+         * service was stopped and changed in between. */
         if (found == 1 && outcome.request[0]) {
-            if (strcmp(outcome.request, wake->token) != 0)
+            int own = strcmp(outcome.request, wake->token) == 0, rc = FAILED;
+            if (!own)
                 wake->registered_here = 0;
-            int rc = judge(wake, &outcome, failed);
+            if (own || is_stored(wake->job.name, wake->opened.version))
+                rc = judge(wake, &outcome, failed);
+            else
+                logerr("service %s was stopped while it started",
+                       wake->job.name);
             service_outcome_free(&outcome);
             vm_lifecycle_lock_release(&lock);
             return rc;
@@ -650,8 +685,10 @@ static int wait_for_result(struct wake *wake, struct service_outcome *failed)
         int own = found == 1 && strcmp(outcome.request, wake->token) == 0;
         int rc = own ? judge(wake, &outcome, failed) : FAILED;
         service_outcome_free(&outcome);
-        if (own)
+        if (own) {
+            wake->answered = 1;
             return rc;
+        }
         if (!alive)
             return without_result(wake, failed);
         if (proc_cancelled()) {
@@ -682,12 +719,25 @@ static const char *phase_of(enum opened how, enum purpose purpose)
         "running" : SERVICE_PHASE_REGISTERED;
 }
 
+static int same_names(const struct service_list *a,
+                      const struct service_list *b)
+{
+    if (a->count != b->count)
+        return 0;
+    for (size_t i = 0; i < a->count; i++)
+        if (strcmp(a->items[i], b->items[i]) != 0)
+            return 0;
+    return 1;
+}
+
 /* Opens service name, and with *how OPEN_LAUNCHED waits for its answer, for
- * which as many services may have to wake. wishes: see start.h. *failed and
- * *stopped, both empty, are those of the report. opened, unless NULL, says
- * after 0 which version it was. */
+ * which as many services may have to wake. connects, unless NULL: what the
+ * service connected to when vm start opened its targets, without which it must
+ * not start. wishes: see start.h. *failed and *stopped, both empty, are those of
+ * the report. opened, unless NULL, says after 0 which version it was. */
 static int open_service(const char *name, enum purpose purpose,
-                        unsigned services, struct service_wishes *wishes,
+                        unsigned services, const struct service_list *connects,
+                        struct service_wishes *wishes,
                         enum opened *how, struct service_outcome *failed,
                         int *stopped, struct opened_version *opened)
 {
@@ -709,6 +759,11 @@ static int open_service(const char *name, enum purpose purpose,
     int rc = FAILED, mutation = -1;
     if (definition_read(name, &wake.definition, NULL) != 0)
         goto unlock;
+    if (connects && !same_names(connects, &wake.definition.connects)) {
+        logerr("the services that %s connects to were changed while it "
+               "started; run vm start again", name);
+        goto unlock;
+    }
     service_definition_profile(&wake.definition, &wake.handle);
     if (wishes) {
         service_wishes_read(&wake.handle, wishes);
@@ -740,6 +795,12 @@ static int open_service(const char *name, enum purpose purpose,
     if (operation_finish(rc, 1) < 0 && rc == OK)
         logmsg("warning: the operation record of service %s was not written",
                name);
+    /* launchd has started a process already, which this call cannot name when
+     * kick has failed, and which would have the lock next. */
+    if (rc != OK && wake.token[0] && purpose != TO_CONNECT) {
+        undo(&wake, 1);
+        wake.token[0] = '\0';
+    }
 unlock:
     if (mutation >= 0)
         profile_mutation_unlock(mutation);
@@ -760,7 +821,7 @@ unlock:
     if (purpose == TO_CONNECT)
         wake.registered_here = 0;
     if (rc != OK && wake.token[0])
-        undo(&wake);
+        undo(&wake, 0);
     if (opened)
         *opened = wake.opened;
     wake_release(&wake);
@@ -796,8 +857,8 @@ static int open_target(const char *name, unsigned services,
     enum opened how;
     struct service_outcome failed = { 0 };
     int stopped;
-    int rc = open_service(name, TO_CONNECT, services, NULL, &how, &failed,
-                          &stopped, NULL);
+    int rc = open_service(name, TO_CONNECT, services, NULL, NULL, &how,
+                          &failed, &stopped, NULL);
     service_outcome_free(&failed);
     if (rc == CANCELLED)
         return CANCELLED;
@@ -836,17 +897,14 @@ static void warn_of_memory(const struct service_set *set,
 static void finish_replacement(const char *name,
                                const struct opened_version *opened)
 {
-    char reason[SERVICE_REASON_CAP], version[SERVICE_VERSION_CAP];
+    char reason[SERVICE_REASON_CAP];
     struct service_replacement record;
-    struct service_definition present;
     struct service_registration_lock lock;
     const struct service_process *replaces = &opened->replaces;
     if (replaces->pid == 0 || service_process_alive(replaces) ||
         service_registration_lock_acquire(&lock) != 0)
         return;
-    int same = service_definition_read(name, &present, version, reason) == 0 &&
-        strcmp(version, opened->version) == 0;
-    service_definition_free(&present);
+    int same = is_stored(name, opened->version);
     int left = service_replacement_read(name, &record, reason) == 1 && same &&
         record.process.pid == replaces->pid &&
         record.process.start_sec == replaces->start_sec &&
@@ -888,7 +946,8 @@ int service_control_start(const char *name, struct service_wishes *wishes,
         enum opened how;
         struct opened_version opened;
         rc = open_service(name, wishes ? TO_REPLACE : TO_START,
-                          1 + (unsigned)targets.count, wishes, &how,
+                          1 + (unsigned)targets.count,
+                          wishes ? NULL : &definition.connects, wishes, &how,
                           &report->outcome, &report->stopped, &opened);
         if (rc == REFUSED) {
             report->refusal = report->outcome.refusal;
@@ -912,8 +971,8 @@ int service_control_open(const char *name, struct service_wishes *wishes,
 {
     enum opened how;
     struct service_outcome failed = { 0 };
-    int rc = open_service(name, TO_RESTORE, 1, wishes, &how, &failed, stopped,
-                          NULL);
+    int rc = open_service(name, TO_RESTORE, 1, NULL, wishes, &how, &failed,
+                          stopped, NULL);
     service_outcome_free(&failed);
     if (rc == OK)
         logmsg("service %s is registered again", name);

@@ -18,6 +18,7 @@
 #include "core/mutation_lock.h"
 #include "core/profile.h"
 #include "service/definition.h"
+#include "service/launchd.h"
 #include "service/prepare.h"
 #include "service/replace.h"
 #include "util/proc.h"
@@ -884,8 +885,21 @@ static int file_unchanged(const struct stat *a, const struct stat *b)
         a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
 }
 
+/* Whether launchd registers the stored service at the next login, although it
+ * need not know it now: nobody is logged in, or a vm start was killed after it
+ * had written the property list. */
+static int service_opens_at_login(const struct service_plan *plan)
+{
+    struct service_job job;
+    struct stat status;
+    return plan->stored && !plan->deleted &&
+        service_job_init(&job, plan->current.name) == 0 &&
+        lstat(job.login_plist, &status) == 0;
+}
+
 static int service_stopped(const struct service_apply_ops *ops,
-                           const struct service_definition *desired)
+                           const struct service_definition *desired,
+                           const struct service_plan *plan)
 {
     struct profile handle;
     service_definition_profile(desired, &handle);
@@ -904,6 +918,12 @@ static int service_stopped(const struct service_apply_ops *ops,
                "changed", desired->name);
         return registered < 0 && proc_cancelled() ? APPLY_CANCELLED :
             APPLY_FAILED;
+    }
+    if (service_opens_at_login(plan)) {
+        logerr("service %s is not stopped: the next login opens it; use vm "
+               "stop --profile %s first, or vm apply --start", desired->name,
+               desired->name);
+        return APPLY_CONFLICT;
     }
     return APPLY_OK;
 }
@@ -986,12 +1006,11 @@ static int service_same(const struct service_apply_request *request,
     return rc;
 }
 
-/* Refuses a definition file that holds other bytes than the caller saw. */
-static int service_file_same(const struct service_apply_request *request,
-                             const char *version)
+/* Refuses a definition file that holds other bytes than expected, the version
+ * that the caller saw; NULL: it did not look. */
+static int service_file_same(const char *expected, const char *version)
 {
-    if (!request->definition_version ||
-        strcmp(request->definition_version, version) == 0)
+    if (!expected || strcmp(expected, version) == 0)
         return APPLY_OK;
     logerr("the definition file was changed in the meantime, and the image "
            "was made from the earlier one; run vm apply again");
@@ -1015,7 +1034,7 @@ static int service_make_way(const struct service_apply_request *request,
     if (definition_read(request->path, text, sizeof(text), &length) != 0)
         return APPLY_FAILED;
     service_text_version(text, length, version);
-    rc = service_file_same(request, version);
+    rc = service_file_same(request->definition_version, version);
     if (rc == APPLY_OK)
         rc = service_same(request, desired, plan);
     if (rc != APPLY_OK)
@@ -1033,7 +1052,7 @@ static int service_store(const struct service_apply_request *request,
 {
     int rc = service_same(request, desired, plan);
     if (rc == APPLY_OK)
-        rc = service_stopped(ops, desired);
+        rc = service_stopped(ops, desired, plan);
     struct service_run_traces after;
     service_run_traces(plan, &after);
     if (rc == APPLY_OK && !(file_unchanged(&before->disk, &after.disk) &&
@@ -1173,7 +1192,7 @@ static int service_apply_text(const struct service_apply_request *request,
     service_at(request, SERVICE_STAGE_DEFINITION);
     service_text_version(text, length, file_version);
     /* First, as a file that is being edited may not even be valid. */
-    int rc = service_file_same(request, file_version);
+    int rc = service_file_same(request->definition_version, file_version);
     if (rc != APPLY_OK)
         return rc;
     struct service_definition desired;
@@ -1207,7 +1226,7 @@ static int service_apply_text(const struct service_apply_request *request,
         goto out;
     }
     /* Before a conversion that may take minutes; again before the write. */
-    rc = request->stop ? APPLY_OK : service_stopped(ops, &desired);
+    rc = request->stop ? APPLY_OK : service_stopped(ops, &desired, &plan);
     if (rc != APPLY_OK)
         goto out;
     struct service_registration_lock registration = { .fd = -1 };
@@ -1274,9 +1293,9 @@ int hamn_control_apply(const struct hamn_control_apply_request *request,
         logerr("%s", reason);
         return APPLY_FAILED;
     }
+    char version[SERVICE_VERSION_CAP];
+    service_text_version(text, length, version);
     if (root.kind == PROFILE_KIND_SERVICE) {
-        char version[SERVICE_VERSION_CAP];
-        service_text_version(text, length, version);
         struct service_failure failure = { 0 };
         const struct service_apply_request service = {
             .profile = profile_name, .path = path, .dry_run = dry_run,
@@ -1294,6 +1313,9 @@ int hamn_control_apply(const struct hamn_control_apply_request *request,
             *result = service_failure_text(&failure);
         return rc;
     }
+    /* It was a service when the caller read it. */
+    if (service_file_same(request->definition_version, version) != APPLY_OK)
+        return APPLY_CONFLICT;
     if (request->start) {
         logerr("--start is for a definition of kind Service; use vm start "
                "after vm apply");
