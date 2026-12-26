@@ -280,11 +280,13 @@ pub async fn status_of(dir: &Path) -> Option<Report> {
 pub struct Door(tokio::net::UnixListener);
 #[cfg(unix)]
 impl Door {
-    /// The caller knows that the process has ended whose file is there.
+    /// The caller knows that the process has ended whose socket is there. Any
+    /// other file is not of Hamn, and stays.
     pub fn open(path: &Path) -> io::Result<Self> {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            found if std::os::unix::fs::FileTypeExt::is_socket(&found?.file_type()) => std::fs::remove_file(path)?,
+            _ => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a file that is no socket is there; remove it")),
         }
         let listener = tokio::net::UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -411,6 +413,22 @@ mod tests {
             answer
         };
         tokio::join!(told, answer(theirs, async |command| body(command))).0
+    }
+
+    /// Only the socket of a process that has ended is taken away.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_in_the_place_of_a_channel_stays() {
+        let home = TestHome::new("a-door");
+        let path = home.path.join("run.sock");
+        std::fs::write(&path, "mine").unwrap();
+        let failure = Door::open(&path).err().map(|error| error.to_string()).unwrap_or_default();
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), "mine");
+        assert!(failure.contains("remove it"), "{failure}");
+        std::fs::remove_file(&path).unwrap();
+        drop(Door::open(&path).unwrap());
+        assert!(path.exists());
+        Door::open(&path).unwrap();
     }
 
     #[tokio::test]

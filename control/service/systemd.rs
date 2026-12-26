@@ -771,10 +771,12 @@ async fn run(name: &str) -> Result<End> {
         async move { driver::report(&now).await }
     };
     // Without it the service runs as well, only `vm status` cannot tell more.
-    let _answers = answers(&socket, name.to_owned(), report)
+    let answers = answers(&socket, name.to_owned(), report)
         .inspect_err(|error| eprintln!("hamn: cannot open {}: {error}", socket.display()));
     let end = driver::run(context, &mut listener, &driver::LIMITS, &status, &stop).await;
-    let _ = fs::remove_file(&socket);
+    if answers.is_ok() {
+        let _ = fs::remove_file(&socket);
+    }
     Ok(end)
 }
 
