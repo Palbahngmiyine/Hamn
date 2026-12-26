@@ -208,7 +208,8 @@ fn reset_delete(lab: &Lab) {
     home.refused("after a purge that failed");
 
     let gone = home.done("delete --purge");
-    assert!(home.engine.remove_all_of(&hash).is_empty() && !is_there(&data[0]), "{gone}");
+    assert!(!is_there(&data[0]), "{gone}");
+    assert_eq!(home.engine.all_of(&hash), Vec::<String>::new(), "{gone}");
     assert!(!home.folder().exists() && home.units().is_empty() && !home.listens());
     let absent = home.done("delete --purge");
     assert_eq!(absent["alreadyAbsent"], true, "{absent}");

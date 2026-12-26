@@ -358,7 +358,7 @@ fn engine_off(lab: &Lab) {
     assert_eq!(home.volumes(), data);
     assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()));
     home.done("delete --purge");
-    assert_eq!(second.engine.remove_all_of(&hash), Vec::<String>::new());
+    assert_eq!(second.engine.all_of(&hash), Vec::<String>::new());
 }
 
 /// systemd holds the socket of an engine that is off, as `docker.socket` does.
@@ -709,7 +709,7 @@ fn reboot(lab: &Lab) {
         sudo(&["loginctl", "enable-linger", &id]);
         fs::write(&marker, json!({"boot": boot, "port": port, "lingers": lingers}).to_string()).unwrap();
         std::mem::forget(home);
-        eprintln!("   restart this computer, and then run this scenario again");
+        lab.is_not_run("restart this computer, and then run this scenario again");
         return;
     };
     let before: Value = serde_json::from_slice(&before).unwrap();

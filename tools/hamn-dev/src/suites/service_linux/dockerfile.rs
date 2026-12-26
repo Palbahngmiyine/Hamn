@@ -184,14 +184,15 @@ fn whole_way(lab: &Lab) {
     data(start(&home));
     assert_eq!(answers(&home), second);
     home.done("delete --purge");
-    assert!(home.engine.remove_all_of(&hash).is_empty() && !home.folder().exists());
+    assert_eq!(home.engine.all_of(&hash), Vec::<String>::new());
+    assert!(!home.folder().exists());
 }
 
 /// What is missing is named, before anything is made. The rest of a dry run needs
 /// no build.
 fn without_buildx(lab: &Lab) {
     if run("docker", &["buildx", "version"]).status.success() {
-        eprintln!("dockerfile/without_buildx: this computer has buildx, so there is nothing to see");
+        lab.is_not_run("this computer has buildx, so there is nothing to see");
         return;
     }
     let home = project(lab, "nobuildx");
