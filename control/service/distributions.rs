@@ -223,7 +223,8 @@ mod tests {
         wsl.fails(true);
         assert_eq!(told("web").await, Ok(()));
         // Elsewhere nobody is asked.
-        let linux = TestHome::new("d-linux");
+        let mut linux = TestHome::new("d-linux");
+        std::sync::Arc::get_mut(&mut linux.store).expect("just made").system = System::Linux;
         let asked = wsl.asked.lock().unwrap().len();
         admits(&windows, &linux.store, "ubuntu").await.unwrap();
         assert_eq!(wsl.asked.lock().unwrap().len(), asked);
