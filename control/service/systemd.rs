@@ -621,7 +621,7 @@ impl Manager {
 fn recorded(service: Service<'_>) -> Names {
     let home = service.recorded().ok().flatten().map(|holdings| holdings.home);
     // It becomes part of a path.
-    let home = home.filter(|home| home.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let home = home.filter(|home| !home.is_empty() && home.bytes().all(|byte| byte.is_ascii_hexdigit()));
     Names::new(&home.unwrap_or_else(|| service.store.home.to_string()), service.name)
 }
 /// Whole or not at all. Not by `private_files`, which refuses a folder that a
@@ -1128,6 +1128,17 @@ Unit=hamn-0a1b-web.socket
         });
         opened.recv_timeout(Duration::from_secs(20)).expect("it waits for the pipe").unwrap();
         assert!(unit.symlink_metadata().unwrap().is_file());
+    }
+
+    /// `.all` of no letters is true, and no home has that name.
+    #[test]
+    fn a_record_without_a_home_has_the_units_of_this_one() {
+        let home = TestHome::new("nohome");
+        home.add("web", TestHome::CONFIG);
+        let service = home.store.service("web").unwrap();
+        let there = service.recorded().unwrap().unwrap();
+        service.set_first_holdings(&Holdings { home: String::new(), ..there }).unwrap();
+        assert_eq!(recorded(service).socket, format!("hamn-{}-web.socket", home.store.home));
     }
     const RUNTIME: [&str; 3] = ["run/hamn-H-web-reopen.timer", "run/hamn-H-web.service", "run/hamn-H-web.socket"];
 
