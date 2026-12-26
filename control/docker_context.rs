@@ -907,10 +907,12 @@ pub mod pipe {
         async fn windows_context_cancel_removes_pipe_and_processes() {
             let (pipe, listening) = PrivatePipe::create_named(test_name("cancel")).unwrap();
             let responded = AtomicBool::new(false);
-            // Prints its own PID and a child's, then writes until it blocks.
+            // Prints its own PID and a child's, then writes until it blocks. No
+            // cmdlet: the first one makes PowerShell look through every module
+            // that is installed, which can take long on a busy CI runner.
             let transport = powershell(
-                "$c = Start-Process -FilePath cmd -ArgumentList '/d','/c','ping -n 120 127.0.0.1 >NUL' \
-                 -NoNewWindow -PassThru; [Console]::Out.Write(\"$PID $($c.Id)`n\"); \
+                "$i = [Diagnostics.ProcessStartInfo]::new('cmd', '/d /c ping -n 120 127.0.0.1 >NUL'); \
+                 $i.UseShellExecute = $false; $c = [Diagnostics.Process]::Start($i); [Console]::Out.Write(\"$PID $($c.Id)`n\"); \
                  [Console]::Out.Flush(); $x = 'x' * 65536; while ($true) { [Console]::Out.Write($x) }",
             );
             let mut server = Box::pin(serve(&pipe, listening, transport, &responded));
