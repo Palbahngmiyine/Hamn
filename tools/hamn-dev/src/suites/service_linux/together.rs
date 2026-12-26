@@ -146,9 +146,9 @@ fn another_memory_alone(lab: &Lab) {
     home.stopped_with("other", "after vm stop");
 }
 
-/// There is not enough memory for another service of this size beside `web`, and
-/// enough for the next version of `web` in place of this one: what this one uses
-/// comes back, and what it does not use is its own already.
+/// Less memory is left than `web` may take, and yet there is enough for its next
+/// version in place of this one: what this one uses comes back, and what it does
+/// not use is its own already. Nothing else fits beside it.
 fn replaced_without_room(lab: &Lab, uses_much: bool) {
     let home = Home::new(lab, "room", "serve 80", false);
     let there = memory("MemAvailable");
@@ -162,11 +162,13 @@ fn replaced_without_room(lab: &Lab, uses_much: bool) {
     takes_mib(&home, "other", beside);
     home.done_of("other", "apply");
     let home = home.started();
-    if uses_much {
-        home.get(&format!("/use/{}", size - 60)).start();
-        let left = memory("MemAvailable");
-        assert!(left < size, "{left} MiB are left, enough for {size}");
-    }
+    let used = if uses_much { size - 60 } else { 120 };
+    home.get(&format!("/use/{used}")).start();
+    // Of the second kind only half of what is used is missing then.
+    let ballast = memory("MemAvailable").saturating_sub(size - used / 2);
+    let ballast = if uses_much { Vec::new() } else { vec![1_u8; (ballast as usize) << 20] };
+    let left = memory("MemAvailable");
+    assert!(left < size, "{left} MiB are left, enough for {size}");
     let is_refused = || {
         let details = refusal(&home, "other", "start");
         assert_eq!(details["reasons"], serde_json::json!(["memoryPressure"]), "{details}");
@@ -174,13 +176,14 @@ fn replaced_without_room(lab: &Lab, uses_much: bool) {
     is_refused();
     let container = home.container().id;
     home.edit("LX_VALUE: one", "LX_VALUE: two");
-    eprintln!("   {size} MiB with {} of {} MiB available", memory("MemAvailable"), memory("MemTotal"));
+    eprintln!("   {size} MiB, of which {used} are used, with {left} of {} MiB available", memory("MemTotal"));
     data(home.begin_apply(&["--start"]).end());
     assert_ne!(home.container().id, container);
     assert_eq!(home.get("/env/LX_VALUE"), Got::Answer(200, "two".into()));
     if !uses_much {
         is_refused();
     }
+    drop(ballast);
     home.stopped("after vm stop");
 }
 /// `web` and `other`, of which only one fits, and the port of the second.

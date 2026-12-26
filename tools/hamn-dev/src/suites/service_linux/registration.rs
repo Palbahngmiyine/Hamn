@@ -63,7 +63,7 @@ fn warnings(answer: &Value) -> String {
 }
 
 /// Requirement 13.16: nothing records a volume that has the name of the data of
-/// `web`, and nothing on it says that it is Hamn's. It is neither used nor
+/// `web`, and it has no label that says that it is Hamn's. It is neither used nor
 /// removed, and `web` is not registered.
 fn volume_of_somebody_else(lab: &Lab) {
     let home = Home::new(lab, "foreign", "serve 80", true);
@@ -71,7 +71,7 @@ fn volume_of_somebody_else(lab: &Lab) {
     home.define("caller", "serve 80", true, "");
     home.done_of("caller", "apply");
     let name = format!("hamn.{}.web.data", home.hash().expect("a registered service"));
-    let body = json!({"Name": name, "Labels": {"of": "somebody else"}}).to_string();
+    let body = json!({"Name": name}).to_string();
     let (status, said) = home.engine.send("POST", "/volumes/create", "application/json", body.as_bytes());
     assert_eq!(status, 201, "{}", String::from_utf8_lossy(&said));
     let there = || home.engine.get(&format!("/volumes/{name}"));
