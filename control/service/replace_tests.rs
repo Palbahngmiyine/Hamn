@@ -548,10 +548,9 @@ async fn after_a_kill(point: Point, act: &str) {
             commands::start(&context, &two.bench.openers, &never).await.unwrap_or_else(|failure| panic!("{what}: {failure:?}"));
             assert_eq!(two.service().spec().unwrap().unwrap().number.to_string(), present, "{what}");
             client(two.web).await.unwrap();
-            if present == "8" {
-                // It answered, so nothing leads back any more.
-                assert_eq!(two.seen(), ("8".into(), true), "{what}");
-            } else {
+            // It answered, so nothing leads back any more.
+            assert_eq!(two.seen(), (present.into(), true), "{what}");
+            if present == "7" {
                 assert!(two.writes("7").unwrap().starts_with(&written), "{what}");
             }
         }

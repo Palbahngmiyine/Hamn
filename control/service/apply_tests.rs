@@ -6,7 +6,7 @@ use crate::service::{
     mesh::Mesh,
     policy::Host,
     resident,
-    store::TestHome,
+    store::{Record, Replacement, TestHome},
     wake::bench::{Bench, HURRY, client, free_address, until},
 };
 use bollard::models::ContainerCreateBody;
@@ -1613,6 +1613,42 @@ async fn the_original_definition_again_has_its_container() {
         assert!(now.starts_with(&first) && now.len() > first.len(), "{now:?} after {first:?}");
         assert!(service.settle().unwrap().is_none());
     }
+}
+
+/// The version of a killed `vm apply --start` has answered to a connection. That is
+/// the one to go back to, also when a `vm apply` without a start comes next.
+#[tokio::test]
+async fn a_version_that_answered_is_not_forgotten_by_an_apply() {
+    let bench = Bench::new("a-answered").await;
+    let address = free_address();
+    started(&bench, &open_file(address, "")).await.unwrap();
+    assert!(while_replacing(&bench, &open_file(address, "  env: {A: b}\n"), async {}).await.0.is_none());
+    bench.stop("web").await.unwrap();
+    bench.open("web").await;
+    client(address).await.unwrap();
+    bench.stop("web").await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    assert!(service.read::<Replacement>(Record::Replacement).unwrap().is_some());
+    // The same container with another limit.
+    let change = open_file(address, "  env: {A: b}\n").replace("memoryMiB: 128", "memoryMiB: 129");
+    applied(&bench, &change).await.unwrap();
+    assert!(service.settle().unwrap().is_none(), "it leads back to a version before that");
+    assert_eq!(containers(&bench).iter().filter(|name| name.contains(".service.")).count(), 1);
+}
+
+/// A `vm delete` was cut off before it had removed the record of a replacement.
+#[tokio::test]
+async fn a_new_registration_has_no_earlier_version() {
+    let bench = with_data("a-record").await;
+    let service = bench.store.service("web").unwrap();
+    let previous_config = service.config().unwrap().unwrap();
+    let number = service.spec().unwrap().unwrap().number;
+    deleted(&bench, false).await.unwrap();
+    let left = Replacement { schema_version: 1, previous_config, was_stopped: false };
+    service.write(Record::Replacement, &left).unwrap();
+    applied(&bench, &file(DATA)).await.unwrap();
+    assert!(service.read::<Replacement>(Record::Replacement).unwrap().is_none());
+    assert_ne!(service.spec().unwrap().unwrap().number, number);
 }
 
 /// Requirement 12.12: what a version that does not answer leaves behind.

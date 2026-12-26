@@ -554,7 +554,7 @@ impl Work<'_> {
         let change = match change {
             _ if moves => Change::NewContainer,
             // The container is there: only its limits can differ.
-            Change::NewContainer if replace::takes_the_number(service, &mut definition)? => Change::Resources,
+            Change::NewContainer if !is_new && replace::takes_the_number(service, &mut definition)? => Change::Resources,
             change => change,
         };
         if change == Change::NewContainer {
@@ -688,6 +688,12 @@ impl Work<'_> {
             // What an interrupted registration or `vm delete --forget` left, which
             // can run.
             wake::clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
+            if service.is_registered()? {
+                service.settle()?;
+            } else {
+                // Of a `vm delete` that was interrupted: it leads to nothing.
+                service.forget_replacement()?;
+            }
             let site = wake::site(context).await?;
             self.fits(&site, &next.spec).await?;
             earlier = objects::own(engine, service).await?;
@@ -822,6 +828,9 @@ impl Work<'_> {
                 return Err(Failure::new("cancelled", "nothing was changed"));
             }
             let Some(settings) = self.settings.as_ref().filter(|_| replaces) else {
+                // What answered is the version to go back to, and with another
+                // config.yaml nothing would tell that it has.
+                service.settle()?;
                 return service.set_config(&next.text).map(|()| None);
             };
             drop(lifecycle);

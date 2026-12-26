@@ -155,7 +155,12 @@ async fn bring_itself_up(
                 // The start that began it may be cancelled before it has seen its
                 // answer. Without the record it leaves the address open.
                 service.remove(Record::Start)?;
-                started.warnings.extend(after_a_logout(opener, &spec).await);
+                // A replacement that ended before it stopped this version left a
+                // record that no later answer would end.
+                if let Err(failure) = service.note_answer(&spec.version) {
+                    report(service, &failure.message);
+                }
+                started.warnings.extend(logout);
                 started.warnings.extend(opener.remarks(service).await);
                 return Ok(true);
             }
