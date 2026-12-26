@@ -581,9 +581,10 @@ async fn round(
         Object::ProbeReader,
     ];
     let wanted = known.iter().cloned().map(Object::Service).chain(fixed);
-    let mut asked: Vec<String> = wanted.map(|object| names.name(&object)).collect();
-    asked.extend(recorded.iter().cloned());
-    asked.retain(|asked| !there.iter().any(|container| container.id == *asked || bare(&container.name) == asked));
+    let mut expected: Vec<String> = wanted.map(|object| names.name(&object)).collect();
+    expected.extend(recorded.iter().cloned());
+    let is_it = |container: &Container, name: &String| container.id == *name || bare(&container.name) == name;
+    let asked: Vec<_> = expected.iter().filter(|name| !there.iter().any(|one| is_it(one, name))).collect();
     for answer in join_all(asked.iter().map(|asked| engine.container(asked))).await {
         there.extend(answer?);
     }
@@ -599,7 +600,7 @@ async fn round(
             Some((_, object)) if object.is_probe() && probes == Probes::Leave => {}
             Some(_) => helpers.push(&container.id),
             // Not ours, but in the way of something that is.
-            None if asked.iter().any(|asked| bare(&container.name) == asked) => strangers.push(&container.name),
+            None if expected.iter().any(|name| is_it(container, name)) => strangers.push(&container.name),
             None => {}
         }
     }

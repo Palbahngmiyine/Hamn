@@ -11,7 +11,7 @@ use crate::service::{
 };
 use bollard::{
     models::NetworkDisconnectRequest,
-    query_parameters::{RemoveContainerOptions, RenameContainerOptions},
+    query_parameters::{InspectContainerOptions, RemoveContainerOptions, RenameContainerOptions},
 };
 
 fn with(label: &str, config: &str, check: impl FnOnce(ContainerCreateBody, Service<'_>)) {
@@ -461,6 +461,20 @@ async fn another_container_is_not_taken_for_the_one_that_was_made() {
     assert_eq!(failure.code, "invalidResponse", "{}", failure.message);
     assert!(web.engine().container(&theirs).await.unwrap().is_some(), "it was removed");
     assert!(web.holdings().containers.is_empty());
+}
+
+/// It has the name of the service, and what it is cannot be told: nobody can say
+/// that nothing runs.
+#[tokio::test]
+async fn a_container_that_cannot_be_told_is_no_stopped_service() {
+    let web = Web::new("ob-unlabelled", PLAIN).await;
+    let id = web.ensure().await.unwrap().id;
+    web.engine().start(&id).await.unwrap();
+    let mut said = web.engine().docker().inspect_container(&id, None::<InspectContainerOptions>).await.unwrap();
+    said.config.as_mut().unwrap().labels = None;
+    let answer = serde_json::to_vec(&said).unwrap();
+    web.bench.engine.fail(&format!("GET /containers/{id}/json"), 1, When::Before, How::Answer(answer));
+    assert!(matches!(web.quiet().await, Err(Fault::Broken(_))));
 }
 
 /// Requirement 12.17: a tag that looks like one of Hamn's, and one of Hamn's that
