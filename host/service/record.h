@@ -91,8 +91,8 @@ void service_outcome_free(struct service_outcome *outcome);
  * READY says that the config.yaml of dir has answered: the caller holds the
  * lifecycle lock since before it read that file. While a replacement is not
  * finished this is noted for service_replacement_settle, where no later result
- * and no service_outcome_reset takes it back; a note that cannot be written is
- * only logged. */
+ * and no service_outcome_reset takes it back; a note that cannot be written,
+ * also not after the result, is only logged. */
 int service_outcome_write(const char *dir,
                           const struct service_outcome *outcome,
                           int failures_changed);

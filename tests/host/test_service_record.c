@@ -1030,7 +1030,10 @@ static void a_version_that_answered_ends_the_replacement(void)
     it_ended(SERVICE_RESULT_READY);
     REQUIRE(read_result() == 1 && service_replacement_settle("web", 0) == 0);
     REQUIRE(rmdir(in_hamn(ANSWERED)) == 0);
+    /* When the result could be written after all, so can the note. */
+    fails.write_file = 1;
     it_ended(SERVICE_RESULT_READY);
+    REQUIRE(fails.write_file == 0 && read_result() == 1);
     REQUIRE(service_replacement_settle("web", 0) == 1);
     REQUIRE(unlink(in_hamn(RESULT)) == 0 && unlink(in_hamn(CONFIG)) == 0);
 }

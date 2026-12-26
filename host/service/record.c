@@ -472,24 +472,25 @@ static char *present_config(const char *dir, char version[SERVICE_VERSION_CAP])
 
 /* Notes that config.yaml has answered, if a replacement may have to know. A
  * version names one registration, since each has a root disk of its own, so an
- * old note never speaks of another one. */
-static void note_answer(const char *dir)
+ * old note never speaks of another one. 0, or -1 with errno. */
+static int note_answer(const char *dir)
 {
     char path[PROFILE_PATH_CAP], version[SERVICE_VERSION_CAP];
     struct stat status;
     if (path_in(dir, REPLACEMENT_FILE, path) != 0 || lstat(path, &status) != 0)
-        return;
+        return 0;
     char *config = present_config(dir, version);
     cJSON *value = config ? cJSON_CreateObject() : NULL;
     if (value && !cJSON_AddStringToObject(value, "version", version)) {
         cJSON_Delete(value);
         value = NULL;
     }
-    if (!config || path_in(dir, ANSWERED_FILE, path) != 0 ||
-        record_write(path, ANSWERED_CAP, value) != 0)
-        logmsg("cannot note that this version of the service has answered: %s",
-               strerror(errno));
+    int rc = config && path_in(dir, ANSWERED_FILE, path) == 0 ?
+        record_write(path, ANSWERED_CAP, value) : -1;
+    int error = errno;
     free(config);
+    errno = error;
+    return rc;
 }
 
 int service_outcome_write(const char *dir,
@@ -528,9 +529,18 @@ int service_outcome_write(const char *dir,
         errno = EINVAL;
         return -1;
     }
-    if (complete.result == SERVICE_RESULT_READY)
-        note_answer(dir);
-    return record_write(path, RECORD_CAP, value);
+    /* First, so that nothing that ends this process keeps it from being noted.
+     * What kept it, such as a full volume, may be over once the result is
+     * written. */
+    int noted = complete.result != SERVICE_RESULT_READY ||
+        note_answer(dir) == 0;
+    int rc = record_write(path, RECORD_CAP, value);
+    int error = errno;
+    if (!noted && note_answer(dir) != 0)
+        logmsg("cannot note that this version of the service has answered: %s",
+               strerror(errno));
+    errno = error;
+    return rc;
 }
 
 int service_outcome_reset(const char *dir)
