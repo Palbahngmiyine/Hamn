@@ -94,31 +94,47 @@ pub async fn bring_up(
     let service = context.service();
     let last_stop = LastStop::of(service);
     allowed(service, purpose)?;
-    let opener = who_opens(context, openers).await?;
-    let (targets, untold) = open_targets(context, openers, &opener, settings, cancel).await;
-    let mut started = Started { launched: false, address: None, targets, warnings: Vec::new() };
-    match untold {
-        Some(failure) if failure.code == "cancelled" => return Err(started.beside(failure)),
-        Some(failure) => started
-            .warnings
-            .push(format!("the services that {} connects to were not opened: {}", context.name, failure.message)),
-        None => {}
-    }
-    match bring_itself_up(context, openers, &opener, (purpose, last_stop), settings, &mut started, cancel).await {
-        Ok(()) => Ok(started),
-        Err(failure) => Err(started.beside(failure)),
+    let mut opener = who_opens(context, openers).await?;
+    let mut may_move = false;
+    loop {
+        let (targets, untold) = open_targets(context, openers, &opener, settings, cancel).await;
+        let mut started = Started { launched: false, address: None, targets, warnings: Vec::new() };
+        match untold {
+            Some(failure) if failure.code == "cancelled" => return Err(started.beside(failure)),
+            Some(failure) => started
+                .warnings
+                .push(format!("the services that {} connects to were not opened: {}", context.name, failure.message)),
+            None => {}
+        }
+        let purpose = (purpose, last_stop);
+        match bring_itself_up(context, openers, &opener, may_move, purpose, settings, &mut started, cancel).await {
+            Ok(true) => return Ok(started),
+            // The targets have to be with the opener that it stays with.
+            Ok(false) => match who_opens(context, openers).await {
+                Ok(again) => opener = again,
+                Err(failure) => return Err(started.beside(failure)),
+            },
+            Err(failure) => return Err(started.beside(failure)),
+        }
+        // Once: a client that wakes it between every look and the lock must not
+        // keep this start for ever.
+        may_move = true;
     }
 }
-/// `bring_up` without the targets. Adds to `started`.
+/// `bring_up` without the targets. Adds to `started`. `false`: the other kind has
+/// a run of this service now, and the service was left as it is. With `may_move`
+/// that run is ended instead.
+#[expect(clippy::too_many_arguments, reason = "all of them are what a start has")]
 async fn bring_itself_up(
     context: &Context,
     openers: &Openers,
     opener: &Opener,
+    may_move: bool,
     (purpose, last_stop): (Purpose, LastStop),
     settings: &Settings,
     started: &mut Started,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     let service = context.service();
     let lifecycle =
         context.store.lock(LockName::Lifecycle(context.name.clone()), Duration::from_secs(120), cancel).await?;
@@ -132,6 +148,8 @@ async fn bring_itself_up(
     let mut was_open = false;
     for other in openers.of(service, &context.store) {
         match seen_clearly(&other, service, &spec, cancel).await? {
+            // A connection woke it since the opener was chosen.
+            seen if other.kind() != opener.kind() && has_a_run(&seen) && !may_move => return Ok(false),
             // One of the other kind has begun since: its targets are not there.
             Seen::Open(Run::On(run)) if other.kind() == opener.kind() && is_done(&run, &spec) => {
                 // The start that began it may be cancelled before it has seen its
@@ -139,7 +157,7 @@ async fn bring_itself_up(
                 service.remove(Record::Start)?;
                 started.warnings.extend(after_a_logout(opener, &spec).await);
                 started.warnings.extend(opener.remarks(service).await);
-                return Ok(());
+                return Ok(true);
             }
             seen => was_open |= matches!(seen, Seen::Open(_)),
         }
@@ -158,7 +176,7 @@ async fn bring_itself_up(
     started.launched = launch.wakes;
     launch.run(context, openers, opener, &spec, settings, lifecycle, cancel).await?;
     started.warnings.extend(opener.remarks(service).await);
-    Ok(())
+    Ok(true)
 }
 /// What tells a `vm stop` that comes while a service starts from one before it.
 /// Read before the start waits for anything: a lock that it gets can be one that
@@ -195,19 +213,24 @@ fn is_a_stop(operation: &str) -> bool {
 }
 /// By whom a start opens the service and its targets. Neither kind reaches a
 /// service of the other, so all of them have to be with one; and a service that
-/// may have connections stays where it is.
+/// may have connections, or clients that wait for it, stays where it is. One
+/// that sleeps is moved.
 async fn who_opens(context: &Context, openers: &Openers) -> Result<Opener> {
     let service = context.service();
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
     for opener in openers.of(service, &context.store) {
-        match opener.seen(service, &spec).await? {
-            Seen::Open(Run::On(run)) if is_done(&run, &spec) => return Ok(opener),
-            Seen::Open(Run::Silent) => return Ok(opener),
-            _ => {}
+        if has_a_run(&opener.seen(service, &spec).await?) {
+            return Ok(opener);
         }
     }
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     openers.choose(&context.store, recorded).await
+}
+/// Of any version and in any state: who connects while one starts or stops waits
+/// for the address to accept, and no report tells of it. Nobody waits while a
+/// failure is held: who comes then is answered at once.
+fn has_a_run(seen: &Seen) -> bool {
+    matches!(seen, Seen::Open(run) if !matches!(run, Run::Asleep))
 }
 /// Nothing is left to do for a start.
 fn is_done(run: &Report, spec: &Spec) -> bool {
