@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 const GRACE: Duration = Duration::from_secs(4);
 /// The same for Docker's check of a dry run, which changes nothing.
 const CHECK_GRACE: Duration = Duration::from_secs(1);
+/// What is left of these 5 s for the temporary tag, whatever the engine does.
+const FORGET: Duration = Duration::from_millis(900);
 
 pub struct Chosen {
     pub image: Image,
@@ -151,7 +153,14 @@ async fn built(
         Ok(image) => Ok(Chosen { is_ours: is_ours(&image.id), image, temporary: Some(temporary) }),
         Err(failure) => {
             // Also after a cancel: the build may have come to its tag.
-            if let Some(left) = forget(engine, &temporary, is_ours).await {
+            let left = forget(engine, &temporary, is_ours);
+            let left = if cancel.is_cancelled() {
+                let late = || Some(format!("the temporary tag {temporary} may stay in the Docker Engine, which did not answer in time"));
+                tokio::time::timeout(FORGET, left).await.unwrap_or_else(|_| late())
+            } else {
+                left.await
+            };
+            if let Some(left) = left {
                 log.show(&left).await;
             }
             Err(failure)

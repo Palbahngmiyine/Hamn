@@ -173,6 +173,32 @@ async fn a_build_does_not_show_a_stored_secret() {
     assert_eq!(found["error"]["message"], "bad [redacted]", "{found}");
 }
 
+/// Requirement 12.20, also when the engine says nothing any more.
+#[tokio::test]
+async fn a_cancelled_build_does_not_wait_for_its_tag() {
+    let here = Here::new("i-cancel-tag", "sleep 60").await;
+    let (cancel, source) = (CancellationToken::new(), build(&here.home.path, &[]));
+    let (events, mut told) = tokio::sync::mpsc::channel(4096);
+    let look = "GET /images/hamn.invalid/build:";
+    here.fake.fail(look, 1, When::Before, How::Hold);
+    let mut begun = std::time::Instant::now();
+    let (failure, ()) = tokio::join!(choose(&here.engine, &source, &[], &[], &cancel, Some(&events)), async {
+        crate::service::wake::bench::until("the build runs", async || here.said().contains("--tag")).await;
+        begun = std::time::Instant::now();
+        cancel.cancel();
+    });
+    let took = begun.elapsed();
+    assert!(here.fake.requests().iter().any(|asked| asked.starts_with(look)));
+    let failure = failure.err().unwrap();
+    assert!(took < Duration::from_secs(5) && failure.code == "cancelled", "{took:?}: {}", failure.message);
+    drop(events);
+    let mut shown = String::new();
+    while let Some(event) = told.recv().await {
+        shown += &event.to_string();
+    }
+    assert!(shown.contains("the temporary tag hamn.invalid/build:") && shown.contains("may stay"), "{shown}");
+}
+
 /// Requirement 12.20: the child and what it started are gone within 5 s, also
 /// one that does not listen to SIGTERM.
 #[tokio::test]
