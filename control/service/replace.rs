@@ -96,8 +96,8 @@ pub async fn replace(
             })
         }
     };
-    // Of the version before too, which nothing names any more after an answer.
-    let kept = crate::build_text::patterns(way.secrets.clone());
+    // Of both versions: nothing names the one that is given up any more.
+    let kept = crate::build_text::patterns([&way.secrets[..], &next.secrets].concat());
     let mut went = match went {
         Ok(mut started) => {
             if let Err(failure) = service.forget_replacement() {

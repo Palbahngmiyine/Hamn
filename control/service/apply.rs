@@ -156,7 +156,7 @@ async fn applied(
     }
     let recorded = built_images(store, &context.name, &described.id)?;
     let chosen = image::choose(&engine, &source, &recorded, hidden, cancel, events).await?;
-    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: switch::secrets_of(service) };
+    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: hidden.to_vec() };
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();
     let changed = match usable(&chosen.image, &described, &next) {
@@ -165,7 +165,8 @@ async fn applied(
     };
     let Told { mut warnings, mut left, .. } = told;
     if let Some(temporary) = &chosen.temporary {
-        left.extend(image::forget(&engine, temporary, |_| chosen.is_ours).await);
+        // Somebody can have given it to another image since then.
+        left.extend(image::forget(&engine, temporary, |id| chosen.is_ours && id == chosen.image.id).await);
     }
     match changed {
         Ok(mut answer) => {
@@ -503,14 +504,15 @@ struct Work<'a> {
     settings: Option<Settings>,
     until: Instant,
     cancel: &'a CancellationToken,
-    /// What the service kept secret until now.
+    /// What the service kept secret until now, and what it has to from now on.
     hidden: Vec<Vec<u8>>,
 }
 impl Work<'_> {
     fn service(&self) -> Service<'_> {
         self.context.service()
     }
-    /// For standard error, also without what only the version before kept secret.
+    /// For standard error, also without what only the version before or one that
+    /// failed kept secret.
     fn report(&self, failure: &Failure) {
         switch::report(self.service(), &switch::hidden_in(&failure.message, &self.hidden));
     }
