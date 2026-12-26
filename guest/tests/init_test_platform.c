@@ -13,6 +13,7 @@
  *   /host/connect-fails           connections for port 1026 fail after they
  *                                 began, as those of vsock do
  *   /host/small-control           the control connection takes some KiB
+ *   /host/unreadable-files        files of the image give one byte, then EIO
  *
  * Left out, because the machine that runs the test shares them: module
  * loading, the clock, the limit on user namespaces and the power switch.
@@ -25,6 +26,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,8 +42,26 @@ const struct platform_paths platform_paths = {
 };
 const char *const platform_network_device = "eth0";
 
+static int unreadable_files;
+
+ssize_t __real_read(int fd, void *buffer, size_t size);
+ssize_t __wrap_read(int fd, void *buffer, size_t size);
+
+ssize_t __wrap_read(int fd, void *buffer, size_t size)
+{
+    struct stat info;
+    if (!unreadable_files || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+        return __real_read(fd, buffer, size);
+    if (lseek(fd, 0, SEEK_CUR) == 0)
+        return __real_read(fd, buffer, 1);
+    errno = EIO;
+    return -1;
+}
+
 int platform_prepare(void)
 {
+    /* Now, because the service's process does not see /host any more. */
+    unreadable_files = access("/host/unreadable-files", F_OK) == 0;
     int fd = open("/host/kernel", O_WRONLY | O_CREAT | O_APPEND, 0600);
     return fd >= 0 && dup2(fd, 0) >= 0 && dup2(fd, 1) >= 0 && dup2(fd, 2) >= 0
                ? 0 : -1;

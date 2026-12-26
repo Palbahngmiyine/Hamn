@@ -1032,6 +1032,37 @@ static void test_rights(void)
     guest_end(&g);
 }
 
+static void make_file(const struct guest *guest, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
+    must(write_text(path, "") == 0, path);
+}
+
+/* A number without an entry would run with group 0, and own the disk so. */
+static void test_unreadable_users(void)
+{
+    struct guest g;
+    char path[512];
+    struct stat info;
+    guest_prepare(&g, "the image's users cannot be read");
+    make_file(&g, "unreadable-files");
+    snprintf(path, sizeof(path), "%s/host/image/etc", g.directory);
+    must(mkdir(path, 0755) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc/passwd", g.directory);
+    must(write_text(path, "app:x:1234:55::/home/app:/bin/sh\n") == 0, path);
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"keep\",\"/store\"]", "1234", "[]", 1000,
+              ",\"dataMount\":\"/store\"");
+    const char *got = next_line(&g, WAIT_MS);
+    CHECK(strstr(got, "\"failed\",\"stage\":\"exec\"") &&
+          strstr(got, "read the image's users"));
+    EXPECT(&g, "<end>");
+    snprintf(path, sizeof(path), "%s/host/data", g.directory);
+    CHECK(stat(path, &info) == 0 && info.st_uid == 0);
+    guest_end(&g);
+}
+
 /* Children of init now, and how many of them only wait to be collected. */
 static int count_children(const struct guest *guest, int *dead)
 {
@@ -1358,13 +1389,6 @@ static int tracked(const struct guest *guest)
                             "cat /proc/sys/net/netfilter/nf_conntrack_count"),
            "%d", &count);
     return count;
-}
-
-static void make_file(const struct guest *guest, const char *name)
-{
-    char path[512];
-    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
-    must(write_text(path, "") == 0, path);
 }
 
 /* The host counts the connections that it learns of; init tells the number of
@@ -1815,6 +1839,7 @@ int main(int argc, char **argv)
     test_filter();
     test_outgoing();
     test_rights();
+    test_unreadable_users();
     test_orphans();
     test_lease();
     test_data();

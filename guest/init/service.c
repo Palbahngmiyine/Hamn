@@ -92,7 +92,7 @@ static int fail_plain(struct start_failure *failure, const char *what)
     return fail_as(failure, what);
 }
 
-/* A file of the image; an absent one is empty. */
+/* A file of the image; an absent one is empty. NULL with errno otherwise. */
 static char *read_accounts(const char *path, size_t *length)
 {
     *length = 0;
@@ -105,11 +105,21 @@ static char *read_accounts(const char *path, size_t *length)
         info.st_size > ACCOUNTS_MAX) {
         errno = EFBIG;
     } else if ((text = malloc((size_t)info.st_size + 1)) != NULL) {
-        ssize_t n;
-        while (*length < (size_t)info.st_size &&
-               (n = read(fd, text + *length,
-                         (size_t)info.st_size - *length)) > 0)
+        while (*length < (size_t)info.st_size) {
+            ssize_t n = read(fd, text + *length,
+                             (size_t)info.st_size - *length);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                /* Not a shorter file: the service would run as another user. */
+                if (n == 0)
+                    errno = EIO;
+                free(text);
+                text = NULL;
+                break;
+            }
             *length += (size_t)n;
+        }
     }
     close(fd);
     return text;
