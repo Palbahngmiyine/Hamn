@@ -519,7 +519,7 @@ fn killed_and_nobody_asks(lab: &Lab) {
 }
 
 /// The lock that a wake waits for first, as `vm stop` holds it.
-fn hold_the_lock(home: &Home) -> fs::File {
+pub fn hold_the_lock(home: &Home) -> fs::File {
     let path: PathBuf = home.path.join(".hamn/.locks/web.lock");
     let file = fs::File::open(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     // SAFETY: the file is open until the caller drops it.

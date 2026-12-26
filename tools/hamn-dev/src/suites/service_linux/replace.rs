@@ -1,8 +1,8 @@
 //! `vm apply --start` over a service that is there: what the new version gets,
 //! the way back, and what a killed one leaves to the next command.
 use super::app;
-use super::home::{Got, Home, Lab, data, error};
-use super::proxy::At;
+use super::home::{Begun, Got, Home, Lab, data, error};
+use super::proxy::{At, Hold};
 use super::{Scenario, When, scenario};
 use serde_json::{Value, json};
 use std::fs;
@@ -36,25 +36,25 @@ pub fn scenarios() -> Vec<Scenario> {
 }
 
 const VARIABLE: &str = "LX_VALUE";
-const ONE: &str = "  env: {LX_VALUE: value-one}\n";
+pub const ONE: &str = "  env: {LX_VALUE: value-one}\n";
 const TWO: &str = "  env: {LX_VALUE: value-two}\n";
 const LOST: &str = "every file written outside the data volume is lost";
 
-fn has(got: &str) -> Got {
+pub fn has(got: &str) -> Got {
     Got::Answer(200, got.to_owned())
 }
 /// The value that the version has which answers.
-fn value(home: &Home) -> Got {
+pub fn value(home: &Home) -> Got {
     home.get(&format!("/env/{VARIABLE}"))
 }
 /// With `more` in its definition, and `old` on its root disk.
-fn running<'a>(home: Home<'a>, mode: &str, more: &str) -> Home<'a> {
+pub fn running<'a>(home: Home<'a>, mode: &str, more: &str) -> Home<'a> {
     home.define("web", mode, true, more);
     let home = home.started();
     home.get("/keep/old").start();
     home
 }
-fn replaced(home: &Home) -> Value {
+pub fn replaced(home: &Home) -> Value {
     home.begin_apply(&["--start"]).end()
 }
 fn warnings(answer: &Value) -> String {
@@ -67,7 +67,7 @@ fn memory_mib(home: &Home) -> u64 {
 fn logs(home: &Home) -> String {
     fs::read_to_string(home.folder().join("logs/service.log")).expect("a log")
 }
-fn record(home: &Home) -> bool {
+pub fn record(home: &Home) -> bool {
     home.folder().join("service-replacement.json").exists()
 }
 /// It went back to the version that ran, and says why. That one can have been
@@ -217,9 +217,9 @@ fn without_the_time(lab: &Lab) {
     assert_eq!((home.container().id, value(&home), record(&home)), (there, has("value-one"), false));
 }
 
-/// Where a `vm apply --start` is killed.
+/// Where a `vm apply --start` is held, and killed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Point {
+pub enum Point {
     /// Nothing is written yet. For a new container: the engine has made it, and
     /// nobody knows its ID.
     Preparing,
@@ -238,9 +238,9 @@ enum Act {
     Delete,
     Apply,
 }
-/// What the replacement changes that is killed.
+/// What the replacement changes that is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Next {
+pub enum Next {
     /// `value-two`, which needs a new container.
     Value,
     /// The same, and it ends with 7 at once.
@@ -261,9 +261,28 @@ impl Next {
         if self == Self::Limits { "memoryMiB: 160" } else { "value-two" }
     }
 }
-/// The version with `value-one` and 128 MiB runs, and its replacement is killed.
-/// With the ID of its container.
-fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point, change: Next) -> (Home<'a>, String) {
+/// A replacement that waits for the answer to `line`.
+pub struct Held<'a> {
+    pub home: Home<'a>,
+    /// ID of the container of the version with `value-one` and 128 MiB, which ran.
+    pub there: String,
+    pub apply: Begun,
+    pub line: String,
+    point: Point,
+    hold: Hold,
+    /// Keeps the old version awake.
+    client: TcpStream,
+}
+impl<'a> Held<'a> {
+    pub fn go_on(self) -> (Home<'a>, String, Begun) {
+        if matches!(self.point, Point::Preparing | Point::Stopping) {
+            self.client.shutdown(Shutdown::Both).expect("end the connection");
+        }
+        drop(self.hold);
+        (self.home, self.there, self.apply)
+    }
+}
+pub fn held<'a>(lab: &'a Lab, label: &str, point: Point, change: Next) -> Held<'a> {
     let home = running(Home::behind_proxy(lab, label, "serve 80", true), "serve 80", ONE);
     let there = home.container().id;
     change.write(&home);
@@ -303,6 +322,11 @@ fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point, change: Next) -> (Ho
     eprintln!("   {point:?}: {line}");
     let is_later = matches!(point, Point::Written | Point::Starting);
     assert!(record(&home) == (point != Point::Preparing) && is_written() == is_later, "{line}");
+    Held { home, there, apply, line, point, hold, client }
+}
+/// The replacement is killed there. With the ID of the container that ran.
+fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point, change: Next) -> (Home<'a>, String) {
+    let Held { home, there, apply, hold, client, .. } = held(lab, label, point, change);
     apply.kill();
     match point {
         Point::Preparing | Point::Stopping => client.shutdown(Shutdown::Both).expect("end the connection"),
@@ -323,7 +347,7 @@ fn services(home: &Home) -> usize {
 }
 
 /// `value-one` again in its container, with its contents and 128 MiB.
-fn is_the_original(home: &Home, there: &str) {
+pub fn is_the_original(home: &Home, there: &str) {
     assert_eq!((home.container().id.as_str(), memory_mib(home)), (there, 128));
     assert_eq!((value(home), home.get("/kept")), (has("value-one"), has("old")));
 }

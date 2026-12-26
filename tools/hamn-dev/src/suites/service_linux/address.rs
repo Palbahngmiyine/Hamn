@@ -1,6 +1,7 @@
 //! The address: no connection is lost, and it stays as `vm start` and `vm stop`
 //! say, whatever happens to a run.
 use super::home::{Got, Home, IDLE, Lab, data, error, free_port, run, runtime_units, served, sudo, systemctl, user, user_units};
+use super::kills::hold_the_lock;
 use super::proxy::At;
 use super::{Scenario, When, scenario};
 use std::net::TcpListener;
@@ -13,6 +14,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("e1_queue/fifty_wait_at_a_kill", When::Shared, fifty_wait_at_a_kill),
         scenario("e1_queue/start_replaces_the_run", When::Shared, start_replaces_the_run),
         scenario("e1_queue/start_moves_the_address", When::Shared, start_moves_the_address),
+        scenario("e1_queue/start_beside_a_wake", When::Shared, start_beside_a_wake),
         scenario("e1_queue/four_hundred_at_a_wake", When::Alone, four_hundred_at_a_wake),
         scenario("e2_address_stays_open/no_program", When::Shared, |lab| broken_program(lab, None)),
         scenario("e2_address_stays_open/exits_with_0", When::Shared, |lab| broken_program(lab, Some("exit 0"))),
@@ -173,17 +175,25 @@ fn fifty_wait_at_a_kill(lab: &Lab) {
     }
 }
 
-/// The resident process opened the address, as on a computer without systemd, and
-/// the next `vm start` finds systemd. A service that runs keeps its opener. One
-/// that is on its way gets the other one: who waits for it has its answer or is cut,
-/// and the next client is served.
+/// How many resident processes there are, and whether systemd has units.
+fn opened(home: &Home) -> (usize, bool) {
+    (home.processes().iter().filter(|(_, mode)| mode == "service-host").count(), !home.units().is_empty())
+}
+/// Started as on a computer without systemd, and asleep since.
+fn asleep_in_the_process(home: &Home) {
+    let answer = without_systemd(home, "start");
+    assert_eq!(answer["ok"], true, "{answer}");
+    home.until("asleep", IDLE + 20, || home.left_on().is_empty() && home.state() == "asleep");
+    assert_eq!(opened(home), (1, false));
+}
+/// The resident process opened the address, and the next `vm start` finds systemd.
+/// A service that runs or is being woken keeps its opener, and all who wait for it
+/// are served. One that sleeps gets the other opener.
 fn start_moves_the_address(lab: &Lab) {
     let home = Home::behind_proxy(lab, "moves", "serve 80", true);
     home.done("apply");
     let answer = without_systemd(&home, "start");
     assert_eq!(answer["ok"], true, "{answer}");
-    let resident = |home: &Home| home.processes().iter().filter(|(_, mode)| mode == "service-host").count();
-    let opened = |home: &Home| (resident(home), !home.units().is_empty());
     assert_eq!((home.get("/").start(), opened(&home)), (1, (1, false)));
     home.done("start");
     assert_eq!((home.get("/").start(), opened(&home)), (1, (1, false)), "one that runs was moved");
@@ -191,10 +201,7 @@ fn start_moves_the_address(lab: &Lab) {
     home.stopped("after vm stop");
 
     for nth in [1, 6, 12] {
-        let answer = without_systemd(&home, "start");
-        assert_eq!(answer["ok"], true, "{answer}");
-        home.until("asleep", IDLE + 20, || home.left_on().is_empty() && home.state() == "asleep");
-        assert_eq!(opened(&home), (1, false));
+        asleep_in_the_process(&home);
         let hold = home.proxy().hold(nth, At::Request, "");
         let clients = [home.client("/"), home.client("/wait/20")];
         let line = hold.reached(|| clients.iter().all(|client| client.is_finished())).expect("a request of the wake");
@@ -203,15 +210,41 @@ fn start_moves_the_address(lab: &Lab) {
         drop(hold);
         let answer = start.end();
         assert_eq!(answer["ok"], true, "{line}: {answer}");
-        // None waits for ever.
-        let got = clients.map(|client| client.join().unwrap());
-        eprintln!("   who waited at {line} had, for a short and a long question: {got:?}");
-        assert!(got.iter().all(|got| matches!(got, Got::Answer(200, _) | Got::Cut(_))), "{got:?}");
+        served(clients, &line);
+        assert_eq!(opened(&home), (1, false), "{line}: one that was being woken was moved");
+        eprintln!("   both who waited at {line} were served");
+        home.until("asleep", IDLE + 20, || home.left_on().is_empty() && home.state() == "asleep");
+        home.done("start");
         home.get("/").start();
         assert_eq!(opened(&home), (0, true), "both have it: {:?} {:?}", home.processes(), home.units());
         home.stopped("after vm stop");
         assert!(home.units().is_empty(), "{:?}", home.units());
     }
+}
+
+/// It slept when `vm start` chose systemd and gave it the service `db`, and a client
+/// woke it before that start had the lock. The client is served, and both stay
+/// with the opener of `web`.
+fn start_beside_a_wake(lab: &Lab) {
+    let home = Home::new(lab, "wakes", "serve 80", true);
+    home.define("db", "serve 80", true, "");
+    home.done_of("db", "apply");
+    home.define("web", "serve 80", true, "  connects: [db]\n");
+    home.done("apply");
+    asleep_in_the_process(&home);
+    let lock = hold_the_lock(&home);
+    let mut start = home.begin_vm("start");
+    home.until("db with systemd", 20, || !home.units().is_empty());
+    let client = home.client("/");
+    home.until("starting", 20, || home.state() == "starting");
+    assert!(!client.is_finished() && !start.is_over(), "one did not wait for the lock");
+    drop(lock);
+    let answer = start.end();
+    served([client], &answer.to_string());
+    data(answer);
+    assert_eq!(opened(&home), (1, false), "{:?} {:?}", home.processes(), home.units());
+    assert_eq!(home.done_of("db", "status")["state"], "asleep");
+    home.stopped_with("db", "at the end");
 }
 
 /// `vm start` ends a run that is not ready, and what waits is served by the next.

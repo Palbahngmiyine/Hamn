@@ -402,7 +402,8 @@ async fn a_cancel_while_a_target_starts_is_the_end() {
 mod of_systemd {
     use super::*;
     use crate::service::{
-        admission,
+        address::{Door, answers},
+        admission, driver,
         mesh::Mesh,
         resident::{Client, Host, change_list},
         store::Kind,
@@ -463,6 +464,110 @@ mod of_systemd {
             end(&context, &openers, &CancellationToken::new()).await.err().unwrap();
             assert!(!fake.is_open() && fake.files().is_empty(), "{label}");
         }
+    }
+
+    /// The resident process has `web` open, and there is a user manager since: the
+    /// opener that the next start takes, by what the process says of its run.
+    #[tokio::test]
+    async fn only_a_service_without_a_run_is_moved() {
+        let (_fake, context, openers) = open("s-moves").await;
+        let (service, store) = (context.service(), context.store.clone());
+        service.update_holdings(|holdings| holdings.opener = Some(Kind::Resident)).unwrap();
+        change_list(&store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
+        let (own, path) = (service.version().unwrap(), store.root.join(".service-host.sock"));
+        let life = store.try_lock(LockName::Host).unwrap().unwrap();
+        let another = Some("another".to_owned());
+        let cases = [
+            // It sleeps, or it holds a failure: who comes then is answered at once.
+            ("", None, Kind::Systemd),
+            ("starting", None, Kind::Resident),
+            ("starting", own.clone(), Kind::Resident),
+            ("running", own.clone(), Kind::Resident),
+            ("running", another, Kind::Resident),
+            // Who comes now waits for the next run.
+            ("stopping", own, Kind::Resident),
+        ];
+        let mut taken = Vec::new();
+        for (state, version, _) in &cases {
+            let report = driver::Report { state: (*state).into(), version: version.clone(), ..Default::default() };
+            let shut = CancellationToken::new();
+            let says = move |_| std::future::ready(Ok(serde_json::to_value(&report).unwrap()));
+            let process = tokio::spawn(answers(Door::open(&path).unwrap(), 1, shut.clone(), says));
+            taken.push((*state, version.clone(), who_opens(&context, &openers).await.unwrap().kind()));
+            shut.cancel();
+            process.await.unwrap();
+        }
+        assert_eq!(taken, cases);
+
+        let silent = Door::open(&path).unwrap();
+        assert_eq!(who_opens(&context, &openers).await.unwrap().kind(), Kind::Resident, "it does not answer");
+        drop((silent, life));
+        assert_eq!(who_opens(&context, &openers).await.unwrap().kind(), Kind::Systemd, "the process has ended");
+    }
+
+    /// `web` sleeps in the resident process, and there is a user manager since.
+    async fn asleep_in_the_process(label: &str) -> (Bench, std::net::SocketAddr, Fake) {
+        let mut bench = Bench::new(label).await;
+        let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+        let mut client = Client::new(bench.store.clone());
+        // One that finds another one there.
+        client.program = "/usr/bin/true".into();
+        bench.openers = Openers { instead: Some(Opener::Resident(client)) };
+        change_list(&bench.store, |open| { open.insert("web".into(), Default::default()); }).await.unwrap();
+        let host = Host::new(bench.store.clone(), bench.engine.engines(), driver::LIMITS);
+        tokio::spawn(host.serve(false, CancellationToken::new()));
+        bench.open("web").await;
+        let fake = Fake::new(&format!("{label}-u"), TestHome::CONFIG);
+        bench.openers = Openers { instead: Some(Opener::Systemd(fake.manager.clone())) };
+        (bench, web, fake)
+    }
+    async fn starts_to_run(bench: &Bench) {
+        let service = bench.store.service("web").unwrap();
+        let (spec, resident) = (service.spec().unwrap().unwrap(), Opener::Resident(Client::new(bench.store.clone())));
+        let is_so = async || {
+            let seen = resident.seen(service, &spec).await;
+            matches!(seen, Ok(Seen::Open(Run::On(run))) if run.state == "starting")
+        };
+        until("starting", is_so).await;
+    }
+    fn stays_in_the_process(bench: &Bench, fake: &Fake) {
+        let opener = bench.store.service("web").unwrap().holdings().unwrap().unwrap().opener;
+        assert_eq!((opener, fake.files()), (Some(Kind::Resident), Vec::new()));
+    }
+
+    /// The run has the lifecycle lock until it is ready, and the start waits.
+    #[tokio::test]
+    async fn who_waits_for_a_wake_is_served_beside_a_start() {
+        let (bench, web, fake) = asleep_in_the_process("s-wakes").await;
+        bench.engine.fail("POST /containers/create", 1, When::Before, How::Hold);
+        let waits = tokio::spawn(client(web));
+        let is_held = || bench.engine.requests().iter().any(|request| request.starts_with("POST /containers/create"));
+        until("the container is made", async || is_held()).await;
+        starts_to_run(&bench).await;
+        let mut start = std::pin::pin!(bench.start("web"));
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut start).await.is_err(), "it did not wait");
+        bench.engine.release();
+        let (started, served) = tokio::join!(start, waits);
+        served.unwrap().expect("the client was cut");
+        assert!(!started.unwrap().launched);
+        stays_in_the_process(&bench, &fake);
+    }
+
+    /// It slept when the start looked for its opener, and a client came before the
+    /// start had the lock.
+    #[tokio::test]
+    async fn who_wakes_a_service_beside_a_start_is_served() {
+        let (bench, web, fake) = asleep_in_the_process("s-woken").await;
+        let held = bench.store.try_lock(LockName::Lifecycle("web".into())).unwrap().unwrap();
+        let mut start = std::pin::pin!(bench.start("web"));
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut start).await.is_err(), "it did not wait");
+        let waits = tokio::spawn(client(web));
+        starts_to_run(&bench).await;
+        drop(held);
+        let (started, served) = tokio::join!(start, waits);
+        served.unwrap().expect("the client was cut");
+        started.unwrap();
+        stays_in_the_process(&bench, &fake);
     }
 
     /// It can have connections. That it is slow does not say that it has not.

@@ -9,6 +9,8 @@
 //! `HAMN_LX_DISPOSABLE=1` and are named as not run without it.
 mod address;
 pub mod app;
+mod beside;
+mod damaged;
 mod disposable;
 pub mod dockerfile;
 mod engine;
@@ -61,6 +63,8 @@ pub fn main(filters: &[String]) -> ExitCode {
         address::scenarios(),
         output::scenarios(),
         replace::scenarios(),
+        beside::scenarios(),
+        damaged::scenarios(),
         registration::scenarios(),
         dockerfile::scenarios(),
         disposable::scenarios(),
