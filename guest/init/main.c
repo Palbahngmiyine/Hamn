@@ -738,8 +738,14 @@ static void start_service(void)
         fail(FAILED_EXEC, reason);
     app.phase = PHASE_RUNNING;
     app.output.from = app.output_watch.fd = app.service.output;
-    if (watch_set(&app.output_watch, EPOLLIN) != 0)
-        log_error("watch the service output");
+    if (watch_set(&app.output_watch, EPOLLIN) != 0) {
+        /* Nobody would read what it writes, and it would wait for that. */
+        int error = errno;
+        if (service_kill(app.cgroup) != 0)
+            log_error("end the service");
+        errno = error;
+        fail_errno(FAILED_EXEC, "watch the service output");
+    }
 }
 
 static void start_when_complete(void)

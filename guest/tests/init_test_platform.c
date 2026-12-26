@@ -16,6 +16,7 @@
  *   /host/failing-probes          init's first connection to the service cannot
  *                                 be made, and the second one goes on only when
  *                                 the service has reset it
+ *   /host/unwatched-pipes         epoll takes no pipe
  *   /host/unreadable-files        files of the image give one byte, then EIO
  *
  * Left out, because the machine that runs the test shares them: module
@@ -28,6 +29,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -84,6 +86,20 @@ int __wrap_connect(int fd, const struct sockaddr *to, socklen_t size)
     (void)poll(&reset, 1, 5000);
     errno = error;
     return result;
+}
+
+int __real_epoll_ctl(int epoll, int what, int fd, struct epoll_event *event);
+int __wrap_epoll_ctl(int epoll, int what, int fd, struct epoll_event *event);
+
+int __wrap_epoll_ctl(int epoll, int what, int fd, struct epoll_event *event)
+{
+    struct stat info;
+    if (what == EPOLL_CTL_ADD && fstat(fd, &info) == 0 &&
+        S_ISFIFO(info.st_mode) && access("/host/unwatched-pipes", F_OK) == 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return __real_epoll_ctl(epoll, what, fd, event);
 }
 
 int platform_prepare(void)

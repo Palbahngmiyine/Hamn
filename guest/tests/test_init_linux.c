@@ -848,6 +848,17 @@ static void test_failures(void)
         guest_end(&g);
     }
 
+    /* A service whose output nobody reads would stand still one day. */
+    guest_prepare(&g, "the service's output cannot be watched");
+    make_file(&g, "unwatched-pipes");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    const char *said = next_line(&g, WAIT_MS);
+    CHECK(strstr(said, "\"failed\",\"stage\":\"exec\"") &&
+          strstr(said, "watch the service output"));
+    EXPECT(&g, "<end>");
+    guest_end(&g);
+
     guest_run(&g, "a malformed line while the service runs",
               "[\"/svc\",\"echo\",\"8080\"]");
     EXPECT(&g, READY);
