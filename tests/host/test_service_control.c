@@ -980,6 +980,13 @@ static void a_service_that_the_next_login_opens_is_not_stopped(void)
     struct service_definition web = stored("web");
     REQUIRE(web.at_login);
     service_definition_free(&web);
+    /* Whether the list is there cannot be told. */
+    REQUIRE(chmod(in_home("Library/LaunchAgents"), 0) == 0);
+    pid_t blind = begin(run_apply, "web");
+    int rc = finish(blind);
+    REQUIRE(chmod(in_home("Library/LaunchAgents"), 0700) == 0);
+    REQUIRE(rc == FAILED && strstr(why, "cannot tell whether service web is "
+                                        "stopped"));
     EXPECT(hamn_control_stop, "web", OK, NULL);
     EXPECT(run_apply, "web", OK, NULL);
     REQUIRE(!there(job("web").login_plist));
