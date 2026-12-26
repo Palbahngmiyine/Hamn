@@ -83,7 +83,9 @@ extern char **environ;
  * refuses to pass. The lock is held by script_clean while it works, and from
  * script_start on by systemd-run, until the unit has ended: who has the lock
  * after the mark was made knows that no unit is to come. A mark stays until
- * its script_start sees it or the VM restarts. */
+ * its script_start sees it or the VM restarts.
+ * A hamn that was killed runs no script_clean. The lock file on this Mac keeps
+ * the token of its conversion, and the next script_start leaves the mark. */
 #define SCRIPT_MARKS                                                          \
     SCRIPT_COMMON                                                             \
     "marks=/run/hamn-service-image\n"                                         \
@@ -114,14 +116,16 @@ static const char script_clean[] = SCRIPT_MARKS
     ": >\"$marks/$1\"\n"
     SCRIPT_CLEAN("");
 
-/* $1: token, $2: seconds, $3: script_convert, then the arguments of that. The
- * unit is what makes the work stoppable. Without --expand-environment=no,
- * systemd-run would replace ${...} in the script. */
+/* $1: token, $2: that of a conversion which nothing has ended, or empty, $3:
+ * seconds, $4: script_convert, then the arguments of that. The unit is what
+ * makes the work stoppable. Without --expand-environment=no, systemd-run would
+ * replace ${...} in the script. */
 static const char script_start[] = SCRIPT_MARKS
-    "token=$1 seconds=$2 script=$3; shift 3\n"
+    "token=$1 before=$2 seconds=$3 script=$4; shift 4\n"
     "check() {\n"
     "    if test -e \"$marks/$token\"; then rm \"$marks/$token\"; exit 1; fi\n"
     "}\n"
+    "test -z \"$before\" || : >\"$marks/$before\"\n"
     SCRIPT_CLEAN("check; ")
     "check\n"
     "exec systemd-run --quiet --collect --pipe --wait --unit=\"$unit\""
@@ -837,9 +841,22 @@ static void guest_clean(const struct call *call, const struct docker_vm *vm,
                  "conversion");
 }
 
+/* Puts token, 16 hex digits, in the lock file and gives the one that is there,
+ * "" for none. */
+static int token_exchange(int lock, const char *token, char before[17])
+{
+    ssize_t length = pread(lock, before, 16, 0);
+    if (length < 0)
+        return -1;
+    before[length] = '\0';
+    if (strspn(before, "0123456789abcdef") != 16)
+        before[0] = '\0';
+    return full_pwrite(lock, token, 16, 0);
+}
+
 /* Fills disk, an empty file, with a file system of gib GiB that holds the
- * files of image_id, or none for "". */
-static enum service_image_status receive_disk(const struct call *call,
+ * files of image_id, or none for "". lock is the lock file, which is held. */
+static enum service_image_status receive_disk(const struct call *call, int lock,
                                               const char *docker_profile,
                                               const char *image_id, unsigned gib,
                                               int disk, char digest[DIGEST_CAP])
@@ -850,10 +867,10 @@ static enum service_image_status receive_disk(const struct call *call,
         return status;
     static struct receiver receiver;
     struct tail tail;
-    char token[17], seconds[24], size[12], copied[DIGEST_CAP];
+    char token[17], before[17], seconds[24], size[12], copied[DIGEST_CAP];
     const char *words[] = {
-        "sudo", "/bin/bash", "-c", script_start, "hamn", token, seconds,
-        script_convert, image_id, size, script_send, token, NULL
+        "sudo", "/bin/bash", "-c", script_start, "hamn", token, before,
+        seconds, script_convert, image_id, size, script_send, token, NULL
     };
     memset(&receiver, 0, sizeof(receiver));
     receiver.disk = disk;
@@ -862,6 +879,8 @@ static enum service_image_status receive_disk(const struct call *call,
     if (volume_has_room(disk) != 0 || ftruncate(disk, (off_t)receiver.size) != 0)
         return io_failure(call, "create a disk");
     snprintf(token, sizeof(token), "%08x%08x", arc4random(), arc4random());
+    if (token_exchange(lock, token, before) != 0)
+        return io_failure(call, "note the conversion");
     /* This limit only matters when this process is gone. */
     snprintf(seconds, sizeof(seconds), "%u", seconds_left(call) + 10);
     snprintf(size, sizeof(size), "%u", gib);
@@ -886,6 +905,7 @@ static enum service_image_status receive_disk(const struct call *call,
         guest_clean(call, &vm, token);
         return status;
     }
+    (void)ftruncate(lock, 0); /* the unit has ended */
     /* What was received is also what this Mac's file gives back. */
     if (disk_digest(call, disk, receiver.size, -1, copied) != 0)
         return io_failure(call, "verify the disk");
@@ -1458,7 +1478,7 @@ enum service_image_status service_image_convert(
     }
     logmsg("converting image %.19s to a disk of %u GiB in the Docker VM %s ...",
            image->id, root_gib, docker_profile);
-    status = receive_disk(&call, docker_profile, image->id, root_gib, disk, digest);
+    status = receive_disk(&call, cache.lock, docker_profile, image->id, root_gib, disk, digest);
     if (status == SERVICE_IMAGE_OK &&
         (fchmod(disk, 0400) != 0 || fsync(disk) != 0 ||
          write_metadata(directory, image, root_gib, digest) != 0 ||
@@ -1661,7 +1681,7 @@ enum service_image_status service_image_data_disk(
     staged = 1;
     logmsg("making a data disk of %u GiB in the Docker VM %s ...", data_gib,
            docker_profile);
-    status = receive_disk(&call, docker_profile, "", data_gib, disk, digest);
+    status = receive_disk(&call, cache.lock, docker_profile, "", data_gib, disk, digest);
     if (status == SERVICE_IMAGE_OK &&
         (fsync(disk) != 0 ||
          renameatx_np(target, DATA_STAGE, target, SERVICE_DATA_DISK,

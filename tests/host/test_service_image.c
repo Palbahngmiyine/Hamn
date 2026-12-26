@@ -186,11 +186,11 @@ static int play_ssh(int argc, char **argv)
     if (count < 4 || strcmp(words[0], "sudo") || strcmp(words[1], "/bin/bash") ||
         strcmp(words[2], "-c"))
         return 98;
-    int convert = count == 12, inspect = count == 7;
+    int convert = count == 13, inspect = count == 7;
     if (!convert && !inspect && count != 6)
         return 98;
     if (convert)
-        snprintf(line, sizeof(line), "convert [%s] %s\n", words[8], words[9]);
+        snprintf(line, sizeof(line), "convert [%s] %s\n", words[9], words[10]);
     else if (inspect)
         snprintf(line, sizeof(line), "inspect %s\n", words[6]);
     else
@@ -209,8 +209,14 @@ static int play_ssh(int argc, char **argv)
             return 93;
         close(token);
     }
+    if (convert) {
+        vm_path(path, "before");
+        FILE *before = fopen(path, "w");
+        if (!before || fputs(words[6], before) < 0 || fclose(before) != 0)
+            return 92;
+    }
     /* bash must be able to read each script. */
-    for (int i = 3; i < (convert ? 8 : 4); i += 4) {
+    for (int i = 3; i < (convert ? 9 : 4); i += 5) {
         pid_t child = fork();
         if (child == 0) {
             execl("/bin/bash", "bash", "-n", "-c", words[i], (char *)NULL);
@@ -388,11 +394,11 @@ static void vm_script(const void *stream, size_t size, const char *reason,
     vm_drop("log");
 }
 
-static const char *vm_log(void)
+static const char *vm_read(const char *name)
 {
     static char text[4096];
     char path[PATH_MAX];
-    vm_path(path, "log");
+    vm_path(path, name);
     int fd = open(path, O_RDONLY);
     ssize_t n = fd < 0 ? 0 : read(fd, text, sizeof(text) - 1);
     if (fd >= 0)
@@ -400,6 +406,11 @@ static const char *vm_log(void)
     REQUIRE(n >= 0);
     text[n] = '\0';
     return text;
+}
+
+static const char *vm_log(void)
+{
+    return vm_read("log");
 }
 
 /* ---- Disks and their streams ---- */
@@ -929,6 +940,14 @@ static void test_interruptions(void)
     vm_script(stream, stream_size, "", 0, 0);
     struct service_image other = fixture;
     memcpy(other.id, ID_B, sizeof(other.id));
+    /* The VM is told which conversion nothing has ended, once. */
+    char killed[17];
+    snprintf(killed, sizeof(killed), "%s", vm_read("token"));
+    REQUIRE(convert(&other) == SERVICE_IMAGE_OK);
+    REQUIRE(killed[0] && strcmp(vm_read("before"), killed) == 0);
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK &&
+            strcmp(vm_read("before"), "") == 0);
+    clear_cache();
     REQUIRE(convert(&other) == SERVICE_IMAGE_OK);
     REQUIRE(count_entries(cache, "service-root-") == 1);
     REQUIRE(file_is_disk(bundle(ID_B, 1, "disk.raw")));
@@ -1009,8 +1028,10 @@ static char *guest_script(const char *script)
     return text;
 }
 
-/* Runs script_clean, or with work script_start, for a token. */
-static pid_t guest_start(const char *token, const char *work, const char *gate)
+/* Runs script_clean, or with work script_start, for a token; before is that of
+ * a conversion whose hamn was killed. */
+static pid_t guest_start_after(const char *before, const char *token,
+                               const char *work, const char *gate)
 {
     char *script = guest_script(work ? script_start : script_clean);
     pid_t child = fork();
@@ -1019,11 +1040,16 @@ static pid_t guest_start(const char *token, const char *work, const char *gate)
         if (gate)
             setenv("GATE", gate, 1);
         execl("/bin/bash", "bash", "-c", script, "hamn", token,
-              work ? "60" : NULL, "exit", work, (char *)NULL);
+              work ? before : NULL, "60", "exit", work, (char *)NULL);
         _exit(127);
     }
     free(script);
     return child;
+}
+
+static pid_t guest_start(const char *token, const char *work, const char *gate)
+{
+    return guest_start_after("", token, work, gate);
 }
 
 static int guest_has(const char *name)
@@ -1117,6 +1143,16 @@ static void test_scripts(void)
     REQUIRE(guest_logged("run work-c\n") == 1);
     REQUIRE(exit_of(guest_start("c", NULL, NULL)) == 0 && !guest_has("unit"));
     REQUIRE(exit_of(last) == 143);
+    /* Nor does one of a killed hamn that comes late end the next one. */
+    current = "late, of a killed hamn";
+    next = guest_start_after("d", "e", "work-e", NULL);
+    guest_wait_for("unit");
+    guest_file("log", 0);
+    REQUIRE(exit_of(guest_start("d", "work-d", NULL)) != 0);
+    REQUIRE(!guest_logged("stop\n") && !guest_logged("run "));
+    REQUIRE(guest_has("unit") && !guest_has("marks/d"));
+    REQUIRE(exit_of(guest_start("e", NULL, NULL)) == 0 && !guest_has("unit"));
+    REQUIRE(exit_of(next) == 143);
     guest_path(path, "work");
     REQUIRE(!exists(path));
     current = "";
