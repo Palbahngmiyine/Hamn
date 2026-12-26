@@ -1654,6 +1654,23 @@ async fn a_new_registration_has_no_earlier_version() {
     assert_ne!(service.spec().unwrap().unwrap().number, number);
 }
 
+/// `vm status` tells what does not hold for the container that is there, and not for
+/// the one of a change that was refused once that was made.
+#[tokio::test]
+async fn a_change_that_is_refused_leaves_what_was_not_applied() {
+    let bench = Bench::new("a-told").await;
+    let address = free_address();
+    started(&bench, &open_file(address, "")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let not_applied = vec![("cpus".to_owned(), Some("1".to_owned()))];
+    service.update_holdings(|holdings| holdings.not_applied = not_applied.clone()).unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    let change = open_file(address, "  env: {A: b}\n");
+    let failure = asked(&bench, Request { start: true, until, ..request(&change) }).await.unwrap_err();
+    says(&failure.message, &["of the time limit are left", "nothing was stopped or changed"]);
+    assert_eq!(service.holdings().unwrap().unwrap().not_applied, not_applied);
+}
+
 /// Requirement 12.12: what a version that does not answer leaves behind.
 #[tokio::test]
 async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
@@ -2151,19 +2168,11 @@ async fn every_request_may_fail() {
                 "reset" => reset(&bench).await,
                 _ => deleted(&bench, false).await,
             };
-            // What `vm status` tells of the container that is there.
-            let service = bench.store.service("web").unwrap();
-            let not_applied = vec![("cpus".to_owned(), Some("1".to_owned()))];
-            service.update_holdings(|holdings| holdings.not_applied = not_applied.clone()).unwrap();
-            let config = service.config().unwrap();
             let asked = bench.engine.requests().len();
             if nth > 0 {
                 bench.engine.fail("", nth, When::After, How::Status(500, "no"));
             }
             let first = perform().await;
-            if operation == "change" && first.is_err() && service.config().unwrap() == config {
-                assert_eq!(service.holdings().unwrap().unwrap().not_applied, not_applied, "request {nth}");
-            }
             let requests = bench.engine.requests().len() - asked;
             assert_eq!(data(&bench.engine, &bench), there, "{operation}, request {nth}");
             bench.engine.mend();
