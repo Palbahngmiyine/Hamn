@@ -39,6 +39,10 @@
  * replacement the registration lock) sees to.
  */
 
+/* Whether a string of text, which is JSON, has an escaped NUL, where cJSON would
+ * cut it without a word. */
+int service_json_holds_nul(const char *text);
+
 /* A process, so that a reused PID is not taken for it. */
 struct service_process {
     pid_t pid;

@@ -936,6 +936,24 @@ static void a_replacement_remembers_the_last_version_that_answered(void)
     REQUIRE(strcmp(contents(REPLACEMENT), "{\"schemaVersion\":1}") == 0);
     REQUIRE(service_replacement_finish(dir) == 0);
 
+    /* Nor is what comes after an escaped NUL lost without a word, while a
+     * backslash of the definition is none. */
+    char hidden[2048];
+    snprintf(hidden, sizeof(hidden), "%s# \\u0000\n", stored_config);
+    write_text(CONFIG, hidden);
+    REQUIRE(service_replacement_begin("web", 0, reason) == 0);
+    REQUIRE(service_replacement_read("web", &replacement, reason) == 1 &&
+            strcmp(replacement.config, hidden) == 0);
+    service_replacement_free(&replacement);
+    snprintf(hidden, sizeof(hidden), "%s", contents(REPLACEMENT));
+    char *escape = strstr(hidden, "\\\\u0000");
+    REQUIRE(escape);
+    memmove(escape, escape + 1, strlen(escape));
+    write_text(REPLACEMENT, hidden);
+    REQUIRE(service_replacement_read("web", &replacement, reason) == -1 &&
+            errno == EINVAL);
+    REQUIRE(service_replacement_finish(dir) == 0);
+
     /* The largest config.yaml fits, even if every byte needs two. */
     size_t length = strlen(stored_config);
     char *large = malloc(PROFILE_DEFINITION_CAP + 1);

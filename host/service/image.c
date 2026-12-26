@@ -23,6 +23,7 @@
 #include "core/lifecycle.h"
 #include "core/log.h"
 #include "core/state.h"
+#include "service/record.h"
 #include "sshmgr/ssh.h"
 #include "util/fs.h"
 #include "util/proc.h"
@@ -1010,20 +1011,6 @@ static char *image_text(const struct service_image *image, unsigned gib,
     return text;
 }
 
-/* cJSON would silently cut a string at an escaped NUL. */
-static int holds_escaped_nul(const char *text)
-{
-    for (; *text; text++) {
-        if (*text != '\\')
-            continue;
-        if (strncmp(text, "\\u0000", 6) == 0)
-            return 1;
-        if (!*++text)
-            break;
-    }
-    return 0;
-}
-
 struct answer {
     char *text; /* INSPECT_MAX + 1 bytes */
     size_t used;
@@ -1115,7 +1102,7 @@ enum service_image_status service_image_resolve(
         status = guest_failure(&call, &vm, result, &tail, "read the image");
         goto out;
     }
-    root = holds_escaped_nul(answer.text) ? NULL : cJSON_Parse(answer.text);
+    root = service_json_holds_nul(answer.text) ? NULL : cJSON_Parse(answer.text);
     const cJSON *os = cJSON_GetObjectItemCaseSensitive(root, "os");
     const cJSON *arch = cJSON_GetObjectItemCaseSensitive(root, "architecture");
     if (!cJSON_IsString(os) || !cJSON_IsString(arch) ||
@@ -1239,7 +1226,7 @@ static int bundle_open(const struct cache *cache, const char *image_id,
         error = errno;
         goto out;
     }
-    root = holds_escaped_nul(text) ? NULL : cJSON_Parse(text);
+    root = service_json_holds_nul(text) ? NULL : cJSON_Parse(text);
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(root, "schemaVersion");
     const cJSON *size = cJSON_GetObjectItemCaseSensitive(root, "rootGiB");
     const cJSON *stored = cJSON_GetObjectItemCaseSensitive(root, "digest");

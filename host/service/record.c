@@ -111,6 +111,19 @@ static int read_text(const char *path, size_t cap, char **text, char *reason)
     return 1;
 }
 
+int service_json_holds_nul(const char *text)
+{
+    for (; *text; text++) {
+        if (*text != '\\')
+            continue;
+        if (strncmp(text, "\\u0000", 6) == 0)
+            return 1;
+        if (!*++text)
+            break;
+    }
+    return 0;
+}
+
 /* The object in path, whose members must all be in keys, none twice: 1, 0
  * without a file, or -1. */
 static int record_read(const char *path, size_t cap, const char *const keys[],
@@ -122,11 +135,13 @@ static int record_read(const char *path, size_t cap, const char *const keys[],
     int rc = read_text(path, cap, &text, reason);
     if (rc != 1)
         return rc;
-    cJSON *value = cJSON_ParseWithOpts(text, NULL, 1);
+    cJSON *value = service_json_holds_nul(text) ? NULL :
+        cJSON_ParseWithOpts(text, NULL, 1);
     free(text);
     if (!cJSON_IsObject(value)) {
         cJSON_Delete(value);
-        return refuse(reason, EINVAL, "it is not a JSON object");
+        return refuse(reason, EINVAL, "it is not a JSON object "
+                      "without NULs");
     }
     const cJSON *item, *other;
     cJSON_ArrayForEach(item, value) {
