@@ -625,9 +625,14 @@ fn recorded(service: Service<'_>) -> Names {
 fn put(path: &Path, text: &str) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     // systemd reads no file whose name begins with a dot. One that a crash left
-    // is written over: only one command at a time has the lifecycle lock.
+    // is removed: only one command at a time has the lifecycle lock. It is not
+    // written over, since a link there names a file of somebody else.
     let new = path.with_file_name(format!(".{name}.new"));
-    let mut file = fs::File::create(&new)?;
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
     io::Write::write_all(&mut file, text.as_bytes())?;
     file.sync_all()?;
     fs::rename(&new, path)
@@ -1086,6 +1091,20 @@ Unit=hamn-0a1b-web.socket
         }
     }
     const STOP: &str = "stop web.socket web.service web-reopen.timer";
+
+    /// A link that is there already names a file of the user.
+    #[test]
+    fn a_unit_is_not_written_through_a_link() {
+        let home = TestHome::new("link");
+        let (unit, mine) = (home.path.join("a.socket"), home.path.join("mine"));
+        fs::write(&mine, "mine").unwrap();
+        std::os::unix::fs::symlink(&mine, home.path.join(".a.socket.new")).unwrap();
+        put(&unit, "text").unwrap();
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+        assert!(unit.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "text");
+        assert!(home.path.join(".a.socket.new").symlink_metadata().is_err());
+    }
     const RUNTIME: [&str; 3] = ["run/hamn-H-web-reopen.timer", "run/hamn-H-web.service", "run/hamn-H-web.socket"];
 
     #[tokio::test]
