@@ -85,7 +85,7 @@ enum {
  * it is off, x off with an error, f the answer to F with off, c a connection
  * to port 1024 and 6 to 1026 (the host's end), d and n the connection that was
  * asked for as value is made or refused, b the kernel panics, with the secret
- * in its reason for value 1, w the Mac woke.
+ * in its reason for value 1, and for value 2 it ends within that; w the Mac woke.
  *
  * Who sends a descriptor keeps its own copy until it has arrived: macOS shuts
  * down a Unix socket that is only on its way when another one is closed. */
@@ -215,6 +215,9 @@ static void take_command(void *context)
     } else if (message.kind == 'c' || message.kind == '6') {
         int port = message.kind == '6';
         vm->ports[port].incoming(vm->ports[port].context, fd);
+    } else if (message.kind == 'b' && message.value == 2) {
+        assert(dprintf(vm->serial, "Kernel panic - not syncing: lost %.9s",
+                       SECRET) > 0);
     } else if (message.kind == 'b') {
         const char *said = message.value ? "lost " SECRET : "test panic";
         assert(dprintf(vm->serial,
@@ -1730,22 +1733,25 @@ static void a_running_service_ends(void)
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC, "test panic",
                    1);
 
-    begin("the kernel panics with a secret in its reason");
-    client = request();
-    launch(0, DEFAULT_LIMITS);
-    control = boot_ready();
-    guest = take_dial();
-    command('b', 1, -1);
-    await('F');
-    CHECK(strcmp(read_to_end(client), "") == 0);
-    command('f', 0, -1);
-    await('R');
-    close(guest);
-    close(control);
-    await_exit(0);
-    expect_clean();
-    expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC,
-                   "panicked: lost [redacted]", 1);
+    for (int cut = 0; cut < 2; cut++) {
+        begin(cut ? "the kernel's last line ends within a secret" :
+              "the kernel panics with a secret in its reason");
+        client = request();
+        launch(0, DEFAULT_LIMITS);
+        control = boot_ready();
+        guest = take_dial();
+        command('b', 1 + cut, -1);
+        await('F');
+        CHECK(strcmp(read_to_end(client), "") == 0);
+        command('f', 0, -1);
+        await('R');
+        close(guest);
+        close(control);
+        await_exit(0);
+        expect_clean();
+        expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC,
+                       "panicked: lost [redacted]", 1);
+    }
 
     begin("the VM process crashes");
     client = request();

@@ -161,11 +161,10 @@ static void explain(const char *format, ...)
 
 /* explain with words of the guest, which knows the secrets of the service. */
 static void explain_guest(const struct vm *vm, const char *before,
-                          const char *words, size_t cut_at)
+                          const char *words, int was_cut)
 {
     char shown[SERVICE_DETAIL_CAP];
-    service_redactor_text(vm->texts, words, strlen(words) >= cut_at, shown,
-                          sizeof(shown));
+    service_redactor_text(vm->texts, words, was_cut, shown, sizeof(shown));
     explain("%s: %s", before, shown);
 }
 
@@ -450,7 +449,8 @@ static void guest_said(void *context,
         char before[64];
         snprintf(before, sizeof(before), "the guest failed (%s)",
                  message->stage);
-        explain_guest(vm, before, message->detail, SERVICE_GUEST_DETAIL_MAX);
+        explain_guest(vm, before, message->detail,
+                      strlen(message->detail) == SERVICE_GUEST_DETAIL_MAX);
         report(SERVICE_EVENT_GUEST_FAILED);
         break;
     }
@@ -549,9 +549,8 @@ static void vm_off(void *context, const char *error)
 
 static void guest_panicked(const char *reason, void *context)
 {
-    /* The console keeps so much of the line, of which ": " is not shown. */
-    explain_guest(context, "the guest's kernel panicked", reason,
-                  CONSOLE_PANIC_REASON_CAP - 1 - 2);
+    /* A kernel that prints no more leaves any part of its line. */
+    explain_guest(context, "the guest's kernel panicked", reason, 1);
     report(SERVICE_EVENT_GUEST_PANIC);
 }
 
