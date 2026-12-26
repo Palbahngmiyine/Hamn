@@ -519,6 +519,46 @@ mod process {
         assert!(!listed(&bench.store).unwrap().open["web"].do_not_wake);
     }
 
+    /// `vm stop <distribution>` has written the entry and not told it yet, while
+    /// the process still ends what an earlier one left.
+    #[tokio::test]
+    async fn a_service_that_rests_is_not_started_by_itself() {
+        let bench = bench("r-again", driver::LIMITS.ready_ms).await;
+        let web = bench.add("web", &bench.app, "").await;
+        let process = Process::begin(&bench);
+        bench.start("web").await.unwrap();
+        process.killed(&bench.store).await;
+        let id = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+        let stop = format!("POST /containers/{id}/stop");
+        bench.engine.fail(&stop, 1, When::Before, How::Hold);
+        let _process = Process::begin(&bench);
+        until("it ends the earlier run", async || bench.engine.requests().iter().any(|one| one.starts_with(&stop))).await;
+        change_list(&bench.store, |open| open.get_mut("web").unwrap().do_not_wake = true).await.unwrap();
+        bench.engine.release();
+        until("off", async || !bench.container("web").0).await;
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!((state(&bench, "web").await.0, bench.container("web").1.len()), (named("asleep"), 1));
+        assert!(listed(&bench.store).unwrap().open["web"].do_not_wake);
+        client(web).await.unwrap();
+        assert!(!listed(&bench.store).unwrap().open["web"].do_not_wake);
+    }
+
+    /// The command took the last entry away and was killed before it said so.
+    #[tokio::test]
+    async fn a_process_without_an_address_ends_untold() {
+        let home = TestHome::new("r-untold");
+        let store = &home.store;
+        home.add("web", "no definition");
+        change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+        let host = Host::new(store.clone(), Engines::default(), driver::LIMITS);
+        let process = tokio::spawn(host.serve(false, CancellationToken::new()));
+        let mut client = Client::new(store.clone());
+        client.program = "/usr/bin/true".into();
+        client.ask(true, Command::Halt { service: named("web") }).await.unwrap().unwrap();
+        change_list(store, |open| open.clear()).await.unwrap();
+        assert!(timeout(AGAIN + Duration::from_secs(10), process).await.expect("it stays").unwrap().unwrap());
+    }
+
     /// One is told to end while it runs a service, and the next one is there
     /// already: nothing is on, the address is not lost, and one process is left.
     #[tokio::test]

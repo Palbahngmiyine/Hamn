@@ -84,6 +84,7 @@ pub async fn plan(
         change => change,
     };
     let spec = spec::spec(&next)?;
+    let secrets = spec::secrets(&next);
     drop(next);
     let version = present.version;
 
@@ -105,7 +106,7 @@ pub async fn plan(
     let mut check = Value::Null;
     if let Some(build) = &source.build {
         let time = CHECK.min(about.until.saturating_duration_since(Instant::now()));
-        check = image::check(about.engine, &context.engines.windows, build, time, cancel).await;
+        check = image::check(about.engine, &context.engines.windows, build, &secrets, time, cancel).await;
         if let Some(error) = check["error"]["message"].as_str() {
             warnings.push(format!("the build would fail: {error}"));
         }
@@ -128,9 +129,14 @@ pub async fn plan(
             Err(_) => Some("in an unknown state"),
         };
         if let Some(is) = is {
+            let more = if !spec.connects.is_empty() {
+                ", and longer when a service of connects has to start first"
+            } else {
+                ""
+            };
             warnings.push(format!(
                 "the service is {is}: vm apply --start stops the present version once the new one can be started, and open connections end. \
-                 If the new version does not answer, it can take up to {AWAY_SECONDS} s until the previous one answers again. Without --start vm apply is refused until vm stop"
+                 If the new version does not answer, it can take up to {AWAY_SECONDS} s until the previous one answers again{more}. Without --start vm apply is refused until vm stop"
             ));
         }
     }

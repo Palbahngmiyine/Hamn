@@ -96,10 +96,12 @@ pub async fn replace(
             })
         }
     };
+    // Of the version before too, which nothing names any more after an answer.
+    let kept = crate::build_text::patterns(way.secrets.clone());
     let mut went = match went {
         Ok(mut started) => {
             if let Err(failure) = service.forget_replacement() {
-                crate::query_process::report(failure.message);
+                switch::report(service, &switch::hidden_in(&failure.message, &kept));
             }
             started.warnings.extend(way.data_notice(service, &next.spec, true));
             Went::Forward(started)
@@ -110,7 +112,7 @@ pub async fn replace(
     // command when the engine fails here.
     let mut left = Vec::new();
     if let Err(failure) = objects::sweep(&site.engine, service, None, &mut left).await {
-        crate::query_process::report(failure.message);
+        switch::report(service, &switch::hidden_in(&failure.message, &kept));
     }
     match &mut went {
         Went::Forward(started) => started.warnings.extend(left),
@@ -320,7 +322,7 @@ impl Way {
         service.write(Record::Admission, &self.settings.texts)?;
         // Only a report here: it is back without it.
         if let Err(failure) = note(service, "previous-version-restored") {
-            crate::query_process::report(failure.message);
+            switch::report(service, &failure.message);
         }
         drop(lifecycle);
         let stopped_ms = self.seen.stopped_ms;
@@ -334,7 +336,12 @@ impl Way {
             Before::Awake => Purpose::Replace { stopped_ms },
         };
         let how = match switch::bring_up(context, openers, purpose, &self.settings, &never).await {
-            _ if is_stopped() => AS_ASKED,
+            // That stop can still be under way, or have been killed: only an end of
+            // its own tells that nothing runs.
+            _ if is_stopped() => {
+                switch::end(context, openers, &never).await?;
+                AS_ASKED
+            }
             Ok(_) if self.before == Before::Awake => (Some(true), "is back and answers"),
             // Nothing waited for one that never sleeps.
             Ok(started) if started.launched => {

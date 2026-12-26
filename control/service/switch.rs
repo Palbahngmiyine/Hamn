@@ -12,9 +12,9 @@ use super::{
     engine::{self, CUT},
     objects::{GRACE, Probes},
     output,
-    policy::Listen,
+    policy::{Definition, Listen},
     spec::{self, Spec},
-    store::{End, LockName, Outcome, Record, Service, Start},
+    store::{End, LockName, Outcome, Record, Replacement, Service, Start},
     wake::{self, Context},
 };
 use crate::{
@@ -48,12 +48,13 @@ pub enum Purpose {
         stopped_ms: Option<i64>,
     },
 }
+/// name, result, message: `unchanged`, `registered` (a connection wakes it),
+/// `ready`, `refused`, `failed`.
+type Target = (String, &'static str, Option<String>);
 pub struct Started {
     pub launched: bool,
     pub address: Option<String>,
-    /// name, result, message: `unchanged`, `registered` (a connection wakes it),
-    /// `ready`, `refused`, `failed`.
-    pub targets: Vec<(String, &'static str, Option<String>)>,
+    pub targets: Vec<Target>,
     pub warnings: Vec<String>,
 }
 
@@ -95,9 +96,10 @@ pub async fn bring_up(
     let last_stop = LastStop::of(service);
     allowed(service, purpose)?;
     let mut opener = who_opens(context, openers).await?;
-    let mut may_move = false;
+    let (mut is_last, mut before) = (false, Vec::new());
     loop {
         let (targets, untold) = open_targets(context, openers, &opener, settings, cancel).await;
+        let targets = with_earlier(std::mem::take(&mut before), targets);
         let mut started = Started { launched: false, address: None, targets, warnings: Vec::new() };
         match untold {
             Some(failure) if failure.code == "cancelled" => return Err(started.beside(failure)),
@@ -107,29 +109,41 @@ pub async fn bring_up(
             None => {}
         }
         let purpose = (purpose, last_stop);
-        match bring_itself_up(context, openers, &opener, may_move, purpose, settings, &mut started, cancel).await {
+        match bring_itself_up(context, openers, &opener, is_last, purpose, settings, &mut started, cancel).await {
             Ok(true) => return Ok(started),
             // The targets have to be with the opener that it stays with.
             Ok(false) => match who_opens(context, openers).await {
-                Ok(again) => opener = again,
+                Ok(again) => (opener, before) = (again, started.targets),
                 Err(failure) => return Err(started.beside(failure)),
             },
             Err(failure) => return Err(started.beside(failure)),
         }
         // Once: a client that wakes it between every look and the lock must not
         // keep this start for ever.
-        may_move = true;
+        is_last = true;
     }
 }
+/// What became of the targets in two rounds: what the first one did stays told, also
+/// when the second had nothing left to do for it, or did not come to it.
+fn with_earlier(earlier: Vec<Target>, mut now: Vec<Target>) -> Vec<Target> {
+    for (at, first) in earlier.into_iter().enumerate() {
+        match now.iter_mut().find(|(name, ..)| *name == first.0) {
+            Some(again) if again.1 == "unchanged" => *again = first,
+            Some(_) => {}
+            None => now.insert(at.min(now.len()), first),
+        }
+    }
+    now
+}
 /// `bring_up` without the targets. Adds to `started`. `false`: the other kind has
-/// a run of this service now, and the service was left as it is. With `may_move`
-/// that run is ended instead.
+/// a run of this service now, and the service was left as it is. With `is_last`
+/// that is a failure.
 #[expect(clippy::too_many_arguments, reason = "all of them are what a start has")]
 async fn bring_itself_up(
     context: &Context,
     openers: &Openers,
     opener: &Opener,
-    may_move: bool,
+    is_last: bool,
     (purpose, last_stop): (Purpose, LastStop),
     settings: &Settings,
     started: &mut Started,
@@ -144,25 +158,39 @@ async fn bring_itself_up(
     let spec = service.spec()?.ok_or_else(|| missing(&context.name))?;
     started.address = spec.listen.map(|listen| address(&listen));
     started.warnings.extend(too_much_memory(context, &spec, &started.targets).await);
+    // Nothing that takes long comes between the look below and the launch: who
+    // connects meanwhile waits at an address that a move closes.
+    let logout = after_a_logout(opener, &spec).await;
     let recorded = service.holdings()?.and_then(|holdings| holdings.opener);
     let mut was_open = false;
     for other in openers.of(service, &context.store) {
         match seen_clearly(&other, service, &spec, cancel).await? {
             // A connection woke it since the opener was chosen.
-            seen if other.kind() != opener.kind() && has_a_run(&seen) && !may_move => return Ok(false),
+            seen if other.kind() != opener.kind() && has_a_run(&seen) => {
+                if !is_last {
+                    return Ok(false);
+                }
+                let why = format!("service {} is being started in another way; nothing of it was changed; try again", context.name);
+                return Err(Failure::new("conflict", why));
+            }
             // One of the other kind has begun since: its targets are not there.
             Seen::Open(Run::On(run)) if other.kind() == opener.kind() && is_done(&run, &spec) => {
                 // The start that began it may be cancelled before it has seen its
                 // answer. Without the record it leaves the address open.
                 service.remove(Record::Start)?;
-                started.warnings.extend(after_a_logout(opener, &spec).await);
+                // A replacement that ended before it stopped this version left a
+                // record that no later answer would end.
+                if let Err(failure) = service.note_answer(&spec.version) {
+                    report(service, &failure.message);
+                }
+                started.warnings.extend(logout);
                 started.warnings.extend(opener.remarks(service).await);
                 return Ok(true);
             }
             seen => was_open |= matches!(seen, Seen::Open(_)),
         }
     }
-    started.warnings.extend(after_a_logout(opener, &spec).await);
+    started.warnings.extend(logout);
     // Only one of the same kind keeps the queue of its address.
     was_open &= recorded == Some(opener.kind());
     let launch = Launch {
@@ -375,6 +403,8 @@ async fn open_address(
     settings: &Settings,
 ) -> Result<()> {
     let service = Service { store: &context.store, name: &spec.name };
+    // What another one has open stays then.
+    opener.can_open(&spec.name, spec.at_login)?;
     for other in openers.of(service, &context.store) {
         if other.kind() != opener.kind() {
             other.close(service).await?;
@@ -393,7 +423,7 @@ async fn open_targets(
     opener: &Opener,
     settings: &Settings,
     cancel: &CancellationToken,
-) -> (Vec<(String, &'static str, Option<String>)>, Option<Failure>) {
+) -> (Vec<Target>, Option<Failure>) {
     let names = context.store.set().and_then(|set| set.targets(&context.name).map_err(wake::not_valid));
     let names = match names {
         Ok(names) => names,
@@ -616,9 +646,58 @@ pub fn note(service: Service<'_>, operation: &str, phase: &str) -> Result<()> {
 /// can repeat what it was given. It gets them only after the definition was read, so
 /// a text about one that cannot be read has none.
 pub fn without_secrets(service: Service<'_>, text: &str) -> String {
-    let definition = service.definition().ok().flatten();
-    let secrets = patterns(definition.map(|definition| spec::secrets(&definition)).unwrap_or_default());
-    hidden_in(text, &secrets)
+    hidden_in(text, &secrets_of(service))
+}
+/// For standard error, as `without_secrets`.
+pub fn report(service: Service<'_>, text: &str) {
+    crate::query_process::report(without_secrets(service, text));
+}
+/// What no text about this service may show: the values of its config.yaml, also of
+/// one that is marked deleted, and those of the version that a replacement leads back
+/// to. A command that changes or removes the two asks before and after.
+pub fn secrets_of(service: Service<'_>) -> Vec<Vec<u8>> {
+    let left = service.read::<Replacement>(Record::Replacement).ok().flatten().map(|left| left.previous_config);
+    let texts = service.config().ok().flatten().into_iter().chain(left);
+    let host = wake::host(service.store);
+    let read = |text: String| Definition::parse_stored(host, service.name, text.as_bytes()).ok();
+    patterns(texts.filter_map(read).flat_map(|definition| spec::secrets(&definition)).collect())
+}
+/// The result of a command without `secrets`, in all that is told in words. A name, a
+/// state or an ID stays as it is, since a short secret can be a part of one.
+pub fn cleaned(answer: Result<Value>, secrets: &[Vec<u8>]) -> Result<Value> {
+    if secrets.is_empty() {
+        return answer;
+    }
+    match answer {
+        Ok(mut answer) => {
+            clean(&mut answer, "", secrets);
+            Ok(answer)
+        }
+        Err(mut failure) => {
+            failure.message = hidden_in(&failure.message, secrets);
+            failure.details.iter_mut().for_each(|details| clean(details, "", secrets));
+            Err(failure)
+        }
+    }
+}
+/// `member`: where `value` is.
+pub fn clean(value: &mut Value, member: &str, secrets: &[Vec<u8>]) {
+    match value {
+        Value::Object(members) => members.iter_mut().for_each(|(member, value)| clean(value, member, secrets)),
+        Value::Array(values) => values.iter_mut().for_each(|value| clean(value, member, secrets)),
+        Value::String(text) => {
+            let is_told = match member {
+                "warnings" | "message" | "detail" | "output" | "recordError" | "configurationError" => true,
+                // These have a word for a program as well.
+                "error" | "reason" => text.contains(' '),
+                _ => false,
+            };
+            if is_told {
+                *text = hidden_in(text, secrets);
+            }
+        }
+        _ => {}
+    }
 }
 /// `text` without `secrets`, also where it has words of an engine: those can end in
 /// the middle of a secret, and have a blank for each control character of it.
@@ -648,7 +727,7 @@ pub fn ended<T>(service: Service<'_>, result: &Result<T>) {
     if let Err(failure) =
         service.update_operation(|record| (record.status, record.end) = (status.into(), Some(End { exit_code, error })))
     {
-        crate::query_process::report(failure.message);
+        report(service, &failure.message);
     }
 }
 pub fn missing(name: &str) -> Failure {
@@ -664,7 +743,7 @@ fn address(listen: &Listen) -> String {
 async fn too_much_memory(
     context: &Context,
     spec: &Spec,
-    targets: &[(String, &'static str, Option<String>)],
+    targets: &[Target],
 ) -> Option<String> {
     // Only the run itself may start a distribution, after its look at the memory.
     if targets.is_empty() || wake::distribution_is_off(context).await {

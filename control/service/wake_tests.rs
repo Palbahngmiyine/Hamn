@@ -17,6 +17,26 @@ async fn helper_is_loaded_again() {
     assert_eq!(bench.engine.snapshot().tags, there);
 }
 
+/// The engine removes an image with its last name.
+#[tokio::test]
+async fn a_helper_tag_that_somebody_gave_to_another_image_stays() {
+    let bench = Bench::new("w-taken").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let engine = bench.docker("web").await;
+    let tag = bench.engine.snapshot().tags.into_iter().find(|tag| tag.starts_with("hamn-helper/")).unwrap();
+    let ours = engine.image(&tag).await.unwrap().unwrap().id;
+    let theirs = bench.engine.image("theirs", Default::default());
+    engine.tag(&theirs, &tag).await.unwrap();
+    engine.untag("theirs:latest").await.unwrap();
+    bench.store.service("web").unwrap().set_deleted(true).unwrap();
+    forget_helper(&bench.context("web"), &engine).await;
+    assert_eq!(engine.image(&tag).await.unwrap().map(|image| image.id), Some(theirs));
+
+    engine.tag(&ours, &tag).await.unwrap();
+    forget_helper(&bench.context("web"), &engine).await;
+    assert!(engine.image(&tag).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn other_engine_confirms_nothing() {
     let (bench, web) = Bench::on("w-other").await;
@@ -128,6 +148,50 @@ async fn a_probe_that_takes_too_long_is_not_waited_for() {
     .await;
     tokio::time::timeout(Duration::from_secs(28), bench.stop("web")).await.expect("in time").unwrap();
     assert!(waiting.await.unwrap().is_err() && bench.container("web").1.is_empty());
+}
+
+/// The same for the start of the service: until the engine has done it, there is
+/// nothing that it could stop. A stop gives the clients and the output 5 s first.
+#[tokio::test]
+async fn a_service_that_is_being_started_does_not_stay_on() {
+    let bench = Bench::new("w-starting").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let id = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+    let request = format!("POST /containers/{id}/start");
+    bench.engine.fail(&request, 1, When::Before, How::Slow(Duration::from_secs(8)));
+    bench.open("web").await;
+    let waiting = tokio::spawn(client(web));
+    until("the start is asked for", async || bench.engine.requests().iter().any(|one| one.starts_with(&request))).await;
+    let done = tokio::time::Instant::now() + Duration::from_secs(9);
+    bench.stop("web").await.unwrap();
+    assert!(!bench.promised("web"));
+    tokio::time::sleep_until(done).await;
+    assert_eq!(bench.busy(), Vec::<String>::new());
+    assert!(waiting.await.unwrap().is_err());
+}
+
+/// Each run waits for the end of its service. An engine that does not give that
+/// answer would keep something of every one.
+#[tokio::test]
+async fn a_wait_that_the_engine_never_answers_ends_with_its_run() {
+    let bench = Bench::new("w-waits").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let id = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+    let run = async |holds| {
+        if holds {
+            bench.engine.fail(&format!("POST /containers/{id}/wait"), 1, When::After, How::Hold);
+        }
+        bench.start("web").await.unwrap();
+        bench.stop("web").await.unwrap();
+    };
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    run(false).await;
+    // A few are those of connections that the client keeps for the next request.
+    let most = tasks() + 4;
+    for _ in 0..5 {
+        run(true).await;
+    }
+    until("nothing waits", async || tasks() <= most).await;
 }
 
 /// `service-clean` without the lock: a registration may run a probe right now.

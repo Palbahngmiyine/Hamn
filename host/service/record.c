@@ -111,6 +111,19 @@ static int read_text(const char *path, size_t cap, char **text, char *reason)
     return 1;
 }
 
+int service_json_holds_nul(const char *text)
+{
+    for (; *text; text++) {
+        if (*text != '\\')
+            continue;
+        if (strncmp(text, "\\u0000", 6) == 0)
+            return 1;
+        if (!*++text)
+            break;
+    }
+    return 0;
+}
+
 /* The object in path, whose members must all be in keys, none twice: 1, 0
  * without a file, or -1. */
 static int record_read(const char *path, size_t cap, const char *const keys[],
@@ -122,11 +135,13 @@ static int record_read(const char *path, size_t cap, const char *const keys[],
     int rc = read_text(path, cap, &text, reason);
     if (rc != 1)
         return rc;
-    cJSON *value = cJSON_ParseWithOpts(text, NULL, 1);
+    cJSON *value = service_json_holds_nul(text) ? NULL :
+        cJSON_ParseWithOpts(text, NULL, 1);
     free(text);
     if (!cJSON_IsObject(value)) {
         cJSON_Delete(value);
-        return refuse(reason, EINVAL, "it is not a JSON object");
+        return refuse(reason, EINVAL, "it is not a JSON object "
+                      "without NULs");
     }
     const cJSON *item, *other;
     cJSON_ArrayForEach(item, value) {
@@ -472,24 +487,25 @@ static char *present_config(const char *dir, char version[SERVICE_VERSION_CAP])
 
 /* Notes that config.yaml has answered, if a replacement may have to know. A
  * version names one registration, since each has a root disk of its own, so an
- * old note never speaks of another one. */
-static void note_answer(const char *dir)
+ * old note never speaks of another one. 0, or -1 with errno. */
+static int note_answer(const char *dir)
 {
     char path[PROFILE_PATH_CAP], version[SERVICE_VERSION_CAP];
     struct stat status;
     if (path_in(dir, REPLACEMENT_FILE, path) != 0 || lstat(path, &status) != 0)
-        return;
+        return 0;
     char *config = present_config(dir, version);
     cJSON *value = config ? cJSON_CreateObject() : NULL;
     if (value && !cJSON_AddStringToObject(value, "version", version)) {
         cJSON_Delete(value);
         value = NULL;
     }
-    if (!config || path_in(dir, ANSWERED_FILE, path) != 0 ||
-        record_write(path, ANSWERED_CAP, value) != 0)
-        logmsg("cannot note that this version of the service has answered: %s",
-               strerror(errno));
+    int rc = config && path_in(dir, ANSWERED_FILE, path) == 0 ?
+        record_write(path, ANSWERED_CAP, value) : -1;
+    int error = errno;
     free(config);
+    errno = error;
+    return rc;
 }
 
 int service_outcome_write(const char *dir,
@@ -528,9 +544,18 @@ int service_outcome_write(const char *dir,
         errno = EINVAL;
         return -1;
     }
-    if (complete.result == SERVICE_RESULT_READY)
-        note_answer(dir);
-    return record_write(path, RECORD_CAP, value);
+    /* First, so that nothing that ends this process keeps it from being noted.
+     * What kept it, such as a full volume, may be over once the result is
+     * written. */
+    int noted = complete.result != SERVICE_RESULT_READY ||
+        note_answer(dir) == 0;
+    int rc = record_write(path, RECORD_CAP, value);
+    int error = errno;
+    if (!noted && note_answer(dir) != 0)
+        logmsg("cannot note that this version of the service has answered: %s",
+               strerror(errno));
+    errno = error;
+    return rc;
 }
 
 int service_outcome_reset(const char *dir)
@@ -1071,9 +1096,9 @@ int service_replacement_finish(const char *dir)
     return 0;
 }
 
-/* Whether the version that is stored now, which is not the recorded one, has
- * answered. */
-static int has_answered(const struct service_replacement *replacement)
+/* The config.yaml that is stored now, owned, when it is not the recorded one and
+ * has answered; else NULL. */
+static char *answered_config(const struct service_replacement *replacement)
 {
     static const char *const keys[] = { "version", NULL };
     const char *dir = replacement->previous.dir;
@@ -1082,15 +1107,17 @@ static int has_answered(const struct service_replacement *replacement)
     cJSON *note;
     if (path_in(dir, ANSWERED_FILE, path) != 0 ||
         record_read(path, ANSWERED_CAP, keys, &note, reason) != 1)
-        return 0;
+        return NULL;
     const char *noted = cJSON_GetStringValue(
         cJSON_GetObjectItemCaseSensitive(note, "version"));
     char *config = noted ? present_config(dir, version) : NULL;
-    int answered = config && strcmp(noted, version) == 0 &&
-        strcmp(config, replacement->config) != 0;
-    free(config);
+    if (config && (strcmp(noted, version) != 0 ||
+                   strcmp(config, replacement->config) == 0)) {
+        free(config);
+        config = NULL;
+    }
     cJSON_Delete(note);
-    return answered;
+    return config;
 }
 
 int service_replacement_update(const char *name, int was_stopped, int *advanced,
@@ -1110,13 +1137,10 @@ int service_replacement_update(const char *name, int was_stopped, int *advanced,
         service_replacement_free(&record);
         return refuse(reason, EPERM, "it is not that of this process");
     }
-    char version[SERVICE_VERSION_CAP];
-    const char *dir = record.previous.dir;
-    char *config = advanced && has_answered(&record) ?
-        present_config(dir, version) : NULL;
+    char *config = advanced ? answered_config(&record) : NULL;
     int rc = config || record.was_stopped != was_stopped ?
-        replacement_write(dir, config ? config : record.config, was_stopped,
-                          reason) : 0;
+        replacement_write(record.previous.dir, config ? config : record.config,
+                          was_stopped, reason) : 0;
     int error = errno;
     if (advanced)
         *advanced = rc == 0 && config;
@@ -1129,8 +1153,11 @@ int service_replacement_update(const char *name, int was_stopped, int *advanced,
 /* Whether the process of a replacement has ended and its version answered. */
 static int is_settled(const struct service_replacement *replacement)
 {
-    return !service_process_alive(&replacement->process) &&
-        has_answered(replacement);
+    char *config = service_process_alive(&replacement->process) ? NULL :
+        answered_config(replacement);
+    int settled = config != NULL;
+    free(config);
+    return settled;
 }
 
 int service_replacement_settle(const char *name, int registration_held)

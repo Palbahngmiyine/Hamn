@@ -30,6 +30,7 @@ use serde_json::json;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use std::{env, fs};
@@ -94,13 +95,14 @@ pub fn main(filters: &[String]) -> ExitCode {
         }
         failed.extend(run(&lab, &group, if when == When::Shared { workers() } else { 1 }));
     }
+    let not_run = left_out.len() + lab.not_run.lock().unwrap().len();
     drop(lab);
     for scenario in &left_out {
         eprintln!("NOT RUN {}: needs HAMN_LX_DISPOSABLE=1", scenario.name);
     }
-    let count = chosen.len() - left_out.len();
+    let count = chosen.len() - not_run;
     if failed.is_empty() && count > 0 {
-        println!("PASS: {count} scenarios of services on Linux, {} not run", left_out.len());
+        println!("PASS: {count} scenarios of services on Linux, {not_run} not run");
         return ExitCode::SUCCESS;
     }
     eprintln!("service-linux: {} of {count} failed: {}", failed.len(), failed.join(", "));
@@ -125,7 +127,11 @@ fn run<'a>(lab: &Lab, group: &[&'a Scenario], workers: usize) -> Vec<&'a str> {
             });
             eprintln!(
                 "{} {} ({:.1}s)",
-                if ended { "ok" } else { "FAILED" },
+                match ended {
+                    true if lab.not_run.lock().unwrap().contains(&scenario.name) => "not run:",
+                    true => "ok",
+                    false => "FAILED",
+                },
                 scenario.name,
                 began.elapsed().as_secs_f64()
             );
@@ -151,7 +157,7 @@ impl Lab {
         let root = home.canonicalize().expect("the home folder").join(".hamn-lx");
         fs::create_dir_all(&root).expect("make the folder of the HOMEs");
         let image = format!("{REPOSITORY}:{}", std::process::id());
-        let lab = Self { hamn: crate::support::hamn(), engine, image, root };
+        let lab = Self { hamn: crate::support::hamn(), engine, image, root, not_run: Mutex::default() };
         lab.sweep();
         app::load(&lab.engine, &lab.image);
         lab.be_a_home();
@@ -171,6 +177,12 @@ impl Lab {
     /// process with the number that is in the names.
     fn sweep(&self) {
         let is_gone = |pid: &str| pid.parse::<u32>().is_ok() && !Path::new("/proc").join(pid).exists();
+        for name in disposable::accounts(&fs::read_to_string("/etc/passwd").expect("/etc/passwd")) {
+            if name.strip_prefix(disposable::ACCOUNT).is_some_and(is_gone) {
+                eprintln!("removing the account {name} of a suite that was killed");
+                drop(disposable::Account::at(self, name));
+            }
+        }
         for entry in fs::read_dir(&self.root).expect("the folder of the HOMEs").flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let mut parts = name.split('-');
@@ -185,20 +197,26 @@ impl Lab {
         }
         let containers = self.engine.get("/containers/json?all=true").expect("a list");
         for container in containers.as_array().into_iter().flatten() {
-            let name = container["Names"][0].as_str().unwrap_or_default();
-            if name.strip_prefix(&format!("/{REPOSITORY}.")).is_some_and(is_gone) {
-                self.engine.change("DELETE", &format!("/containers{name}"));
+            if home_of(container).is_some_and(is_gone) {
+                self.engine.change("DELETE", &format!("/containers/{}", container["Id"].as_str().expect("an ID")));
             }
         }
         let images = self.engine.get("/images/json").expect("a list");
         let tags = images.as_array().into_iter().flatten().filter_map(|image| image["RepoTags"].as_array()).flatten();
         for tag in tags.filter_map(|tag| tag.as_str()) {
-            let ours = tag.strip_prefix(REPOSITORY).filter(|rest| rest.starts_with([':', '-']));
-            if ours.and_then(|rest| rest.split_once(':')).is_some_and(|(_, pid)| is_gone(pid)) {
+            let named = tag.strip_prefix(REPOSITORY).filter(|rest| rest.starts_with([':', '-']));
+            let is_named = named.and_then(|rest| rest.split_once(':')).is_some_and(|(_, pid)| is_gone(pid));
+            if is_named && self.engine.get(&format!("/images/{tag}/json")).is_some_and(|image| app::is_ours(&image)) {
                 self.engine.change("DELETE", &format!("/images/{tag}"));
             }
         }
     }
+}
+/// The PID in the name of a container that `be_a_home` made. One of the user can
+/// have such a name, but not with this label.
+fn home_of(container: &serde_json::Value) -> Option<&str> {
+    let name = container["Names"][0].as_str()?.strip_prefix('/')?;
+    name.strip_prefix(REPOSITORY)?.strip_prefix('.').filter(|_| container["Labels"]["dev.hamn.home"] == name)
 }
 impl Drop for Lab {
     fn drop(&mut self) {
@@ -206,5 +224,24 @@ impl Drop for Lab {
         self.engine.change("DELETE", &format!("/images/{}", self.image));
         // Fails while another suite has a HOME in it.
         let _ = fs::remove_dir(&self.root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_container_of_the_user_with_such_a_name_is_none_of_a_suite() {
+        let container = |name: &str, labels: serde_json::Value| json!({"Names": [name], "Labels": labels});
+        assert_eq!(home_of(&container("/hamn-lx.123", json!({"dev.hamn.home": "hamn-lx.123"}))), Some("123"));
+        for (name, labels) in [
+            ("/hamn-lx.123", json!({})),
+            ("/hamn-lx.123", json!(null)),
+            ("/hamn-lx.123", json!({"dev.hamn.home": "hamn-lx.124"})),
+            ("/hamn-lx-api.123", json!({"dev.hamn.home": "hamn-lx-api.123"})),
+        ] {
+            assert_eq!(home_of(&container(name, labels.clone())), None, "{name} {labels}");
+        }
     }
 }

@@ -329,7 +329,9 @@ static int open_profile_log(const struct profile *profile, const char *name)
     close(profile_fd);
     if (logs_fd < 0)
         return -1;
-    int fd = openat(logs_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    /* Without waiting for a writer when it is a pipe. */
+    int fd = openat(logs_fd, name,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     close(logs_fd);
     return fd;
 }
@@ -341,8 +343,10 @@ static int read_log_tail(const struct profile *profile, const char *name,
     if (fd < 0)
         return buffer_append(output, "(log unavailable)\n", 18);
 
+    /* With a second name it is not only a log: config.yaml has secrets. */
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_size < 0) {
         close(fd);
         return buffer_append(output, "(log unavailable)\n", 18);
     }

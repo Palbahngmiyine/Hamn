@@ -327,6 +327,38 @@ static void a_secret_that_comes_in_pieces_is_hidden(void)
     service_definition_free(&owner);
 }
 
+static void a_text_that_became_ascii_hides_secrets(void)
+{
+    static const struct {
+        const char *text;
+        int was_cut;
+        const char *shown;
+    } cases[] = {
+        { "no pa??wort here", 0, "no [redacted] here" },
+        { "no pa??wor", 0, "no pa??wor" },
+        { "no pa??wor", 1, "no [redacted]" },
+        { "one?two", 0, "[redacted]" },
+        { "nothing", 1, "nothing" },
+        { "", 1, "" },
+        /* What is longer than the room for it is cut. */
+        { "0123456789012345678901234567890123456789", 0,
+          "0123456789012345678901234567890" },
+    };
+    char shown[32];
+    give_secret("WORD", "pa\xc3\x9fwort");
+    give_secret("LINES", "one\ntwo");
+    struct service_redactor *redactor = service_redactor_create(&owner.secrets);
+    REQUIRE(redactor);
+    service_redactor_ascii(redactor);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        service_redactor_text(redactor, cases[i].text, cases[i].was_cut, shown,
+                              sizeof(shown));
+        REQUIRE(strcmp(shown, cases[i].shown) == 0);
+    }
+    service_redactor_free(redactor);
+    service_definition_free(&owner);
+}
+
 struct text {
     char *bytes;
     size_t length;
@@ -521,6 +553,7 @@ int main(int argc, char **argv)
         the_values_of_secrets_are_hidden();
         no_part_of_a_secret_is_left_by_a_cut(seed);
         a_secret_that_comes_in_pieces_is_hidden();
+        a_text_that_became_ascii_hides_secrets();
         pieces_give_what_the_whole_text_gives(seed);
         random_texts_end_as_they_were_printed(seed);
         exit(0);

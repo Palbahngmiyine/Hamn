@@ -6,7 +6,7 @@ use crate::service::{
     mesh::Mesh,
     policy::Host,
     resident,
-    store::TestHome,
+    store::{Record, Replacement, TestHome},
     wake::bench::{Bench, HURRY, client, free_address, until},
 };
 use bollard::models::ContainerCreateBody;
@@ -453,7 +453,7 @@ async fn the_example_can_be_registered_as_it_is() {
 #[tokio::test]
 async fn what_the_image_keeps_outside_of_data_is_told_with_every_change_that_loses_it() {
     let bench = Bench::new("a-volumes").await;
-    bench.engine.image("app", FakeImage { volumes: vec!["/data/sub".into(), "/var/cache".into()], ..Default::default() });
+    bench.engine.image("app", FakeImage { volumes: vec!["/data/sub".into(), "/data/".into(), "/var/cache".into()], ..Default::default() });
     let more = |lines: &str| file(&format!("{DATA}{lines}"));
     for (text, is_new) in [
         (more(""), true),
@@ -462,8 +462,11 @@ async fn what_the_image_keeps_outside_of_data_is_told_with_every_change_that_los
     ] {
         for answer in [looked(&bench, &text).await, applied(&bench, &text).await] {
             let told = warnings(&answer.unwrap());
-            assert_eq!(told.contains("/var/cache (VOLUME)"), is_new, "{told}");
-            assert!(!told.contains("/data/sub"), "{told}");
+            // The engine gives the folder below that of `data` a volume of its own.
+            for lost in ["/var/cache (VOLUME)", "/data/sub (VOLUME)"] {
+                assert_eq!(told.contains(lost), is_new, "{lost}: {told}");
+            }
+            assert!(!told.contains("/data (VOLUME)"), "{told}");
             if is_new {
                 says(&told, &["image, rootGiB, env, secretEnv, command, args, connects", "vm reset and vm delete"]);
             }
@@ -1013,6 +1016,62 @@ async fn clears_lost() {
     assert!(lost().is_some());
 }
 
+/// The failure of a `vm apply`, and `meanwhile` while it looks for its image.
+async fn while_it_looks(bench: &Bench, change: &str, meanwhile: &dyn Fn()) -> Failure {
+    bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
+    let asked = bench.engine.requests().len();
+    let (answer, ()) = tokio::join!(applied(bench, change), async {
+        let looks = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with("GET /images/app/json"));
+        until("it looks for the image", looks).await;
+        meanwhile();
+        bench.engine.release();
+    });
+    answer.expect_err("it was applied")
+}
+/// Another registration and another `vm delete` came between: config.yaml can be the
+/// same then, and the record tells of another volume or another engine.
+#[tokio::test]
+async fn the_record_is_checked_again_under_the_lock() {
+    let bench = with_data("a-recheck").await;
+    deleted(&bench, false).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let volume_of = |size: u32| {
+        service.update_holdings(|holdings| holdings.volume.as_mut().unwrap().size_gib = size).unwrap();
+    };
+    let failure = while_it_looks(&bench, &file(DATA), &|| volume_of(2)).await;
+    says(&failure.message, &["from 2 to 1", "vm delete --purge"]);
+    assert_eq!(service.holdings().unwrap().unwrap().volume.unwrap().size_gib, 2);
+    volume_of(1);
+    let failure = while_it_looks(&bench, &file(DATA), &|| {
+        service.update_holdings(|holdings| holdings.engine_id = "another".into()).unwrap();
+    })
+    .await;
+    says(&failure.message, &["changed by another command", "nothing was written"]);
+    assert_eq!((failure.code.as_str(), containers(&bench).len()), ("conflict", 0));
+}
+
+/// Two reads of config.yaml can have another command between them.
+#[tokio::test]
+async fn a_definition_and_its_version_are_of_the_same_bytes() {
+    let bench = Bench::new("a-read").await;
+    applied(&bench, &file("")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let one = service.config().unwrap().unwrap();
+    let texts = [one.clone(), one.replace("memoryMiB: 128", "memoryMiB: 129")];
+    let versions: Vec<_> = texts.iter().map(|text| {
+        service.set_config(text).unwrap();
+        service.version().unwrap()
+    }).collect();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| (0..400).for_each(|turn| service.set_config(&texts[turn % 2]).unwrap()));
+        while !writer.is_finished() {
+            let present = Present::read(service).unwrap();
+            let memory = present.definition.unwrap().number(field("memoryMiB")).unwrap();
+            assert_eq!(present.version, versions[usize::from(memory == 129)], "it is of {memory} MiB");
+        }
+    });
+}
+
 /// Requirement 12.8: what another command does while an image is looked for.
 #[tokio::test]
 async fn changed_meanwhile() {
@@ -1020,18 +1079,7 @@ async fn changed_meanwhile() {
     applied(&bench, &file("")).await.unwrap();
     let service = bench.store.service("web").unwrap();
     let there = containers(&bench);
-    let while_it_looks = async |change: &str, meanwhile: &dyn Fn()| {
-        bench.engine.fail("GET /images/app/json", 1, When::Before, How::Hold);
-        let asked = bench.engine.requests().len();
-        let change = file(change);
-        let (answer, ()) = tokio::join!(applied(&bench, &change), async {
-            let looks = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with("GET /images/app/json"));
-            until("it looks for the image", looks).await;
-            meanwhile();
-            bench.engine.release();
-        });
-        answer.unwrap_err()
-    };
+    let while_it_looks = async |change: &str, meanwhile: &dyn Fn()| while_it_looks(&bench, &file(change), meanwhile).await;
     let other = service.config().unwrap().unwrap().replace("memoryMiB: 128", "memoryMiB: 129");
     assert_ne!(Some(&other), service.config().unwrap().as_ref());
     let failure = while_it_looks("  env: {A: b}\n", &|| service.set_config(&other).unwrap()).await;
@@ -1110,6 +1158,14 @@ async fn secret_is_kept_or_named() {
     bench.engine.fail(&creates(&bench), 1, When::Before, How::Status(500, "no kept-value here"));
     let failure = applied(&bench, &file(&format!("  {secrets}\n  env: {{A: c}}\n"))).await.unwrap_err();
     says(&failure.message, &["no [redacted] here"]);
+    // Nor when the new definition has it no more: the old container has it.
+    let name = containers(&bench).into_iter().find(|name| name.contains(".service.")).unwrap();
+    let engine = bench.docker("web").await;
+    let id = engine.container(&name).await.unwrap().unwrap().id;
+    bench.engine.fail(&format!("DELETE /containers/{id}"), 1, When::Before, How::Status(409, "no kept-value here"));
+    let answer = applied(&bench, &file("  env: {A: c}\n")).await;
+    let told = answer.map_or_else(|failure| failure.message, |answer| answer.to_string());
+    assert!(!told.contains("kept-value"), "{told}");
 }
 
 /// Requirements 6.7 and 12.18.
@@ -1122,7 +1178,7 @@ async fn says_what_inspect_shows() {
     let answer = applied(&bench, &file(&format!("{DATA}  env: {{A: b}}\n  connects: [db]\n"))).await.unwrap();
     let told = warnings(&answer);
     says(&told, &["docker inspect", "169.254.169.254", "/var/cache (VOLUME)", "is new; data.sizeGiB is fixed until vm delete --purge"]);
-    assert!(!told.contains("/data/sub"), "{told}");
+    says(&told, &["/data/sub (VOLUME)"]);
     // Whatever the change is, and before it is made.
     let env = "  env: {A: b}\n";
     let bench = Bench::new("a-inspect-all").await;
@@ -1562,6 +1618,59 @@ async fn the_original_definition_again_has_its_container() {
     }
 }
 
+/// The version of a killed `vm apply --start` has answered to a connection. That is
+/// the one to go back to, also when a `vm apply` without a start comes next.
+#[tokio::test]
+async fn a_version_that_answered_is_not_forgotten_by_an_apply() {
+    let bench = Bench::new("a-answered").await;
+    let address = free_address();
+    started(&bench, &open_file(address, "")).await.unwrap();
+    assert!(while_replacing(&bench, &open_file(address, "  env: {A: b}\n"), async {}).await.0.is_none());
+    bench.stop("web").await.unwrap();
+    bench.open("web").await;
+    client(address).await.unwrap();
+    bench.stop("web").await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    assert!(service.read::<Replacement>(Record::Replacement).unwrap().is_some());
+    // The same container with another limit.
+    let change = open_file(address, "  env: {A: b}\n").replace("memoryMiB: 128", "memoryMiB: 129");
+    applied(&bench, &change).await.unwrap();
+    assert!(service.settle().unwrap().is_none(), "it leads back to a version before that");
+    assert_eq!(containers(&bench).iter().filter(|name| name.contains(".service.")).count(), 1);
+}
+
+/// A `vm delete` was cut off before it had removed the record of a replacement.
+#[tokio::test]
+async fn a_new_registration_has_no_earlier_version() {
+    let bench = with_data("a-record").await;
+    let service = bench.store.service("web").unwrap();
+    let previous_config = service.config().unwrap().unwrap();
+    let number = service.spec().unwrap().unwrap().number;
+    deleted(&bench, false).await.unwrap();
+    let left = Replacement { schema_version: 1, previous_config, was_stopped: false };
+    service.write(Record::Replacement, &left).unwrap();
+    applied(&bench, &file(DATA)).await.unwrap();
+    assert!(service.read::<Replacement>(Record::Replacement).unwrap().is_none());
+    assert_ne!(service.spec().unwrap().unwrap().number, number);
+}
+
+/// `vm status` tells what does not hold for the container that is there, and not for
+/// the one of a change that was refused once that was made.
+#[tokio::test]
+async fn a_change_that_is_refused_leaves_what_was_not_applied() {
+    let bench = Bench::new("a-told").await;
+    let address = free_address();
+    started(&bench, &open_file(address, "")).await.unwrap();
+    let service = bench.store.service("web").unwrap();
+    let not_applied = vec![("cpus".to_owned(), Some("1".to_owned()))];
+    service.update_holdings(|holdings| holdings.not_applied = not_applied.clone()).unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    let change = open_file(address, "  env: {A: b}\n");
+    let failure = asked(&bench, Request { start: true, until, ..request(&change) }).await.unwrap_err();
+    says(&failure.message, &["of the time limit are left", "nothing was stopped or changed"]);
+    assert_eq!(service.holdings().unwrap().unwrap().not_applied, not_applied);
+}
+
 /// Requirement 12.12: what a version that does not answer leaves behind.
 #[tokio::test]
 async fn a_version_that_does_not_answer_gives_way_and_its_data_stay() {
@@ -1596,6 +1705,10 @@ async fn started_targets_are_told_when_there_are_some() {
     bench.add("db", &bench.app, "").await;
     let answer = started(&bench, &open_file(free_address(), "  connects: [db]\n")).await.unwrap();
     assert_eq!(answer["startedTargets"], json!([{"name": "db", "result": "ready", "message": null}]));
+    let address = free_address();
+    started(&bench, &open_file(address, "  connects: [db]\n")).await.unwrap();
+    let told = looked(&bench, &open_file(address, "  connects: [db]\n  env: {A: b}\n")).await.unwrap();
+    says(&warnings(&told), &["answers again, and longer when a service of connects has to start first"]);
 }
 
 /// Once, and only when there is something that an earlier version can miss.

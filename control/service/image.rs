@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 const GRACE: Duration = Duration::from_secs(4);
 /// The same for Docker's check of a dry run, which changes nothing.
 const CHECK_GRACE: Duration = Duration::from_secs(1);
+/// What is left of these 5 s for the temporary tag, whatever the engine does.
+const FORGET: Duration = Duration::from_millis(900);
 
 pub struct Chosen {
     pub image: Image,
@@ -46,16 +48,20 @@ pub struct Ours {
 /// Every failure has the details of stage `build`, with at most 50 lines and 16
 /// KiB of output and no secret in them. Cancel ends the child and its group
 /// within 5 s. `events`: progress; without them it goes to standard error.
-/// `recorded`: what is known to be Hamn's of what this engine may have.
+/// `recorded`: what is known to be Hamn's of what this engine may have. `secrets`:
+/// values of the service that this environment need not have; a file of the build
+/// can hold one of them too.
 pub async fn choose(
     engine: &Engine,
     windows: &Windows,
     source: &Source,
     recorded: &[Ours],
+    secrets: &[Vec<u8>],
     cancel: &CancellationToken,
     events: Option<&Events>,
 ) -> Result<Chosen> {
-    let hidden = source.build.as_ref().map(|build| values(&build.hidden)).unwrap_or_default();
+    let mut hidden = source.build.as_ref().map(|build| values(&build.hidden)).unwrap_or_default();
+    hidden.extend_from_slice(secrets);
     let mut log = Log { shown: Some((events.is_none(), events.cloned())), ..Log::new(patterns(hidden)) };
     let chosen = match (&source.build, &source.reference) {
         (Some(build), _) => built(engine, windows, build, recorded, cancel, &mut log).await,
@@ -82,17 +88,19 @@ pub async fn look(engine: &Engine, source: &Source) -> Result<Option<Image>> {
     }
 }
 /// For --dry-run: what Docker's own check says of the build, in the members of
-/// macOS; also why it could not be made. Within `time`.
+/// macOS; also why it could not be made. Within `time`. `secrets` as for `choose`.
 pub async fn check(
     engine: &Engine,
     windows: &Windows,
     build: &Build,
+    secrets: &[Vec<u8>],
     time: Duration,
     cancel: &CancellationToken,
 ) -> Value {
     // Docker puts the value of an argument into what it says of a line.
     let args = build.args.iter().map(|(_, value)| value.clone().into_bytes());
-    let mut log = Log::new(patterns(values(&build.hidden).into_iter().chain(args).collect()));
+    let hidden = values(&build.hidden).into_iter().chain(args).chain(secrets.iter().cloned());
+    let mut log = Log::new(patterns(hidden.collect()));
     let time = time.saturating_sub(CHECK_GRACE);
     let limit = Limit { cancel, end: Instant::now() + time, seconds: time.as_secs(), grace: CHECK_GRACE };
     match prepared(engine, windows, build, false, &limit, &mut log).await {
@@ -161,7 +169,14 @@ async fn built(
         Err(mut failure) => {
             switch::warn(&mut failure, stays);
             // Also after a cancel: the build may have come to its tag.
-            if let Some(left) = forget(engine, &temporary, is_ours).await {
+            let left = forget(engine, &temporary, is_ours);
+            let left = if cancel.is_cancelled() {
+                let late = || Some(format!("the temporary tag {temporary} may stay in the Docker Engine, which did not answer in time"));
+                tokio::time::timeout(FORGET, left).await.unwrap_or_else(|_| late())
+            } else {
+                left.await
+            };
+            if let Some(left) = left {
                 log.show(&left).await;
             }
             Err(failure)

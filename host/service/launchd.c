@@ -341,8 +341,14 @@ int service_job_login_names(struct service_list *names)
     DIR *directory = opendir(path);
     if (!directory)
         return errno == ENOENT ? 0 : -1;
-    int rc = 0;
-    for (struct dirent *entry; rc == 0 && (entry = readdir(directory));) {
+    int error = 0;
+    while (!error) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            error = errno;
+            break;
+        }
         size_t length = strlen(entry->d_name), start = strlen(prefix),
                end = strlen(".plist");
         char name[PROFILE_NAME_CAP];
@@ -359,22 +365,28 @@ int service_job_login_names(struct service_list *names)
         if (items)
             names->items = items;
         if (!items || !(items[names->count] = strdup(name))) {
-            rc = -1;
+            error = ENOMEM;
         } else {
             names->count++;
         }
     }
     closedir(directory);
-    if (rc != 0)
-        errno = ENOMEM;
-    return rc;
+    errno = error;
+    return error ? -1 : 0;
 }
 
-/* Both property lists are gone. */
+/* Both property lists are gone. A profile folder that is a link is no profile,
+ * and what is behind it stays. */
 static int remove_plists(const struct service_job *job)
 {
+    char dir[PROFILE_PATH_CAP];
+    struct stat status;
     if (fs_unlink_if_exists(job->login_plist) != 0)
         return fail("cannot remove", job->login_plist);
+    strcpy(dir, job->plist);
+    *strrchr(dir, '/') = '\0';
+    if (lstat(dir, &status) == 0 && S_ISLNK(status.st_mode))
+        return 0;
     if (fs_unlink_if_exists(job->plist) != 0)
         return fail("cannot remove", job->plist);
     return 0;

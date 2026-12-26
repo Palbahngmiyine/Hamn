@@ -54,7 +54,9 @@ struct service_boot {
     unsigned port;
     unsigned idle_seconds;
     char *config; /* of service_guest_config */
-    struct service_redactor *redactor; /* for the log, of the same definition */
+    /* Of the same definition: for what the service prints, for what comes on
+     * the kernel's console, and for what the guest says and a result keeps. */
+    struct service_redactor *redactor, *console_redactor, *text_redactor;
 };
 /* NULL is allowed. */
 void service_boot_free(struct service_boot *boot);

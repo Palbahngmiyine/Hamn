@@ -26,7 +26,10 @@ struct rootfs_inputs {
 
 /*
  * Returns 0, or -1 with errno and WHAT naming the failed step. Missing mount
- * points are created. The caller powers off after a failure; nothing is undone.
+ * points are created. A data disk that does not show at its place in the end,
+ * because a link of the image leads into /dev, /proc or /sys, is a failure: what
+ * the service wrote there would be lost. The caller powers off after a failure;
+ * nothing is undone.
  */
 int rootfs_assemble(const struct rootfs_inputs *inputs, const char **what);
 

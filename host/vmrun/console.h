@@ -7,8 +7,9 @@
  * Guest console relay of a process that owns a VM.
  *
  * Virtualization.framework writes the guest's virtio console (hvc0) into a
- * pipe that this process owns. The relay copies every byte, unchanged and in
- * order, to the profile's serial log, and watches the same bytes for the Linux
+ * pipe that this process owns. The relay copies every byte, unchanged unless
+ * its owner gave it a filter, and in order, to the profile's serial log, and
+ * watches the same bytes, without the filter, for the Linux
  * kernel's panic banner. The guest boots with `oops=panic panic=0`, so a
  * damaged kernel panics and then waits; the owner stops the VM after the
  * banner (owner.h has the timing; a reboot would restart the guest inside the
@@ -77,6 +78,25 @@ typedef void (*console_panic_fn)(enum console_panic_stage stage,
 typedef void (*console_closed_fn)(void *context);
 
 /*
+ * What changes the output of a guest before it is written to a log, such as
+ * what hides secrets there. next is called with each piece in order and end
+ * after the last; both hand on with write(context, ...) what is to be written,
+ * any number of times during the call. free is the last call. All are for one
+ * thread at a time, and none may wait: the guest's output waits for them. With
+ * next NULL the output is written as it is.
+ */
+struct console_filter {
+    void *self;
+    void (*next)(void *self, const void *bytes, size_t length,
+                 void (*write)(void *context, const void *bytes, size_t length),
+                 void *context);
+    void (*end)(void *self,
+                void (*write)(void *context, const void *bytes, size_t length),
+                void *context);
+    void (*free)(void *self);
+};
+
+/*
  * Starts relaying read_fd (the read end of the console pipe) to log_fd (the
  * serial log, opened for writing). Takes ownership of both descriptors:
  * from this call on, the relay closes them at end of input or on a read
@@ -86,9 +106,12 @@ typedef void (*console_closed_fn)(void *context);
  * not stop the relay: the console is still read (so the guest never blocks
  * on a full pipe) and still watched. log_name begins such lines and must stay
  * valid until the relay has ended. on_closed may be NULL; it is not called
- * when the relay cannot start. 0 = started.
+ * when the relay cannot start. *filter, unless it is NULL, is copied, stands
+ * before log_fd, and is taken over in every case like the descriptors.
+ * 0 = started.
  */
 int console_relay_start(int read_fd, int log_fd, const char *log_name,
+                        const struct console_filter *filter,
                         console_panic_fn on_panic,
                         console_closed_fn on_closed, void *context);
 

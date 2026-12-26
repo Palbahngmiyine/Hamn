@@ -193,11 +193,12 @@ boot-kit: $(KIT_TOOL) $(INIT)
 		echo "boot-kit: set KERNEL, MODULES and OUT" >&2; exit 2; }
 	@mkdir -p "$(OUT)"
 	@rm -f "$(OUT)/manifest"
-	@if gzip -t "$(KERNEL)" 2>/dev/null; then \
-		gzip -dc "$(KERNEL)" >"$(OUT)/.unpacked"; \
-	else cp "$(KERNEL)" "$(OUT)/.unpacked"; fi
-	$(KIT_TOOL) "$(OUT)" "$(OUT)/.unpacked" "$(MODULES)" "$(INIT)"; \
-		status=$$?; rm -f "$(OUT)/.unpacked"; exit $$status
+	@set -e; unpacked=$$(mktemp "$(OUT)/.unpacked.XXXXXX"); \
+	trap 'rm -f "$$unpacked"' EXIT; trap 'exit 1' HUP INT TERM; \
+	if gzip -t "$(KERNEL)" 2>/dev/null; then \
+		gzip -dc "$(KERNEL)" >"$$unpacked"; \
+	else cat "$(KERNEL)" >"$$unpacked"; fi; \
+	$(KIT_TOOL) "$(OUT)" "$$unpacked" "$(MODULES)" "$(INIT)"
 
 $(INIT_TEST): tests/test_init.c tests/init_frame_golden.h \
 		$(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
@@ -225,10 +226,14 @@ $(INIT_FIXTURE): tests/init_service_fixture.c Makefile
 	@mkdir -p $(TEST_BUILD)
 	$(CC) $(INIT_FLAGS) -static tests/init_service_fixture.c -o $@
 
+# The test's platform stands before these calls and lets them fail on demand.
+INIT_WATCHED := -Wl,--wrap=read -Wl,--wrap=connect -Wl,--wrap=epoll_ctl
+
 $(INIT_UNDER_TEST): tests/init_test_platform.c $(INIT_LINUX_SRCS) \
 		$(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
 	@mkdir -p $(TEST_BUILD)
-	$(CC) $(INIT_FLAGS) $(SANITIZE) -static tests/init_test_platform.c \
+	$(CC) $(INIT_FLAGS) $(SANITIZE) -static $(INIT_WATCHED) \
+		tests/init_test_platform.c \
 		$(INIT_LINUX_SRCS) $(INIT_PORTABLE_SRCS) -lm -o $@
 
 $(INIT_LINUX_TEST): tests/test_init_linux.c Makefile

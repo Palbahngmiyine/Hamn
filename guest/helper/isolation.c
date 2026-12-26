@@ -63,10 +63,11 @@ static int wait_for(int fd, short events, int64_t until)
 /* Returns 0 when connected, ETIMEDOUT without any answer, or another error. */
 static int connect_within(struct in_addr address, uint16_t port, int wait_ms)
 {
-    int64_t until = now_ms() + wait_ms;
     int fd = local_connect_to(address, port);
     if (fd < 0)
         return errno;
+    /* From here on: a process that was held up before has not waited yet. */
+    int64_t until = now_ms() + wait_ms;
     int error = wait_for(fd, POLLOUT, until) ? local_connect_result(fd)
                                              : ETIMEDOUT;
     close(fd);

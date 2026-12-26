@@ -569,9 +569,10 @@ impl Engine {
         let images = self.ask(Call::Read, self.docker.list_images(Some(options))).await?;
         Ok(images.into_iter().map(|image| (image.id, image.repo_tags)).collect())
     }
-    /// Gives `tag` to an empty image of Hamn. The one that had it stays in the
-    /// engine, also when this was its last name.
-    pub async fn displace(&self, tag: &str) -> Answer<()> {
+    /// Gives `tag` to an empty image of Hamn, whose ID it returns if the engine
+    /// tells it. The one that had it stays in the engine, also when this was its
+    /// last name.
+    pub async fn displace(&self, tag: &str) -> Answer<Option<String>> {
         let (repository, tag) = self.parts(tag)?;
         let options = CreateImageOptions {
             from_src: Some("-".into()),
@@ -581,7 +582,9 @@ impl Engine {
             ..Default::default()
         };
         let steps = self.docker.create_image(Some(options), Some(body_full(Default::default())), None);
-        self.ask(Call::Change, steps.try_for_each(|_| async { Ok(()) })).await
+        let said = steps.try_fold(None, |said, step| async { Ok(step.status.or(said)) });
+        let is_id = |text: &String| text.strip_prefix("sha256:").is_some_and(|digits| digits.len() == 64);
+        Ok(self.ask(Call::Change, said).await?.filter(is_id))
     }
     /// Removes a tag that Hamn gave, and the image with it only when it is `ours`,
     /// by its ID, or Hamn's empty one. This can be the last name of an image of the
@@ -591,24 +594,25 @@ impl Engine {
     /// with it at the next call. An empty image is removed by its ID, for the reason
     /// that `remove_empty` gives.
     pub async fn drop_tag(&self, tag: &str, ours: impl Fn(&str) -> bool) -> Answer<Option<String>> {
-        let Some(mut image) = self.image(tag).await? else { return Ok(None) };
-        if !image.is_empty_of_hamn {
-            if ours(&image.id) {
-                return self.untag(tag).await.map(|()| None);
-            }
-            match self.displace(tag).await {
-                Ok(()) => {}
-                Err(Fault::Refused { message, .. }) => return Ok(Some(message)),
-                Err(fault) => return Err(fault),
-            }
-            let Some(there) = self.image(tag).await? else { return Ok(None) };
-            if there.id == image.id {
-                return Ok(Some("the engine did not give it to another image".into()));
-            }
-            // The empty one, also when this engine shows it otherwise.
-            image = there;
+        let Some(image) = self.image(tag).await? else { return Ok(None) };
+        if image.is_empty_of_hamn {
+            return self.remove_by_id(&image.id).await.map(|()| None);
         }
-        self.remove_by_id(&image.id).await.map(|()| None)
+        if ours(&image.id) {
+            return self.untag(tag).await.map(|()| None);
+        }
+        // Not simply what has the tag now: since the import it can be another one.
+        let empty = match self.displace(tag).await {
+            Ok(Some(id)) => id,
+            Ok(None) => match self.image(tag).await? {
+                None => return Ok(None),
+                Some(there) if there.is_empty_of_hamn => there.id,
+                Some(_) => return Ok(Some("the engine did not give it to an empty image".into())),
+            },
+            Err(Fault::Refused { message, .. }) => return Ok(Some(message)),
+            Err(fault) => return Err(fault),
+        };
+        self.remove_by_id(&empty).await.map(|()| None)
     }
     /// Removes an empty image of Hamn with its tag, by its ID: the engine can still
     /// do this after a kill, when the next command has given the tag to an image of

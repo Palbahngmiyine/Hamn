@@ -168,8 +168,8 @@ fn secret(lab: &Lab) {
     }
 }
 
-/// What the error shows is of the version that failed, without its secret; the
-/// log has all of it.
+/// What the error and the log show is of the version that failed, without its
+/// secret.
 fn failure_that_ends(lab: &Lab) {
     let home = running(Home::new(lab, "ends", "serve 80", true), "serve 80", ONE);
     let there = home.container().id;
@@ -183,8 +183,9 @@ fn failure_that_ends(lab: &Lab) {
     assert_eq!(home.container().id, there);
     assert_eq!((value(&home), home.get("/").start(), home.get("/kept")), (has("value-one"), 2, has("old")));
     let log = logs(&home);
-    let order = ["listening, start 1", "its value: ", "listening, start 2"].map(|text| log.find(text));
-    assert!(order[0].is_some() && order.is_sorted(), "{log}");
+    let order = ["listening, start 1", "its value: [redacted]", "listening, start 2"].map(|text| log.find(text));
+    assert!(order.iter().all(Option::is_some) && order.is_sorted(), "{log}");
+    assert!(!log.contains("hidden-three") && !home.vm("logs").to_string().contains("hidden-three"), "{log}");
 }
 fn failure_without_a_port(lab: &Lab) {
     let home = running(Home::new(lab, "noport", "serve 80", true), "serve 80", ONE);

@@ -160,9 +160,10 @@ What to know:
   connections end then. The new root disk is made after that. If this fails or
   the new version does not answer, the previous settings and root disk come
   back (`rolledBack` is `true`); that can take up to 220 seconds, in which the
-  service does not answer. The data disk is not rolled back: what the new
-  version wrote there stays. `rolledBack` is `null` when nothing had been
-  replaced, and `false` when the way back failed; look at `vm status` then.
+  service does not answer. It can take longer if services that it connects to
+  have to start too. The data disk is not rolled back: what the new version
+  wrote there stays. `rolledBack` is `null` when nothing had been replaced, and
+  `false` when the way back failed; look at `vm status` then.
 - `--timeout` (600 seconds by default) covers the build and the start. Going
   back to the previous version can take longer.
 - Without `--start`, `vm apply` changes only a stopped service, and `vm start`

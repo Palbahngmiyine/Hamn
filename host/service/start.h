@@ -46,14 +46,16 @@ void service_start_report_release(struct service_start_report *report);
  *   HAMN_CONTROL_ADMISSION_REFUSED  the Mac has no room for it now;
  *   130  cancelled;
  *   1    any other failure, among them a deleted service, a missing converted
- *        image, an address that another program uses, and a service that did
- *        not answer.
+ *        image, an address that another program uses, a service that did not
+ *        answer, and one that was changed meanwhile: stopped and changed, or,
+ *        for vm start, made to connect to other services than it opened.
  * After a failure a service that this call registered is not registered any
  * more, unless another vm start took it over meanwhile: one that restarted it,
- * whose result then is this call's too, or, after a vm stop, one that has
- * registered it anew, also only as a service that it connects to. One that was
- * registered before stays asleep. Services it connects to stay as they are
- * either way, and their failures do not stop this start.
+ * whose result then is this call's too if it is of the same version, or, after
+ * a vm stop, one that has registered it anew, also only as a service that it
+ * connects to. One that was registered before stays asleep. Services it
+ * connects to stay as they are either way, and their failures do not stop this
+ * start.
  *
  * A replacement of the service that was interrupted ends when the version that
  * it put in place, and that this call opened, has answered.

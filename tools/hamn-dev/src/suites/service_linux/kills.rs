@@ -346,7 +346,8 @@ fn first_start_is_killed(lab: &Lab, lane: &mut Lane) {
         thread::sleep(LATE);
         drop(hold);
         // It fails, unless the run had answered before.
-        start.end();
+        let answer = start.end();
+        assert!(answer["ok"] == false || answer["data"]["lastResult"]["result"] == "ready", "{line}: {answer}");
         home.done("start");
         let checks: Vec<_> = home.containers().into_iter().filter(|container| container.name.contains(".probe-")).collect();
         assert!(checks.is_empty(), "{line}: {checks:?}");

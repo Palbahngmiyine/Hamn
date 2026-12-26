@@ -35,8 +35,9 @@ const LOOK: Duration = Duration::from_secs(3);
 pub async fn status(context: &Context, openers: &Openers, started: Option<&Started>) -> Result<Value> {
     let (service, store) = (context.service(), &context.store);
     let until = Instant::now() + LOOK;
+    let read = read(service).ok_or_else(|| switch::missing(&context.name))?;
     // Unreadable: the row says so.
-    let connects = service.spec().ok().flatten().map(|spec| spec.connects).unwrap_or_default();
+    let connects = read.as_ref().map(|(_, spec)| spec.connects.clone()).unwrap_or_default();
     let targets = join_all(connects.iter().map(|name| target(store, openers, name, until)));
     // Requirement 15.4. No answer of WSL is nobody's failure here.
     let beside = async {
@@ -45,8 +46,8 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
         }
         context.engines.windows.beside(&context.name, until).await.as_ref().map(wsl::beside)
     };
-    let (drawn, targets, beside) =
-        join3(draw(store, &context.engines, openers, &[&context.name], true, until), targets, beside).await;
+    let drawn = draw(store, &context.engines, openers, vec![(&context.name, read)], true, until);
+    let (drawn, targets, beside) = join3(drawn, targets, beside).await;
     let Drawn { mut row, spec, report } =
         drawn.into_iter().next().ok_or_else(|| switch::missing(&context.name))?;
     let counts = report.and_then(|report| report.counts);
@@ -141,8 +142,8 @@ pub async fn list(store: &Arc<Store>, engines: &Engines, openers: &Openers) -> R
         Ok(Ok(())) => {}
     }
     let names = store.services()?;
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let rows = draw(store, engines, openers, &names, false, Instant::now() + LOOK).await;
+    let services = names.iter().filter_map(|name| Some((name.as_str(), read(Service { store, name })?))).collect();
+    let rows = draw(store, engines, openers, services, false, Instant::now() + LOOK).await;
     Ok(rows.into_iter().map(|drawn| drawn.row).collect())
 }
 
@@ -152,27 +153,31 @@ struct Drawn {
     spec: Option<Spec>,
     report: Option<Report>,
 }
-/// A row for each that is registered. `detailed`: with what only `vm status`
+/// Of one config.yaml: a `vm apply` can write another one at any moment. `None`:
+/// not registered.
+fn read(service: Service<'_>) -> Option<Read> {
+    match (service.is_registered(), wake::stored(service)) {
+        (Ok(false), _) | (_, Ok(None)) => None,
+        (Ok(true), Ok(Some(read))) => Some(Ok(read)),
+        (Err(failure), _) | (_, Err(failure)) => Some(Err(failure)),
+    }
+}
+type Read = Result<(Definition, Spec)>;
+/// A row for each. `detailed`: with what only `vm status`
 /// has of the records.
 async fn draw(
     store: &Arc<Store>,
     engines: &Engines,
     openers: &Openers,
-    names: &[&str],
+    services: Vec<(&str, Read)>,
     detailed: bool,
     until: Instant,
 ) -> Vec<Drawn> {
-    let rows = names.iter().map(async |name| {
+    let rows = services.into_iter().map(async |(name, read)| {
         let service = Service { store, name };
-        let definition = match (service.is_registered(), service.definition(), service.spec()) {
-            (Ok(false), ..) | (_, Ok(None), _) | (_, _, Ok(None)) => return None,
-            (Ok(true), Ok(Some(definition)), Ok(Some(spec))) => Ok((definition, spec)),
-            (Err(failure), ..) | (_, Err(failure), _) | (_, _, Err(failure)) => Err(failure),
-        };
-        let drawn = match definition {
-            Ok((definition, spec)) => settings(service, &definition, &spec, detailed).map(|row| (row, spec)),
-            Err(failure) => Err(failure),
-        };
+        let drawn = read.and_then(|(definition, spec)| {
+            settings(service, &definition, &spec, detailed).map(|row| (row, spec))
+        });
         let (mut row, spec) = match drawn {
             Ok(drawn) => drawn,
             Err(failure) => {
@@ -183,7 +188,7 @@ async fn draw(
                     "directory": service.dir(),
                     "configurationError": failure.message,
                 });
-                return Some(Drawn { row, spec: None, report: None });
+                return Drawn { row, spec: None, report: None };
             }
         };
         let Look { state, reason, report } = look(service, &spec, store, openers, until).await;
@@ -192,9 +197,9 @@ async fn draw(
         row["lastActivityMs"] = json!(counts.map(|counts| counts.last_activity_ms).filter(|time| *time > 0));
         row["readySinceMs"] = json!(report.as_ref().and_then(|report| report.ready_since_ms));
         (row["state"], row["reason"]) = (state.into(), reason.into());
-        Some(Drawn { row, spec: Some(spec), report })
+        Drawn { row, spec: Some(spec), report }
     });
-    let mut rows: Vec<Drawn> = join_all(rows).await.into_iter().flatten().collect();
+    let mut rows: Vec<Drawn> = join_all(rows).await;
     of_engines(store, engines, openers, &mut rows, until).await;
     rows
 }
@@ -510,6 +515,40 @@ mod tests {
         assert!(word == "closed" && reason.ends_with("vm start opens it again"), "{word} {reason}");
         fake.manager.close(fake.web()).await.unwrap();
         assert_eq!(state().await, ("stopped".into(), String::new()));
+    }
+
+
+    /// `vm apply` writes another config.yaml at any moment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_status_is_of_one_version() {
+        let fake = Fake::new("mixed", TestHome::CONFIG);
+        let (context, openers) = of(&fake);
+        let store = fake.home.store.clone();
+        let is_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over = is_over.clone();
+        let writer = std::thread::spawn(move || {
+            let web = store.service("web").unwrap();
+            for mib in (128..1024).cycle() {
+                if over.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let port = 10_000 + mib;
+                let text = TestHome::CONFIG.replace("memoryMiB: 128", &format!("memoryMiB: {mib}"));
+                web.set_config(&text.replace(":18080", &format!(":{port}"))).unwrap();
+            }
+        });
+        let mut mixed = Vec::new();
+        for _ in 0..300 {
+            let row = status(&context, &openers, None).await.unwrap();
+            // One is of the definition, the other of what is made of it.
+            let port = row["address"].as_str().unwrap().rsplit_once(':').unwrap().1.parse::<u64>().unwrap();
+            if port != 18080 && port != 10_000 + row["memoryMiB"].as_u64().unwrap() {
+                mixed.push((port, row["memoryMiB"].clone()));
+            }
+        }
+        is_over.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(mixed.is_empty(), "{mixed:?}");
     }
 
     #[tokio::test]
