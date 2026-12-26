@@ -66,6 +66,11 @@ pub fn load_with(engine: &Engine, tag: &str, lines: &str) -> String {
     let image = engine.get(&format!("/images/{tag}/json")).expect("the image that was just loaded");
     image["Id"].as_str().expect("an ID").to_owned()
 }
+/// Whether an image, as the engine describes it, is one that `load_with` made.
+pub fn is_ours(image: &serde_json::Value) -> bool {
+    let environment = image["Config"]["Env"].as_array().into_iter().flatten();
+    environment.filter_map(|entry| entry.as_str()?.strip_prefix("HAMN_DEV_FIXTURE=")).any(|name| name == FIXTURE)
+}
 
 /// Requests that have no whole answer yet.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
@@ -228,4 +233,18 @@ fn print(bytes: usize) -> io::Result<()> {
         writeln!(out, "{number:0width$}", width = LINE - 1)?;
     }
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_image_of_the_user_is_none_of_a_suite() {
+        assert!(is_ours(&json!({"Config": {"Env": ["PATH=/bin", format!("HAMN_DEV_FIXTURE={FIXTURE}")]}})));
+        for config in [json!({"Env": ["PATH=/bin"]}), json!({"Env": null}), json!(null)] {
+            assert!(!is_ours(&json!({"Config": config})), "{config}");
+        }
+    }
 }

@@ -7,6 +7,7 @@ use super::engine::{Container, Engine};
 use super::proxy::Proxy;
 use crate::support::api_fixtures;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -224,7 +225,7 @@ impl<'a> Home<'a> {
     }
     /// Names of its networks, by the label or by the name, whatever they are for.
     pub fn networks(&self) -> Vec<String> {
-        let Some(hash) = self.hash() else { return Vec::new() };
+        let hash = self.own_hash();
         let all = self.engine.get("/networks").expect("a list");
         let ours = all.as_array().into_iter().flatten().filter(|network| {
             network["Labels"]["dev.hamn.home"] == hash.as_str() || network["Name"].as_str().is_some_and(|name| name.contains(&hash))
@@ -298,7 +299,7 @@ impl<'a> Home<'a> {
         hashes.next()
     }
     pub fn containers(&self) -> Vec<Container> {
-        self.hash().map_or_else(Vec::new, |hash| self.engine.containers(&hash))
+        self.engine.containers(&self.own_hash())
     }
     /// The container of `web`.
     pub fn container(&self) -> Container {
@@ -308,6 +309,12 @@ impl<'a> Home<'a> {
         container
     }
     /// Containers that must not be there while nothing is on: what runs, and
+    /// The same without what Hamn has written, which a scenario moves away and
+    /// which could be a copy from another home: what is removed goes by this.
+    pub fn own_hash(&self) -> String {
+        let machine = fs::read_to_string("/etc/machine-id").unwrap_or_default();
+        hash_of(user(), &self.path.join(".hamn"), machine.trim_end())
+    }
     /// each helper, also one that never ran.
     pub fn left_on(&self) -> Vec<Container> {
         let is_off =
@@ -390,7 +397,7 @@ impl<'a> Home<'a> {
     }
     /// Files and folders of its units.
     pub fn units(&self) -> Vec<PathBuf> {
-        let Some(hash) = self.hash() else { return Vec::new() };
+        let hash = self.own_hash();
         let wants = ["sockets.target.wants", "default.target.wants"].map(|folder| user_units().join(folder));
         let folders = [runtime_units(), user_units()].into_iter().chain(wants);
         let entries = folders.filter_map(|folder| fs::read_dir(folder).ok()).flatten().filter_map(io::Result::ok);
@@ -405,7 +412,7 @@ impl<'a> Home<'a> {
         format!("hamn-{}-web{between}{kind}", self.hash().expect("a registered service"))
     }
     pub fn journal(&self) -> String {
-        let Some(hash) = self.hash() else { return String::new() };
+        let hash = self.own_hash();
         let since = format!("--since=-{}s", self.began.elapsed().as_secs() + 1);
         let units = format!("--unit=hamn-{hash}-*");
         let output = run("journalctl", &["--user", "--no-pager", "--quiet", "--output=short-precise", &units, &since]);
@@ -437,7 +444,7 @@ impl<'a> Home<'a> {
         text
     }
     /// Removes everything, by the hash and not by what the commands say; gives
-    /// what is left.
+    /// what is left. The folder stays with it: the next suite finds it by that.
     fn remove(&self) -> Vec<String> {
         let units: BTreeSet<String> =
             self.units().iter().filter_map(|path| Some(path.file_name()?.to_str()?.to_owned())).collect();
@@ -468,21 +475,20 @@ impl<'a> Home<'a> {
         }
         left.extend(self.units().iter().map(|path| path.display().to_string()));
         left.extend(self.socket().map(|_| format!("a socket on port {}", self.port)));
-        if let Err(error) = fs::remove_dir_all(&self.path) {
-            left.push(format!("{}: {error}", self.path.display()));
+        if left.is_empty() {
+            left.extend(fs::remove_dir_all(&self.path).err().map(|error| format!("{}: {error}", self.path.display())));
         }
         left
     }
 }
 impl Drop for Home<'_> {
     fn drop(&mut self) {
-        let is_told = std::thread::panicking();
-        clean_up(|| {
-            if is_told {
-                eprintln!("{}", self.describe());
-            }
-            self.remove()
-        });
+        if std::thread::panicking() {
+            // Also in a thread of its own: it fails with an engine that is off, and
+            // everything is still to be removed.
+            let _ = std::thread::scope(|scope| scope.spawn(|| eprintln!("{}", self.describe())).join());
+        }
+        clean_up(|| self.remove());
     }
 }
 /// `remove` gives what it left, which is a failure. It has a thread of its own: a
@@ -496,6 +502,16 @@ pub fn clean_up(remove: impl FnOnce() -> Vec<String> + Send) {
     }
     assert!(std::thread::panicking() || left.is_empty(), "left behind: {left:?}");
 }
+/// As Hamn makes it, of the number of the user, the folder `.hamn` without links
+/// and the machine-id, which can be empty.
+fn hash_of(user: u32, folder: &Path, machine: &str) -> String {
+    let mut hash = Sha256::new().chain_update(user.to_string()).chain_update([0]);
+    hash.update(folder.as_os_str().as_encoded_bytes());
+    if !machine.is_empty() {
+        hash = hash.chain_update([0]).chain_update(machine);
+    }
+    hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 /// Every client has an answer of the service; gives at which starts.
 pub fn served(clients: impl IntoIterator<Item = JoinHandle<Got>>, when: &str) -> Vec<usize> {
@@ -504,7 +520,7 @@ pub fn served(clients: impl IntoIterator<Item = JoinHandle<Got>>, when: &str) ->
     got.iter().map(Got::start).collect()
 }
 
-/// A command of Hamn that runs.
+/// A command of Hamn that runs. One that nobody has ended is killed with it.
 pub struct Begun {
     child: Child,
     what: String,
@@ -513,14 +529,12 @@ impl Begun {
     /// Its answer, which has to come.
     pub fn end(mut self) -> Value {
         let Some(captured) = api_fixtures::communicate(&mut self.child, COMMAND) else {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
             panic!("hamn {} did not end in {COMMAND:?}", self.what);
         };
         let text = String::from_utf8_lossy(&captured.stdout);
         // All of it: whoever reads the output of a headless command parses one document.
-        let answer = serde_json::from_str(&text).ok();
-        answer.unwrap_or_else(|| {
+        let answer: Option<Value> = serde_json::from_str(&text).ok();
+        let answer = answer.unwrap_or_else(|| {
             panic!("hamn {} gave no answer: {text:?} {}", self.what, String::from_utf8_lossy(&captured.stderr))
         })
     }
@@ -550,6 +564,13 @@ pub fn error(mut answer: Value) -> Value {
 pub fn get(port: u16, path: &str) -> Got {
     match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(10)) {
         Ok(stream) => stream.set_read_timeout(Some(CLIENT)).map_or_else(|error| failed(&error), |()| ask(stream, path)),
+impl Drop for Begun {
+    fn drop(&mut self) {
+        // Neither does anything to a command that was waited for.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
         Err(error) => failed(&error),
     }
 }
@@ -677,6 +698,14 @@ mod tests {
             let client = client(move || get(port, "/"));
             let mut stream = listener.accept().unwrap().0;
             // Closing with unread input would reset the connection.
+    /// The same names as in `control/service/policy/identity.rs`.
+    #[test]
+    fn a_home_has_the_hash_that_hamn_gives_it() {
+        let id = "8c1f0f4a1b2c3d4e5f60718293a4b5c6";
+        assert_eq!(hash_of(1000, Path::new("/home/me/.hamn"), id), "62644d58b7b14677");
+        assert_eq!(hash_of(1000, Path::new("/home/me/.hamn"), ""), "70511332319cd4ca");
+    }
+
             let mut request = [0; 4096];
             while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
                 let end = request.iter().position(|byte| *byte == 0).unwrap();

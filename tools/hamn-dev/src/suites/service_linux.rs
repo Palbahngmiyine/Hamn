@@ -177,6 +177,12 @@ impl Lab {
             if !parts.next().is_some_and(is_gone) {
                 continue;
             }
+        for name in disposable::accounts(&fs::read_to_string("/etc/passwd").expect("/etc/passwd")) {
+            if name.strip_prefix(disposable::ACCOUNT).is_some_and(is_gone) {
+                eprintln!("removing the account {name} of a suite that was killed");
+                drop(disposable::Account::at(self, name));
+            }
+        }
             eprintln!("removing {name} of a suite that was killed");
             match parts.next_back().unwrap_or_default() {
                 "engine" => home::clean_up(|| disposable::remove_engine(&entry.path())),
@@ -185,16 +191,16 @@ impl Lab {
         }
         let containers = self.engine.get("/containers/json?all=true").expect("a list");
         for container in containers.as_array().into_iter().flatten() {
-            let name = container["Names"][0].as_str().unwrap_or_default();
-            if name.strip_prefix(&format!("/{REPOSITORY}.")).is_some_and(is_gone) {
-                self.engine.change("DELETE", &format!("/containers{name}"));
+            if home_of(container).is_some_and(is_gone) {
+                self.engine.change("DELETE", &format!("/containers/{}", container["Id"].as_str().expect("an ID")));
             }
         }
         let images = self.engine.get("/images/json").expect("a list");
         let tags = images.as_array().into_iter().flatten().filter_map(|image| image["RepoTags"].as_array()).flatten();
         for tag in tags.filter_map(|tag| tag.as_str()) {
-            let ours = tag.strip_prefix(REPOSITORY).filter(|rest| rest.starts_with([':', '-']));
-            if ours.and_then(|rest| rest.split_once(':')).is_some_and(|(_, pid)| is_gone(pid)) {
+            let named = tag.strip_prefix(REPOSITORY).filter(|rest| rest.starts_with([':', '-']));
+            let is_named = named.and_then(|rest| rest.split_once(':')).is_some_and(|(_, pid)| is_gone(pid));
+            if is_named && self.engine.get(&format!("/images/{tag}/json")).is_some_and(|image| app::is_ours(&image)) {
                 self.engine.change("DELETE", &format!("/images/{tag}"));
             }
         }
@@ -206,5 +212,30 @@ impl Drop for Lab {
         self.engine.change("DELETE", &format!("/images/{}", self.image));
         // Fails while another suite has a HOME in it.
         let _ = fs::remove_dir(&self.root);
+/// The PID in the name of a container that `be_a_home` made. One of the user can
+/// have such a name, but not with this label.
+fn home_of(container: &serde_json::Value) -> Option<&str> {
+    let name = container["Names"][0].as_str()?.strip_prefix('/')?;
+    name.strip_prefix(REPOSITORY)?.strip_prefix('.').filter(|_| container["Labels"]["dev.hamn.home"] == name)
+}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_container_of_the_user_with_such_a_name_is_none_of_a_suite() {
+        let container = |name: &str, labels: serde_json::Value| json!({"Names": [name], "Labels": labels});
+        assert_eq!(home_of(&container("/hamn-lx.123", json!({"dev.hamn.home": "hamn-lx.123"}))), Some("123"));
+        for (name, labels) in [
+            ("/hamn-lx.123", json!({})),
+            ("/hamn-lx.123", json!(null)),
+            ("/hamn-lx.123", json!({"dev.hamn.home": "hamn-lx.124"})),
+            ("/hamn-lx-api.123", json!({"dev.hamn.home": "hamn-lx-api.123"})),
+        ] {
+            assert_eq!(home_of(&container(name, labels.clone())), None, "{name} {labels}");
+        }
     }
 }

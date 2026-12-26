@@ -51,6 +51,11 @@ pub fn remove_engine(folder: &Path) -> Vec<String> {
     // A container would outlive its engine.
     let own = Engine::new(&folder.join("docker.sock"));
     if own.answers() {
+        // Everything of an engine goes, so it has to be the one of this folder.
+        let data = own.get("/info").expect("an answer")["DockerRootDir"].take();
+        if data != folder.join("data").display().to_string() {
+            return vec![format!("{}: its socket is of the engine with the data in {data}", folder.display())];
+        }
         for container in own.get("/containers/json?all=true").expect("a list").as_array().into_iter().flatten() {
             own.change("DELETE", &format!("/containers/{}?force=true", container["Id"].as_str().unwrap_or_default()));
         }
@@ -447,9 +452,13 @@ fn no_process_left(lab: &Lab) {
     home.sleep_now();
     let id = user();
     let limit = format!("/sys/fs/cgroup/user.slice/user-{id}.slice/user@{id}.service/pids.max");
-    // It takes the limit back itself, whatever becomes of this process.
+    // A unit of the system takes the limit back, whatever becomes of this process
+    // and of what it started.
     let script = "old=$(cat \"$1\"); echo 1 > \"$1\"; sleep 6; echo \"$old\" > \"$1\"";
-    let mut limited = Command::new("sudo").args(["-n", "sh", "-c", script, "sh", &limit]).spawn().expect("sudo");
+    let mut limited = Command::new("sudo")
+        .args(["-n", "systemd-run", "--quiet", "--wait", "--collect", "sh", "-c", script, "sh", &limit])
+        .spawn()
+        .expect("sudo");
     home.until("limited", 5, || fs::read_to_string(&limit).is_ok_and(|text| text.trim() == "1"));
     let client = TcpStream::connect(("127.0.0.1", home.port));
     home.until("closed", 5, || !home.listens());
@@ -460,18 +469,32 @@ fn no_process_left(lab: &Lab) {
 }
 
 /// Another user of this computer, who can log in and out.
-struct Account<'a> {
+pub struct Account<'a> {
     lab: &'a Lab,
     name: String,
     folder: PathBuf,
 }
+/// The name of an account is this and the PID of the suite.
+pub const ACCOUNT: &str = "hamnlx";
+/// And its comment, by which a later suite knows whose it is.
+const COMMENT: &str = "made by hamn-dev test service-linux";
+/// Names of the accounts of suites, from the text of /etc/passwd.
+pub fn accounts(passwd: &str) -> Vec<String> {
+    let rows = passwd.lines().map(|line| line.split(':').collect::<Vec<_>>());
+    let ours = rows.filter(|row| row[0].starts_with(ACCOUNT) && row.get(4) == Some(&COMMENT));
+    ours.map(|row| row[0].to_owned()).collect()
+}
 const SERVICE_PORT: u16 = 23999;
 impl<'a> Account<'a> {
-    fn new(lab: &'a Lab) -> Self {
-        let name = format!("hamnlx{}", std::process::id());
-        sudo(&["useradd", "--create-home", "--shell", "/bin/sh", "--groups", "docker", &name]);
+    /// One that is there already.
+    pub fn at(lab: &'a Lab, name: String) -> Self {
         let folder = PathBuf::from("/home").join(&name);
-        let this = Self { lab, name, folder };
+        Self { lab, name, folder }
+    }
+    fn new(lab: &'a Lab) -> Self {
+        let name = format!("{ACCOUNT}{}", std::process::id());
+        sudo(&["useradd", "--create-home", "--shell", "/bin/sh", "--comment", COMMENT, "--groups", "docker", &name]);
+        let this = Self::at(lab, name);
         let hamn = this.folder.join("hamn").display().to_string();
         sudo(&["install", "--mode=755", lab.hamn.to_str().unwrap(), &hamn]);
         this
@@ -701,4 +724,18 @@ fn reboot(lab: &Lab) {
     assert_eq!(home.get("/kept"), Got::Answer(200, "a".into()));
     assert_eq!(home.get("/").start(), 2);
     home.stopped("after vm stop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_of_the_user_is_none_of_a_suite() {
+        let passwd = format!(
+            "root:x:0:0:root:/root:/bin/bash\nhamnlx12:x:1001:1001:{COMMENT}:/home/hamnlx12:/bin/sh\n\
+             hamnlx13:x:1002:1002::/home/hamnlx13:/bin/sh\nsomebody:x:1003:1003:{COMMENT}:/home/somebody:/bin/sh\nshort\n"
+        );
+        assert_eq!(accounts(&passwd), ["hamnlx12"]);
+    }
 }
