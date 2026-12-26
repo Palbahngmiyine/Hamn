@@ -65,7 +65,10 @@ async fn builds(label: &str, engine: &Engine, windows: &Windows) {
     let mount = format!("RUN --mount=type=secret,id={IMAGE}");
 
     // The same files give the same image, and the last tag takes it along.
-    let good = source(&home.path, &format!("{mount} test -s /run/secrets/{IMAGE} && test $MODE = fast\nCMD [\"/bin/sh\"]"));
+    // It is of this test alone: the tag of another one beside it would keep it.
+    let own = format!("LABEL of={label}-{}", std::process::id());
+    let good = format!("{mount} test -s /run/secrets/{IMAGE} && test $MODE = fast\n{own}\nCMD [\"/bin/sh\"]");
+    let good = source(&home.path, &good);
     let first = choose(engine, windows, &good, &[], &[], &never, None).await.unwrap();
     let recorded = [Ours { id: first.image.id.clone(), tag: first.temporary.clone().unwrap() }];
     let again = choose(engine, windows, &good, &recorded, &[], &never, None).await.unwrap();
