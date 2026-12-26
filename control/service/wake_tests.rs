@@ -150,6 +150,26 @@ async fn a_probe_that_takes_too_long_is_not_waited_for() {
     assert!(waiting.await.unwrap().is_err() && bench.container("web").1.is_empty());
 }
 
+/// The same for the start of the service: until the engine has done it, there is
+/// nothing that it could stop. A stop gives the clients and the output 5 s first.
+#[tokio::test]
+async fn a_service_that_is_being_started_does_not_stay_on() {
+    let bench = Bench::new("w-starting").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let id = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+    let request = format!("POST /containers/{id}/start");
+    bench.engine.fail(&request, 1, When::Before, How::Slow(Duration::from_secs(8)));
+    bench.open("web").await;
+    let waiting = tokio::spawn(client(web));
+    until("the start is asked for", async || bench.engine.requests().iter().any(|one| one.starts_with(&request))).await;
+    let done = tokio::time::Instant::now() + Duration::from_secs(9);
+    bench.stop("web").await.unwrap();
+    assert!(!bench.promised("web"));
+    tokio::time::sleep_until(done).await;
+    assert_eq!(bench.busy(), Vec::<String>::new());
+    assert!(waiting.await.unwrap().is_err());
+}
+
 /// `service-clean` without the lock: a registration may run a probe right now.
 #[tokio::test]
 async fn clean_leaves_probes() {
