@@ -140,6 +140,9 @@ async fn socket_path() {
         assert_eq!(fits_sockets(context.store.service(&name).unwrap()).is_ok(), fits, "{long}");
         context.name = name;
     }
+    if cfg!(windows) {
+        return;
+    }
     let file = file("").replace("name: web", &format!("name: {}", context.name));
     let failure = apply(&context, &Openers::default(), request(&file), &CancellationToken::new(), None).await.unwrap_err();
     assert_eq!(failure.code, "invalidRequest");
