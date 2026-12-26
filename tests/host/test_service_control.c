@@ -464,6 +464,27 @@ static void targets_that_change_meanwhile_are_not_passed_over(void)
     REQUIRE(finish(start) == OK && registered("web"));
 }
 
+/* The same one step further: db was opened without store, and the start said
+ * that everything was. */
+static void targets_of_a_target_that_change_meanwhile_are_told(void)
+{
+    apply("redis", "");
+    apply("store", SLEEPS);
+    apply("db", SLEEPS "  connects: [redis]\n");
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-redis"), "hold");
+    pid_t start = begin(run_start, "web");
+    wait_for(at("holds-redis"), 1);
+    apply("db", SLEEPS "  connects: [store]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && registered("web"));
+    REQUIRE(strstr(said, "{\"name\":\"db\",\"result\":\"failed\",\"message\":"
+                         "\"the services that db connects to were changed"));
+    NOT_OPEN("db");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(registered("db") && registered("store"));
+}
+
 static pid_t process_of(const char *name)
 {
     return atoi(text_of(at("pid-%s", job(name).label)));
@@ -1343,6 +1364,7 @@ static const struct world_case cases[] = {
     CASE(an_answer_of_another_version_is_not_that_of_the_start),
     CASE(targets_are_opened_first_and_stay),
     CASE(targets_that_change_meanwhile_are_not_passed_over),
+    CASE(targets_of_a_target_that_change_meanwhile_are_told),
     CASE(a_target_that_is_refused_does_not_stop_the_start),
     CASE(a_start_waits_for_a_target_that_wakes_slowly),
     CASE(memory_that_cannot_be_there_at_once_is_a_warning),
