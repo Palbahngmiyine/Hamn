@@ -18,6 +18,8 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("second_engine", When::Shared, second_engine),
         scenario("second_engine_off", When::Alone, second_engine_off),
+        scenario("another_engine_answers", When::Alone, another_engine_answers),
+        scenario("engine_without_memory_limits", When::Alone, engine_without_memory_limits),
         scenario("routes", When::Alone, routes),
         scenario("prunes", When::Alone, prunes),
         scenario("engine_off", When::Alone, engine_off),
@@ -28,6 +30,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("engine_restart", When::Disposable, engine_restart),
         scenario("reopen/no_process_left", When::Disposable, no_process_left),
         scenario("e8_logout", When::Disposable, logout),
+        scenario("e8_ssh_sessions", When::Disposable, ssh_sessions),
         scenario("e8_login/never_sleeps", When::Disposable, a_login_starts_what_never_sleeps),
         scenario("reboot", When::Disposable, reboot),
     ]
@@ -153,6 +156,81 @@ fn second_engine(lab: &Lab) {
     assert!(!matches!(home.get("/stored"), Got::Answer(200, _)));
     home.done("delete --purge");
     assert_eq!(second.engine.labelled("/volumes?", name.split('.').nth(1).unwrap()).len(), 1);
+}
+
+/// Another engine answers where the service was registered: it would call
+/// everything stopped that still runs in the first one (requirement 13.23).
+fn another_engine_answers(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let home = Home::behind_proxy(lab, "turned", "serve 80", true);
+    home.define("web", "serve 80", true, DATA);
+    let home = home.started();
+    home.get("/store/a").start();
+    let records = || ["config.yaml", "service-engine.json"].map(|name| fs::read_to_string(home.folder().join(name)).unwrap());
+    let lists = ["/containers/json?all=true", "/networks", "/volumes", "/images/json?all=true"];
+    let of_second = || lists.map(|list| second.engine.get(list).expect("a list")).map(|mut list| {
+        // The layers of images are counted while somebody asks.
+        list.as_array_mut().into_iter().flatten().for_each(|row| drop(row.as_object_mut().map(|row| row.remove("SharedSize"))));
+        list
+    });
+    let before = (records(), home.container().id, home.volumes(), home.networks(), of_second());
+    home.proxy().turn_to(&second.engine.socket);
+    let failure = error(home.vm("stop"));
+    let message = failure["message"].as_str().expect("a message");
+    assert!(failure["code"] == "conflict" && message.contains("is another one than service web was registered on"), "{failure}");
+    assert!(message.contains("address is closed") && message.contains("may still run"), "{failure}");
+    home.refused("after a vm stop that failed");
+    home.until("without a process of Hamn", 30, || home.processes().is_empty());
+    assert_eq!((records(), home.container().id, home.volumes(), home.networks(), of_second()), before);
+    home.proxy().turn_to(&lab.engine.socket);
+    home.stopped("with the first engine");
+    home.done("start");
+    assert_eq!(home.get("/stored"), Got::Answer(200, "a".into()));
+}
+
+/// An engine that sees no memory controller, whose limits would mean nothing: no
+/// registration, no start and no wake (requirement 13.25). The kernel still has
+/// one, and only this engine is told that there is none.
+fn engine_without_memory_limits(lab: &Lab) {
+    let second = SecondEngine::new(lab, false);
+    let home = second.home(lab, true).started();
+    home.sleep_now();
+    let last = || second.engine.get(&format!("/containers/{}/json", home.container().id)).expect("a container")["State"].take();
+    let (before, networks) = (last(), home.networks());
+    let has_limits = || second.engine.get("/info").expect("an answer")["MemoryLimit"] == true;
+    assert!(has_limits());
+    let within = |script: &str| {
+        let pid = second.holder();
+        let folder = second.folder.display().to_string();
+        sudo(&["nsenter", "--target", &pid, "--mount", "sh", "-c", script, "sh", &folder]);
+    };
+    second.stop();
+    within("sed 's/ *memory//' /sys/fs/cgroup/cgroup.controllers > \"$1/controllers\" && \
+            mount --bind \"$1/controllers\" /sys/fs/cgroup/cgroup.controllers");
+    second.start();
+    assert!(!has_limits(), "the engine still sees the controller");
+    let says_so = |answer: Value, what: &str| {
+        let failure = error(answer);
+        eprintln!("   {what}: {failure}");
+        assert!(failure["message"].as_str().is_some_and(|text| text.contains("memory")), "{what}: {failure}");
+    };
+    says_so(home.vm("start"), "start");
+    let got = home.get("/");
+    assert!(matches!(got, Got::Answer(503, _) | Got::Refused), "{got:?}");
+    home.until("without a process of Hamn", 40, || home.processes().is_empty());
+    home.nothing_is_on("after a start that was refused");
+    home.define("new", "serve 80", true, "");
+    says_so(home.begin_vm_of("new", "apply").end(), "apply");
+    assert!(!home.path.join(".hamn/new").exists());
+    assert!(!home.containers().iter().any(|container| container.name.contains(".new.")), "{:?}", home.containers());
+    assert_eq!((last(), home.networks()), (before, networks));
+
+    second.stop();
+    within("umount /sys/fs/cgroup/cgroup.controllers");
+    second.start();
+    home.done("start");
+    home.get("/").start();
+    home.stopped("after vm stop");
 }
 
 /// The computer of the engine has a route to every private address but the 16
@@ -417,9 +495,41 @@ impl<'a> Account<'a> {
         ];
         Command::new("sudo").args(arguments).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().expect("sudo")
     }
+    /// A login through the sshd of this computer, with a key that is made in
+    /// `folder` for this account alone, and goes with both.
+    fn ssh(&self, folder: &Path, script: &str) -> Child {
+        let (key, known) = (folder.join("key"), folder.join("known_hosts"));
+        if !key.exists() {
+            let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).status();
+            assert!(made.expect("ssh-keygen").success());
+            let public = folder.join("key.pub").display().to_string();
+            let install = "install -d -o \"$1\" -g \"$1\" -m 700 \"$2/.ssh\" && \
+                           install -o \"$1\" -g \"$1\" -m 600 \"$3\" \"$2/.ssh/authorized_keys\"";
+            sudo(&["sh", "-c", install, "sh", &self.name, &self.folder.display().to_string(), &public]);
+        }
+        let script = format!("h() {{ ./hamn --headless vm \"$@\" --profile web; }}; {script}");
+        let known = format!("UserKnownHostsFile={}", known.display());
+        let options = ["BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=accept-new", "LogLevel=ERROR", &known];
+        let mut command = Command::new("ssh");
+        command.args(["-F", "none", "-i"]).arg(&key).args(options.iter().flat_map(|option| ["-o", option]));
+        command.arg(format!("{}@127.0.0.1", self.name)).arg(script);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().expect("ssh")
+    }
+    /// Its sessions that are open, as logind has them: the service that made each.
+    fn sessions(&self) -> Vec<String> {
+        let script = "for id in $(loginctl list-sessions --no-legend | awk -v user=\"$1\" '$3 == user {print $1}'); do \
+                      loginctl show-session -p Service -p Class -p State \"$id\" 2>/dev/null | tr '\\n' ' '; echo; done";
+        let text = sudo(&["sh", "-c", script, "sh", &self.name]);
+        let is_open = |line: &&str| line.contains("Class=user") && !line.contains("State=closing");
+        let service = |line: &str| line.split(' ').find_map(|word| word.strip_prefix("Service=").map(str::to_owned));
+        text.lines().filter(is_open).filter_map(service).collect()
+    }
     /// The data of the command of Hamn that `script` ends with.
     fn does(&self, script: &str) -> Value {
-        let output = self.login(script).wait_with_output().unwrap();
+        Self::data_of(self.login(script))
+    }
+    fn data_of(login: Child) -> Value {
+        let output = login.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         let answer = serde_json::from_str::<Value>(&text).ok();
         let mut answer = answer.unwrap_or_else(|| panic!("no answer: {text:?}"));
@@ -496,6 +606,40 @@ fn logout(lab: &Lab) {
     home.get("/").start();
     account.does("h stop --yes");
     assert!(!account.is_open());
+}
+
+/// Two logins through sshd at the same time: the service that one of them has
+/// started outlives it as long as the other one is there, and not longer.
+fn ssh_sessions(lab: &Lab) {
+    // Only for its waits, its definition and the key.
+    let mut home = Home::new(lab, "ssh", "serve 80", true);
+    home.port = SERVICE_PORT;
+    home.define("web", "serve 80", true, "");
+    let account = Account::new(lab);
+    let file = account.folder.join("web.yaml").display().to_string();
+    sudo(&["install", "--mode=644", home.path.join("web.yaml").to_str().unwrap(), &file]);
+
+    let mut other = account.ssh(&home.path, "echo there; sleep 60");
+    home.until("one session", 20, || account.sessions() == ["sshd"]);
+    let one = account.ssh(&home.path, "h apply --file web.yaml --yes >/dev/null; h start --yes; sleep 5");
+    home.until("two sessions", 20, || account.sessions() == ["sshd", "sshd"]);
+    let started = Account::data_of(one);
+    assert_eq!(started["state"], "running", "{started}");
+    home.until("one session again", 20, || account.sessions() == ["sshd"]);
+    let began = Instant::now();
+    // Longer than logind and systemd wait after a last session.
+    while began.elapsed().as_secs() < 25 {
+        assert!(account.is_open(), "closed {:?} after one of two sessions", began.elapsed());
+        thread::sleep(Duration::from_millis(500));
+    }
+    home.get("/").start();
+    assert_eq!(account.sessions(), ["sshd"], "the other one ended too early");
+    other.kill().unwrap();
+    other.wait().unwrap();
+    // Its command goes on without the client, and ends with it here.
+    sudo(&["pkill", "-u", &account.name, "-x", "sleep"]);
+    home.until("no session", 20, || account.sessions().is_empty());
+    account.is_off(&home);
 }
 
 /// Requirement 13.20, with `atLogin` as `vm apply` stores it.
