@@ -31,15 +31,26 @@ pub struct Output {
 impl Output {
     /// What belongs to one of `secrets` (`build_text::patterns`) is not written: a
     /// later version of the service does not know them any more. The beginning of
-    /// one waits for the rest, and is lost when `finish` gives the output up.
+    /// one waits for the rest, and is lost when `finish` gives the output up or the
+    /// engine breaks it off.
     pub fn follow(attached: Attached, logs: PathBuf, secrets: Vec<Vec<u8>>) -> Self {
         let Attached { mut output, errors: _, input } = attached;
         let task = tokio::spawn(async move {
             let (mut log, mut hiding, mut buffer) = (Log::new(&logs, CAP), Hiding::new(secrets), vec![0; 65536]);
-            while let Ok(count @ 1..) = output.read(&mut buffer).await {
-                log.write(&hiding.next(&buffer[..count]));
+            let is_whole = loop {
+                match output.read(&mut buffer).await {
+                    Ok(0) => break true,
+                    Ok(count) => log.write(&hiding.next(&buffer[..count])),
+                    Err(_) => break false,
+                }
+            };
+            let begun = hiding.end();
+            if is_whole {
+                log.write(&begun);
+            } else if !begun.is_empty() {
+                // The rest of a secret may have been printed.
+                note(&logs, "the output broke off; its last bytes can be the beginning of a secret and are left out");
             }
-            log.write(&hiding.end());
             // Dropped earlier it could close the attachment.
             drop(input);
         });

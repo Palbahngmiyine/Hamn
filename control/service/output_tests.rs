@@ -291,3 +291,28 @@ fn it_is_read_while_it_is_written() {
         assert_eq!(read, 300);
     });
 }
+/// The engine goes in the middle of a line, which can be that of a secret.
+#[tokio::test]
+async fn the_beginning_of_a_secret_is_not_written_when_the_output_breaks_off() {
+    struct Broken;
+    impl tokio::io::AsyncRead for Broken {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+        }
+    }
+    for (label, last, expected) in [("o-cut", "hunte", 1), ("o-cut-not", "", 0)] {
+        let (_home, logs) = logs(label);
+        let (_service, attached) = service();
+        let printed = std::io::Cursor::new(format!("line\n{last}").into_bytes());
+        let attached = Attached { output: Box::pin(AsyncReadExt::chain(printed, Broken)), ..attached };
+        Output::follow(attached, logs.clone(), vec![b"hunter2".to_vec()]).finish().await;
+        let text = String::from_utf8(both(&logs).1).unwrap();
+        let (line, notes) = text.split_once('\n').unwrap();
+        assert_eq!((line, notes.lines().filter(|line| line.starts_with("hamn: the output broke off")).count()), ("line", expected));
+        assert!(!text.contains("hunt"), "{text}");
+    }
+}

@@ -23,6 +23,7 @@ use super::{
     relay::Relay,
     spec::{self, Spec},
     store::{LockName, Passed, Record, Replacement, Service, Store},
+    switch,
 };
 use crate::{
     build_text::patterns,
@@ -32,7 +33,10 @@ use crate::{
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use serde_json::Value;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 
 /// What every step needs. Cheap to clone.
 #[derive(Clone)]
@@ -43,7 +47,7 @@ pub struct Context {
     pub name: String,
     /// Helpers that an engine was asked to make, probes to their removal, and the
     /// start of the service. It goes on when the step that asked is dropped, and
-    /// finds no name for them before it is done.
+    /// finds no name for them, and no service that runs, before it is done.
     pub making: TaskTracker,
 }
 impl Context {
@@ -60,6 +64,9 @@ pub struct Prepared {
     pub container: String,
     /// Under what other containers were seen to be kept out of its network.
     pub isolation: Passed,
+    /// What no output of it may show (`build_text::patterns`), of the definition that
+    /// `spec` is from: that of the file can be gone or another one by then.
+    pub secrets: Vec<Vec<u8>>,
 }
 
 /// How the service ended by itself.
@@ -121,7 +128,8 @@ async fn helper(context: &Context, engine: &Engine, described: &Described) -> Re
 }
 /// After the last service of this home: takes its name from the helper image,
 /// which goes unless another home has given it a name too. Registration lock held.
-/// A name that stays is no failure.
+/// A name that stays is no failure, and one that somebody has given to another
+/// image is not ours: the engine would remove that image with its last name.
 pub async fn forget_helper(context: &Context, engine: &Engine) {
     let is_there = |name: &String| context.store.service(name).and_then(|service| service.is_registered()).unwrap_or(true);
     if context.store.services().is_ok_and(|names| names.iter().any(is_there)) {
@@ -132,10 +140,14 @@ pub async fn forget_helper(context: &Context, engine: &Engine) {
         let image = image(kit(architecture.info.architecture))?;
         let wait = Duration::from_secs(5);
         let _one = context.store.lock(LockName::Helper, wait, &CancellationToken::new()).await?;
-        match engine.untag(&format!("{}:{}", context.store.home.helper_repository(), image.tag())).await {
-            Ok(()) | Err(Fault::Missing(_)) => Ok(()),
-            Err(fault) => Err(fault.failure("remove the image of the helper")),
-        }
+        let tag = format!("{}:{}", context.store.home.helper_repository(), image.tag());
+        let removed = async {
+            match engine.image(&tag).await? {
+                Some(there) if image.ids().contains(&there.id) => engine.untag(&tag).await,
+                _ => Ok(()),
+            }
+        };
+        removed.await.map_err(|fault| fault.failure("remove the image of the helper"))
     };
     if let Err(failure) = left.await {
         crate::query_process::report(failure.message);
@@ -162,7 +174,9 @@ fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
 /// may have to be loaded.
 pub async fn prepare(context: &Context) -> Result<Prepared> {
     let service = context.service();
-    let spec = service.spec()?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
+    let (definition, spec) = stored(service)?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
+    let secrets = patterns(spec::secrets(&definition));
+    drop(definition);
     clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
     // `site` starts a distribution on Windows, so the first look at the memory
     // there belongs before it.
@@ -172,12 +186,28 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
             let site = site(context).await?;
             let container = objects::ensure(&site, service, &spec).await?.id;
             let isolation = isolated(service, &site).await?;
-            Ok(Prepared { spec: spec.clone(), site, container, isolation })
+            Ok(Prepared { spec: spec.clone(), site, container, isolation, secrets: secrets.clone() })
         }
         .await;
         match made {
             Err(Failure { code, .. }) if code == "notFound" && std::mem::take(&mut again) => {}
-            made => return made,
+            // The engine has been given them, and can repeat them.
+            made => {
+                return made.map_err(|failure| Failure {
+                    message: switch::hidden_in(&failure.message, &secrets),
+                    ..failure
+                });
+            }
+        }
+    }
+}
+/// The definition, and the settings from the same bytes of config.yaml.
+pub fn stored(service: Service<'_>) -> Result<Option<(Definition, Spec)>> {
+    loop {
+        let (Some(spec), Some(definition)) = (service.spec()?, service.definition()?) else { return Ok(None) };
+        // A command can put another one in its place at any moment.
+        if service.version()?.as_ref() == Some(&spec.version) {
+            return Ok(Some((definition, spec)));
         }
     }
 }
@@ -215,7 +245,8 @@ pub async fn admit(context: &Context, prepared: &Prepared) -> Result<std::result
 }
 
 /// Outer helper, then the service; returns when the engine says that it runs,
-/// and only then lets go of the promise. `watched` hears of its end once.
+/// and only then lets go of the promise. `watched` hears of its end once, unless
+/// what this gives is dropped before: an engine can owe that answer for ever.
 /// `output` has what it prints before it is started, and also after a failure.
 pub async fn start(
     context: &Context,
@@ -224,7 +255,7 @@ pub async fn start(
     relay: &Relay,
     output: &output::Shared,
     watched: impl FnOnce(Watched) + Send + 'static,
-) -> Result<()> {
+) -> Result<AbortOnDropHandle<()>> {
     let engine = &prepared.site.engine;
     promise.keep();
     // Before each thing of the service: the memory of others and the outer
@@ -244,21 +275,19 @@ pub async fn start(
         .attach(&prepared.container, false)
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
-    let service = context.service();
-    let secrets = service.definition()?.map(|definition| spec::secrets(&definition)).unwrap_or_default();
-    *output.lock().await = Some(Output::follow(attached, service.dir().join("logs"), patterns(secrets)));
+    let logs = context.service().dir().join("logs");
+    *output.lock().await = Some(Output::follow(attached, logs, prepared.secrets.clone()));
     probe::still(engine, &prepared.isolation).await?;
     let (engine, id) = (engine.clone(), prepared.container.clone());
-    // The engine can still do it after this step was dropped, and then nobody
-    // would stop it: the end of the run waits for the answer first.
-    let asked = (engine.clone(), id.clone());
-    let started = context.making.spawn(async move { asked.0.start(&asked.1).await }).await;
+    // The engine goes on with it when this step is dropped, and until it has done
+    // it, the container does not run and cannot be stopped.
+    let (asked, wanted) = (engine.clone(), id.clone());
+    let started = context.making.spawn(async move { asked.start(&wanted).await }).await;
     started
         .unwrap_or_else(|error| Err(Fault::Unknown(error.to_string())))
         .map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
-    tokio::spawn(async move { watched(watch(&engine, &id).await) });
-    Ok(())
+    Ok(AbortOnDropHandle::new(tokio::spawn(async move { watched(watch(&engine, &id).await) })))
 }
 /// Created, attached, not started.
 async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> Result<(String, Attached)> {
@@ -400,8 +429,8 @@ pub async fn force(context: &Context, relay: &Relay, output: &output::Shared, st
     }
     is_off
 }
-/// Until the engine has made each helper that a dropped step asked for, so that
-/// it can be found, and has answered a start; a probe is removed as well.
+/// Until the engine has made each helper that a dropped step asked for, and has
+/// started the service, so that they can be found; a probe is removed as well.
 pub async fn made(context: &Context) {
     context.making.close();
     context.making.wait().await;

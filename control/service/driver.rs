@@ -29,7 +29,10 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 
 /// Below TimeoutStopSec=30 together: 10 s grace, 3 s for the clients, 2 s for
 /// the output and 3 s for the helpers; then a kill and its confirmation.
@@ -39,6 +42,9 @@ pub const LIMITS: MachineLimits =
 /// For a probe that was given up. An engine that takes longer to make one leaves
 /// it to the next `clean`; TimeoutStopSec=30 is over soon after.
 const MAKING: Duration = Duration::from_secs(20);
+/// For all that wait when an attempt has failed. Who still waits then is the next
+/// CONNECTION_WAITING.
+const REFUSING: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -94,7 +100,7 @@ enum Done {
     Locked(Result<Lock>),
     Prepared(Result<Arc<Prepared>>),
     Admitted(Result<std::result::Result<admission::Promise, Value>>),
-    Started(Result<()>),
+    Started(Result<AbortOnDropHandle<()>>),
     Connected(Result<()>),
     /// With the open ports when it never answered.
     Off(Vec<u16>),
@@ -132,6 +138,8 @@ struct Driver<'a> {
     ready: Option<i64>,
     /// The number of the START_VM, for its `Watched`.
     run: u64,
+    /// Waits for the end of the service. Until RELEASE_VM.
+    watch: Option<AbortOnDropHandle<()>>,
     /// An end that was seen before `Started` was.
     early: Option<Watched>,
     outcome: Outcome,
@@ -175,6 +183,7 @@ pub async fn run(
         on: false,
         ready: None,
         run: 0,
+        watch: None,
         early: None,
         outcome: Outcome::default(),
         refusals: TaskTracker::new(),
@@ -343,6 +352,7 @@ impl Driver<'_> {
             Action::ReleaseVm => {
                 self.relay = None;
                 self.on = false;
+                self.watch = None;
                 self.early = None;
                 self.ready = None;
                 self.prepared = None;
@@ -354,10 +364,15 @@ impl Driver<'_> {
             }
             Action::FailWaiting => {
                 let why = if output.outcome == Answered::Refused { Refusal::Refused } else { Refusal::Failed };
-                while self.listener.has_waiting() {
-                    let Some(incoming) = self.listener.next(Listening::Accept).await else { break };
-                    self.refuse(incoming, why, output.retry_after_ms)
-                }
+                let refusing = async {
+                    while self.listener.has_waiting() {
+                        let Some(incoming) = self.listener.next(Listening::Accept).await else { break };
+                        self.refuse(incoming, why, output.retry_after_ms)
+                    }
+                };
+                // More can come for ever, and one that cannot be accepted stays
+                // there: a stop and the deadlines have to be seen in between.
+                let _ = tokio::time::timeout(REFUSING, refusing).await;
             }
             // Unconfirmed: the connections end all the same, and are reported.
             Action::Exit => {
@@ -391,7 +406,7 @@ impl Driver<'_> {
                     self.lock = Some(lock);
                     let mut event = Event::from(EventType::Locked);
                     event.failures = self.history.0;
-                    event.failure_age_ms = self.history.1.map_or(0, |at| clock::wall_ms() - at);
+                    event.failure_age_ms = self.history.1.map_or(0, |at| clock::wall_ms().saturating_sub(at));
                     event
                 }
                 Done::Prepared(Ok(prepared)) => {
@@ -410,7 +425,8 @@ impl Driver<'_> {
                     self.outcome.refusal = Some(refusal);
                     EventType::Refused.into()
                 }
-                Done::Started(Ok(())) => {
+                Done::Started(Ok(watch)) => {
+                    self.watch = Some(watch);
                     self.on = true;
                     self.queue.push_back(EventType::GuestConnected.into());
                     if let Some(end) = self.early.take() {
@@ -544,7 +560,9 @@ impl Driver<'_> {
         (outcome.schema_version, outcome.failures, outcome.last_failure_ms) = (1, self.history.0, self.history.1);
         // A full disk must not leave a service that runs without its driver.
         let service = self.context.service();
-        outcome.message = outcome.message.map(|why| switch::without_secrets(service, &why));
+        let hidden = self.prepared.as_ref().map_or(&[][..], |prepared| &prepared.secrets);
+        outcome.message =
+            outcome.message.map(|why| switch::without_secrets(service, &switch::hidden_in(&why, hidden)));
         if let Err(failure) = service.write(Record::Outcome, &outcome) {
             eprintln!("hamn: {}", failure.message);
         }
@@ -554,6 +572,14 @@ impl Driver<'_> {
             && let Err(failure) = service.note_answer(&prepared.spec.version)
         {
             eprintln!("hamn: {}", failure.message);
+            // The next replacement would go back to the version before this one.
+            // The note has the record removed later; that needs no room on a disk.
+            // A replacement that goes on now does it itself.
+            if service.is_being_replaced().is_ok_and(|is| !is)
+                && let Err(failure) = service.forget_replacement()
+            {
+                eprintln!("hamn: {}", failure.message);
+            }
         }
     }
 }
