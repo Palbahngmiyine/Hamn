@@ -121,8 +121,10 @@ pub fn secrets<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<(String, 
 /// pushed to it or pulled from it by mistake.
 pub fn temporary_tag(random: [u8; 16]) -> String {
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("hamn.invalid/build:{token}")
+    format!("{TEMPORARY}{token}")
 }
+/// How each `temporary_tag` begins.
+pub const TEMPORARY: &str = "hamn.invalid/build:";
 
 /// Both paths are absolute; the caller has checked what a build may read.
 pub struct Build {

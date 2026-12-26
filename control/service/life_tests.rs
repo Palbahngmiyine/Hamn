@@ -695,13 +695,14 @@ async fn a_folder_of_something_else_is_left_alone() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("config.yaml"), "kind: Profile\ncpus: 2\n").unwrap();
     std::fs::write(folder.join("disk.img"), "the user's").unwrap();
+    std::fs::write(folder.join("service-notes.txt"), "the user's too").unwrap();
     for operation in ["delete", "purge", "forget"] {
         let failure = life.run(operation).await.unwrap_err();
         assert_eq!(failure.code, "conflict", "{operation}: {}", failure.message);
         assert!(failure.message.contains(folder.to_str().unwrap()), "{operation}: {}", failure.message);
         let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         left.sort();
-        assert_eq!(left, ["config.yaml", "disk.img"], "{operation}");
+        assert_eq!(left, ["config.yaml", "disk.img", "service-notes.txt"], "{operation}");
     }
 }
 

@@ -220,7 +220,13 @@ fn home_of(container: &serde_json::Value) -> Option<&str> {
 }
 impl Drop for Lab {
     fn drop(&mut self) {
-        self.engine.change("DELETE", &format!("/containers/{REPOSITORY}.{}", std::process::id()));
+        // By the label too: the name can be that of a container of the user, for
+        // which `be_a_home` failed.
+        let pid = std::process::id().to_string();
+        let containers = self.engine.get("/containers/json?all=true").expect("a list");
+        for container in containers.as_array().into_iter().flatten().filter(|one| home_of(one) == Some(&pid)) {
+            self.engine.change("DELETE", &format!("/containers/{}", container["Id"].as_str().expect("an ID")));
+        }
         self.engine.change("DELETE", &format!("/images/{}", self.image));
         // Fails while another suite has a HOME in it.
         let _ = fs::remove_dir(&self.root);
@@ -230,6 +236,48 @@ impl Drop for Lab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::tmp::TempDir;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// The engine has a container of the name that the suite wants for its own.
+    #[test]
+    fn a_container_that_the_suite_could_not_make_is_not_removed() {
+        let directory = TempDir::new("hamn-lab-");
+        let engine = Engine::new(&directory.path().join("engine"));
+        let listener = UnixListener::bind(&engine.socket).unwrap();
+        let other = json!([{"Id": "1", "Names": [format!("/{REPOSITORY}.{}", std::process::id())], "Labels": {}}]);
+        let answers = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            loop {
+                let mut client = BufReader::new(listener.accept().unwrap().0);
+                let (mut request, mut length) = (String::new(), 0);
+                client.read_line(&mut request).unwrap();
+                for line in client.by_ref().lines().map(Result::unwrap).take_while(|line| !line.is_empty()) {
+                    length = line.strip_prefix("Content-Length: ").map_or(length, |length| length.parse().unwrap());
+                }
+                client.read_exact(&mut vec![0; length]).unwrap();
+                let answer = match request.split(' ').next().unwrap() {
+                    "POST" => "HTTP/1.0 409 Conflict\r\n\r\n".to_owned(),
+                    "GET" => format!("HTTP/1.0 200 OK\r\n\r\n{other}"),
+                    _ => "HTTP/1.0 200 OK\r\n\r\n".to_owned(),
+                };
+                client.get_mut().write_all(answer.as_bytes()).unwrap();
+                let is_last = request.contains("/images/");
+                asked.push(request);
+                if is_last {
+                    return asked;
+                }
+            }
+        });
+        let root = directory.path().join("root");
+        let lab = Lab { hamn: PathBuf::new(), engine, image: "hamn-lx:1".into(), root, not_run: Mutex::default() };
+        assert!(panic::catch_unwind(AssertUnwindSafe(|| lab.be_a_home())).is_err());
+        drop(lab);
+        let asked = answers.join().unwrap();
+        assert!(asked[0].starts_with("POST ") && asked.len() > 1, "{asked:?}");
+        assert!(!asked.iter().any(|line| line.starts_with("DELETE ") && line.contains("/containers/")), "{asked:?}");
+    }
 
     #[test]
     fn a_container_of_the_user_with_such_a_name_is_none_of_a_suite() {

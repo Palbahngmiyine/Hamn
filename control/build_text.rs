@@ -19,6 +19,7 @@ use std::{collections::VecDeque, io::Write, process::ExitStatus, time::Duration}
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
+    sync::Mutex,
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,11 @@ const TAIL_BYTES: usize = 16 * 1024;
 const LINE: usize = 4096;
 /// The computer, as failures name it.
 const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+/// How long the output of a command may stay open after its end.
+const OPEN: Duration = Duration::from_secs(2);
+/// How long a line beside a command waits for a reader of stderr that does not
+/// read.
+const READER: Duration = Duration::from_secs(2);
 /// The answer of a command: that of a check holds the Dockerfile.
 const ANSWER: usize = 4 * 1024 * 1024;
 /// Entries, and characters of each, that a dry run shows of a build check.
@@ -231,18 +237,27 @@ impl Log {
             let error = error.trim_start_matches("failed to build: ").trim_start_matches("failed to solve: ");
             self.error = Some(cut(error, 1024));
         }
-        self.show(&line).await;
+        self.tell(&line).await;
         self.tail.push_back(line);
         while self.tail.len() > TAIL_LINES || self.tail.iter().map(String::len).sum::<usize>() > TAIL_BYTES {
             self.tail.pop_front();
         }
     }
 
+    /// For a line that is not from a command, where no limit ends the wait for a
+    /// reader.
     pub async fn show(&self, line: &str) {
+        let told = self.tell(line);
+        if matches!(self.shown, Some((true, _))) {
+            let _ = tokio::time::timeout(READER, told).await;
+        } else {
+            told.await;
+        }
+    }
+
+    async fn tell(&self, line: &str) {
         match &self.shown {
-            Some((true, _)) => {
-                let _ = writeln!(std::io::stderr(), "{line}");
-            }
+            Some((true, _)) => write(format!("{line}\n")).await,
             // A renderer that has gone does not stop the build.
             Some((false, Some(events))) => {
                 let _ = events.send(json!({"type":"log", "text":format!("{line}\n")})).await;
@@ -258,6 +273,20 @@ impl Log {
         self.error.clone().or_else(|| if by_signal(status) { None } else { last() })
             .unwrap_or_else(|| format!("docker ended with {status}"))
     }
+}
+
+/// Held while a line goes to stderr, so that they stay in order.
+static WRITING: Mutex<()> = Mutex::const_new(());
+/// To stderr, which can take any time, since a terminal can be stopped. When this
+/// is dropped, a thread stays with the line: it keeps a runtime from its end, but
+/// not a process.
+async fn write(line: String) {
+    let turn = WRITING.lock().await;
+    let written = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        std::io::stderr().write_all(line.as_bytes())
+    });
+    let _ = written.await;
 }
 
 #[cfg(unix)]
@@ -312,10 +341,15 @@ pub async fn run(command: Command, log: &mut Log, limit: &Limit<'_>) -> Result<(
         #[cfg(unix)]
         running.store(false, Ordering::Relaxed);
         // Its group is gone; a helper that left the group may hold the pipes.
-        let read = match read {
-            Some(read) => read,
-            None => tokio::time::timeout(Duration::from_secs(2), &mut output).await
-                .unwrap_or_else(|_| Err(std::io::Error::other("a helper keeps its output open"))),
+        let read = loop {
+            if let Some(read) = read {
+                break read;
+            }
+            read = tokio::time::timeout(OPEN, &mut output).await.ok();
+            // What is left of the output can also wait for a reader of stderr.
+            if read.is_none() && (WRITING.try_lock().is_ok() || limit.remaining().is_err()) {
+                break Err(std::io::Error::other("a helper keeps its output open"));
+            }
         };
         read.map(|(answer, ())| (status, answer)).map_err(failed)
     };
@@ -346,14 +380,12 @@ pub fn not_checked(reason: String) -> Value {
 /// The answer of `docker buildx build --call=check,format=json`, without the
 /// Dockerfile that it holds.
 pub fn findings(answer: &Value, secrets: &[Vec<u8>]) -> Value {
-    let clean = |value: &Value, secrets: &[Vec<u8>]| cut(&redacted(value.as_str().unwrap_or_default().as_bytes(), secrets, usize::MAX), FINDING);
-    let text = |value: &Value| clean(value, secrets);
+    let text = |value: &Value| cut(&redacted(value.as_str().unwrap_or_default().as_bytes(), secrets, usize::MAX), FINDING);
     let line = |finding: &Value| finding["location"]["ranges"][0]["start"]["line"].as_u64();
     let warnings: Vec<_> = answer["warnings"].as_array().into_iter().flatten().collect();
     let shown: Vec<_> = warnings.iter().take(FINDINGS).map(|warning| {
         let message = [&warning["detail"], &warning["description"]].into_iter().map(text).find(|text| !text.is_empty());
-        // The name of a rule is Docker's own.
-        json!({"rule":clean(&warning["ruleName"], &[]), "message":message, "line":line(warning)})
+        json!({"rule":text(&warning["ruleName"]), "message":message, "line":line(warning)})
     }).collect();
     let error = &answer["buildError"];
     json!({"checked":true, "reason":null,
@@ -459,15 +491,109 @@ mod tests {
         // As docker buildx 0.39 answers.
         let at = |line: u32| json!({"ranges":[{"start":{"line":line}, "end":{"line":line}}]});
         let answer = json!({"sources":[{"filename":"Dockerfile", "data":"RlJPTQ=="}],
-            "warnings":[{"ruleName":"MaintainerDeprecated", "description":"general", "detail":"has s3cret\u{1b}", "location":at(2)}],
+            "warnings":[{"ruleName":"MaintainerDeprecated", "description":"general", "detail":"has s3cret\u{1b}", "location":at(2)},
+                {"ruleName":"Not-s3cret\u{1b}", "detail":"", "description":"general"}],
             "buildError":{"message":"unknown instruction: RNU", "location":at(3)}});
         assert_eq!(findings(&answer, &[b"s3cret".to_vec()]), json!({"checked":true, "reason":null, "omittedWarnings":0,
-            "warnings":[{"rule":"MaintainerDeprecated", "message":"has [redacted]", "line":2}],
+            "warnings":[{"rule":"MaintainerDeprecated", "message":"has [redacted]", "line":2},
+                {"rule":"Not-[redacted]", "message":"general", "line":null}],
             "error":{"message":"unknown instruction: RNU", "line":3}}));
         let clean = findings(&json!({"warnings":null, "sources":[]}), &[]);
         assert!(clean["warnings"] == json!([]) && clean["error"].is_null(), "{clean}");
         let many = findings(&json!({"warnings":vec![json!({"ruleName":"R", "description":"d".repeat(5000)}); 70]}), &[]);
         assert!(many["warnings"].as_array().unwrap().len() == FINDINGS && many["omittedWarnings"] == 20, "{many}");
         assert_eq!(many["warnings"][0]["message"].as_str().unwrap().len(), FINDING);
+    }
+
+    #[cfg(unix)]
+    const HOW: &str = "HAMN_BUILD_TEXT_TEST_HOW";
+    /// About 74 KB: more than a pipe holds, and what is left then fits into that of
+    /// the command, which ends.
+    #[cfg(unix)]
+    const LINES: usize = 7500;
+    /// A build in a process of its own, whose stderr nobody reads until `until`
+    /// says so of what it wrote to stdout. Returns stdout and stderr.
+    #[cfg(unix)]
+    async fn unread(how: &str, until: impl Fn(&str) -> bool) -> (String, String) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "build_text::tests::child", "--ignored", "--nocapture"]).env(HOW, how)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let (mut said, mut shown, mut buffer) = (String::new(), String::new(), [0u8; 4096]);
+        let all = async {
+            while !until(&said) {
+                let count = stdout.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "it ended after {said:?}");
+                said.push_str(str::from_utf8(&buffer[..count]).unwrap());
+            }
+            tokio::try_join!(stdout.read_to_string(&mut said), stderr.read_to_string(&mut shown)).unwrap();
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(40), all).await;
+        assert!(ended.is_ok(), "{how}: it stands still after {said:?}");
+        (said, shown)
+    }
+    /// The numbers of the lines of the build that `child` runs.
+    #[cfg(unix)]
+    fn numbers(shown: &str) -> Vec<usize> {
+        shown.lines().filter_map(|line| line.strip_prefix("line ")?.parse().ok()).collect()
+    }
+
+    /// A terminal that was stopped, or a pipe that nobody reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reader_that_does_not_read_holds_no_build_beyond_its_end() {
+        for (how, code) in [("limit", "timeout"), ("cancel", "cancelled")] {
+            let (said, shown) = unread(how, |said| said.contains("ended ")).await;
+            assert!(said.contains(&format!("ended {code}\n")), "{how}: {said}");
+            let numbers = numbers(&shown);
+            assert!(numbers.len() > 10 && numbers.iter().copied().eq(1..=numbers.len()), "{how}: {numbers:?}");
+        }
+    }
+
+    /// It reads again later than the output of a Docker that has ended may stay
+    /// open: nothing is lost, and the build did not fail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reader_that_comes_back_gets_every_line_in_order() {
+        let (said, shown) = unread("wait", |said| said.contains("late\n")).await;
+        assert!(said.contains("ended well\n"), "{said}");
+        assert!(numbers(&shown).into_iter().eq(1..=LINES), "{} lines", numbers(&shown).len());
+        assert!(shown.find("before").unwrap() < shown.find("line 1\n").unwrap() && shown.trim_end().ends_with("after"));
+    }
+
+    /// Only as the child of the two tests above.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "a part of the tests with a reader that does not read"]
+    async fn child() {
+        let Ok(how) = std::env::var(HOW) else { return };
+        let say = |text: &str| {
+            println!("{text}");
+            std::io::stdout().flush().unwrap();
+        };
+        let cancel = CancellationToken::new();
+        let seconds = if how == "limit" { 2 } else { 60 };
+        let limit = Limit { grace: Duration::from_secs(1), ..Limit::new(&cancel, seconds) };
+        let mut log = Log { shown: Some((true, None)), ..Log::new(Vec::new()) };
+        let lines = if how == "wait" { LINES } else { 1_000_000_000 };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "n=0; while [ $n -lt $0 ]; do n=$((n + 1)); echo line $n; done >&2", &lines.to_string()]);
+        log.show("before").await;
+        // Not in the runtime, which must not stand still either.
+        let (then, end) = (how.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(if then == "wait" { 5 } else { 2 }));
+            match then.as_str() {
+                "wait" => say("late"),
+                "cancel" => end.cancel(),
+                _ => {}
+            }
+        });
+        let ended = run(command, &mut log, &limit).await;
+        log.show("after").await;
+        say(&format!("ended {}", ended.map_or_else(|failure| failure.code, |(status, _)| if status.success() { "well".into() } else { status.to_string() })));
+        // Without a wait for the line that nobody took.
+        std::process::exit(0);
     }
 }

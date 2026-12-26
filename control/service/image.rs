@@ -169,15 +169,16 @@ async fn built(
         Err(mut failure) => {
             switch::warn(&mut failure, stays);
             // Also after a cancel: the build may have come to its tag.
-            let left = forget(engine, &temporary, is_ours);
-            let left = if cancel.is_cancelled() {
-                let late = || Some(format!("the temporary tag {temporary} may stay in the Docker Engine, which did not answer in time"));
-                tokio::time::timeout(FORGET, left).await.unwrap_or_else(|_| late())
-            } else {
-                left.await
+            let late = async {
+                cancel.cancelled().await;
+                tokio::time::sleep(FORGET).await;
+            };
+            let left = tokio::select! {
+                left = forget(engine, &temporary, is_ours) => left,
+                () = late => Some(format!("the temporary tag {temporary} may stay in the Docker Engine, which did not answer in time")),
             };
             if let Some(left) = left {
-                log.show(&left).await;
+                log.show(&switch::hidden_in(&left, &log.secrets)).await;
             }
             Err(failure)
         }

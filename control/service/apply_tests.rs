@@ -950,6 +950,39 @@ async fn a_built_image_goes_unless_somebody_had_it() {
     }
 }
 
+/// The temporary tag says no more what the build has made, once somebody has moved it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_image_that_got_the_temporary_tag_of_a_build_stays() {
+    let bench = Bench::new("a-moved-tag").await;
+    bench.engine.registry("made", FakeImage { labels: label_of_a_build(), ..Default::default() });
+    let folder = std::fs::canonicalize(bench.store.root.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/Dockerfile"), "FROM scratch\n").unwrap();
+    std::fs::write(folder.join("docker"), BUILDS).unwrap();
+    std::fs::set_permissions(folder.join("docker"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut context = bench.context("web");
+    context.engines.program = folder.join("docker").into();
+    let engine = context.engines.engine(&Place::Unix("/run/docker.sock".into())).unwrap();
+    let theirs = bench.engine.image("theirs", FakeImage::default());
+    let request = Request { folder, ..request(&file("").replace("reference: app", "build: {context: src}")) };
+    let create = creates(&bench);
+    bench.engine.fail(&create, 1, When::Before, How::Hold);
+    let never = CancellationToken::new();
+    let (answer, ()) = tokio::join!(apply(&context, &bench.openers, request, &never, None), async {
+        let is_asked = async || bench.engine.requests().iter().any(|text| text.starts_with(&create));
+        until("the container is asked for", is_asked).await;
+        let tags = bench.engine.snapshot().tags;
+        let temporary = tags.iter().find(|tag| tag.starts_with("hamn.invalid/build:")).unwrap();
+        engine.tag(&theirs, temporary).await.unwrap();
+        engine.untag("theirs:latest").await.unwrap();
+        bench.engine.release();
+    });
+    answer.unwrap();
+    assert!(engine.image(&theirs).await.unwrap().is_some());
+    assert!(!bench.engine.snapshot().tags.iter().any(|tag| tag.starts_with("hamn.invalid/")));
+}
+
 /// When a tag cannot be given to another image it stays, and is told.
 #[tokio::test]
 async fn a_tag_that_cannot_be_moved_stays() {
@@ -1199,6 +1232,44 @@ async fn secret_is_kept_or_named() {
     assert!(!told.contains("kept-value"), "{told}");
 }
 
+/// Requirement 12.13: the version before is back, and its definition does not have the
+/// secret of the one whose container the engine does not remove.
+#[test]
+fn a_version_that_failed_shows_no_secret_on_standard_error() {
+    use crate::query_process::{hold_reports, release_reports, reports_test_lock};
+    let _serial = reports_test_lock();
+    let home = std::env::var("HOME").unwrap();
+    let says: &'static str = Box::leak(format!("canary KEY={home} here").into_boxed_str());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let is_back = runtime.block_on(async {
+        let bench = Bench::within("a-back-secret", HURRY).await;
+        let address = free_address();
+        started(&bench, &open_file(address, "")).await.unwrap();
+        let before = containers(&bench);
+        bench.engine.app(App { ready_after: None, ..App::default() });
+        let create = creates(&bench);
+        bench.engine.fail(&create, 1, When::Before, How::Hold);
+        hold_reports();
+        let change = open_file(address, "  secretEnv: [HOME]\n");
+        let (answer, ()) = tokio::join!(started(&bench, &change), async {
+            let asked = bench.engine.requests().len();
+            let is_asked = async || bench.engine.requests()[asked..].iter().any(|text| text.starts_with(&create));
+            until("the container is asked for", is_asked).await;
+            bench.engine.release();
+            let made = async || containers(&bench).into_iter().find(|name| name.contains(".service.") && !before.contains(name));
+            until("the container is there", async || made().await.is_some()).await;
+            let id = bench.docker("web").await.container(&made().await.unwrap()).await.unwrap().unwrap().id;
+            // For the replacement and for the registration around it.
+            for nth in 1..=2 {
+                bench.engine.fail(&format!("DELETE /containers/{id}"), nth, When::Before, How::Status(500, says));
+            }
+        });
+        answer.is_err_and(|failure| !failure.message.contains(&home))
+    });
+    let told: Vec<_> = release_reports().into_iter().filter(|text| text.contains("canary")).collect();
+    assert!(is_back && told.len() == 2 && told.iter().all(|text| text.contains("KEY=[redacted] here")), "{told:?}");
+}
+
 /// Requirements 6.7 and 12.18.
 #[tokio::test]
 async fn says_what_inspect_shows() {
@@ -1234,11 +1305,21 @@ async fn says_what_inspect_shows() {
 /// Requirement 16.5.
 #[tokio::test]
 async fn reachable_loopback() {
-    for reached in [true, false] {
-        let bench = Bench::new(if reached { "a-loop" } else { "a-noloop" }).await;
-        bench.engine.rootless(reached);
-        let answer = applied(&bench, &file("")).await.unwrap();
-        assert_eq!(warnings(&answer).contains("reach programs that listen on 127.0.0.1"), reached, "{answer}");
+    for (label, third, says_rootless, reached) in [
+        ("a-loop", 2, false, true),
+        ("a-noloop", 2, false, false),
+        // RootlessKit was given another network.
+        ("a-loop-cidr", 3, true, true),
+        ("a-noloop-cidr", 3, true, false),
+    ] {
+        let bench = Bench::new(label).await;
+        bench.engine.rootless_in(std::net::Ipv4Addr::new(10, 0, third, 0), reached);
+        if says_rootless {
+            bench.engine.info("SecurityOptions", json!(["name=rootless"]));
+        }
+        let told = warnings(&applied(&bench, &file("")).await.unwrap());
+        assert_eq!(told.contains("reach programs that listen on 127.0.0.1"), reached, "{label}: {told}");
+        assert_eq!(told.contains("connects in its definition does not prevent that"), reached, "{label}: {told}");
         assert_eq!(bench.busy(), Vec::<String>::new());
     }
 }

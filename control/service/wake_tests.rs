@@ -2,7 +2,10 @@ use super::{
     bench::{Bench, client, until},
     *,
 };
-use crate::service::fake_engine::{How, When};
+use crate::service::{
+    fake_engine::{How, When},
+    store::TestHome,
+};
 use futures_util::StreamExt;
 
 #[tokio::test]
@@ -35,6 +38,37 @@ async fn a_helper_tag_that_somebody_gave_to_another_image_stays() {
     engine.tag(&ours, &tag).await.unwrap();
     forget_helper(&bench.context("web"), &engine).await;
     assert!(engine.image(&tag).await.unwrap().is_none());
+}
+
+/// It is replaced and put back while somebody looks.
+#[test]
+fn a_definition_and_its_settings_are_of_one_version() {
+    use std::{sync::atomic::{AtomicBool, Ordering}, time::Instant};
+    let home = TestHome::new("w-one");
+    let texts = [TestHome::CONFIG.to_owned(), TestHome::CONFIG.replace("cpus: 1\n", "cpus: 2\n")];
+    home.add("web", &texts[0]);
+    let service = home.store.service("web").unwrap();
+    let (config, next) = (service.dir().join("config.yaml"), service.dir().join("next"));
+    let is_over = AtomicBool::new(false);
+    let is_mixed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for text in texts.iter().cycle().take_while(|_| !is_over.load(Ordering::Relaxed)) {
+                std::fs::copy(&config, &next).and_then(|_| std::fs::write(&next, text)).unwrap();
+                std::fs::rename(&next, &config).unwrap();
+            }
+        });
+        let begun = Instant::now();
+        let mut is_mixed = false;
+        while !is_mixed && begun.elapsed() < Duration::from_secs(2) {
+            // A look that fails is not of this test, and must not leave the thread.
+            if let Ok(Some((definition, spec))) = stored(service) {
+                is_mixed = spec::spec(&definition).unwrap().wanted.cpus != spec.wanted.cpus;
+            }
+        }
+        is_over.store(true, Ordering::Relaxed);
+        is_mixed
+    });
+    assert!(!is_mixed);
 }
 
 #[tokio::test]
@@ -272,8 +306,8 @@ async fn every_request_may_fail() {
 /// The program takes what a service gives it and nothing else (13.12).
 #[test]
 fn a_helper_can_do_nothing_else() {
-    let home = crate::service::store::TestHome::new("w-body");
-    let config = crate::service::store::TestHome::CONFIG;
+    let home = TestHome::new("w-body");
+    let config = TestHome::CONFIG;
     home.add("db", &config.replace("port: 80", "port: 5432").replace(":18080", ":18081"));
     home.add("web", &config.replace("cpus: 1", "cpus: 1\nconnects: [db]"));
     let service = home.store.service("web").unwrap();

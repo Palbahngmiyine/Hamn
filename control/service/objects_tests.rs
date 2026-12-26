@@ -448,17 +448,26 @@ async fn a_recorded_name_is_no_reason_to_remove_a_volume_that_has_one() {
     assert_eq!(volumes, [web.volume(), "theirs".into()]);
 }
 
-/// The engine gives the ID of a container of the user for the one that it made.
+/// The engine gives the ID of a container of the user for the one that it made, and
+/// in the second case does not tell what that is.
 #[tokio::test]
 async fn another_container_is_not_taken_for_the_one_that_was_made() {
-    let web = Web::without_container("ob-other-id", DATA).await;
+    for (label, is_told, code) in [("ob-other-id", true, "invalidResponse"), ("ob-other-id-2", false, "operationFailed")] {
+        another_container_is_given(label, is_told, code).await;
+    }
+}
+async fn another_container_is_given(label: &str, is_told: bool, code: &str) {
+    let web = Web::without_container(label, DATA).await;
     register_volume(web.engine(), web.service(), 1).await.unwrap();
     let body = ContainerCreateBody { image: Some(web.bench.app.clone()), ..ContainerCreateBody::default() };
     let (theirs, _) = web.engine().create("theirs", body).await.unwrap();
     let answer = serde_json::json!({"Id": theirs, "Warnings": []}).to_string();
     web.bench.engine.fail("POST /containers/create?name=hamn", 1, When::Before, How::Answer(answer.into()));
+    if !is_told {
+        web.bench.engine.fail(&format!("GET /containers/{theirs}"), 1, When::Before, How::Status(500, "no"));
+    }
     let failure = make(&web.site, web.service(), &web.spec).await.err().unwrap();
-    assert_eq!(failure.code, "invalidResponse", "{}", failure.message);
+    assert_eq!(failure.code, code, "{}", failure.message);
     assert!(web.engine().container(&theirs).await.unwrap().is_some(), "it was removed");
     assert!(web.holdings().containers.is_empty());
 }

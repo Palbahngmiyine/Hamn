@@ -758,6 +758,14 @@ impl Service<'_> {
         }
         Ok(())
     }
+    /// Whether a file has the name of one of its records, whatever is in it.
+    pub fn has_a_record(&self) -> bool {
+        let records = [
+            Record::On, Record::Start, Record::Replacement, Record::Answered, Record::Outcome, Record::Admission,
+        ];
+        let mut names = records.iter().map(|record| record.file().0).chain([HOLDINGS]);
+        names.any(|name| self.has(name).unwrap_or(false))
+    }
     fn has(&self, file: &str) -> Result<bool> {
         let path = self.dir().join(file);
         exists(&path).map_err(|error| failed("read", &path, error))

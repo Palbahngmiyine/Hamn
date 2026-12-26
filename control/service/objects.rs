@@ -265,8 +265,9 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
     .await;
     if checked.is_err() {
         // The failure above says what is wrong; one that stays has our labels
-        // and goes with the next `sweep`.
-        let _ = engine.remove(&id).await;
+        // and goes with the next `sweep`. By its name, since nobody may have seen
+        // what has the ID.
+        let _ = engine.remove(&name).await;
     }
     checked
 }

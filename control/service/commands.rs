@@ -691,10 +691,9 @@ fn is_unused(service: Service<'_>) -> Result<()> {
 }
 /// Whether its folder is one of ours, before all of it is removed or anything is
 /// written there. A config.yaml alone does not say so: a home that comes from a Mac has
-/// one for each Docker VM, beside its disks.
+/// one for each Docker VM, beside its disks. A record that is damaged says it as well.
 fn is_known(service: Service<'_>) -> bool {
-    let is_ours = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("service-");
-    std::fs::read_dir(service.dir()).is_ok_and(|dir| dir.flatten().any(is_ours))
+    service.has_a_record()
         || service.is_deleted().unwrap_or(false)
         || matches!(service.definition(), Ok(Some(_)))
 }

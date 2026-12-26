@@ -260,13 +260,9 @@ pub async fn prepare(context: &Context) -> Result<Ready> {
 }
 /// The definition, and the settings from the same bytes of config.yaml.
 pub fn stored(service: Service<'_>) -> Result<Option<(Definition, Spec)>> {
-    loop {
-        let (Some(spec), Some(definition)) = (service.spec()?, service.definition()?) else { return Ok(None) };
-        // A command can put another one in its place at any moment.
-        if service.version()?.as_ref() == Some(&spec.version) {
-            return Ok(Some((definition, spec)));
-        }
-    }
+    let Some((definition, version)) = service.stored()? else { return Ok(None) };
+    let spec = Spec { version, ..spec::spec(&definition)? };
+    Ok(Some((definition, spec)))
 }
 /// The present conditions, under which other containers are kept out of the
 /// network of the service (requirement 13.27). Compares them with those of the

@@ -388,8 +388,8 @@ impl Host {
                 () = stop.cancelled() => break None,
                 () = self.answered.notified() => {}
                 // A command that was killed can have taken the last entry away
-                // and not said so.
-                () = sleep(AGAIN), if self.open.lock().unwrap().is_empty() => {}
+                // and not said so. One that could not be opened is no address.
+                () = sleep(AGAIN), if self.open.lock().unwrap().values().all(Result::is_err) => {}
             }
         };
         self.ending.cancel();
