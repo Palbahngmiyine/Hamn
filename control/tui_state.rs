@@ -1596,7 +1596,8 @@ fn label(value: &Value) -> String {
         let availability = if value["targetable"] == true { "" } else { "  start/stop unavailable" };
         return clean(&format!("{name}  WSL {}  {status}{availability}", value["wslVersion"]));
     }
-    if is_service(value) && !value["configurationError"].is_string() {
+    // A Service of Kubernetes has its name in `metadata`.
+    if is_service(value) && value["name"].is_string() && !value["configurationError"].is_string() {
         return clean(&service_label(value));
     }
     let docker = match guest_disk_problem(value) {
@@ -3356,6 +3357,17 @@ mod tests {
         state.filter = "db".into();
         state.accept(Ok(answer));
         assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("web"));
+    }
+    #[test]
+    fn a_service_of_kubernetes_is_found_by_its_name() {
+        let mut state = State::new(Request::default());
+        state.data = serde_json::json!([
+            {"kind": "Service", "metadata": {"name": "web", "namespace": "default"}, "spec": {}},
+            {"kind": "Service", "metadata": {"name": "db", "namespace": "default"}, "spec": {}},
+        ]);
+        state.native = Some(crate::native::parse("kubectl get service", &state).unwrap());
+        state.filter = "web".into();
+        assert_eq!(state.rows().len(), 1);
     }
     #[cfg(target_os = "macos")]
     #[test]
