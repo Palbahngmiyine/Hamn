@@ -128,6 +128,20 @@ async fn the_rest_of_hamn_knows_an_unreached_engine_too() {
     assert_eq!(crate::docker::unreached(&error), None);
 }
 
+/// The time is that of all attempts together.
+#[tokio::test]
+async fn an_engine_that_answers_too_late_does_not_listen_in_time() {
+    let late = serve(|_, mut stream| async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let _ = stream.write_all(http(200, VERSION).as_bytes()).await;
+    });
+    let engine = Engine::new(late.await).unwrap();
+    let begun = std::time::Instant::now();
+    let answer = engine.listens(Duration::from_secs(1)).await;
+    assert!(matches!(&answer, Err(Fault::Unknown(text)) if text.contains("within 1 s")), "{answer:?}");
+    assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+}
+
 /// Before the head and in the middle of the body.
 #[tokio::test]
 async fn a_silent_engine_is_given_up() {

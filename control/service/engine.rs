@@ -350,13 +350,16 @@ impl Engine {
     /// started: that says so before its engine does. Every other reason for no
     /// connection is final.
     pub async fn listens(&self, within: Duration) -> Answer<()> {
+        const PAUSE: Duration = Duration::from_millis(500);
         let end = tokio::time::Instant::now() + within;
         loop {
-            let answer = tokio::time::timeout(self.patience.answer, transport::raw(&self.reach, "/version")).await;
+            let left = end.saturating_duration_since(tokio::time::Instant::now());
+            let answer = transport::raw(&self.reach, "/version");
+            let answer = tokio::time::timeout(self.patience.answer.min(left), answer).await;
             match answer {
                 Ok(Err(error)) => {
                     let is_early = transport::unreached(&error).is_some_and(|why| why.0.kind() == transport::NOT_ON);
-                    if !is_early || tokio::time::Instant::now() >= end {
+                    if !is_early || tokio::time::Instant::now() + PAUSE >= end {
                         return Err(self.fault(&error, Call::Read));
                     }
                 }
@@ -367,7 +370,7 @@ impl Engine {
                 }
                 Err(_) => {}
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(PAUSE).await;
         }
     }
     /// `Refused` for an engine that cannot run services: too old, or one for
