@@ -168,7 +168,14 @@ fn registration(request: &Request, until: Instant) -> Result<(apply::Request, St
     // the file.
     let path = std::path::absolute(file).map_err(unreadable)?;
     let mut definition = Vec::new();
-    let opened = std::fs::File::open(&path).map_err(unreadable)?;
+    let mut options = std::fs::OpenOptions::new();
+    // Else the open of a FIFO waits for who writes to it, and no limit ends that.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let opened = options.read(true).open(&path).map_err(unreadable)?;
+    if !opened.metadata().map_err(unreadable)?.is_file() {
+        return Err(invalid(format!("{file} is not a regular file")));
+    }
     opened.take(TEXT_CAP as u64 + 1).read_to_end(&mut definition).map_err(unreadable)?;
     if definition.len() > TEXT_CAP {
         return Err(invalid(format!("{file} has more than {TEXT_CAP} bytes")));

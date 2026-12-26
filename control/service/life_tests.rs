@@ -681,3 +681,27 @@ async fn a_folder_of_something_else_is_left_alone() {
     }
 }
 
+/// The open of a FIFO waits for one who writes, and no time limit would end that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_is_no_regular_one_is_refused_at_once() {
+    use std::os::unix::ffi::OsStrExt;
+    let life = unregistered("l-fifo").await;
+    let request = life.request("replace");
+    let path = request.file.clone().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(std::ffi::OsStr::new(&path).as_bytes()).unwrap();
+    // SAFETY: a string that ends with a zero, which the call only reads.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (tell, told) = std::sync::mpsc::channel();
+    let handle = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _ = tell.send(registration(&request, handle.block_on(async { Instant::now() })).err());
+    });
+    let failure = told.recv_timeout(Duration::from_secs(20));
+    // Lets the open go on that waits.
+    drop(std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap());
+    let failure = failure.expect("it waits for a writer").unwrap();
+    assert_eq!(failure.code, "invalidRequest");
+    assert!(failure.message.contains("is not a regular file"), "{}", failure.message);
+}
