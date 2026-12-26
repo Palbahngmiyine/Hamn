@@ -1061,6 +1061,15 @@ impl State {
                 self.help = false;
                 if let Some((text, lines)) = service_log(&value) {
                     self.detail = Some(text);
+                    // The selection can have moved since it was asked for, and
+                    // the title and the keys are those of the selected row.
+                    let is_of = |row: &&Value| is_service(row) && row["name"] == value["profile"];
+                    if !self.rows().iter().any(is_of) && !self.filter.is_empty() {
+                        self.clear_filter();
+                    }
+                    if self.data.is_array() {
+                        self.selected = self.rows().iter().position(|row| is_of(row));
+                    }
                     // The last lines are the ones asked for: ten of them stay
                     // in view, and more when none is wrapped.
                     self.scroll = u16::try_from(lines.saturating_sub(10)).unwrap_or(u16::MAX);
@@ -3328,6 +3337,25 @@ mod tests {
             let native = state.native.unwrap();
             assert!(native.hamn_profile.as_deref() == Some("work") && native.args.iter().any(|arg| arg == "label=kept"));
         }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn logs_belong_to_the_service_that_was_asked_when_the_selection_moves() {
+        let rows = ["db", "web"].map(|name| service_row(name, serde_json::json!({})));
+        let mut state = services(serde_json::json!(rows));
+        state.selected = Some(1);
+        assert_eq!(state.action("logs").unwrap().profile.as_deref(), Some("web"));
+        state.move_by(-1);
+        let answer = serde_json::json!({"profile": "web", "lines": ["x"], "truncated": false});
+        state.accept(Ok(answer.clone()));
+        assert!(rendered(&state, 120, 32).join("\n").contains("Profile web"));
+        assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("web"));
+        // Also when a filter hides it by then.
+        state.detail = None;
+        state.selected = Some(0);
+        state.filter = "db".into();
+        state.accept(Ok(answer));
+        assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("web"));
     }
     #[cfg(target_os = "macos")]
     #[test]
