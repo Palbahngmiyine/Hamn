@@ -1068,7 +1068,7 @@ impl State {
                         self.clear_filter();
                     }
                     if self.data.is_array() {
-                        self.selected = self.rows().iter().position(|row| is_of(row));
+                        self.selected = self.rows().iter().position(is_of);
                     }
                     // The last lines are the ones asked for: ten of them stay
                     // in view, and more when none is wrapped.
