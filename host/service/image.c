@@ -1546,6 +1546,8 @@ static int disk_copy(const struct call *call, int source, uint64_t size,
     struct stat st;
     char digest[DIGEST_CAP];
     int file = -1, made = 0;
+    if (interrupted(call))
+        return -1;
     if (fclonefileat(source, directory, name, CLONE_NOOWNERCOPY) == 0) {
         made = 1;
         /* The converted image is read-only, and so is its clone. */

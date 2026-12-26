@@ -659,6 +659,11 @@ static void test_conversion(void)
     REQUIRE(file_is_disk(bundle(ID_A, 1, "disk.raw")));
     REQUIRE(service_image_root_copy(web, "../docker/config.yaml", soon(), name,
                                     error, sizeof(error)) == SERVICE_IMAGE_FAILED);
+    int disks = count_entries(web, "root-");
+    REQUIRE(service_image_root_copy(web, other, service_image_deadline(0), name,
+                                    error, sizeof(error)) ==
+            SERVICE_IMAGE_TIMEOUT);
+    REQUIRE(!name[0] && count_entries(web, "root-") == disks);
     REQUIRE(strcmp(vm_log(), "") == 0);
 
     /* One changed bit is found; the image is then converted again. */
