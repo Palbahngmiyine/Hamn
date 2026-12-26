@@ -1154,6 +1154,20 @@ static void all_services_end_before_an_uninstall(void)
             !there(vm_file("web")));
 }
 
+/* Its folder was removed by hand, and a service of another case came after it:
+ * on a volume that ignores case both names have one lock. */
+static void a_registration_in_another_case_does_not_stop_an_uninstall(void)
+{
+    char reason[SERVICE_REASON_CAP];
+    apply("web", SLEEPS);
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(service_registered_add("Web", reason) == 0);
+    put(at("job-%s", job("Web").label), "");
+    EXPECT(run_end_all, "", OK, NULL);
+    REQUIRE(!registered("web") && !there(at("job-%s", job("Web").label)) &&
+            !listed("web") && !listed("Web"));
+}
+
 /* It is written atomically, so only something else can have damaged it. Then it
  * may have named a job that nothing else names, which is the user's to know. */
 static void a_damaged_list_is_named_and_can_be_removed(void)
@@ -1398,6 +1412,7 @@ static const struct world_case cases[] = {
     CASE(two_changes_cannot_make_a_cycle_together),
     CASE(registrations_without_a_service_end_with_the_next_list),
     CASE(all_services_end_before_an_uninstall),
+    CASE(a_registration_in_another_case_does_not_stop_an_uninstall),
     CASE(a_damaged_list_is_named_and_can_be_removed),
     CASE(nothing_is_opened_again_during_an_uninstall),
     CASE(two_homes_do_not_touch_each_other),

@@ -375,8 +375,8 @@ int service_job_login_names(struct service_list *names)
     return error ? -1 : 0;
 }
 
-/* Both property lists are gone. A profile folder that is a link is no profile,
- * and what is behind it stays. */
+/* Both property lists are gone. A link or a file in place of the profile folder
+ * is no profile: what is behind a link stays, and in a file is nothing. */
 static int remove_plists(const struct service_job *job)
 {
     char dir[PROFILE_PATH_CAP];
@@ -385,7 +385,7 @@ static int remove_plists(const struct service_job *job)
         return fail("cannot remove", job->login_plist);
     strcpy(dir, job->plist);
     *strrchr(dir, '/') = '\0';
-    if (lstat(dir, &status) == 0 && S_ISLNK(status.st_mode))
+    if (lstat(dir, &status) == 0 && !S_ISDIR(status.st_mode))
         return 0;
     if (fs_unlink_if_exists(job->plist) != 0)
         return fail("cannot remove", job->plist);
