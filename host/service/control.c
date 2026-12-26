@@ -55,7 +55,7 @@ static int failed(void)
 
 /* What the locks and the probe need of a service, also of one whose
  * definition cannot be read. -1 (logerr) without a directory for the name. */
-static int service_handle(const char *name, struct profile *handle)
+static int service_locate(const char *name, struct profile *handle)
 {
     memset(handle, 0, sizeof(*handle));
     handle->kind = PROFILE_KIND_SERVICE;
@@ -63,6 +63,19 @@ static int service_handle(const char *name, struct profile *handle)
     if (profile_locate(handle) == 0)
         return 0;
     logerr("cannot locate profile %s: %s", name, strerror(errno));
+    return -1;
+}
+
+/* For a name that the user gave: refused also when it is that of another
+ * service in another case, whose users would not be found by it. */
+static int service_handle(const char *name, struct profile *handle)
+{
+    char reason[SERVICE_REASON_CAP];
+    if (service_locate(name, handle) != 0)
+        return -1;
+    if (service_name_spelled(name, handle->dir, reason) == 0)
+        return 0;
+    logerr("%s", reason);
     return -1;
 }
 
@@ -748,7 +761,7 @@ int service_control_end_all(struct service_list *ended)
                 rc = failed();
             continue;
         }
-        rc = service_handle(name, &handle) == 0 ? end(&handle, &lock) : FAILED;
+        rc = service_locate(name, &handle) == 0 ? end(&handle, &lock) : FAILED;
         if (rc == OK && list_add(ended, name) != 0)
             rc = FAILED;
     }

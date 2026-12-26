@@ -37,6 +37,28 @@ void service_text_version(const char *text, size_t length,
         snprintf(version + 2 * index, 3, "%02x", digest[index]);
 }
 
+int service_name_spelled(const char *name, const char *dir,
+                         char reason[SERVICE_REASON_CAP])
+{
+    char path[PATH_MAX];
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int found = fd >= 0 && fcntl(fd, F_GETPATH, path) == 0;
+    int error = errno;
+    if (fd >= 0)
+        close(fd);
+    if (!found && error == ENOENT)
+        return 0;
+    if (!found)
+        return fail(reason, error, "cannot inspect profile %s: %s", name,
+                    strerror(error));
+    const char *slash = strrchr(path, '/');
+    if (slash && strcmp(slash + 1, name) == 0)
+        return 0;
+    return fail(reason, EEXIST, "profile %s has the directory of profile %s, "
+                "whose name differs only in case", name,
+                slash ? slash + 1 : path);
+}
+
 int service_definition_read(const char *name,
                             struct service_definition *definition,
                             char version[SERVICE_VERSION_CAP],
@@ -61,6 +83,8 @@ int service_definition_read(const char *name,
     if (!private)
         return fail(reason, EINVAL, "the profile directory is not a directory "
                     "that only this user can write");
+    if (service_name_spelled(name, located.dir, reason) != 0)
+        return -1;
     char *text, why[PROFILE_REASON_CAP] = "";
     size_t length;
     if (profile_config_read(&located, &text, &length, why) != 0)
