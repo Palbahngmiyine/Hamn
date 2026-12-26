@@ -62,10 +62,10 @@ static int holds_nodes(size_t size)
 
 void *fault_realloc(void *old, size_t size)
 {
-    int fails = fails_now();
+    int fails = fails_now(), is_first = old == NULL;
     void *memory = fails ? NULL : realloc(old, size);
     nodes_failed |= fails && holds_nodes(size);
-    held += memory != NULL && !old;
+    held += memory != NULL && is_first;
     return memory;
 }
 
@@ -249,16 +249,35 @@ static hamn_policy_status write_schema(void)
     return keep_text(text, status);
 }
 
+/* These two set another value than web has, and put the old one back when that
+ * succeeds, which is never beside a fault and does not count. */
 static hamn_policy_status set_text(void)
 {
     static const char key[] = "stored.rootDisk";
-    return hamn_policy_set_text(web, hamn_policy_field(key, strlen(key)),
-                                "root-1.img", 10, reason);
+    int32_t field = hamn_policy_field(key, strlen(key));
+    hamn_policy_status status =
+        hamn_policy_set_text(web, field, "root-2.img", 10, reason);
+    long made = allocations;
+    if (status == HAMN_POLICY_OK) {
+        REQUIRE(strcmp(hamn_policy_text(web, field), "root-2.img") == 0);
+        put(web, key, "root-1.img");
+    }
+    allocations = made;
+    return status;
 }
 
 static hamn_policy_status replace_secret(void)
 {
-    return hamn_policy_set_secret(web, "KEY", 3, "one", 3, reason);
+    hamn_policy_status status =
+        hamn_policy_set_secret(web, "KEY", 3, "two", 3, reason);
+    long made = allocations;
+    if (status == HAMN_POLICY_OK) {
+        REQUIRE(strcmp(hamn_policy_secret(web, "KEY", 3), "two") == 0);
+        REQUIRE(hamn_policy_set_secret(web, "KEY", 3, "one", 3, reason) ==
+                HAMN_POLICY_OK);
+    }
+    allocations = made;
+    return status;
 }
 
 /* The set and its entries are made with the faults as well. */
@@ -317,8 +336,10 @@ static hamn_policy_status find_users(void)
 static hamn_policy_status make_machine(void)
 {
     struct hamn_policy_machine *machine = hamn_policy_machine_new(NULL);
+    hamn_policy_status status =
+        machine ? HAMN_POLICY_OK : HAMN_POLICY_NO_MEMORY;
     hamn_policy_machine_free(machine);
-    return machine ? HAMN_POLICY_OK : HAMN_POLICY_NO_MEMORY;
+    return status;
 }
 
 static const struct {
