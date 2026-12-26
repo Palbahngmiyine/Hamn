@@ -1213,7 +1213,8 @@ Unit=hamn-0a1b-web.socket
             fake_engine::{How, When},
             wake::bench::Bench,
         };
-        let (bench, _) = Bench::on("s-secret").await;
+        let bench = Bench::new("s-secret").await;
+        bench.add("web", &bench.app, "idleSeconds: 60").await;
         let service = bench.store.service("web").unwrap();
         let config = String::from_utf8(fs::read(service.dir().join("config.yaml")).unwrap()).unwrap();
         let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
