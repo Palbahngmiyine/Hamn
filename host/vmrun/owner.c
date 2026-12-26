@@ -35,17 +35,18 @@ static int regular_file_matches(const char *path, const char *expected)
     size_t expected_len = strlen(expected);
     if (expected_len >= 256)
         return 0;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    /* A pipe that somebody put there must not hold the end of a VM. */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return 0;
     struct stat open_sb, path_sb;
     char buf[256];
-    ssize_t n = pread(fd, buf, expected_len + 1, 0);
     int matches = fstat(fd, &open_sb) == 0 && S_ISREG(open_sb.st_mode) &&
                   lstat(path, &path_sb) == 0 && S_ISREG(path_sb.st_mode) &&
                   open_sb.st_dev == path_sb.st_dev &&
                   open_sb.st_ino == path_sb.st_ino &&
-                  n == (ssize_t)expected_len &&
+                  pread(fd, buf, expected_len + 1, 0) ==
+                      (ssize_t)expected_len &&
                   memcmp(buf, expected, expected_len) == 0;
     close(fd);
     return matches;

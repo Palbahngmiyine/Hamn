@@ -201,6 +201,19 @@ static void what_is_left_of_an_identity_goes(void)
     assert(exists(pidfile) && unlink(pidfile) == 0);
 }
 
+/* The main queue runs the release: a file that nobody writes to must not hold
+ * it, or the end of the VM is never seen. */
+static void a_release_does_not_wait_for_a_pipe(void)
+{
+    static struct vm_owner owner;
+    char *pidfile = at("pipe.pid"), *identity = at("pipe.identity");
+    assert(vm_owner_write_identity(&owner, pidfile, identity) == 0);
+    assert(unlink(identity) == 0 && mkfifo(identity, 0600) == 0);
+    vm_owner_release(&owner);
+    assert(exists(identity) && exists(pidfile));
+    assert(unlink(identity) == 0 && unlink(pidfile) == 0);
+}
+
 static void a_half_written_identity_is_released(void)
 {
     static struct vm_owner owner;
@@ -781,6 +794,7 @@ static void run_beside_the_main_queue(void *unused)
     releasing_twice_leaves_a_successors_files();
     what_another_process_put_there_stays();
     what_is_left_of_an_identity_goes();
+    a_release_does_not_wait_for_a_pipe();
     a_half_written_identity_is_released();
     files_in_place_after_a_failed_write_are_released();
     files_that_a_failed_write_did_not_replace_stay();
