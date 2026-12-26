@@ -596,6 +596,13 @@ static void hide_the_last_secrets(void *redactor, service_redacted_fn write,
     service_redactor_end(redactor, write, context);
 }
 
+/* A kernel that panics stops wherever it is in a line. */
+static void hide_a_cut_secret(void *redactor, service_redacted_fn write,
+                              void *context)
+{
+    service_redactor_end_cut(redactor, write, context);
+}
+
 static void free_redactor(void *redactor)
 {
     service_redactor_free(redactor);
@@ -612,7 +619,8 @@ static struct console_filter redacted(struct service_redactor **redactor)
 
 static int open_logs(struct vm *vm, vz_vm_spec *spec, char **error)
 {
-    const struct console_filter console = redacted(&vm->boot->console_redactor);
+    struct console_filter console = redacted(&vm->boot->console_redactor);
+    console.end = hide_a_cut_secret;
     spec->serial_fd = vm_owner_open_filtered_console(
         &vm->owner, run.serial_log, &console, NULL, guest_panicked, vm, error);
     if (spec->serial_fd < 0)

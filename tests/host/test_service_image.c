@@ -1158,6 +1158,15 @@ static void test_scripts(void)
     REQUIRE(guest_has("unit") && !guest_has("marks/d"));
     REQUIRE(exit_of(guest_start("e", NULL, NULL)) == 0 && !guest_has("unit"));
     REQUIRE(exit_of(next) == 143);
+    /* Nor does the cleanup of one. */
+    current = "late cleanup, of a killed hamn";
+    next = guest_start_after("f", "g", "work-g", NULL);
+    guest_wait_for("unit");
+    guest_file("log", 0);
+    REQUIRE(exit_of(guest_start("f", NULL, NULL)) == 0);
+    REQUIRE(!guest_logged("stop\n") && guest_has("unit"));
+    REQUIRE(exit_of(guest_start("g", NULL, NULL)) == 0 && !guest_has("unit"));
+    REQUIRE(exit_of(next) == 143);
     guest_path(path, "work");
     REQUIRE(!exists(path));
     current = "";
@@ -1167,6 +1176,7 @@ static void test_scripts(void)
  * when it has the label. */
 static void test_containers_of_the_user(void)
 {
+#define LEFT "1ef7000000000000000000000000000000000000000000000000000000000000"
     static const char containers[] =
         "user-1 db dev\n"
         "user-2 db \n"
@@ -1174,8 +1184,11 @@ static void test_containers_of_the_user(void)
         "user-4 hamn-service-image- \n"
         "user-5 hamn-service-image-0123456789abcdee 0123456789abcdef\n"
         "user-6 hamn-service-image-x x\n"
-        "left hamn-service-image-0123456789abcdef 0123456789abcdef\n"
-        "user-7 db,web/db 0123456789abcdef";
+        LEFT " hamn-service-image-0123456789abcdef 0123456789abcdef\n"
+        /* One label with a line of its own that names a container. */
+        "user-7 cache x\n"
+        "db hamn-service-image-0123456789abcdef 0123456789abcdef\n"
+        "user-8 db,web/db 0123456789abcdef";
     char path[PATH_MAX];
     guest_path(path, "containers");
     int fd = open(path, O_WRONLY | O_CREAT, 0600);
@@ -1183,7 +1196,8 @@ static void test_containers_of_the_user(void)
             close(fd) == 0);
     guest_file("log", 0);
     REQUIRE(exit_of(guest_start("a", NULL, NULL)) == 0);
-    REQUIRE(guest_logged("rm left\n") == 1 && guest_logged("rm ") == 1);
+    REQUIRE(guest_logged("rm " LEFT "\n") == 1 && guest_logged("rm ") == 1);
+#undef LEFT
     guest_file("containers", 0);
     guest_file("marks/a", 0);
 }

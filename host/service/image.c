@@ -57,7 +57,8 @@ extern char **environ;
  * conversion at a time, so whatever carries them when a conversion starts was
  * left by one that was killed. The same holds for a container, but the engine
  * is the user's: ours is one whose name and label have the same token, which
- * neither a label of the user nor one that an image passes on makes up. */
+ * neither a label of the user nor one that an image passes on makes up. Such a
+ * label can have several lines, but names no container by its whole ID. */
 #define SCRIPT_COMMON                                                         \
     "set -euo pipefail\n"                                                     \
     "umask 077\n"                                                             \
@@ -70,7 +71,7 @@ extern char **environ;
     " --filter label=dev.hamn.service-image --format"                         \
     " '{{.ID}} {{.Names}} {{.Label \"dev.hamn.service-image\"}}') || return\n" \
     "    while read -r id name token; do\n"                                  \
-    "        [[ $token =~ ^[0-9a-f]{16}$ &&"                                  \
+    "        [[ $id =~ ^[0-9a-f]{64}$ && $token =~ ^[0-9a-f]{16}$ &&"         \
     " $name == \"hamn-service-image-$token\" ]] || continue\n"               \
     "        docker rm --force --volumes \"$id\" >/dev/null || return\n"     \
     "    done <<<\"$found\"\n"                                               \
@@ -93,8 +94,10 @@ extern char **environ;
 
 /* Takes the lock, stopping the unit for as long as another has it, and removes
  * what is left. CHECK goes before each stop: a script_start that comes late
- * must not stop the conversion of another. 45 s are longer than the unit may
- * take to stop and shorter than SERVICE_IMAGE_CLEANUP_MS.
+ * must not stop the conversion of another, nor must a script_clean whose hamn
+ * was killed: the next script_start has written into the mark then. 45 s are
+ * longer than the unit may take to stop and shorter than
+ * SERVICE_IMAGE_CLEANUP_MS.
  * `systemctl stop` returns when no process of the unit is left, and with the
  * last one goes its mount namespace, so also the mounted disk. */
 #define SCRIPT_CLEAN(CHECK)                                                   \
@@ -113,8 +116,8 @@ extern char **environ;
 
 /* $1: the token of the conversion to end. */
 static const char script_clean[] = SCRIPT_MARKS
-    ": >\"$marks/$1\"\n"
-    SCRIPT_CLEAN("");
+    ": >>\"$marks/$1\"\n"
+    SCRIPT_CLEAN("test ! -s \"$marks/$1\" || exit 0; ");
 
 /* $1: token, $2: that of a conversion which nothing has ended, or empty, $3:
  * seconds, $4: script_convert, then the arguments of that. The unit is what
@@ -125,7 +128,7 @@ static const char script_start[] = SCRIPT_MARKS
     "check() {\n"
     "    if test -e \"$marks/$token\"; then rm \"$marks/$token\"; exit 1; fi\n"
     "}\n"
-    "test -z \"$before\" || : >\"$marks/$before\"\n"
+    "test -z \"$before\" || echo ended >\"$marks/$before\"\n"
     SCRIPT_CLEAN("check; ")
     "check\n"
     "exec systemd-run --quiet --collect --pipe --wait --unit=\"$unit\""

@@ -887,14 +887,18 @@ static int file_unchanged(const struct stat *a, const struct stat *b)
 
 /* Whether launchd registers the stored service at the next login, although it
  * need not know it now: nobody is logged in, or a vm start was killed after it
- * had written the property list. */
+ * had written the property list. -1 when that cannot be told. */
 static int service_opens_at_login(const struct service_plan *plan)
 {
     struct service_job job;
     struct stat status;
-    return plan->stored && !plan->deleted &&
-        service_job_init(&job, plan->current.name) == 0 &&
-        lstat(job.login_plist, &status) == 0;
+    if (!plan->stored || plan->deleted)
+        return 0;
+    if (service_job_init(&job, plan->current.name) != 0)
+        return -1;
+    if (lstat(job.login_plist, &status) == 0)
+        return 1;
+    return errno == ENOENT ? 0 : -1;
 }
 
 static int service_stopped(const struct service_apply_ops *ops,
@@ -906,20 +910,21 @@ static int service_stopped(const struct service_apply_ops *ops,
     int registered = ops->registered(ops->context, desired->name);
     enum vm_process_state state = registered == 0 ?
         vm_process_probe(&handle, NULL) : VM_PROCESS_STALE;
+    int at_login = service_opens_at_login(plan);
     if (registered > 0 || state == VM_PROCESS_VERIFIED) {
         logerr("service %s is not stopped: a connection wakes it, or it runs; "
                "use vm stop --profile %s first, or vm apply --start",
                desired->name, desired->name);
         return APPLY_CONFLICT;
     }
-    if (registered < 0 || state == VM_PROCESS_UNVERIFIED) {
+    if (registered < 0 || state == VM_PROCESS_UNVERIFIED || at_login < 0) {
         /* Not a state that stopping resolves: never report it as one. */
         logerr("cannot tell whether service %s is stopped; nothing was "
                "changed", desired->name);
         return registered < 0 && proc_cancelled() ? APPLY_CANCELLED :
             APPLY_FAILED;
     }
-    if (service_opens_at_login(plan)) {
+    if (at_login) {
         logerr("service %s is not stopped: the next login opens it; use vm "
                "stop --profile %s first, or vm apply --start", desired->name,
                desired->name);

@@ -137,8 +137,8 @@ static int line_starts_sensitive_section(const char *line)
         "data", "stringData", "binaryData", "env", "envFrom", "args",
         "command", "clusters", "users", "token", "accessToken",
         "access_token", "refreshToken", "refresh_token", "secret",
-        "password", "passwd", "credential", "client-key", "client_key",
-        "client-certificate-data", "certificate-authority-data",
+        "secrets", "password", "passwd", "credential", "client-key",
+        "client_key", "client-certificate-data", "certificate-authority-data",
         "authorization", "cookie"
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {

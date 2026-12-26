@@ -464,6 +464,27 @@ static void targets_that_change_meanwhile_are_not_passed_over(void)
     REQUIRE(finish(start) == OK && registered("web"));
 }
 
+/* The same one step further: db was opened without store, and the start said
+ * that everything was. */
+static void targets_of_a_target_that_change_meanwhile_are_told(void)
+{
+    apply("redis", "");
+    apply("store", SLEEPS);
+    apply("db", SLEEPS "  connects: [redis]\n");
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-redis"), "hold");
+    pid_t start = begin(run_start, "web");
+    wait_for(at("holds-redis"), 1);
+    apply("db", SLEEPS "  connects: [store]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && registered("web"));
+    REQUIRE(strstr(said, "{\"name\":\"db\",\"result\":\"failed\",\"message\":"
+                         "\"the services that db connects to were changed"));
+    NOT_OPEN("db");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(registered("db") && registered("store"));
+}
+
 static pid_t process_of(const char *name)
 {
     return atoi(text_of(at("pid-%s", job(name).label)));
@@ -959,6 +980,13 @@ static void a_service_that_the_next_login_opens_is_not_stopped(void)
     struct service_definition web = stored("web");
     REQUIRE(web.at_login);
     service_definition_free(&web);
+    /* Whether the list is there cannot be told. */
+    REQUIRE(chmod(in_home("Library/LaunchAgents"), 0) == 0);
+    pid_t blind = begin(run_apply, "web");
+    int rc = finish(blind);
+    REQUIRE(chmod(in_home("Library/LaunchAgents"), 0700) == 0);
+    REQUIRE(rc == FAILED && strstr(why, "cannot tell whether service web is "
+                                        "stopped"));
     EXPECT(hamn_control_stop, "web", OK, NULL);
     EXPECT(run_apply, "web", OK, NULL);
     REQUIRE(!there(job("web").login_plist));
@@ -1124,6 +1152,20 @@ static void all_services_end_before_an_uninstall(void)
     REQUIRE(!registered("web") && !registered("db") &&
             !there(job("web").login_plist) && there(other) &&
             !there(vm_file("web")));
+}
+
+/* Its folder was removed by hand, and a service of another case came after it:
+ * on a volume that ignores case both names have one lock. */
+static void a_registration_in_another_case_does_not_stop_an_uninstall(void)
+{
+    char reason[SERVICE_REASON_CAP];
+    apply("web", SLEEPS);
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(service_registered_add("Web", reason) == 0);
+    put(at("job-%s", job("Web").label), "");
+    EXPECT(run_end_all, "", OK, NULL);
+    REQUIRE(!registered("web") && !there(at("job-%s", job("Web").label)) &&
+            !listed("web") && !listed("Web"));
 }
 
 /* It is written atomically, so only something else can have damaged it. Then it
@@ -1293,8 +1335,8 @@ static int run_diagnostics(const char *archive)
     return hamn_control_diagnostics("web", archive, &command_output);
 }
 
-/* A log that is another name of config.yaml would bring its secrets along, and
- * a pipe is no log. */
+/* A log that is another name of config.yaml would bring its secrets along, also
+ * once a vm apply has put a new config.yaml in place, and a pipe is no log. */
 static void only_a_file_of_its_own_is_a_log(void)
 {
     static char bytes[256 * 1024];
@@ -1316,6 +1358,16 @@ static void only_a_file_of_its_own_is_a_log(void)
         REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
         REQUIRE(memmem(bytes, (size_t)length, "(log unavailable)", 17));
     }
+    char archive[PATH_MAX];
+    snprintf(archive, sizeof(archive), "%s", at("replaced.tar"));
+    apply("web", SLEEPS "  env: {A: b}\n");
+    REQUIRE(strstr(text_of(HAMN("web/logs/service-run.log")), "violet42"));
+    EXPECT(run_diagnostics, archive, OK, NULL);
+    int fd = open(archive, O_RDONLY);
+    ssize_t length = read(fd, bytes, sizeof(bytes));
+    close(fd);
+    REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
+    REQUIRE(memmem(bytes, (size_t)length, "kind: Service", 13));
 }
 
 static const struct world_case cases[] = {
@@ -1333,6 +1385,7 @@ static const struct world_case cases[] = {
     CASE(an_answer_of_another_version_is_not_that_of_the_start),
     CASE(targets_are_opened_first_and_stay),
     CASE(targets_that_change_meanwhile_are_not_passed_over),
+    CASE(targets_of_a_target_that_change_meanwhile_are_told),
     CASE(a_target_that_is_refused_does_not_stop_the_start),
     CASE(a_start_waits_for_a_target_that_wakes_slowly),
     CASE(memory_that_cannot_be_there_at_once_is_a_warning),
@@ -1359,6 +1412,7 @@ static const struct world_case cases[] = {
     CASE(two_changes_cannot_make_a_cycle_together),
     CASE(registrations_without_a_service_end_with_the_next_list),
     CASE(all_services_end_before_an_uninstall),
+    CASE(a_registration_in_another_case_does_not_stop_an_uninstall),
     CASE(a_damaged_list_is_named_and_can_be_removed),
     CASE(nothing_is_opened_again_during_an_uninstall),
     CASE(two_homes_do_not_touch_each_other),

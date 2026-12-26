@@ -37,6 +37,18 @@
 static char root[PATH_MAX];
 static dispatch_semaphore_t stopped;
 
+/* For the sources of the program too: how often a descriptor was closed that
+ * was not open, and could have been another thread's by then. */
+static atomic_int closed_twice;
+int real_close(int fd) __asm__("_close$NOCANCEL");
+int close(int fd)
+{
+    int rc = real_close(fd);
+    if (rc != 0 && errno == EBADF)
+        atomic_fetch_add(&closed_twice, 1);
+    return rc;
+}
+
 static const char *running(void *context)
 {
     (void)context;
@@ -533,7 +545,7 @@ static void a_console_that_cannot_be_opened_leaves_nothing_open(void)
            dup2(output, STDOUT_FILENO) == STDOUT_FILENO);
     close(input);
     close(output);
-    assert(console == -1 && !left);
+    assert(console == -1 && !left && !closed_twice);
     assert(err && strcmp(err, "the guest console pipe got a standard "
                               "descriptor") == 0);
     free(err);

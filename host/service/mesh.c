@@ -1,5 +1,6 @@
 #include "service/mesh.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -89,7 +90,8 @@ struct connection {
 struct service_mesh {
     char name[PROFILE_NAME_CAP];
     struct service_list connects;
-    const struct service_map *secrets; /* or NULL; of the owner */
+    const struct service_map *secrets[2]; /* of the owner */
+    size_t secret_maps;
     struct target *targets; /* one for each of connects */
     unsigned *open;         /* the same, for service_mesh_decide */
     dispatch_queue_t queue;
@@ -384,9 +386,8 @@ static int connect_target(const struct target *target)
 static int has_secret(const struct service_mesh *mesh, const char *name)
 {
     char marks[PROFILE_NAME_CAP] = { 0 };
-    if (!mesh->secrets)
-        return 0;
-    service_redact_mark(name, strlen(name), &mesh->secrets, 1, marks);
+    service_redact_mark(name, strlen(name), mesh->secrets, mesh->secret_maps,
+                        marks);
     return memchr(marks, 1, sizeof(marks)) != NULL;
 }
 
@@ -742,7 +743,8 @@ static void adopt(struct service_mesh *mesh, int fd, int outgoing)
 void service_mesh_hide(struct service_mesh *mesh,
                        const struct service_map *secrets)
 {
-    mesh->secrets = secrets;
+    assert(mesh->secret_maps < 2);
+    mesh->secrets[mesh->secret_maps++] = secrets;
 }
 
 void service_mesh_outgoing(struct service_mesh *mesh, int fd, unsigned others)
