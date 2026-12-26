@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// For each read and each write of a request.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
@@ -92,7 +92,7 @@ impl Engine {
     /// Removes it, and gives what of it is left.
     pub fn remove_all_of(&self, home: &str) -> Vec<String> {
         for container in self.containers(home) {
-            self.change("DELETE", &format!("/containers/{}?force=true&v=true", container.id));
+            self.remove_container(&container.id);
         }
         for network in self.labelled("/networks?", home) {
             self.change("DELETE", &format!("/networks/{}", network["Id"].as_str().unwrap_or_default()));
@@ -104,6 +104,21 @@ impl Engine {
             self.change("DELETE", &format!("/images/{tag}?noprune=true"));
         }
         self.all_of(home)
+    }
+    /// Hamn, which was stopped just before, can still be removing it: the engine
+    /// refuses a second removal, and its end is waited for.
+    fn remove_container(&self, id: &str) {
+        let path = format!("/containers/{id}?force=true&v=true");
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let (status, body) = self.send("DELETE", &path, "application/json", b"");
+            if status < 400 || status == 404 {
+                return;
+            }
+            let is_under_way = status == 409 && Instant::now() < until;
+            assert!(is_under_way, "DELETE {path}: {status} {}", String::from_utf8_lossy(&body));
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     /// The tags that keep the images of a home's services.
     pub fn tags(&self, home: &str) -> Vec<String> {
@@ -154,5 +169,26 @@ mod tests {
             let _ = sender.send(engine.try_send("POST", "/images/create", "application/x-tar", &vec![0; 16 << 20]).is_err());
         });
         assert!(ended.recv_timeout(Duration::from_secs(20)).expect("it still writes"));
+    }
+
+    #[test]
+    fn a_removal_that_is_under_way_is_waited_for() {
+        let directory = TempDir::new("hamn-engine-");
+        let engine = Engine::new(&directory.path().join("engine"));
+        let listener = UnixListener::bind(&engine.socket).unwrap();
+        let answers = std::thread::spawn(move || {
+            for status in ["409 Conflict", "409 Conflict", "404 Not Found"] {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    client.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                write!(client, "HTTP/1.0 {status}\r\n\r\n").unwrap();
+            }
+        });
+        engine.remove_container("1");
+        answers.join().unwrap();
     }
 }
