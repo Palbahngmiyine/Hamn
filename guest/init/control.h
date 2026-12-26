@@ -48,8 +48,10 @@ int refusals_pending(const struct refusals *refusals);
  * INIT_REFUSED_MAX of a target, so some may stay. When earlier bytes still
  * wait, or the connection takes none now, all stays as it was: what comes
  * later is added to it. Never an error: a broken connection shows elsewhere.
+ * With LAST, when nothing comes later, the line waits in OUTPUT instead of not
+ * being said because the connection takes none now.
  */
 void refusals_say(struct refusals *refusals, struct control_output *output,
-                  const struct init_target *targets, size_t count);
+                  const struct init_target *targets, size_t count, int last);
 
 #endif

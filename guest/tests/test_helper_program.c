@@ -62,6 +62,20 @@ struct helper {
     struct peer peer;
 };
 
+static int errors_full; /* the next helper's standard error has no room */
+
+/* Until not even one byte more goes in. */
+static void fill(int fd)
+{
+    char bytes[4096] = { 0 };
+    int flags = fcntl(fd, F_GETFL);
+    must(fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0, "fcntl");
+    for (size_t size = sizeof(bytes); size > 0; size /= 2)
+        while (write(fd, bytes, size) > 0)
+            ;
+    must(fcntl(fd, F_SETFL, flags) == 0, "fcntl");
+}
+
 static void start(struct helper *helper, const char *const *arguments)
 {
     int in[2], out[2], err[2];
@@ -69,6 +83,8 @@ static void start(struct helper *helper, const char *const *arguments)
     for (int i = 0; arguments[i]; i++)
         argv[i + 1] = (char *)(uintptr_t)arguments[i];
     must(pipe(in) == 0 && pipe(out) == 0 && pipe(err) == 0, "pipe");
+    if (errors_full)
+        fill(err[1]);
     helper->pid = fork();
     must(helper->pid >= 0, "fork");
     if (helper->pid == 0) {
@@ -266,8 +282,25 @@ static void test_arguments(void)
         CHECK(strncmp(h.peer.error_text, "hamn-helper: usage", 18) == 0);
         close_streams(&h);
     }
-    scenario = "an address that is taken";
+    scenario = "nobody reads what is wrong";
     struct helper h;
+    /* The last is a role that answers once, and finds nobody to connect to. */
+    static const char *const unheard[][4] = {
+        { "inner", "0", NULL }, { "receive", "0", NULL },
+        { "send", "127.0.0.1:1", "4000", NULL },
+    };
+    static const int statuses[] = { 2, 2, -1 };
+    errors_full = 1;
+    for (size_t i = 0; i < 3; i++) {
+        start(&h, unheard[i]);
+        int status = status_within(&h, AT_ONCE_MS);
+        CHECK(statuses[i] < 0 ? status == 0 || status == 1
+                              : status == statuses[i]);
+        close_streams(&h);
+    }
+    errors_full = 0;
+
+    scenario = "an address that is taken";
     uint16_t port = 0;
     char text[64];
     int holder = bind_loopback(&port);
