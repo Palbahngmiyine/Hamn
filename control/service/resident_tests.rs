@@ -412,6 +412,22 @@ mod process {
         assert!(!listed(&bench.store).unwrap().open["web"].do_not_wake);
     }
 
+    /// The command took the last entry away and was killed before it said so.
+    #[tokio::test]
+    async fn a_process_without_an_address_ends_untold() {
+        let home = TestHome::new("r-untold");
+        let store = &home.store;
+        home.add("web", "no definition");
+        change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+        let host = Host::new(store.clone(), Engines::default(), driver::LIMITS);
+        let process = tokio::spawn(host.serve(false, CancellationToken::new()));
+        let mut client = Client::new(store.clone());
+        client.program = "/usr/bin/true".into();
+        client.ask(true, Command::Halt { service: named("web") }).await.unwrap().unwrap();
+        change_list(store, |open| open.clear()).await.unwrap();
+        assert!(timeout(AGAIN + Duration::from_secs(10), process).await.expect("it stays").unwrap().unwrap());
+    }
+
     /// One is told to end while it runs a service, and the next one is there
     /// already: nothing is on, the address is not lost, and one process is left.
     #[tokio::test]
