@@ -251,7 +251,7 @@ impl Opener {
             return manager.sweep(store).await;
         }
         for name in resident::listed(store)?.open.into_keys() {
-            let service = store.service(&name)?;
+            let Ok(service) = store.service(&name) else { continue };
             if service.is_registered()? {
                 continue;
             }
@@ -451,6 +451,20 @@ mod tests {
         assert_eq!(kinds(), [], "before the first start");
         resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
         assert_eq!(kinds(), [Kind::Resident]);
+    }
+
+    /// The list is a file, and one name of it is none that a service can have.
+    #[tokio::test]
+    async fn a_name_that_no_service_has_does_not_end_a_sweep() {
+        let home = TestHome::new("a-sweep");
+        let store = &home.store;
+        let all = |open: &mut std::collections::BTreeMap<String, Opened>| {
+            open.extend(["../x", "gone"].map(|name| (name.to_owned(), Opened::default())));
+        };
+        resident::change_list(store, all).await.unwrap();
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        opener.sweep(store).await.unwrap();
+        assert_eq!(resident::listed(store).unwrap().open.into_keys().collect::<Vec<_>>(), ["../x"]);
     }
 
     #[tokio::test]
