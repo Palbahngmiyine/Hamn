@@ -374,7 +374,8 @@ impl Build {
 
     /// Removes the tag, and with it the image if nothing else names it. Then it has
     /// to be Hamn's: the tag stays on one that was there before and has no other
-    /// name now. A build that did not get to its tag has none.
+    /// name now. The temporary one of another build is none: both could see that of the
+    /// other and take away their own. A build that did not get to its tag has none.
     async fn untag(&self, tag: &str, earlier: &[String]) -> std::result::Result<(), String> {
         let never = CancellationToken::new();
         let limit = Limit { cancel: &never, end: Instant::now() + UNTAG, seconds: UNTAG.as_secs(), grace: GRACE };
@@ -387,7 +388,7 @@ impl Build {
                         if !status.success() {
                             return Ok(Err(said.reason(status)));
                         }
-                        if names.lines().all(|name| name.is_empty() || name == tag) {
+                        if names.lines().all(|name| name.is_empty() || name == tag || name.starts_with(docker_build::TEMPORARY)) {
                             return Ok(Err("the same image was there before, has no other name and would go with it".to_owned()));
                         }
                     }
@@ -453,7 +454,12 @@ mod tests {
     #[tokio::test]
     async fn the_last_name_of_an_image_that_was_there_before_stays() {
         let id = format!("sha256:{}", "a".repeat(64));
-        for (label, names, is_removed) in [("last", "hamn-tag", false), ("other", "hamn-tag\nmine:1", true)] {
+        for (label, names, is_removed) in [
+            ("last", "hamn-tag", false),
+            ("other", "hamn-tag\nmine:1", true),
+            // That of another build, which takes it away at the same time.
+            ("both", "hamn-tag\nhamn.invalid/build:0123", false),
+        ] {
             let script = format!(
                 "case \"$*\" in *' ls '*dangling*) ;; *' ls '*) echo {id};; *RepoTags*) printf '{names}\\n';; *inspect*) echo {id};; esac"
             );
