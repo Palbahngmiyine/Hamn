@@ -1006,12 +1006,11 @@ static int service_same(const struct service_apply_request *request,
     return rc;
 }
 
-/* Refuses a definition file that holds other bytes than the caller saw. */
-static int service_file_same(const struct service_apply_request *request,
-                             const char *version)
+/* Refuses a definition file that holds other bytes than expected, the version
+ * that the caller saw; NULL: it did not look. */
+static int service_file_same(const char *expected, const char *version)
 {
-    if (!request->definition_version ||
-        strcmp(request->definition_version, version) == 0)
+    if (!expected || strcmp(expected, version) == 0)
         return APPLY_OK;
     logerr("the definition file was changed in the meantime, and the image "
            "was made from the earlier one; run vm apply again");
@@ -1035,7 +1034,7 @@ static int service_make_way(const struct service_apply_request *request,
     if (definition_read(request->path, text, sizeof(text), &length) != 0)
         return APPLY_FAILED;
     service_text_version(text, length, version);
-    rc = service_file_same(request, version);
+    rc = service_file_same(request->definition_version, version);
     if (rc == APPLY_OK)
         rc = service_same(request, desired, plan);
     if (rc != APPLY_OK)
@@ -1193,7 +1192,7 @@ static int service_apply_text(const struct service_apply_request *request,
     service_at(request, SERVICE_STAGE_DEFINITION);
     service_text_version(text, length, file_version);
     /* First, as a file that is being edited may not even be valid. */
-    int rc = service_file_same(request, file_version);
+    int rc = service_file_same(request->definition_version, file_version);
     if (rc != APPLY_OK)
         return rc;
     struct service_definition desired;
@@ -1294,9 +1293,9 @@ int hamn_control_apply(const struct hamn_control_apply_request *request,
         logerr("%s", reason);
         return APPLY_FAILED;
     }
+    char version[SERVICE_VERSION_CAP];
+    service_text_version(text, length, version);
     if (root.kind == PROFILE_KIND_SERVICE) {
-        char version[SERVICE_VERSION_CAP];
-        service_text_version(text, length, version);
         struct service_failure failure = { 0 };
         const struct service_apply_request service = {
             .profile = profile_name, .path = path, .dry_run = dry_run,
@@ -1314,6 +1313,9 @@ int hamn_control_apply(const struct hamn_control_apply_request *request,
             *result = service_failure_text(&failure);
         return rc;
     }
+    /* It was a service when the caller read it. */
+    if (service_file_same(request->definition_version, version) != APPLY_OK)
+        return APPLY_CONFLICT;
     if (request->start) {
         logerr("--start is for a definition of kind Service; use vm start "
                "after vm apply");
