@@ -246,8 +246,14 @@ async fn make(site: &Site, service: Service<'_>, spec: &Spec) -> Result<Containe
         },
         Err(fault) => return Err(fault.failure("make the container")),
     };
+    let made = present(engine, &id).await;
+    if let Ok(made) = &made
+        && !is(service, &Object::Service(spec.number.clone()), &made.name, &made.labels, false)
+    {
+        return Err(Failure::new("invalidResponse", "the Docker Engine gave the ID of another container for the one that it made"));
+    }
     let checked = async {
-        let container = present(engine, &id).await?;
+        let container = made?;
         kept(&limits, &container)?;
         if !shares_data(service, spec)? {
             finish(site, service, spec, &container).await?;

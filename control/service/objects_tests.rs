@@ -448,6 +448,21 @@ async fn a_recorded_name_is_no_reason_to_remove_a_volume_that_has_one() {
     assert_eq!(volumes, [web.volume(), "theirs".into()]);
 }
 
+/// The engine gives the ID of a container of the user for the one that it made.
+#[tokio::test]
+async fn another_container_is_not_taken_for_the_one_that_was_made() {
+    let web = Web::without_container("ob-other-id", DATA).await;
+    register_volume(web.engine(), web.service(), 1).await.unwrap();
+    let body = ContainerCreateBody { image: Some(web.bench.app.clone()), ..ContainerCreateBody::default() };
+    let (theirs, _) = web.engine().create("theirs", body).await.unwrap();
+    let answer = serde_json::json!({"Id": theirs, "Warnings": []}).to_string();
+    web.bench.engine.fail("POST /containers/create?name=hamn", 1, When::Before, How::Answer(answer.into()));
+    let failure = make(&web.site, web.service(), &web.spec).await.err().unwrap();
+    assert_eq!(failure.code, "invalidResponse", "{}", failure.message);
+    assert!(web.engine().container(&theirs).await.unwrap().is_some(), "it was removed");
+    assert!(web.holdings().containers.is_empty());
+}
+
 /// Requirement 12.17: a tag that looks like one of Hamn's, and one of Hamn's that
 /// the user gave to another image.
 #[tokio::test]
