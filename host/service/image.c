@@ -53,9 +53,11 @@ extern char **environ;
 #define GUEST_TOO_LARGE 40
 #define GUEST_NO_SPACE 41
 
-/* The unit, the label and the directory are fixed names: the lock on this Mac
- * allows one conversion at a time, so whatever carries them when a conversion
- * starts was left by one that was killed. */
+/* The unit and the directory are fixed names: the lock on this Mac allows one
+ * conversion at a time, so whatever carries them when a conversion starts was
+ * left by one that was killed. The same holds for a container, but the engine
+ * is the user's: ours is one whose name and label have the same token, which
+ * neither a label of the user nor one that an image passes on makes up. */
 #define SCRIPT_COMMON                                                         \
     "set -euo pipefail\n"                                                     \
     "umask 077\n"                                                             \
@@ -63,10 +65,15 @@ extern char **environ;
     "export DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONFIG=/nonexistent\n" \
     "unit=hamn-service-image.service dir=/var/lib/hamn/service-image\n"       \
     "discard() {\n"                                                           \
-    "    ids=$(docker ps --all --quiet --no-trunc"                            \
-    " --filter label=dev.hamn.service-image) || return\n"                     \
-    "    test -z \"$ids\" ||"                                                 \
-    " docker rm --force --volumes $ids >/dev/null || return\n"                \
+    "    local found id name token\n"                                        \
+    "    found=$(docker ps --all --no-trunc"                                  \
+    " --filter label=dev.hamn.service-image --format"                         \
+    " '{{.ID}} {{.Names}} {{.Label \"dev.hamn.service-image\"}}') || return\n" \
+    "    while read -r id name token; do\n"                                  \
+    "        [[ $token =~ ^[0-9a-f]{16}$ &&"                                  \
+    " $name == \"hamn-service-image-$token\" ]] || continue\n"               \
+    "        docker rm --force --volumes \"$id\" >/dev/null || return\n"     \
+    "    done <<<\"$found\"\n"                                               \
     "    rm -rf --one-file-system -- \"$dir\"\n"                              \
     "}\n"
 
@@ -124,7 +131,8 @@ static const char script_start[] = SCRIPT_MARKS
     " /bin/bash -c \"$script\" hamn \"$@\"\n";
 
 /*
- * $1: image ID, or empty for an empty disk; $2: GiB; $3: script_send.
+ * $1: image ID, or empty for an empty disk; $2: GiB; $3: script_send; $4: the
+ * token of the conversion.
  * Writes the disk to stdout and nothing else there.
  *
  *   - Long steps run in the background, because bash handles a signal only
@@ -159,12 +167,13 @@ static const char script_convert[] = SCRIPT_COMMON
     "    fi\n"
     "    exit 1\n"
     "}\n"
-    "image=$1 gib=$2 send=$3\n"
+    "image=$1 gib=$2 send=$3 token=$4\n"
     "mkdir -p \"$dir/root\"\n"
     "need=$((256 << 20))\n"
     "if test -n \"$image\"; then\n"
     "    container=$(docker create --platform linux/arm64 --pull never"
-    " --network none --label dev.hamn.service-image -- \"$image\" hamn)\n"
+    " --network none --name \"hamn-service-image-$token\""
+    " --label \"dev.hamn.service-image=$token\" -- \"$image\" hamn)\n"
     "    size=$(docker container inspect --size --format '{{.SizeRootFs}}'"
     " \"$container\")\n"
     "    test \"$size\" -le $((gib << 30)) || size=$((gib << 30))\n"
@@ -844,7 +853,7 @@ static enum service_image_status receive_disk(const struct call *call,
     char token[17], seconds[24], size[12], copied[DIGEST_CAP];
     const char *words[] = {
         "sudo", "/bin/bash", "-c", script_start, "hamn", token, seconds,
-        script_convert, image_id, size, script_send, NULL
+        script_convert, image_id, size, script_send, token, NULL
     };
     memset(&receiver, 0, sizeof(receiver));
     receiver.disk = disk;

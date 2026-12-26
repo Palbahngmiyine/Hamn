@@ -186,7 +186,7 @@ static int play_ssh(int argc, char **argv)
     if (count < 4 || strcmp(words[0], "sudo") || strcmp(words[1], "/bin/bash") ||
         strcmp(words[2], "-c"))
         return 98;
-    int convert = count == 11, inspect = count == 7;
+    int convert = count == 12, inspect = count == 7;
     if (!convert && !inspect && count != 6)
         return 98;
     if (convert)
@@ -303,8 +303,16 @@ static int play_guest_tool(const char *tool, int argc, char **argv)
         close(open(path, O_WRONLY | O_CREAT, 0600));
         guest_wait_gone("gate");
     }
-    if (strcmp(tool, "docker") == 0)
-        return 0; /* there is no container */
+    if (strcmp(tool, "docker") == 0) {
+        /* `containers`, if there is one, is what `docker ps` prints. */
+        if (strcmp(argv[1], "rm") == 0)
+            guest_log("rm ", argv[argc - 1]);
+        guest_path(path, "containers");
+        int list = strcmp(argv[1], "ps") == 0 ? open(path, O_RDONLY) : -1;
+        char text[1024];
+        ssize_t length = list < 0 ? 0 : read(list, text, sizeof(text));
+        return length < 0 || write(1, text, (size_t)length) != length;
+    }
     if (strcmp(tool, "flock") == 0) {
         /* --timeout 0.1 9 */
         for (int i = 0; i < 20; i++) {
@@ -1092,6 +1100,31 @@ static void test_scripts(void)
     current = "";
 }
 
+/* A cleanup removes the container of a conversion, and none of the user, also
+ * when it has the label. */
+static void test_containers_of_the_user(void)
+{
+    static const char containers[] =
+        "user-1 db dev\n"
+        "user-2 db \n"
+        "user-3 db 0123456789abcdef\n"
+        "user-4 hamn-service-image- \n"
+        "user-5 hamn-service-image-0123456789abcdee 0123456789abcdef\n"
+        "user-6 hamn-service-image-x x\n"
+        "left hamn-service-image-0123456789abcdef 0123456789abcdef\n"
+        "user-7 db,web/db 0123456789abcdef";
+    char path[PATH_MAX];
+    guest_path(path, "containers");
+    int fd = open(path, O_WRONLY | O_CREAT, 0600);
+    REQUIRE(fd >= 0 && write(fd, containers, sizeof(containers) - 1) > 0 &&
+            close(fd) == 0);
+    guest_file("log", 0);
+    REQUIRE(exit_of(guest_start("a", NULL, NULL)) == 0);
+    REQUIRE(guest_logged("rm left\n") == 1 && guest_logged("rm ") == 1);
+    guest_file("containers", 0);
+    guest_file("marks/a", 0);
+}
+
 /* Hamn leaves 1 GiB free on the Mac: less at any of its checks ends the work
  * with the reason and without a file. */
 static void test_full_volume(void)
@@ -1699,6 +1732,7 @@ int main(int argc, char **argv)
     test_two_conversions_at_once();
     test_full_volume();
     test_scripts();
+    test_containers_of_the_user();
     test_failed_repairs();
     test_faults(0);
     test_faults(1);
