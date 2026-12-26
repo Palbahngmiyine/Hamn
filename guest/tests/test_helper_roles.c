@@ -66,6 +66,7 @@ static struct ifaddrs interfaces[] = {
 static int without_network;   /* only the interfaces before the last one */
 static uint16_t silent_port;  /* connections there get no answer; 1: to all */
 static int answer_after_ms;   /* 0, or then the kernel gives one up */
+static int held_up_ms;        /* the process stands still before it connects */
 
 static int given_addresses(struct ifaddrs **all)
 {
@@ -85,6 +86,7 @@ static int watched_connect(struct in_addr address, uint16_t port)
         return local_connect_to(address, port);
     int ends[2];
     char bytes[4096] = { 0 };
+    poll(NULL, 0, held_up_ms);
     if (pipe(ends) != 0 || fcntl(ends[1], F_SETFL, O_NONBLOCK) != 0)
         exit(9);
     while (write(ends[1], bytes, sizeof(bytes)) > 0 ||
@@ -272,6 +274,22 @@ static void test_no_answer(void)
     CHECK(write(sender.input, "x", 1) == 1);
     CHECK(ended(&sender, errors) == 3 && says_ready_and(&sender, ""));
     silent_port = 0;
+}
+
+/* An engine can pause a container at any moment. What passed before the kernel
+ * sent anything is no wait for an answer: this one has a refusal to come. */
+static void test_held_up(void)
+{
+    char errors[256];
+    scenario = "held up before the connection begins";
+    silent_port = free_port();
+    held_up_ms = ISOLATION_WAIT_MIN_MS + 500;
+    answer_after_ms = 500;
+    struct process sender = start(SEND, silent_port, ISOLATION_WAIT_MIN_MS);
+    CHECK(ended(&sender, errors) == 0);
+    CHECK(says_ready_and(&sender, "result failed\n"));
+    silent_port = 0;
+    held_up_ms = answer_after_ms = 0;
 }
 
 /* A next hop or a receiver that nobody finds: the kernel says so after 3 s,
@@ -507,6 +525,7 @@ int main(void)
     test_receiver_and_sender();
     test_no_answer();
     test_unreachable();
+    test_held_up();
     test_no_network();
     test_machine();
     test_routes();
