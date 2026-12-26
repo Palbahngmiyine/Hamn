@@ -522,8 +522,8 @@ async fn a_dry_run_of_a_build_says_what_only_the_build_tells() {
 
     // As if it had been built once.
     applied(&bench, &file("")).await.unwrap();
-    let mut stored = Definition::parse(Host::Posix, text.as_bytes()).unwrap();
-    folders::resolve(&mut stored, folder.parent().unwrap(), Some(&bench.store.root), System::Linux).unwrap();
+    let mut stored = Definition::parse(wake::host(&bench.store), text.as_bytes()).unwrap();
+    folders::resolve(&mut stored, folder.parent().unwrap(), Some(&bench.store.root), bench.store.system).unwrap();
     stored.set(field("stored.imageId"), &bench.app).unwrap();
     stored.set(field("stored.rootDisk"), "root-7.img").unwrap();
     context.service().set_config(&replace::text(&stored).unwrap()).unwrap();
