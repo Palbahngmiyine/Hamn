@@ -544,7 +544,9 @@ impl Driver<'_> {
         (outcome.schema_version, outcome.failures, outcome.last_failure_ms) = (1, self.history.0, self.history.1);
         // A full disk must not leave a service that runs without its driver.
         let service = self.context.service();
-        outcome.message = outcome.message.map(|why| switch::without_secrets(service, &why));
+        let hidden = self.prepared.as_ref().map_or(&[][..], |prepared| &prepared.secrets);
+        outcome.message =
+            outcome.message.map(|why| switch::without_secrets(service, &switch::hidden_in(&why, hidden)));
         if let Err(failure) = service.write(Record::Outcome, &outcome) {
             eprintln!("hamn: {}", failure.message);
         }

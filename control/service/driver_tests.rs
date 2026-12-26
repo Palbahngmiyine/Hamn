@@ -351,3 +351,48 @@ async fn the_output_of_a_start_that_failed_is_not_written_by_the_next() {
     let (lines, _) = output::tail(&service.dir().join("logs"), 50, &[]).unwrap();
     assert_eq!(lines, ["hello"]);
 }
+
+/// `web` with the secret `hunter2`, while a wake waits for the output of the
+/// container, which has the environment already. The ID of the container and that
+/// client.
+async fn attaching(bench: &Bench, web: std::net::SocketAddr) -> (String, tokio::task::JoinHandle<bool>) {
+    let service = bench.store.service("web").unwrap();
+    let text = service.config().unwrap().unwrap().replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+    service.set_config(&text.replace("  rootDisk", "  secrets: {KEY: hunter2}\n  rootDisk")).unwrap();
+    let container = service.holdings().unwrap().unwrap().containers["7"].id.clone();
+    let attach = format!("POST /containers/{container}/attach");
+    bench.engine.fail(&attach, 1, When::Before, How::Slow(Duration::from_millis(500)));
+    bench.open("web").await;
+    let waiting = tokio::spawn(async move { client(web).await.is_ok() });
+    until("it is attached to", async || bench.engine.requests().iter().any(|one| one.starts_with(&attach))).await;
+    (container, waiting)
+}
+
+/// Requirement 12.13, also when somebody has removed config.yaml by then.
+#[tokio::test]
+async fn the_log_hides_the_secrets_of_the_version_that_runs() {
+    let bench = Bench::new("d-gone").await;
+    bench.engine.app(App { prints: b"key hunter2\n".to_vec(), ..App::default() });
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let (_, waiting) = attaching(&bench, web).await;
+    let folder = bench.store.service("web").unwrap().dir();
+    std::fs::remove_file(folder.join("config.yaml")).unwrap();
+    assert!(waiting.await.unwrap());
+    let lines = || output::tail(&folder.join("logs"), 50, &[]).unwrap().0;
+    until("its line", async || !lines().is_empty()).await;
+    assert_eq!(lines(), ["key [redacted]"]);
+}
+
+/// The same for what the engine says, and one that cannot be read.
+#[tokio::test]
+async fn the_outcome_hides_the_secrets_of_the_version_that_ran() {
+    let bench = Bench::new("d-outcome").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let (container, waiting) = attaching(&bench, web).await;
+    let start = format!("POST /containers/{container}/start");
+    bench.engine.fail(&start, 1, When::Before, How::Status(500, "no such program: hunter2"));
+    std::fs::write(bench.store.service("web").unwrap().dir().join("config.yaml"), "damaged").unwrap();
+    assert!(!waiting.await.unwrap());
+    let message = bench.outcome("web").unwrap().message.unwrap();
+    assert!(message.contains("no such program: [redacted]"), "{message}");
+}

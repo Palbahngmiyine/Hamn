@@ -23,6 +23,7 @@ use super::{
     relay::Relay,
     spec::{self, Spec},
     store::{LockName, Passed, Record, Replacement, Service, Store},
+    switch,
 };
 use crate::{
     build_text::patterns,
@@ -60,6 +61,9 @@ pub struct Prepared {
     pub container: String,
     /// Under what other containers were seen to be kept out of its network.
     pub isolation: Passed,
+    /// What no output of it may show (`build_text::patterns`), of the definition that
+    /// `spec` is from: that of the file can be gone or another one by then.
+    pub secrets: Vec<Vec<u8>>,
 }
 
 /// How the service ended by itself.
@@ -167,7 +171,9 @@ fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
 /// may have to be loaded.
 pub async fn prepare(context: &Context) -> Result<Prepared> {
     let service = context.service();
-    let spec = service.spec()?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
+    let (definition, spec) = stored(service)?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
+    let secrets = patterns(spec::secrets(&definition));
+    drop(definition);
     clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
     // `site` starts a distribution on Windows, so the first look at the memory
     // there belongs before it.
@@ -177,12 +183,28 @@ pub async fn prepare(context: &Context) -> Result<Prepared> {
             let site = site(context).await?;
             let container = objects::ensure(&site, service, &spec).await?.id;
             let isolation = isolated(service, &site).await?;
-            Ok(Prepared { spec: spec.clone(), site, container, isolation })
+            Ok(Prepared { spec: spec.clone(), site, container, isolation, secrets: secrets.clone() })
         }
         .await;
         match made {
             Err(Failure { code, .. }) if code == "notFound" && std::mem::take(&mut again) => {}
-            made => return made,
+            // The engine has been given them, and can repeat them.
+            made => {
+                return made.map_err(|failure| Failure {
+                    message: switch::hidden_in(&failure.message, &secrets),
+                    ..failure
+                });
+            }
+        }
+    }
+}
+/// The definition, and the settings from the same bytes of config.yaml.
+pub fn stored(service: Service<'_>) -> Result<Option<(Definition, Spec)>> {
+    loop {
+        let (Some(spec), Some(definition)) = (service.spec()?, service.definition()?) else { return Ok(None) };
+        // A command can put another one in its place at any moment.
+        if service.version()?.as_ref() == Some(&spec.version) {
+            return Ok(Some((definition, spec)));
         }
     }
 }
@@ -249,9 +271,8 @@ pub async fn start(
         .attach(&prepared.container, false)
         .await
         .map_err(|fault| fault.failure("read the output of the service"))?;
-    let service = context.service();
-    let secrets = service.definition()?.map(|definition| spec::secrets(&definition)).unwrap_or_default();
-    *output.lock().await = Some(Output::follow(attached, service.dir().join("logs"), patterns(secrets)));
+    let logs = context.service().dir().join("logs");
+    *output.lock().await = Some(Output::follow(attached, logs, prepared.secrets.clone()));
     probe::still(engine, &prepared.isolation).await?;
     engine.start(&prepared.container).await.map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
