@@ -414,6 +414,16 @@ async fn a_version_that_answers_is_the_one_to_go_back_to_without_the_note() {
     assert!(service.unsettled().unwrap().is_none());
 }
 
+#[tokio::test]
+async fn a_time_of_the_last_failure_that_no_clock_has_ends_nothing() {
+    let bench = Bench::new("d-time").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let last = Outcome { schema_version: 1, failures: 1, last_failure_ms: Some(i64::MIN), ..Outcome::default() };
+    bench.store.service("web").unwrap().write(Record::Outcome, &last).unwrap();
+    bench.open("web").await;
+    client(web).await.unwrap();
+}
+
 /// As when no descriptor is left: one waits for as long as the run lasts, and
 /// every accept fails.
 #[cfg(unix)]

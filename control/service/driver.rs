@@ -406,7 +406,7 @@ impl Driver<'_> {
                     self.lock = Some(lock);
                     let mut event = Event::from(EventType::Locked);
                     event.failures = self.history.0;
-                    event.failure_age_ms = self.history.1.map_or(0, |at| clock::wall_ms() - at);
+                    event.failure_age_ms = self.history.1.map_or(0, |at| clock::wall_ms().saturating_sub(at));
                     event
                 }
                 Done::Prepared(Ok(prepared)) => {
