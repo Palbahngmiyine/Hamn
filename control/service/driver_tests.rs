@@ -413,3 +413,34 @@ async fn a_version_that_answers_is_the_one_to_go_back_to_without_the_note() {
     drop(client(web).await.unwrap());
     assert!(service.unsettled().unwrap().is_none());
 }
+
+/// As when no descriptor is left: one waits for as long as the run lasts, and
+/// every accept fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_connection_that_cannot_be_accepted_does_not_keep_a_stop_waiting() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let bench = Bench::new("d-accept").await;
+    let address = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let listen = crate::service::policy::Listen { ipv6: false, port: address.port() };
+    let mut listener = Listener::bind(Some(listen), mpsc::channel(1).1).unwrap();
+    // Its descriptor becomes that of a pipe at its end.
+    let is_listener = |fd: &libc::c_int| {
+        // SAFETY: borrowed for one question, which a number that is no socket fails.
+        let socket = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(*fd) });
+        socket.local_addr().is_ok_and(|there| there == address)
+    };
+    let fd = (3..4096).find(is_listener).expect("the listener");
+    let (end, _) = std::io::pipe().unwrap();
+    // SAFETY: two open descriptors, and the listener keeps the number.
+    assert_eq!(unsafe { libc::dup2(end.as_raw_fd(), fd) }, fd);
+    bench.engine.off(true);
+    let (status, stop) = (watch::channel(Status::default()).0, CancellationToken::new());
+    let ended = run(bench.context("web"), &mut listener, &LIMITS, &status, &stop);
+    let stops = async {
+        until("a failure", async || bench.outcome("web").is_some_and(|last| last.result == "failed")).await;
+        stop.cancel();
+    };
+    let both = async { tokio::join!(ended, stops).0 };
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), both).await.expect("in time"), End::Stopped);
+}

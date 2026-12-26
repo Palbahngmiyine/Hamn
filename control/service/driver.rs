@@ -42,6 +42,9 @@ pub const LIMITS: MachineLimits =
 /// For a probe that was given up. An engine that takes longer to make one leaves
 /// it to the next `clean`; TimeoutStopSec=30 is over soon after.
 const MAKING: Duration = Duration::from_secs(20);
+/// For all that wait when an attempt has failed. Who still waits then is the next
+/// CONNECTION_WAITING.
+const REFUSING: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -361,10 +364,15 @@ impl Driver<'_> {
             }
             Action::FailWaiting => {
                 let why = if output.outcome == Answered::Refused { Refusal::Refused } else { Refusal::Failed };
-                while self.listener.has_waiting() {
-                    let Some(incoming) = self.listener.next(Listening::Accept).await else { break };
-                    self.refuse(incoming, why, output.retry_after_ms)
-                }
+                let refusing = async {
+                    while self.listener.has_waiting() {
+                        let Some(incoming) = self.listener.next(Listening::Accept).await else { break };
+                        self.refuse(incoming, why, output.retry_after_ms)
+                    }
+                };
+                // More can come for ever, and one that cannot be accepted stays
+                // there: a stop and the deadlines have to be seen in between.
+                let _ = tokio::time::timeout(REFUSING, refusing).await;
             }
             // Unconfirmed: the connections end all the same, and are reported.
             Action::Exit => {
