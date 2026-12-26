@@ -110,7 +110,7 @@ async fn a_new_login_leaves_what_a_login_opens() {
     let mut list = OpenList::default();
     list.open.extend(["web", "login", "broken"].map(|name| (named(name), Opened::default())));
     let comes = |list: &mut OpenList, session: Option<&str>| {
-        logged_in_again(store, list, session.map(named)).unwrap();
+        logged_in_again(store, false, list, session.map(named)).unwrap();
         (list.open.keys().cloned().collect::<Vec<_>>().join(" "), list.session.clone())
     };
     let all = "broken login web";
@@ -124,6 +124,12 @@ async fn a_new_login_leaves_what_a_login_opens() {
     drop(process);
     // The number of the session is used again.
     assert_eq!(comes(&mut list, Some("1-30")), (named("broken login"), Some(named("1-30"))));
+
+    // The process of the new session has the lock itself when it begins.
+    list.open.insert(named("web"), Opened::default());
+    let _process = store.try_lock(LockName::Host).unwrap().unwrap();
+    logged_in_again(store, true, &mut list, Some(named("1-40"))).unwrap();
+    assert_eq!(list.open.into_keys().collect::<Vec<_>>(), ["broken", "login"]);
 }
 
 /// `service-host --login` on Windows.
@@ -141,8 +147,28 @@ async fn a_login_takes_nothing_from_a_process_that_runs() {
     assert!(!starts_for_login(store).await.unwrap());
     assert_eq!(open_ones(store), ["login", "web"]);
     drop(process);
+    // Of the login before, where a login has a name.
+    let before = OpenList { session: clock::session().map(|_| named("another")), ..store.open_list().unwrap() };
+    store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
     assert!(starts_for_login(store).await.unwrap());
     assert_eq!(open_ones(store), ["login"]);
+}
+
+/// The user starts a service while Windows starts what the login opens.
+#[tokio::test]
+async fn a_login_takes_nothing_from_a_process_that_begins_beside_it() {
+    let home = TestHome::new("r-beside");
+    home.add("web", TestHome::CONFIG);
+    let store = &home.store;
+    change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+    let held = store.try_lock(LockName::OpenList).unwrap().unwrap();
+    let login = starts_for_login(store);
+    tokio::pin!(login);
+    assert!(futures_util::poll!(&mut login).is_pending(), "it waits for the list");
+    let _process = store.try_lock(LockName::Host).unwrap().unwrap();
+    drop(held);
+    assert!(!login.await.unwrap());
+    assert_eq!(open_ones(store), ["web"]);
 }
 
 /// `vm stop` of one command and `vm start` of another: the address is closed
@@ -203,6 +229,33 @@ async fn a_task_that_broke_is_not_open_and_the_next_start_opens_it() {
     assert!(matches!(opener.seen(service, &service.spec().unwrap().unwrap()).await.unwrap(), Seen::Lost(_)));
     bench.start("web").await.unwrap();
     client(web).await.unwrap();
+}
+
+/// On Windows the name of the folder decides whether it is one of a service.
+#[tokio::test]
+async fn an_open_service_is_closed_also_when_its_folder_is_renamed() {
+    let (bench, _wsl) = Bench::in_wsl("r-renamed").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.open("web").await;
+    let folder = bench.store.service("web").unwrap().dir();
+    std::fs::rename(&folder, folder.with_file_name("WEB")).unwrap();
+    assert!(bench.store.service("web").is_err());
+    bench.host.command(Command::Halt { service: named("web") }).await.unwrap();
+    assert!(client(web).await.is_err());
+}
+
+/// Requirement 12.13.
+#[tokio::test]
+async fn a_failed_clean_up_says_no_secret() {
+    let bench = Bench::new("r-cleaned").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let config = std::fs::read_to_string(service.dir().join("config.yaml")).unwrap();
+    let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+    service.set_config(&config.replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk")).unwrap();
+    bench.engine.fail("GET /", 1, When::Before, How::Status(500, "no hunter2 today"));
+    let failure = cleaned(&bench.context("web")).await.unwrap_err();
+    assert!(failure.message.contains("today") && !failure.message.contains("hunter2"), "{}", failure.message);
 }
 
 /// Requirement 5.6.
@@ -340,6 +393,30 @@ mod process {
         bench.start("web").await.unwrap();
         client(web).await.unwrap();
         assert_eq!(state(&bench, "web").await.0, "running");
+    }
+
+    /// It may hold the address, and `vm start` does not open a closed one then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_that_answers_nothing_is_not_one_that_has_ended() {
+        use crate::service::address::Run;
+        let home = TestHome::new("r-deaf");
+        home.add("web", TestHome::CONFIG);
+        let store = &home.store;
+        change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+        let _life = store.try_lock(LockName::Host).unwrap().unwrap();
+        let door = tokio::net::UnixListener::bind(channel(store)).unwrap();
+        let process = tokio::spawn(async move {
+            loop {
+                drop(door.accept().await);
+            }
+        });
+        let service = store.service("web").unwrap();
+        let opener = Opener::Resident(Client::new(store.clone()));
+        let seen = opener.seen(service, &service.spec().unwrap().unwrap()).await;
+        process.abort();
+        // A busy computer is still asking when the time of a look is over.
+        assert!(matches!(seen, Err(_) | Ok(Seen::Open(Run::Silent))));
     }
 
     /// Row 17-13.
@@ -553,7 +630,7 @@ mod process {
         let host = Host::new(store.clone(), Engines::default(), driver::LIMITS);
         let process = tokio::spawn(host.serve(false, CancellationToken::new()));
         let mut client = Client::new(store.clone());
-        client.program = "/usr/bin/true".into();
+        client.program = NOTHING_OPEN.into();
         client.ask(true, Command::Halt { service: named("web") }).await.unwrap().unwrap();
         change_list(store, |open| open.clear()).await.unwrap();
         assert!(timeout(AGAIN + Duration::from_secs(10), process).await.expect("it stays").unwrap().unwrap());

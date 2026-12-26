@@ -70,7 +70,12 @@ pub enum Poke {
 /// address, and only what has `atLogin` is opened again by a login (requirement
 /// 13.21). A definition that cannot be read closes nothing.
 pub fn listed(store: &Store) -> Result<OpenList> {
-    counted(store, false)
+    let mut list = counted(store, false)?;
+    // Without an entry there may be no folder for the lock either.
+    if !list.open.is_empty() {
+        logged_in_again(store, false, &mut list, clock::session())?;
+    }
+    Ok(list)
 }
 /// `begins`: for the process that has just taken `LockName::Host`.
 fn counted(store: &Store, begins: bool) -> Result<OpenList> {
@@ -102,15 +107,19 @@ async fn changed(
 ) -> Result<OpenList> {
     let held = store.lock(LockName::OpenList, Duration::from_secs(5), &CancellationToken::new()).await?;
     let mut list = counted(store, begins)?;
-    logged_in_again(store, &mut list, clock::session())?;
+    logged_in_again(store, begins, &mut list, clock::session())?;
     change(&mut list.open);
     #[cfg(windows)]
     let at_login = login::is_wanted(store, &list);
     // Of the two that a crash can leave, an entry that opens nothing is the
     // harmless one.
     #[cfg(windows)]
-    if at_login == Some(true) {
-        login::set(store, &std::env::current_exe().unwrap_or_default())?;
+    if at_login == Some(true)
+        && let Err(failure) = login::set(store, &std::env::current_exe().unwrap_or_default())
+        // One that is there serves as before, and a `vm stop` does not fail for it.
+        && !login::is_set(store)
+    {
+        return Err(failure);
     }
     store.set_open_list(&list, &held)?;
     #[cfg(windows)]
@@ -121,11 +130,14 @@ async fn changed(
 }
 /// Windows ends the process with the session of the user, and a new login is as
 /// a restart (requirement 13.21). Only looked at while there is no process:
-/// commands also come from other sessions, as those of ssh are.
-fn logged_in_again(store: &Store, list: &mut OpenList, session: Option<String>) -> Result<()> {
-    let Some(session) = session else { return Ok(()) };
-    let Some(_none) = store.try_lock(LockName::Host)? else { return Ok(()) };
-    if list.session.as_ref().is_some_and(|before| *before != session) {
+/// commands also come from other sessions, as those of ssh are. `begins`: as in
+/// `counted`.
+fn logged_in_again(store: &Store, begins: bool, list: &mut OpenList, session: Option<String>) -> Result<()> {
+    let Some(session) = session.filter(|now| list.session.as_ref() != Some(now)) else { return Ok(()) };
+    if !begins && store.try_lock(LockName::Host)?.is_none() {
+        return Ok(());
+    }
+    if list.session.is_some() {
         list.open.retain(|name, _| opens_at_login(store, name));
     }
     list.session = Some(session);
@@ -201,7 +213,10 @@ impl Host {
         }
     }
     async fn turn(&self, name: &str) -> Result<OwnedMutexGuard<()>> {
-        self.store.service(name)?;
+        // One that is open is closed whatever became of its folder.
+        if !self.open.lock().unwrap().contains_key(name) {
+            self.store.service(name)?;
+        }
         let turn = self.turns.lock().unwrap().entry(name.to_owned()).or_default().clone();
         Ok(turn.lock_owned().await)
     }
@@ -659,11 +674,18 @@ async fn after_login(store: &Arc<Store>) -> Result<i32> {
 /// Leaves in the open list what a login opens; `false` when a process runs
 /// already, whose services they are.
 async fn starts_for_login(store: &Store) -> Result<bool> {
-    let is_free = store.try_lock(LockName::Host)?.is_some();
-    if is_free {
-        change_list(store, |open| open.retain(|name, _| opens_at_login(store, name))).await?;
-    }
-    Ok(is_free)
+    let mut is_free = Ok(false);
+    change_list(store, |open| {
+        // Under the lock of the list: a process that began before it was given
+        // has what the list says. Where the session is known, `change_list` has
+        // left what a login opens, and what is there besides was opened since.
+        is_free = store.try_lock(LockName::Host).map(|held| held.is_some());
+        if matches!(is_free, Ok(true)) && clock::session().is_none() {
+            open.retain(|name, _| opens_at_login(store, name));
+        }
+    })
+    .await?;
+    is_free
 }
 /// Before anything of this process is open: closes what the command had that
 /// started it, such as the pipe of a script that waits for its end. All services

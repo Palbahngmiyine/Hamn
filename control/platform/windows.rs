@@ -219,12 +219,8 @@ async fn stop(request: &Request, deadline: Instant, cancel: &CancellationToken) 
         _ = cancel.cancelled() => return Err(interrupted(true, "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(interrupted(true, "deadline exceeded")),
     };
-    let mut row = distro.row();
-    if !distro.stopped() {
-        run(&["--terminate", name], deadline, Some(cancel)).await?;
-        let distros = list(deadline, Some(cancel)).await?;
-        row = wsl_parse::find(&distros, name)?.row();
-    }
+    let terminate = async { run(&["--terminate", name], deadline, Some(cancel)).await.map(drop) };
+    let mut row = wsl_parse::stop(name, || list(deadline, Some(cancel)), terminate).await?;
     if !services.is_empty() {
         row["stoppedServices"] = services.into();
     }

@@ -14,7 +14,8 @@ const LONGEST: usize = 260;
 
 /// `None`: no path that Windows would start.
 fn line(program: &Path) -> Option<String> {
-    let line = format!("\"{}\" service-host --login", wsl::plain(program)?);
+    let program = wsl::plain(program).filter(|program| !program.is_empty())?;
+    let line = format!("\"{program}\" service-host --login");
     (line.encode_utf16().count() <= LONGEST).then_some(line)
 }
 /// Whether something of the list is to be opened at the login; `None` when a
@@ -130,6 +131,7 @@ mod tests {
         assert_eq!(started(&long(237)).unwrap().encode_utf16().count(), 260);
         assert_eq!(started(&long(238)), None);
         assert_eq!(started(r"\\?\Volume{1}\hamn.exe"), None);
+        assert_eq!(started(""), None, "the path of this program is not known");
     }
 
     #[test]

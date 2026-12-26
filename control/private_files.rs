@@ -953,10 +953,11 @@ fn open(path: &Path, max_len: u64) -> io::Result<Option<File>> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        // As on Unix: `replace` or `remove` came in between.
-        if windows_files::has_name(&file)? {
-            windows_files::verify_file(&file, &user, max_len)?;
-            return Ok(Some(file));
+        // As on Unix: `replace` or `remove` came in between, also while it was
+        // looked at, which asks more than once.
+        match windows_files::verify_file(&file, &user, max_len) {
+            Err(_) if !windows_files::has_name(&file)? => {}
+            verified => return verified.map(|()| Some(file)),
         }
     }
 }

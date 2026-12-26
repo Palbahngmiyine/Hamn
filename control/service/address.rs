@@ -261,13 +261,16 @@ impl Opener {
             return manager.close(service).await;
         }
         self.halt(service).await?;
-        if !resident::listed(service.store)?.open.contains_key(service.name) {
+        // Also one that does not count here and now: it can count again for a
+        // command of the session that it is of.
+        if !service.store.open_list()?.open.contains_key(service.name) {
             return Ok(());
         }
         resident::change_list(service.store, |open| { open.remove(service.name); }).await?;
         self.ask(false, Command::Sync { service: service.name.to_owned() }).await.map(drop)
     }
-    /// Within 300 ms for the run, 2 s for systemd. Reads only.
+    /// Within 300 ms for the run, 2 s for systemd. Reads only. A process that is
+    /// there and was not heard is a failure: whether it is open is not known.
     pub async fn seen(&self, service: Service<'_>, spec: &Spec) -> Result<Seen> {
         if let Self::Systemd(manager) = self {
             return manager.seen(service, spec).await;
@@ -275,15 +278,16 @@ impl Opener {
         if !resident::listed(service.store)?.open.contains_key(service.name) {
             return Ok(Seen::Closed);
         }
-        let status = self.ask(false, Command::Status { service: service.name.to_owned() });
+        let status = self.tell(false, Command::Status { service: service.name.to_owned() });
         Ok(match tokio::time::timeout(LOOK, status).await {
-            Ok(Ok(Some(answer))) => match serde_json::from_value::<Report>(answer) {
+            Ok(Ok(Some(Ok(answer)))) => match serde_json::from_value::<Report>(answer) {
                 Ok(report) if report.state.is_empty() => Seen::Open(Run::Asleep),
                 Ok(report) => Seen::Open(Run::On(report)),
                 Err(_) => Seen::Open(Run::Silent),
             },
             Ok(Ok(None)) => Seen::Lost("hamn service-host has ended, and no connection wakes a service of it".into()),
-            Ok(Err(failure)) => Seen::Lost(failure.message),
+            Ok(Ok(Some(Err(failure)))) => Seen::Lost(failure.message),
+            Ok(Err(failure)) => return Err(failure),
             Err(_) => Seen::Open(Run::Silent),
         })
     }
@@ -590,6 +594,21 @@ mod tests {
         assert_eq!(kinds(), [], "before the first start");
         resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
         assert_eq!(kinds(), [Kind::Resident]);
+    }
+
+    /// What a restart or a new login has closed goes from the file as well.
+    #[tokio::test]
+    async fn an_entry_that_does_not_count_is_removed_with_its_service() {
+        let home = TestHome::new("a-stale");
+        home.add("web", TestHome::CONFIG);
+        let store = &home.store;
+        resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
+        let before = crate::service::store::OpenList { boot: "another".into(), ..store.open_list().unwrap() };
+        store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
+        assert!(resident::listed(store).unwrap().open.is_empty());
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        opener.close(store.service("web").unwrap()).await.unwrap();
+        assert!(store.open_list().unwrap().open.is_empty());
     }
 
     /// The list is a file, and one name of it is none that a service can have.
