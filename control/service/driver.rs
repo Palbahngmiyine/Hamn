@@ -564,6 +564,14 @@ impl Driver<'_> {
             && let Err(failure) = service.note_answer(&prepared.spec.version)
         {
             eprintln!("hamn: {}", failure.message);
+            // The next replacement would go back to the version before this one.
+            // The note has the record removed later; that needs no room on a disk.
+            // A replacement that goes on now does it itself.
+            if service.is_being_replaced().is_ok_and(|is| !is)
+                && let Err(failure) = service.forget_replacement()
+            {
+                eprintln!("hamn: {}", failure.message);
+            }
         }
     }
 }

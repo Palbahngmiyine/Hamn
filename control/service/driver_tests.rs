@@ -3,7 +3,7 @@ use super::*;
 use crate::service::{
     fake_engine::{App, How, Image, When},
     policy::identity::Object,
-    store::Start,
+    store::{Replacement, Start},
     wake::bench::{Bench, HURRY, client, until},
 };
 use std::time::Duration;
@@ -395,4 +395,21 @@ async fn the_outcome_hides_the_secrets_of_the_version_that_ran() {
     assert!(!waiting.await.unwrap());
     let message = bench.outcome("web").unwrap().message.unwrap();
     assert!(message.contains("no such program: [redacted]"), "{message}");
+}
+
+/// A `vm apply --start` was killed, and its version answers later, while the
+/// note of that cannot be written.
+#[tokio::test]
+async fn a_version_that_answers_is_the_one_to_go_back_to_without_the_note() {
+    let bench = Bench::new("d-note").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let previous_config = service.config().unwrap().unwrap().replace("idleSeconds: 60", "idleSeconds: 61");
+    let left = Replacement { schema_version: 1, previous_config, was_stopped: false };
+    service.write(Record::Replacement, &left).unwrap();
+    // Nothing can take the place of a folder that is not empty.
+    std::fs::create_dir_all(service.dir().join("service-answered.json/x")).unwrap();
+    bench.open("web").await;
+    drop(client(web).await.unwrap());
+    assert!(service.unsettled().unwrap().is_none());
 }
