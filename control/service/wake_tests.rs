@@ -170,6 +170,30 @@ async fn a_service_that_is_being_started_does_not_stay_on() {
     assert!(waiting.await.unwrap().is_err());
 }
 
+/// Each run waits for the end of its service. An engine that does not give that
+/// answer would keep something of every one.
+#[tokio::test]
+async fn a_wait_that_the_engine_never_answers_ends_with_its_run() {
+    let bench = Bench::new("w-waits").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let id = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+    let run = async |holds| {
+        if holds {
+            bench.engine.fail(&format!("POST /containers/{id}/wait"), 1, When::After, How::Hold);
+        }
+        bench.start("web").await.unwrap();
+        bench.stop("web").await.unwrap();
+    };
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    run(false).await;
+    // A few are those of connections that the client keeps for the next request.
+    let most = tasks() + 4;
+    for _ in 0..5 {
+        run(true).await;
+    }
+    until("nothing waits", async || tasks() <= most).await;
+}
+
 /// `service-clean` without the lock: a registration may run a probe right now.
 #[tokio::test]
 async fn clean_leaves_probes() {

@@ -29,7 +29,10 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 
 /// Below TimeoutStopSec=30 together: 10 s grace, 3 s for the clients, 2 s for
 /// the output and 3 s for the helpers; then a kill and its confirmation.
@@ -94,7 +97,7 @@ enum Done {
     Locked(Result<Lock>),
     Prepared(Result<Arc<Prepared>>),
     Admitted(Result<std::result::Result<admission::Promise, Value>>),
-    Started(Result<()>),
+    Started(Result<AbortOnDropHandle<()>>),
     Connected(Result<()>),
     /// With the open ports when it never answered.
     Off(Vec<u16>),
@@ -132,6 +135,8 @@ struct Driver<'a> {
     ready: Option<i64>,
     /// The number of the START_VM, for its `Watched`.
     run: u64,
+    /// Waits for the end of the service. Until RELEASE_VM.
+    watch: Option<AbortOnDropHandle<()>>,
     /// An end that was seen before `Started` was.
     early: Option<Watched>,
     outcome: Outcome,
@@ -175,6 +180,7 @@ pub async fn run(
         on: false,
         ready: None,
         run: 0,
+        watch: None,
         early: None,
         outcome: Outcome::default(),
         refusals: TaskTracker::new(),
@@ -343,6 +349,7 @@ impl Driver<'_> {
             Action::ReleaseVm => {
                 self.relay = None;
                 self.on = false;
+                self.watch = None;
                 self.early = None;
                 self.ready = None;
                 self.prepared = None;
@@ -410,7 +417,8 @@ impl Driver<'_> {
                     self.outcome.refusal = Some(refusal);
                     EventType::Refused.into()
                 }
-                Done::Started(Ok(())) => {
+                Done::Started(Ok(watch)) => {
+                    self.watch = Some(watch);
                     self.on = true;
                     self.queue.push_back(EventType::GuestConnected.into());
                     if let Some(end) = self.early.take() {

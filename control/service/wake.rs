@@ -33,7 +33,10 @@ use crate::{
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use serde_json::Value;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 
 /// What every step needs. Cheap to clone.
 #[derive(Clone)]
@@ -242,7 +245,8 @@ pub async fn admit(context: &Context, prepared: &Prepared) -> Result<std::result
 }
 
 /// Outer helper, then the service; returns when the engine says that it runs,
-/// and only then lets go of the promise. `watched` hears of its end once.
+/// and only then lets go of the promise. `watched` hears of its end once, unless
+/// what this gives is dropped before: an engine can owe that answer for ever.
 /// `output` has what it prints before it is started, and also after a failure.
 pub async fn start(
     context: &Context,
@@ -251,7 +255,7 @@ pub async fn start(
     relay: &Relay,
     output: &output::Shared,
     watched: impl FnOnce(Watched) + Send + 'static,
-) -> Result<()> {
+) -> Result<AbortOnDropHandle<()>> {
     let engine = &prepared.site.engine;
     promise.keep();
     // Before each thing of the service: the memory of others and the outer
@@ -283,8 +287,7 @@ pub async fn start(
         .unwrap_or_else(|error| Err(Fault::Unknown(error.to_string())))
         .map_err(|fault| fault.failure("start the service"))?;
     drop(promise);
-    tokio::spawn(async move { watched(watch(&engine, &id).await) });
-    Ok(())
+    Ok(AbortOnDropHandle::new(tokio::spawn(async move { watched(watch(&engine, &id).await) })))
 }
 /// Created, attached, not started.
 async fn run_helper(context: &Context, prepared: &Prepared, object: Object) -> Result<(String, Attached)> {
