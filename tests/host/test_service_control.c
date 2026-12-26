@@ -835,6 +835,25 @@ static void a_change_copies_the_root_disk_and_a_new_image_does_not(void)
             strstr(text_of(at("swept")), "web b root-"));
 }
 
+/* The property list for the next login is there while launchd has no job: a vm
+ * start was killed between the two, or nobody is logged in. Regression: the
+ * change was made, and the next login opened what the list says. */
+static void a_service_that_the_next_login_opens_is_not_stopped(void)
+{
+    apply("web", SLEEPS "  atLogin: true\n");
+    asleep("web");
+    REQUIRE(unlink(at("job-%s", job("web").label)) == 0);
+    write_definition("web", SLEEPS);
+    EXPECT(run_apply, "web", CONFLICT, "use vm stop --profile web first");
+    REQUIRE(there(job("web").login_plist));
+    struct service_definition web = stored("web");
+    REQUIRE(web.at_login);
+    service_definition_free(&web);
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    EXPECT(run_apply, "web", OK, NULL);
+    REQUIRE(!there(job("web").login_plist));
+}
+
 static void a_service_that_ran_during_the_copy_is_not_replaced(void)
 {
     char config[8192];
@@ -1177,6 +1196,7 @@ static const struct world_case cases[] = {
     CASE(a_purge_waits_for_no_other_change),
     CASE(a_reset_changes_only_the_root_disk),
     CASE(a_change_copies_the_root_disk_and_a_new_image_does_not),
+    CASE(a_service_that_the_next_login_opens_is_not_stopped),
     CASE(a_service_that_ran_during_the_copy_is_not_replaced),
     CASE(images_that_cannot_be_used_change_nothing),
     CASE(folders_that_would_be_lost_are_a_warning),
