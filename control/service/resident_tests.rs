@@ -244,6 +244,19 @@ async fn an_open_service_is_closed_also_when_its_folder_is_renamed() {
     assert!(client(web).await.is_err());
 }
 
+/// Requirement 12.13.
+#[tokio::test]
+async fn a_failed_clean_up_says_no_secret() {
+    let (bench, _) = Bench::on("r-secret").await;
+    let service = bench.store.service("web").unwrap();
+    let config = std::fs::read_to_string(service.dir().join("config.yaml")).unwrap();
+    let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+    service.set_config(&config.replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk")).unwrap();
+    bench.engine.fail("GET /", 1, When::Before, How::Status(500, "no hunter2 today"));
+    let failure = cleaned(&bench.context("web")).await.unwrap_err();
+    assert!(failure.message.contains("today") && !failure.message.contains("hunter2"), "{}", failure.message);
+}
+
 /// Requirement 5.6.
 #[tokio::test]
 async fn a_list_closes_what_has_no_service() {
