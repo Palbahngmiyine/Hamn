@@ -294,8 +294,9 @@ impl Door {
     pub fn open(path: &Path) -> io::Result<Self> {
         match path.symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            found if std::os::unix::fs::FileTypeExt::is_socket(&found?.file_type()) => std::fs::remove_file(path)?,
-            _ => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a file that is no socket is there; remove it")),
+            Err(error) => return Err(error),
+            Ok(found) if std::os::unix::fs::FileTypeExt::is_socket(&found.file_type()) => std::fs::remove_file(path)?,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a file that is no socket is there; remove it")),
         }
         let listener = tokio::net::UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
