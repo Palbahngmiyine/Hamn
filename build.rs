@@ -25,6 +25,12 @@ fn main() {
         println!("cargo:rerun-if-changed=version.txt");
         println!("cargo:rerun-if-env-changed=HAMN_VERSION");
         embed_helper_kit();
+        // The first thread runs whole commands. Windows gives it 1 MiB unless
+        // the program asks for more; macOS and Linux give it 8.
+        if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
+            let is_msvc = env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc";
+            println!("cargo:rustc-link-arg-bins={}", if is_msvc { "/STACK:8388608" } else { "-Wl,--stack,8388608" });
+        }
         return;
     }
     // Nix toolchain wrappers can replace SDKROOT after the CI shell selects it.

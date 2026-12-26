@@ -50,7 +50,10 @@ pub fn run(mode: Mode) -> i32 {
 
 /// The exit code of a mode, 1 after a failure, which is told on standard error.
 pub(super) fn finish(mode: impl Future<Output = Result<i32>>) -> i32 {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+    // A worker runs a whole wake, which takes more of the stack on Windows than
+    // the 2 MiB that a worker has otherwise.
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(8 << 20).enable_all().build();
     let runtime = runtime.expect("async runtime");
     let code = runtime.block_on(mode);
     // Without a wait for a call that still blocks a thread.

@@ -204,8 +204,12 @@ jobs:
       # of the policy compares its answers with those of macOS; that of the
       # modes belongs to the services that only the other systems have. The
       # names in the loop are what a service needs of Windows itself.
+      # A test runs a whole command in a thread with 2 MiB of stack, which a
+      # debug build for Windows exceeds; the program has 8 (build.rs).
       - name: Run the platform layer, service, private file and Windows tests
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/platform-tests.log"
