@@ -193,11 +193,12 @@ boot-kit: $(KIT_TOOL) $(INIT)
 		echo "boot-kit: set KERNEL, MODULES and OUT" >&2; exit 2; }
 	@mkdir -p "$(OUT)"
 	@rm -f "$(OUT)/manifest"
-	@if gzip -t "$(KERNEL)" 2>/dev/null; then \
-		gzip -dc "$(KERNEL)" >"$(OUT)/.unpacked"; \
-	else cp "$(KERNEL)" "$(OUT)/.unpacked"; fi
-	$(KIT_TOOL) "$(OUT)" "$(OUT)/.unpacked" "$(MODULES)" "$(INIT)"; \
-		status=$$?; rm -f "$(OUT)/.unpacked"; exit $$status
+	@set -e; unpacked=$$(mktemp "$(OUT)/.unpacked.XXXXXX"); \
+	trap 'rm -f "$$unpacked"' EXIT; trap 'exit 1' HUP INT TERM; \
+	if gzip -t "$(KERNEL)" 2>/dev/null; then \
+		gzip -dc "$(KERNEL)" >"$$unpacked"; \
+	else cat "$(KERNEL)" >"$$unpacked"; fi; \
+	$(KIT_TOOL) "$(OUT)" "$$unpacked" "$(MODULES)" "$(INIT)"
 
 $(INIT_TEST): tests/test_init.c tests/init_frame_golden.h \
 		$(INIT_PORTABLE_SRCS) $(INIT_HDRS) Makefile
