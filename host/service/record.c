@@ -1071,9 +1071,9 @@ int service_replacement_finish(const char *dir)
     return 0;
 }
 
-/* Whether the version that is stored now, which is not the recorded one, has
- * answered. */
-static int has_answered(const struct service_replacement *replacement)
+/* The config.yaml that is stored now, owned, when it is not the recorded one and
+ * has answered; else NULL. */
+static char *answered_config(const struct service_replacement *replacement)
 {
     static const char *const keys[] = { "version", NULL };
     const char *dir = replacement->previous.dir;
@@ -1082,15 +1082,17 @@ static int has_answered(const struct service_replacement *replacement)
     cJSON *note;
     if (path_in(dir, ANSWERED_FILE, path) != 0 ||
         record_read(path, ANSWERED_CAP, keys, &note, reason) != 1)
-        return 0;
+        return NULL;
     const char *noted = cJSON_GetStringValue(
         cJSON_GetObjectItemCaseSensitive(note, "version"));
     char *config = noted ? present_config(dir, version) : NULL;
-    int answered = config && strcmp(noted, version) == 0 &&
-        strcmp(config, replacement->config) != 0;
-    free(config);
+    if (config && (strcmp(noted, version) != 0 ||
+                   strcmp(config, replacement->config) == 0)) {
+        free(config);
+        config = NULL;
+    }
     cJSON_Delete(note);
-    return answered;
+    return config;
 }
 
 int service_replacement_update(const char *name, int was_stopped, int *advanced,
@@ -1110,13 +1112,10 @@ int service_replacement_update(const char *name, int was_stopped, int *advanced,
         service_replacement_free(&record);
         return refuse(reason, EPERM, "it is not that of this process");
     }
-    char version[SERVICE_VERSION_CAP];
-    const char *dir = record.previous.dir;
-    char *config = advanced && has_answered(&record) ?
-        present_config(dir, version) : NULL;
+    char *config = advanced ? answered_config(&record) : NULL;
     int rc = config || record.was_stopped != was_stopped ?
-        replacement_write(dir, config ? config : record.config, was_stopped,
-                          reason) : 0;
+        replacement_write(record.previous.dir, config ? config : record.config,
+                          was_stopped, reason) : 0;
     int error = errno;
     if (advanced)
         *advanced = rc == 0 && config;
@@ -1129,8 +1128,10 @@ int service_replacement_update(const char *name, int was_stopped, int *advanced,
 /* Whether the process of a replacement has ended and its version answered. */
 static int is_settled(const struct service_replacement *replacement)
 {
-    return !service_process_alive(&replacement->process) &&
-        has_answered(replacement);
+    char *config = service_process_alive(&replacement->process) ? NULL :
+        answered_config(replacement);
+    free(config);
+    return config != NULL;
 }
 
 int service_replacement_settle(const char *name, int registration_held)

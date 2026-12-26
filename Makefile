@@ -248,12 +248,14 @@ $(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
 SERVICE_SETTINGS_SRCS := host/service/definition.c \
 	host/service/definition_parse.c host/service/record.c \
 	host/core/profile.c host/core/yaml_scan.c
+# The test includes it, so that its reads and writes can be made to fail.
+$(SERVICE_RECORD_TEST): SERVICE_INCLUDED_SRCS := host/service/record.c
 $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
 		$(SERVICE_PATTERNS_TEST): $(BUILD)/tests/%: \
 		tests/host/%.c $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
-		$(SERVICE_SETTINGS_SRCS) \
+		$(filter-out $(SERVICE_INCLUDED_SRCS),$(SERVICE_SETTINGS_SRCS)) \
 		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
