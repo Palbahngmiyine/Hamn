@@ -11,7 +11,7 @@
 use super::{
     clock,
     data_owner,
-    engine::{Answer, Container, Engine, Fault, Network, Reach},
+    engine::{Answer, Container, Engine, Fault, Image, Network, Reach},
     policy::{
         addresses::{Subnet, link_local, service_range},
         identity::{LABEL_VOLUME, Number, Object},
@@ -747,7 +747,15 @@ async fn discard(engine: &Engine, service: Service<'_>, keep: &[Spec], left: &mu
     let removing = |fault: Fault| fault.failure("remove the tag of an image");
     let mut kept_tags: Vec<_> = keep.iter().filter_map(|spec| names.image_tag(&spec.image_id)).collect();
     for tag in engine.tags(&names.image_repository()).await.map_err(removing)? {
-        if names.owns_image_tag(&tag) && !kept_tags.contains(&tag) && drop_tag(engine, &tag, &built, left).await? {
+        if !names.owns_image_tag(&tag) || kept_tags.contains(&tag) {
+            continue;
+        }
+        // Anyone can give a tag of this form, and give this one to another image.
+        let there = engine.image(&tag).await.map_err(removing)?;
+        let is_its = |image: Image| image.is_empty_of_hamn || names.image_tag(&image.id).as_ref() == Some(&tag);
+        if !there.is_none_or(is_its) {
+            left.push(format!("the tag {tag} stays: Hamn did not give it to the image that has it"));
+        } else if drop_tag(engine, &tag, &built, left).await? {
             kept_tags.push(tag);
         }
     }

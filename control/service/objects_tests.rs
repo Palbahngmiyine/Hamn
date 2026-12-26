@@ -434,6 +434,45 @@ async fn anonymous_volumes() {
     assert!(web.bench.engine.snapshot().volumes.is_empty() && web.holdings().volume.is_none());
 }
 
+/// Requirement 12.17: a tag that looks like one of Hamn's, and one of Hamn's that
+/// the user gave to another image.
+#[tokio::test]
+async fn a_tag_that_is_not_on_its_image_stays() {
+    let web = Web::new("ob-tag", PLAIN).await;
+    let service = web.service();
+    let names = service.names();
+    let id = web.bench.engine.image("theirs", Image::default());
+    let tags = [format!("{}:release-test-web", names.image_repository()), names.image_tag(&web.bench.app).unwrap()];
+    for tag in &tags {
+        web.engine().tag(&id, tag).await.unwrap();
+    }
+    let mut left = Vec::new();
+    remove_all(web.engine(), web.service(), false, &mut left).await.unwrap();
+    let there = web.bench.engine.snapshot().tags;
+    assert!(tags.iter().all(|tag| there.contains(tag)), "{there:?}");
+    assert!(left.len() == 2 && left.iter().all(|left| left.contains("Hamn did not give it")), "{left:?}");
+}
+
+/// Between the empty image of Hamn and its removal the tag is given to an image of
+/// the user, which has no other name.
+#[tokio::test]
+async fn a_tag_that_moves_on_takes_no_image_with_it() {
+    let web = Web::new("ob-moves", PLAIN).await;
+    let theirs = web.bench.engine.image("theirs", Image { user: "7".into(), ..Image::default() });
+    let tag = web.service().names().image_tag(&web.bench.app).unwrap();
+    web.engine().tag(&web.bench.app, &tag).await.unwrap();
+    web.bench.engine.fail("POST /images/create?fromSrc", 1, When::After, How::Hold);
+    let (left, ()) = tokio::join!(web.engine().drop_tag(&tag, |_| false), async {
+        until("the empty image", async || !web.engine().labelled_images().await.unwrap().is_empty()).await;
+        web.engine().tag(&theirs, &tag).await.unwrap();
+        web.engine().untag("theirs:latest").await.unwrap();
+        web.bench.engine.release();
+    });
+    assert_eq!(left.unwrap(), None);
+    assert_eq!(web.engine().image(&tag).await.unwrap().map(|image| image.id), Some(theirs));
+    assert_eq!(web.engine().labelled_images().await.unwrap(), [], "the empty image stays without a name");
+}
+
 #[tokio::test]
 async fn copy_is_left_alone() {
     let web = Web::new("ob-copy", PLAIN).await;
