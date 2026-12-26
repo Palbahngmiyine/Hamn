@@ -404,7 +404,7 @@ async fn open_address(
 ) -> Result<()> {
     let service = Service { store: &context.store, name: &spec.name };
     // What another one has open stays then.
-    opener.can_open(&spec.name, spec.at_login)?;
+    opener.can_open(service, spec.at_login)?;
     for other in openers.of(service, &context.store) {
         if other.kind() != opener.kind() {
             other.close(service).await?;
