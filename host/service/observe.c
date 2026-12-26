@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "core/lifecycle.h"
 #include "core/log.h"
@@ -245,11 +246,21 @@ static void say(struct sentence *sentence, const char *format, ...)
                                                      room - 1;
 }
 
+/* port is 0 when it is not known any more. */
+static void say_port(struct sentence *sentence, const char *what, unsigned port)
+{
+    if (port)
+        say(sentence, "%s port %u", what, port);
+    else
+        say(sentence, "%s its port", what);
+}
+
 /* A wrong port is the most common mistake, so the open ones are named. */
 static void say_not_ready(struct sentence *sentence,
                           const struct service_outcome *outcome, unsigned port)
 {
-    say(sentence, "waited for port %u, but ", port);
+    say_port(sentence, "waited for", port);
+    say(sentence, ", but ");
     if (outcome->listening_count == 0) {
         say(sentence, "nothing answered there");
         return;
@@ -265,7 +276,7 @@ static void say_result(struct sentence *sentence,
     switch (outcome->reason) {
     case SERVICE_REASON_NONE:
         if (outcome->result == SERVICE_RESULT_READY)
-            say(sentence, "answered on port %u", port);
+            say_port(sentence, "answered on", port);
         else
             say(sentence, "ended without a reason");
         break;
@@ -333,6 +344,18 @@ static const char *reason_word(enum service_reason reason)
     return "none";
 }
 
+/* The result does not say of which definition it is. After a vm apply the port
+ * of the present one need not be the port that was waited for. */
+static int is_defined_after(const char *dir, int64_t time_ms)
+{
+    char path[PROFILE_PATH_CAP + sizeof("/config.yaml")];
+    struct stat status;
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    return lstat(path, &status) == 0 &&
+           (int64_t)status.st_mtimespec.tv_sec * 1000 +
+                   status.st_mtimespec.tv_nsec / 1000000 > time_ms;
+}
+
 static cJSON *result_json(const char *dir, unsigned port, int detailed,
                           int *failed)
 {
@@ -344,7 +367,8 @@ static cJSON *result_json(const char *dir, unsigned port, int detailed,
     if (found < 0)
         return error_object(reason, failed);
     struct sentence sentence = { .length = 0 };
-    say_result(&sentence, &outcome, port);
+    say_result(&sentence, &outcome,
+               is_defined_after(dir, outcome.time_ms) ? 0 : port);
     cJSON *value = cJSON_CreateObject();
     add(value, "result", cJSON_CreateString(result_word(outcome.result)),
         failed);

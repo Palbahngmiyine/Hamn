@@ -35,17 +35,18 @@ static int regular_file_matches(const char *path, const char *expected)
     size_t expected_len = strlen(expected);
     if (expected_len >= 256)
         return 0;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    /* A pipe that somebody put there must not hold the end of a VM. */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return 0;
     struct stat open_sb, path_sb;
     char buf[256];
-    ssize_t n = pread(fd, buf, expected_len + 1, 0);
     int matches = fstat(fd, &open_sb) == 0 && S_ISREG(open_sb.st_mode) &&
                   lstat(path, &path_sb) == 0 && S_ISREG(path_sb.st_mode) &&
                   open_sb.st_dev == path_sb.st_dev &&
                   open_sb.st_ino == path_sb.st_ino &&
-                  n == (ssize_t)expected_len &&
+                  pread(fd, buf, expected_len + 1, 0) ==
+                      (ssize_t)expected_len &&
                   memcmp(buf, expected, expected_len) == 0;
     close(fd);
     return matches;
@@ -185,25 +186,54 @@ static void log_ended(void *context)
     dispatch_group_leave(owner->logs);
 }
 
+/* path as an empty file with no other name, open for writing. Whatever else has
+ * its name, such as a link to a disk, loses only the name: emptying that would
+ * lose a file of the user's. */
+static int open_serial_log(const char *path)
+{
+    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    struct stat sb;
+    int fd = open(path, flags, 0644);
+    if (fd < 0 && errno != ELOOP && errno != ENXIO && errno != EOPNOTSUPP)
+        return -1;
+    if (fd >= 0) {
+        if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_nlink == 1 &&
+            ftruncate(fd, 0) == 0)
+            return fd;
+        close(fd);
+    }
+    return unlink(path) == 0 ? open(path, flags | O_EXCL, 0644) : -1;
+}
+
 int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
                           const char *panic_record, vm_owner_panic_fn on_panic,
                           void *context, char **err)
 {
+    return vm_owner_open_filtered_console(owner, serial_log, NULL, panic_record,
+                                          on_panic, context, err);
+}
+
+int vm_owner_open_filtered_console(struct vm_owner *owner,
+                                   const char *serial_log,
+                                   const struct console_filter *filter,
+                                   const char *panic_record,
+                                   vm_owner_panic_fn on_panic, void *context,
+                                   char **err)
+{
     assert(owner->name);
-    int log_fd = open(serial_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                      0644);
+    int pipe_fds[2] = { -1, -1 };
+    int log_fd = open_serial_log(serial_log);
     if (log_fd < 0)
-        return fail(err, "cannot open serial log %s: %s", serial_log,
-                    strerror(errno));
-    int pipe_fds[2];
-    if (console_pipe(pipe_fds, err) != 0) {
-        close(log_fd);
-        return -1;
-    }
-    if (log_begins(owner, err) != 0) {
-        close(log_fd);
-        close(pipe_fds[0]);
-        close(pipe_fds[1]);
+        fail(err, "cannot open serial log %s: %s", serial_log, strerror(errno));
+    if (log_fd < 0 || console_pipe(pipe_fds, err) != 0 ||
+        log_begins(owner, err) != 0) {
+        for (int i = 0; i < 2; i++)
+            if (pipe_fds[i] >= 0)
+                close(pipe_fds[i]);
+        if (log_fd >= 0)
+            close(log_fd);
+        if (filter && filter->next)
+            filter->free(filter->self);
         return -1;
     }
     owner->panic_record = panic_record;
@@ -211,8 +241,8 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
     owner->on_panic = on_panic;
     atomic_store(&owner->panic_armed, 1);
     /* The relay owns its two descriptors from here on, started or not. */
-    if (console_relay_start(pipe_fds[0], log_fd, owner->name, on_console_panic,
-                            log_ended, owner) != 0) {
+    if (console_relay_start(pipe_fds[0], log_fd, owner->name, filter,
+                            on_console_panic, log_ended, owner) != 0) {
         log_ended(owner);
         close(pipe_fds[1]);
         return fail(err, "cannot relay the guest console to %s", serial_log);
@@ -242,7 +272,7 @@ static void close_service_log(struct vm_owner *owner)
     owner->service_log = NULL;
     if (owner->filter.next)
         owner->filter.free(owner->filter.self);
-    owner->filter = (struct vm_owner_filter){ .self = NULL };
+    owner->filter = (struct console_filter){ .self = NULL };
 }
 
 static void service_output_ended(void *context)
@@ -256,7 +286,7 @@ static void service_output_ended(void *context)
 
 int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
                               const char *previous,
-                              const struct vm_owner_filter *filter, char **err)
+                              const struct console_filter *filter, char **err)
 {
     assert(owner->name && !owner->service_log);
     owner->service_log = capped_log_open(path, previous,

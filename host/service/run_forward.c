@@ -548,6 +548,7 @@ int service_forward_create(const struct service_definition *definition,
             &(struct service_mesh_limits)SERVICE_MESH_LIMITS_DEFAULT,
             &forward->mesh) != 0)
         return -1;
+    service_mesh_hide(forward->mesh, &definition->secrets);
     *out = forward;
     return 0;
 }

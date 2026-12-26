@@ -84,7 +84,8 @@ enum {
  * To them: m value is the new set of bits, s the VM started, e it did not, o
  * it is off, x off with an error, f the answer to F with off, c a connection
  * to port 1024 and 6 to 1026 (the host's end), d and n the connection that was
- * asked for as value is made or refused, b the kernel panics, w the Mac woke.
+ * asked for as value is made or refused, b the kernel panics, with the secret
+ * in its reason for value 1, and for value 2 it ends within that; w the Mac woke.
  *
  * Who sends a descriptor keeps its own copy until it has arrived: macOS shuts
  * down a Unix socket that is only on its way when another one is closed. */
@@ -214,12 +215,15 @@ static void take_command(void *context)
     } else if (message.kind == 'c' || message.kind == '6') {
         int port = message.kind == '6';
         vm->ports[port].incoming(vm->ports[port].context, fd);
+    } else if (message.kind == 'b' && message.value == 2) {
+        assert(dprintf(vm->serial, "Kernel panic - not syncing: lost %.9s",
+                       SECRET) > 0);
     } else if (message.kind == 'b') {
-        static const char text[] =
-            "[    1.0] Kernel panic - not syncing: test panic\n"
-            "[    1.0] ---[ end Kernel panic - not syncing: test panic ]---\n";
-        assert(write(vm->serial, text, sizeof(text) - 1) ==
-               (ssize_t)sizeof(text) - 1);
+        const char *said = message.value ? "lost " SECRET : "test panic";
+        assert(dprintf(vm->serial,
+                       "[    1.0] Kernel panic - not syncing: %s\n"
+                       "[    1.0] ---[ end Kernel panic - not syncing: %s ]---\n",
+                       said, said) > 0);
     } else if (message.kind == 's') {
         vm->events.started(vm->events.context, NULL);
     } else if (message.kind == 'e') {
@@ -252,6 +256,9 @@ vz_vm *fake_vz_vm_create(const vz_vm_spec *spec, vz_state_cb cb, void *ud,
     present->output = fcntl(spec->output_fd, F_DUPFD_CLOEXEC, 3);
     /* A service that prints its secret, and the rest of it at its end. */
     assert(dprintf(present->output, "key=%.9s", SECRET) == 13);
+    /* Root in the guest can print on the console of the kernel too. */
+    assert(dprintf(present->serial, "boot key=%.9s", SECRET) == 18 &&
+           dprintf(present->serial, "%s\n", &SECRET[9]) > 1);
     tell('C', (int)spec->cpus, -1);
     return present;
 }
@@ -1020,6 +1027,7 @@ static void expect_clean(void)
     free(state);
     CHECK(exists("mesh.sock"));
     expect_no_secret("logs/service-run.log");
+    expect_no_secret("logs/serial.log");
     expect_no_secret("service-result.json");
 }
 
@@ -1198,6 +1206,9 @@ static void a_connection_wakes_and_quiet_ends(void)
     expect_outcome(SERVICE_RESULT_READY, SERVICE_REASON_NONE, "", 0);
     char *printed = read_all(at("logs/service.log"));
     CHECK(strcmp(printed, "key=[redacted]\n") == 0);
+    free(printed);
+    printed = read_all(at("logs/serial.log"));
+    CHECK(strcmp(printed, "boot key=[redacted]\n") == 0);
     free(printed);
     CHECK(strcmp(process.seen, "PAICSNDR") == 0 ||
           strcmp(process.seen, "PAICSDNR") == 0);
@@ -1387,6 +1398,45 @@ static void what_is_wrong_on_disk_is_told(void)
                    1);
 }
 
+/* launchd opens the log by its name, whatever is there. */
+static void a_log_that_is_another_file_is_left_alone(void)
+{
+    enum { SIZE = 2 << 20 }; /* more than a log may have */
+    for (int symbolic = 0; symbolic < 2; symbolic++) {
+        struct stat status;
+        begin(symbolic ? "a log that is a link" : "a log with two names");
+        write_text(at("config.yaml"), "cpus: 1\n"); /* which it logs */
+        write_text(at("data.img"), "data");
+        CHECK(truncate(at("data.img"), SIZE) == 0);
+        CHECK((symbolic ? symlink("../data.img", at("logs/service-run.log")) :
+               link(at("data.img"), at("logs/service-run.log"))) == 0);
+        launch(0, DEFAULT_LIMITS);
+        await_exit(0);
+        CHECK(stat(at("data.img"), &status) == 0 && status.st_size == SIZE);
+        char *log = read_all(at("logs/service-run.log"));
+        CHECK(strstr(log, "is not one of a service"));
+        free(log);
+    }
+}
+
+/* Behind a link are the files of somebody else, another service perhaps. */
+static void a_link_in_place_of_the_folder_is_not_followed(void)
+{
+    char token[SERVICE_START_TOKEN_CAP], other[PATH_MAX];
+    begin("a link in place of the folder");
+    CHECK(service_start_request_write(at(""), token) == 0);
+    snprintf(other, sizeof(other), "%s/.hamn/other", home);
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof(folder), "%s/.hamn/web", home);
+    CHECK(rename(folder, other) == 0 && symlink("other", folder) == 0);
+    uint64_t start = awake_ms();
+    launch(0, DEFAULT_LIMITS);
+    await_exit(0);
+    CHECK(awake_ms() - start >= 500); /* SERVICE_RUN_LINGER_MS */
+    CHECK(!process.count && exists("service-start.json") &&
+          !exists("service-result.json"));
+}
+
 static void a_disk_in_use_is_waited_for(void)
 {
     begin("the disk of a killed owner is still open");
@@ -1571,6 +1621,11 @@ static void a_start_that_fails(void)
  * line is said first. */
 static void a_guest_is_not_trusted(void)
 {
+#define FAILED(detail)                                                      \
+    "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"" detail "\"}\n"
+#define TEN "0123456789"
+#define FIFTY TEN TEN TEN TEN TEN
+    enum { AFTER_HELLO, INSTEAD_OF_HELLO, WITH_HELLO };
     static const struct {
         int first;
         const char *line, *detail;
@@ -1586,6 +1641,14 @@ static void a_guest_is_not_trusted(void)
         { 0, NULL, "too long" },
         { 0, "{\"type\":\"failed\",\"stage\":\"mount\",\"detail\":\"no vda\"}\n",
           "(mount): no vda" },
+        /* Before it can have read the configuration. */
+        { WITH_HELLO, "{\"type\":\"hello\",\"protocol\":1}\n"
+          "{\"type\":\"ready\"}\n", "ready at a wrong time" },
+        { AFTER_HELLO, FAILED("no file /" SECRET "/x"),
+          "(exec): no file /[redacted]/x" },
+        /* init cuts its text after 200 bytes, here within the secret. */
+        { AFTER_HELLO, FAILED(FIFTY FIFTY FIFTY TEN TEN TEN TEN " s3cret-va"),
+          TEN " [redacted]" },
         { 0, "", "closed its control connection" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1610,7 +1673,7 @@ static void a_guest_is_not_trusted(void)
         }
         if (cases[i].line && !cases[i].line[0])
             shutdown(control, SHUT_WR);
-        if (cases[i].first) {
+        if (cases[i].first == INSTEAD_OF_HELLO) {
             await('F');
             command('f', 0, -1);
         } else {
@@ -1622,7 +1685,13 @@ static void a_guest_is_not_trusted(void)
         expect_clean();
         expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_GUEST,
                        cases[i].detail, 1);
+        char *log = read_all(at("logs/service-run.log"));
+        CHECK(!strstr(log, "s3cret-va"));
+        free(log);
     }
+#undef FIFTY
+#undef TEN
+#undef FAILED
 }
 
 static void a_running_service_ends(void)
@@ -1663,6 +1732,26 @@ static void a_running_service_ends(void)
     expect_clean();
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC, "test panic",
                    1);
+
+    for (int cut = 0; cut < 2; cut++) {
+        begin(cut ? "the kernel's last line ends within a secret" :
+              "the kernel panics with a secret in its reason");
+        client = request();
+        launch(0, DEFAULT_LIMITS);
+        control = boot_ready();
+        guest = take_dial();
+        command('b', 1 + cut, -1);
+        await('F');
+        CHECK(strcmp(read_to_end(client), "") == 0);
+        command('f', 0, -1);
+        await('R');
+        close(guest);
+        close(control);
+        await_exit(0);
+        expect_clean();
+        expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC,
+                       "panicked: lost [redacted]", 1);
+    }
 
     begin("the VM process crashes");
     client = request();
@@ -1967,7 +2056,13 @@ static void services_connect_to_each_other(void)
     int control = boot(config, sizeof(config));
     CHECK(strstr(config, "\"connects\":[{\"name\":\"db\",\"port\":5432}]"));
 
+    /* The name can be anything that a process in the guest knows. The first
+     * refusal is the one that is logged. */
     int refused = guest_connects('6');
+    say(refused, "{\"connect\":\"" SECRET "\"}\n");
+    expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
+    close(refused);
+    refused = guest_connects('6');
     say(refused, "{\"connect\":\"mail\"}\n");
     expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
     close(refused);
@@ -2167,6 +2262,7 @@ static void lines_of_the_guest(void)
         "", "{}", "[]", "null", "{\"type\":1}", "{\"type\":\"ready\"} x",
         "{\"type\":\"ready\",\"type\":\"ready\"}",
         "{\"type\":\"ready\",\"x\":1}", "{\"type\":\"config\"}",
+        "{\"type\":\"ready\\u0000x\"}", "{\"type\\u0000x\":\"ready\"}",
         "{\"type\":\"hello\"}", "{\"type\":\"hello\",\"protocol\":\"1\"}",
         "{\"type\":\"failed\",\"stage\":\"other\",\"detail\":\"\"}",
         "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"\\u0007\"}",
@@ -2212,6 +2308,11 @@ static void lines_of_the_guest(void)
             CHECK(service_guest_parse(good[i], cut, &connects, &message,
                                       &reason) == -1);
     }
+    static const char escaped[] = "{\"type\":\"failed\",\"stage\":\"exec\","
+                                  "\"detail\":\"\\\\u0041\"}";
+    CHECK(service_guest_parse(escaped, sizeof(escaped) - 1, &connects,
+                              &message, &reason) == 0 &&
+          strcmp(message.detail, "\\u0041") == 0);
     CHECK(service_guest_parse(good[5], strlen(good[5]), &connects, &message,
                               &reason) == 0);
     CHECK(message.refused_count == 2 && message.refused[0].target == 1 &&
@@ -2349,6 +2450,8 @@ static const struct {
     CASE(one_that_never_sleeps_wakes_by_itself),
     CASE(failures_are_told_and_leave_nothing),
     CASE(what_is_wrong_on_disk_is_told),
+    CASE(a_log_that_is_another_file_is_left_alone),
+    CASE(a_link_in_place_of_the_folder_is_not_followed),
     CASE(a_disk_in_use_is_waited_for),
     CASE(the_lock_is_waited_for),
     CASE(a_new_definition_gets_a_new_process),

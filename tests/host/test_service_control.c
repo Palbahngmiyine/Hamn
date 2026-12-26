@@ -5,6 +5,19 @@
  */
 #include "helpers/service_world.h"
 
+/* The commands of this test look at a disk through this one, linked instead of
+ * the system's: with FAKE/no-look nobody can tell what is at a root disk. */
+int lstat(const char *path, struct stat *status)
+{
+    const char *name = strrchr(path, '/');
+    if (name && strncmp(name, "/root-", 6) == 0 &&
+        access(at("no-look"), F_OK) == 0) {
+        errno = EIO;
+        return -1;
+    }
+    return fstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW);
+}
+
 static int run_uninstall(const char *unused)
 {
     (void)unused;
@@ -855,6 +868,31 @@ static void a_change_copies_the_root_disk_and_a_new_image_does_not(void)
             strstr(text_of(at("swept")), "web b root-"));
 }
 
+/* A new one in its place would lose what the service wrote. */
+static void a_root_disk_that_cannot_be_looked_at_is_not_replaced(void)
+{
+    char before[PATH_MAX], config[8192];
+    apply("web", SLEEPS);
+    put(root_disk("web"), "written by the service");
+    snprintf(before, sizeof(before), "%s", root_disk("web"));
+    snprintf(config, sizeof(config), "%s", text_of(HAMN("web/config.yaml")));
+    write_definition("web", SLEEPS "  env: {A: b}\n");
+    put(at("no-look"), "");
+    EXPECT(run_apply, "web", FAILED, "cannot look at the root disk");
+    unlink(at("no-look"));
+    REQUIRE(strcmp(text_of(HAMN("web/config.yaml")), config) == 0 &&
+            strcmp(text_of(before), "written by the service") == 0 &&
+            root_disks("web") == 1);
+    EXPECT(run_apply, "web", OK, NULL);
+    REQUIRE(strcmp(text_of(root_disk("web")), "written by the service") == 0);
+    /* The disk of the version to go back to, which only the record names. */
+    EXPECT(run_begin_replacement, "web", OK, NULL);
+    apply("web", SLEEPS "  image: {profile: docker, reference: other}\n");
+    put(HAMN("web/service-replacement.json"), "{");
+    write_definition("web", SLEEPS "  env: {A: b}\n");
+    EXPECT(run_apply, "web", FAILED, "replacement record");
+}
+
 static void a_service_that_ran_during_the_copy_is_not_replaced(void)
 {
     char config[8192];
@@ -1198,6 +1236,7 @@ static const struct world_case cases[] = {
     CASE(a_purge_waits_for_no_other_change),
     CASE(a_reset_changes_only_the_root_disk),
     CASE(a_change_copies_the_root_disk_and_a_new_image_does_not),
+    CASE(a_root_disk_that_cannot_be_looked_at_is_not_replaced),
     CASE(a_service_that_ran_during_the_copy_is_not_replaced),
     CASE(images_that_cannot_be_used_change_nothing),
     CASE(folders_that_would_be_lost_are_a_warning),

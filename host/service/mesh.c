@@ -18,6 +18,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "service/launchd.h"
+#include "service/redact.h"
 
 #define EVENTS_PER_TURN 64
 #define LOG_PAUSE_MS 10000
@@ -88,6 +89,7 @@ struct connection {
 struct service_mesh {
     char name[PROFILE_NAME_CAP];
     struct service_list connects;
+    const struct service_map *secrets; /* or NULL; of the owner */
     struct target *targets; /* one for each of connects */
     unsigned *open;         /* the same, for service_mesh_decide */
     dispatch_queue_t queue;
@@ -379,6 +381,15 @@ static int connect_target(const struct target *target)
     return -1;
 }
 
+static int has_secret(const struct service_mesh *mesh, const char *name)
+{
+    char marks[PROFILE_NAME_CAP] = { 0 };
+    if (!mesh->secrets)
+        return 0;
+    service_redact_mark(name, strlen(name), &mesh->secrets, 1, marks);
+    return memchr(marks, 1, sizeof(marks)) != NULL;
+}
+
 static void take_guest_line(struct service_mesh *mesh, struct connection *c)
 {
     enum service_relay_reason reason;
@@ -395,6 +406,8 @@ static void take_guest_line(struct service_mesh *mesh, struct connection *c)
             c->target = &mesh->targets[i];
     if (c->target)
         c->target->total++;
+    else if (has_secret(mesh, c->name))
+        c->name[0] = '\0';
     if (index < 0) {
         fail(mesh, c, reason, c->target
                  ? "too many connections to it are open"
@@ -724,6 +737,12 @@ static void adopt(struct service_mesh *mesh, int fd, int outgoing)
     mesh->held += (unsigned)outgoing;
     pthread_mutex_unlock(&mesh->lock);
     wake(mesh); /* for the deadline */
+}
+
+void service_mesh_hide(struct service_mesh *mesh,
+                       const struct service_map *secrets)
+{
+    mesh->secrets = secrets;
 }
 
 void service_mesh_outgoing(struct service_mesh *mesh, int fd, unsigned others)
