@@ -162,6 +162,23 @@ where
     list_after_failure(failure, quiet)
 }
 
+/// Turns the distribution off, and gives its row. It is looked at now, since its
+/// services can have turned it on while they were told to stop. What the row
+/// says is what the last list said.
+pub async fn stop(
+    name: &str,
+    mut list: impl AsyncFnMut() -> Result<Vec<Distro>>,
+    terminate: impl AsyncFnOnce() -> Result<()>,
+) -> Result<Value> {
+    let distros = list().await?;
+    let distro = find(&distros, name)?;
+    if distro.stopped() {
+        return Ok(distro.row());
+    }
+    terminate().await?;
+    Ok(find(&list().await?, name)?.row())
+}
+
 /// Whether `run` stopped at the deadline or on cancel (`windows::interrupted`)
 /// rather than failing to run `wsl.exe`.
 fn interrupted(failure: &Failure) -> bool {
@@ -817,6 +834,21 @@ mod tests {
         // A holder still running keeps the interruption as it was.
         let error = start_interrupted(DOTTED, None, deadline());
         assert_eq!((error.code, error.message), (deadline().code, deadline().message));
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_a_distribution_that_its_services_turned_on() {
+        for (state, asked) in [("Running", true), ("Exporting", true), ("Stopped", false)] {
+            let terminated = std::cell::Cell::new(false);
+            let list = async || Ok(dotted(if terminated.get() { "Stopped" } else { state }));
+            let row = stop(DOTTED, list, async || Ok(terminated.set(true))).await.unwrap();
+            assert_eq!((row["state"].as_str(), terminated.get()), (Some("stopped"), asked), "{state}");
+        }
+        // Another program turned it on again: the row does not say that it is off.
+        let row = stop(DOTTED, async || Ok(dotted("Running")), async || Ok(())).await.unwrap();
+        assert_eq!(row["state"], "running");
+        let failure = || Failure::new("platformUnavailable", "no");
+        assert!(stop(DOTTED, async || Ok(dotted("Running")), async || Err(failure())).await.is_err());
     }
 
     // The `34fc644` review's three findings.
