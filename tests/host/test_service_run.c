@@ -1395,6 +1395,27 @@ static void what_is_wrong_on_disk_is_told(void)
                    1);
 }
 
+/* launchd opens the log by its name, whatever is there. */
+static void a_log_that_is_another_file_is_left_alone(void)
+{
+    enum { SIZE = 2 << 20 }; /* more than a log may have */
+    for (int symbolic = 0; symbolic < 2; symbolic++) {
+        struct stat status;
+        begin(symbolic ? "a log that is a link" : "a log with two names");
+        write_text(at("config.yaml"), "cpus: 1\n"); /* which it logs */
+        write_text(at("data.img"), "data");
+        CHECK(truncate(at("data.img"), SIZE) == 0);
+        CHECK((symbolic ? symlink("../data.img", at("logs/service-run.log")) :
+               link(at("data.img"), at("logs/service-run.log"))) == 0);
+        launch(0, DEFAULT_LIMITS);
+        await_exit(0);
+        CHECK(stat(at("data.img"), &status) == 0 && status.st_size == SIZE);
+        char *log = read_all(at("logs/service-run.log"));
+        CHECK(strstr(log, "is not one of a service"));
+        free(log);
+    }
+}
+
 static void a_disk_in_use_is_waited_for(void)
 {
     begin("the disk of a killed owner is still open");
@@ -2405,6 +2426,7 @@ static const struct {
     CASE(one_that_never_sleeps_wakes_by_itself),
     CASE(failures_are_told_and_leave_nothing),
     CASE(what_is_wrong_on_disk_is_told),
+    CASE(a_log_that_is_another_file_is_left_alone),
     CASE(a_disk_in_use_is_waited_for),
     CASE(the_lock_is_waited_for),
     CASE(a_new_definition_gets_a_new_process),
