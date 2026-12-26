@@ -451,14 +451,19 @@ async fn another_kernel_has_its_own_memory() {
     let bench = far_and_db("m-kernel", &second).await;
     has(&bench.engine, HERE, 128);
     total(&bench.engine, 128);
-    assert!(asked(&bench, "db").await.unwrap().is_ok());
-    second.off(false);
-    assert!(asked(&bench, "db").await.unwrap().is_ok());
-    second.on();
+    assert_eq!(asked(&bench, "db").await.unwrap(), Ok(()));
     // Which kernel it is was not recorded: it may be this one.
-    bench.store.service("far").unwrap().remove(Record::On).unwrap();
-    let refusal = asked(&bench, "db").await.unwrap().unwrap_err();
+    let far = bench.store.service("far").unwrap();
+    let on = far.read::<On>(Record::On).unwrap().unwrap();
+    far.remove(Record::On).unwrap();
+    let Err(refusal) = asked(&bench, "db").await.unwrap() else {
+        panic!("far was not counted: {:?} after {:?}", second.snapshot().containers, second.requests())
+    };
     assert_eq!(refusal["runningProfiles"], json!([row("far", 128, true)]));
+    far.write(Record::On, &on).unwrap();
+    // Last: the run of far, which has lost its engine, ends far once it is back.
+    second.off(false);
+    assert_eq!(asked(&bench, "db").await.unwrap(), Ok(()));
 }
 
 /// The engine lists `web`, which then goes to sleep.
