@@ -89,6 +89,10 @@ impl Bench {
     fn service(&self) -> Service<'_> {
         self.home.store.service("web").unwrap()
     }
+    async fn site(&self) -> Site {
+        let described = self.engine.describe().await.unwrap();
+        Site { engine: self.engine.clone(), described, helper: self.helper.clone(), kernel: self.kernel().await }
+    }
     fn name(&self) -> String {
         self.service().names().name(&Object::ProbeReader)
     }
@@ -545,7 +549,8 @@ async fn an_engine_that_was_started_again_starts_nothing() {
 #[tokio::test]
 async fn loopback_is_reached_only_when_a_connection_comes_here() {
     let bench = Bench::new("loopback").await;
-    let ask = async || reaches_loopback(&bench.engine, bench.service(), &bench.helper).await.unwrap();
+    let site = bench.site().await;
+    let ask = async || reaches_loopback(&site, bench.service()).await.unwrap();
     let sent = || bench.fake.create_bodies().iter().filter(|body| body["Cmd"][0] == "send").count();
     assert!(!ask().await && sent() == 0, "no address could lead here");
     bench.fake.rootless(false);
@@ -555,6 +560,68 @@ async fn loopback_is_reached_only_when_a_connection_comes_here() {
     // Another program has the port at that address.
     bench.fake.says("send", "ready 172.17.0.2:40000\nresult connected\n", Some(0));
     assert!(!ask().await && bench.is_empty());
+}
+
+/// RootlessKit was given another network (`--cidr`).
+#[tokio::test]
+async fn the_loopback_is_found_behind_any_network_of_a_rootless_engine() {
+    let bench = Bench::new("cidr").await;
+    bench.network().await;
+    let targets = || -> Vec<String> {
+        let sent = bench.fake.create_bodies().into_iter().filter(|body| body["Cmd"][0] == "send");
+        let target = |body: serde_json::Value| body["Cmd"][1].as_str().unwrap().split_once(':').unwrap().0.to_owned();
+        sent.map(target).collect()
+    };
+    let ask = async || reaches_loopback(&bench.site().await, bench.service()).await;
+    bench.fake.rootless_in(Ipv4Addr::new(10, 0, 3, 0), true);
+    assert!(!ask().await.unwrap() && targets().is_empty(), "it does not say that it is rootless");
+    bench.fake.info("SecurityOptions", serde_json::json!(["name=rootless"]));
+    assert!(ask().await.unwrap());
+    // Not the networks of the engine itself.
+    assert_eq!(targets(), ["10.0.3.2"]);
+    bench.fake.rootless_in(Ipv4Addr::new(10, 0, 3, 0), false);
+    assert!(!ask().await.unwrap() && bench.is_empty());
+
+    // Several, of which one leads here.
+    bench.fake.rootless_in(Ipv4Addr::new(10, 0, 3, 0), true);
+    let routes = ["10.0.5.0/24", "10.0.4.0/24", "10.0.3.0/24", "10.0.6.0/24"].map(|route| format!("route {route}\n"));
+    bench.fake.says("routes", &format!("{}end\n", routes[..3].concat()), Some(0));
+    assert!(ask().await.unwrap() && bench.is_empty());
+    assert_eq!(targets().len(), 5);
+    // One more than are tried: what was not tried is not known.
+    bench.fake.says("routes", &format!("{}end\n", routes.concat()), Some(0));
+    assert!(ask().await.unwrap());
+    bench.fake.rootless_in(Ipv4Addr::new(10, 0, 3, 0), false);
+    let failure = ask().await.unwrap_err();
+    assert!(failure.message.contains("4 networks, and only 3 were tried"), "{}", failure.message);
+    assert!(targets().len() == 11 && bench.is_empty());
+
+    // At once: the time is that of one.
+    bench.fake.says("send", "", None);
+    let site = bench.site().await;
+    tokio::select! {
+        done = reaches_loopback(&site, bench.service()) => panic!("nobody answered: {done:?}"),
+        _ = bench::until("three senders", async || bench.fake.snapshot().containers.len() == 3) => {}
+    }
+    bench.engine.making.close();
+    tokio::time::timeout(Duration::from_secs(5), bench.engine.making.wait()).await.unwrap();
+    assert!(bench.is_empty());
+}
+
+#[test]
+fn a_gateway_is_the_second_address_of_a_network_that_is_not_the_engines() {
+    let of = |routes: &[&str]| routes.iter().map(|route| Subnet::parse(route).unwrap()).collect::<Vec<_>>();
+    let all = of(&["0.0.0.0/0", "0.0.0.0/1", "127.0.0.0/8", "127.0.0.1/32", "10.7.0.0/16", "10.7.0.100/32", "10.9.0.0/31",
+        "172.17.0.0/16", "172.17.0.1/32", "10.7.0.0/16", "10.0.2.0/24", "10.8.0.4/30"]);
+    let own = of(&["172.17.0.0/16"]);
+    let found = |routes: &[Subnet], own: Option<&[Subnet]>| -> Vec<_> {
+        gateways(routes, own).iter().map(Ipv4Addr::to_string).collect()
+    };
+    assert_eq!(found(&all, Some(&own)), ["10.0.2.2", "10.7.0.2", "10.8.0.6"]);
+    assert_eq!(found(&all, None), ["10.0.2.2"]);
+    assert_eq!(found(&of(&["10.7.0.0/16"]), None), [""; 0]);
+    // The usual one is tried whatever has it, as with an engine of any other kind.
+    assert_eq!(found(&of(&["10.0.2.0/24"]), Some(&of(&["10.0.2.0/24"]))), ["10.0.2.2"]);
 }
 
 /// Who asked is dropped at any request, as when a wake is given up: what the

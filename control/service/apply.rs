@@ -932,10 +932,10 @@ impl Work<'_> {
                 "the Docker Engine does not run on the kernel of this computer, but in a VM or on another one; its memory is what counts".into(),
             );
         }
-        match probe::reaches_loopback(&site.engine, service, &site.helper).await {
+        match probe::reaches_loopback(site, service).await {
             Ok(false) => {}
             Ok(true) => warnings.push(
-                "containers of this Docker Engine reach programs that listen on 127.0.0.1 of this computer, and so does this service".into(),
+                "containers of this Docker Engine reach programs that listen on 127.0.0.1 of this computer, and so does this service: connects in its definition does not prevent that".into(),
             ),
             Err(failure) => warnings.push(format!(
                 "whether the service reaches programs on 127.0.0.1 of this computer is not known: {}", failure.message

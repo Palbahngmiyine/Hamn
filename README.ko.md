@@ -229,7 +229,9 @@ macOS와 다른 점:
   없는지 확인합니다. 서비스를 등록할 때와, 엔진이나 엔진의 기본 네트워크가 바뀌거나
   재부팅한 뒤에 확인하며, 약 5초가 걸립니다. 확인에 실패하면 서비스를 등록하지 않거나
   시작하지 않습니다. 이 컴퓨터의 프로그램은 `listen`이 없어도 컨테이너의 IP 주소로 연결할 수
-  있습니다.
+  있습니다. rootless 엔진의 컨테이너가 이 컴퓨터의 `127.0.0.1`에 연결할 수 있으면, 서비스는
+  `connects`에 없는 다른 서비스의 `listen` 주소에도 연결할 수 있습니다. 이때는
+  `vm apply`가 경고합니다.
 - 데이터 볼륨 밖의 파일은 컨테이너에 있습니다. 이미지, `rootGiB`, `env`, `secretEnv`,
   `command`, `args`, `connects`, `data`의 위치가 바뀌면 사라집니다. `vm reset`,
   `vm delete`, `docker container prune`, `docker system prune`을 실행해도 사라집니다.

@@ -250,7 +250,9 @@ What is different from macOS:
   about 5 seconds. If the check fails, the service is not registered or does not
   start. Programs on
   this computer can reach the container by its IP address, also without
-  `listen`.
+  `listen`. If the containers of a rootless engine reach `127.0.0.1` of this
+  computer, a service also reaches the `listen` address of another one that is
+  not in its `connects`; `vm apply` warns of that.
 - The files outside the data volume are in the container. They are lost when the
   image, `rootGiB`, `env`, `secretEnv`, `command`, `args`, `connects` or the
   place of `data` changes, and with `vm reset`, `vm delete`,
