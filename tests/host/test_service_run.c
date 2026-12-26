@@ -2011,7 +2011,13 @@ static void services_connect_to_each_other(void)
     int control = boot(config, sizeof(config));
     CHECK(strstr(config, "\"connects\":[{\"name\":\"db\",\"port\":5432}]"));
 
+    /* The name can be anything that a process in the guest knows. The first
+     * refusal is the one that is logged. */
     int refused = guest_connects('6');
+    say(refused, "{\"connect\":\"" SECRET "\"}\n");
+    expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
+    close(refused);
+    refused = guest_connects('6');
     say(refused, "{\"connect\":\"mail\"}\n");
     expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
     close(refused);

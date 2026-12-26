@@ -145,9 +145,15 @@ int service_mesh_create(const char *name, const struct service_list *connects,
  * fd is always read. Bytes before the answer are against the protocol, and
  * they, or the end of fd, give the request up at once and free the target.
  * What is refused or fails is logged with the target's name and the reason, at
- * most one line in 10 s for each target.
+ * most one line in 10 s for each target. A name that is not in connects can be
+ * anything, and is left out when it has a value of service_mesh_hide in it.
  */
 void service_mesh_outgoing(struct service_mesh *mesh, int fd, unsigned others);
+
+/* The secrets that the guest knows; without a call, none. Before the first
+ * connection; they must outlive mesh. */
+void service_mesh_hide(struct service_mesh *mesh,
+                       const struct service_map *secrets);
 
 /* The connects of service_mesh_create, as long as mesh itself. */
 const struct service_list *service_mesh_connects(
