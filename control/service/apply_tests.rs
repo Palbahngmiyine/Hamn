@@ -1688,6 +1688,10 @@ async fn started_targets_are_told_when_there_are_some() {
     bench.add("db", &bench.app, "").await;
     let answer = started(&bench, &open_file(free_address(), "  connects: [db]\n")).await.unwrap();
     assert_eq!(answer["startedTargets"], json!([{"name": "db", "result": "ready", "message": null}]));
+    let address = free_address();
+    started(&bench, &open_file(address, "  connects: [db]\n")).await.unwrap();
+    let told = looked(&bench, &open_file(address, "  connects: [db]\n  env: {A: b}\n")).await.unwrap();
+    says(&warnings(&told), &["answers again, and longer when a service of connects has to start first"]);
 }
 
 /// Once, and only when there is something that an earlier version can miss.
