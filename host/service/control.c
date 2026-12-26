@@ -744,6 +744,16 @@ int service_control_count(void)
     return count;
 }
 
+/* Whether the folder that name leads to is that of a service in another case,
+ * which has the same lock and comes under its own name. */
+static int is_other_spelling(const char *name)
+{
+    struct profile handle;
+    char reason[SERVICE_REASON_CAP];
+    return service_locate(name, &handle) == 0 &&
+        service_name_spelled(name, handle.dir, reason) != 0 && errno == EEXIST;
+}
+
 int service_control_end_all(struct service_list *ended)
 {
     struct service_registration_lock registration;
@@ -759,7 +769,7 @@ int service_control_end_all(struct service_list *ended)
         const char *name = names.items[i];
         struct profile handle;
         struct vm_lifecycle_lock lock;
-        if (!service_control_applies(name)) {
+        if (!service_control_applies(name) || is_other_spelling(name)) {
             if (unregister_name(name) != 0)
                 rc = failed();
             continue;

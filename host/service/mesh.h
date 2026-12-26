@@ -150,8 +150,9 @@ int service_mesh_create(const char *name, const struct service_list *connects,
  */
 void service_mesh_outgoing(struct service_mesh *mesh, int fd, unsigned others);
 
-/* The secrets that the guest knows; without a call, none. Before the first
- * connection; they must outlive mesh. */
+/* Secrets that the guest can know; without a call, none. At most twice, for
+ * those of two versions, and before the first connection; they must outlive
+ * mesh. */
 void service_mesh_hide(struct service_mesh *mesh,
                        const struct service_map *secrets);
 

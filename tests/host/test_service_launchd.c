@@ -451,6 +451,12 @@ static void an_unregistration_removes_nothing_behind_a_link(void)
     write_text(fake("registered"), "");
     assert(service_job_unregister(&job) == 0);
     assert(!exists(fake("registered")) && exists(list));
+    /* Nor does a file in its place keep the registration alive. */
+    assert(unlink(dir) == 0);
+    write_text(dir, "");
+    write_text(fake("registered"), "");
+    assert(service_job_unregister(&job) == 0);
+    assert(!exists(fake("registered")) && exists(dir));
 }
 
 static void a_registration_replaces_what_is_left(void)

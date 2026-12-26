@@ -168,6 +168,7 @@ static int console_pipe(int fds[2], char **err)
         close(fds[0]);
     if (fds[1] >= 0)
         close(fds[1]);
+    fds[0] = fds[1] = -1; /* the caller closes what is open */
     return rc;
 }
 

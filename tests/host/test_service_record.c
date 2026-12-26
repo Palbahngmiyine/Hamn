@@ -23,7 +23,7 @@
 #include "util/fs.h"
 
 /* The nth call from the module, counted from now, fails; none while 0. */
-static struct { int read_config, write_file; } fails;
+static struct { int read_config, write_file, look; } fails;
 
 static int faulty_config_read(const struct profile *profile, char **text,
                               size_t *length, char *why)
@@ -45,9 +45,20 @@ static int faulty_write(const char *path, const char *data, size_t length,
     return fs_write_file_atomic(path, data, length, mode);
 }
 
+static int faulty_look(const char *path, struct stat *status)
+{
+    if (fails.look && --fails.look == 0) {
+        errno = EIO;
+        return -1;
+    }
+    return lstat(path, status);
+}
+
+#define lstat faulty_look
 #define profile_config_read faulty_config_read
 #define fs_write_file_atomic faulty_write
 #include "../../host/service/record.c"
+#undef lstat
 #undef profile_config_read
 #undef fs_write_file_atomic
 
@@ -1052,6 +1063,12 @@ static void a_version_that_answered_ends_the_replacement(void)
     fails.write_file = 1;
     it_ended(SERVICE_RESULT_READY);
     REQUIRE(fails.write_file == 0 && read_result() == 1);
+    REQUIRE(service_replacement_settle("web", 0) == 1);
+    /* Nor is a replacement that cannot be looked for no replacement. */
+    a_replacement_is_left("root-second.img");
+    fails.look = 1;
+    it_ended(SERVICE_RESULT_READY);
+    REQUIRE(fails.look == 0 && exists(ANSWERED));
     REQUIRE(service_replacement_settle("web", 0) == 1);
     REQUIRE(unlink(in_hamn(RESULT)) == 0 && unlink(in_hamn(CONFIG)) == 0);
 }

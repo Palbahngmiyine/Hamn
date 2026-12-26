@@ -241,6 +241,13 @@ void service_redactor_end(struct service_redactor *redactor,
     take(redactor, redactor->used, write, context);
 }
 
+void service_redactor_end_cut(struct service_redactor *redactor,
+                              service_redacted_fn write, void *context)
+{
+    memset(redactor->marks, 1, redactor->used);
+    service_redactor_end(redactor, write, context);
+}
+
 void service_redactor_ascii(struct service_redactor *redactor)
 {
     for (size_t i = 0; i < redactor->copied; i++)
@@ -268,9 +275,8 @@ void service_redactor_text(struct service_redactor *redactor, const char *text,
 {
     struct shown shown = { out, 0, cap };
     service_redactor_next(redactor, text, strlen(text), show, &shown);
-    if (was_cut)
-        memset(redactor->marks, 1, redactor->used);
-    service_redactor_end(redactor, show, &shown);
+    (was_cut ? service_redactor_end_cut : service_redactor_end)(redactor, show,
+                                                                &shown);
     redactor->within = 0;
     out[shown.length] = '\0';
 }

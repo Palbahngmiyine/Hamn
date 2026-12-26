@@ -12,6 +12,7 @@
 
 #include "core/log.h"
 #include "service/mesh.h"
+#include "service/record.h"
 #include "service/relay.h"
 
 /* Connections taken from one backlog before the main queue does something
@@ -55,6 +56,7 @@ struct service_forward {
     int paused;
     struct service_relay *relay;
     struct service_mesh *mesh;
+    struct service_replacement replaced; /* for its secrets */
     struct service_relay_meter address; /* connections to the listen address */
     vz_vm *vm;                          /* NULL while none takes connections */
     struct client *clients;             /* by deadline */
@@ -519,6 +521,7 @@ int service_forward_create(const struct service_definition *definition,
 {
     /* Nothing is undone after a failure: the process ends then. */
     struct service_forward *forward = calloc(1, sizeof(*forward));
+    char reason[SERVICE_REASON_CAP];
     *out = NULL;
     if (!forward)
         return -1;
@@ -549,6 +552,10 @@ int service_forward_create(const struct service_definition *definition,
             &forward->mesh) != 0)
         return -1;
     service_mesh_hide(forward->mesh, &definition->secrets);
+    /* What the version before left on the data disk can come up here too. */
+    if (service_replacement_read(definition->name, &forward->replaced,
+                                 reason) == 1)
+        service_mesh_hide(forward->mesh, &forward->replaced.previous.secrets);
     *out = forward;
     return 0;
 }

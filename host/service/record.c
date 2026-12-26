@@ -492,8 +492,10 @@ static int note_answer(const char *dir)
 {
     char path[PROFILE_PATH_CAP], version[SERVICE_VERSION_CAP];
     struct stat status;
-    if (path_in(dir, REPLACEMENT_FILE, path) != 0 || lstat(path, &status) != 0)
-        return 0;
+    if (path_in(dir, REPLACEMENT_FILE, path) != 0)
+        return -1;
+    if (lstat(path, &status) != 0)
+        return errno == ENOENT ? 0 : -1;
     char *config = present_config(dir, version);
     cJSON *value = config ? cJSON_CreateObject() : NULL;
     if (value && !cJSON_AddStringToObject(value, "version", version)) {

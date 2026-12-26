@@ -845,9 +845,11 @@ static void report_target(struct service_start_report *report,
     logmsg("service %s: %s", name, result);
 }
 
-/* Refusals and failures of a target are reported and go no further. */
-static int open_target(const char *name, unsigned services,
-                       struct service_start_report *report)
+/* Refusals and failures of a target are reported and go no further. One whose
+ * connects are not those of set any more would be opened without its own
+ * targets. */
+static int open_target(const struct service_set *set, const char *name,
+                       unsigned services, struct service_start_report *report)
 {
     static const char *const results[] = {
         [OPEN_UNCHANGED] = "unchanged",
@@ -857,7 +859,11 @@ static int open_target(const char *name, unsigned services,
     enum opened how;
     struct service_outcome failed = { 0 };
     int stopped;
-    int rc = open_service(name, TO_CONNECT, services, NULL, NULL, &how,
+    const struct service_list *connects = NULL;
+    for (size_t i = 0; i < set->count; i++)
+        if (strcmp(set->entries[i].name, name) == 0)
+            connects = &set->entries[i].definition.connects;
+    int rc = open_service(name, TO_CONNECT, services, connects, NULL, &how,
                           &failed, &stopped, NULL);
     service_outcome_free(&failed);
     if (rc == CANCELLED)
@@ -922,7 +928,7 @@ int service_control_start(const char *name, struct service_wishes *wishes,
                           struct service_start_report *report)
 {
     struct service_definition definition;
-    struct service_set set;
+    struct service_set set = { 0 };
     struct service_list targets = { 0 };
     char reason[SERVICE_REASON_CAP];
     int rc = FAILED;
@@ -937,11 +943,10 @@ int service_control_start(const char *name, struct service_wishes *wishes,
             warn(report, "the services that %s connects to were not opened: %s",
                  name, reason);
         warn_of_memory(&set, &definition, &targets, report);
-        service_set_free(&set);
     }
     rc = OK;
     for (size_t i = 0; rc == OK && i < targets.count; i++)
-        rc = open_target(targets.items[i], (unsigned)i + 1, report);
+        rc = open_target(&set, targets.items[i], (unsigned)i + 1, report);
     if (rc == OK) {
         enum opened how;
         struct opened_version opened;
@@ -961,6 +966,7 @@ int service_control_start(const char *name, struct service_wishes *wishes,
         }
     }
     service_list_free(&targets);
+    service_set_free(&set);
 out:
     service_definition_free(&definition);
     return rc;
