@@ -65,7 +65,8 @@ pub struct Prepared {
     /// Under what other containers were seen to be kept out of its network.
     pub isolation: Passed,
     /// What no output of it may show (`build_text::patterns`), of the definition that
-    /// `spec` is from: that of the file can be gone or another one by then.
+    /// `spec` is from: that of the file can be gone or another one by then. While it
+    /// replaces a version, also of that one, whose values its data can have.
     pub secrets: Vec<Vec<u8>>,
 }
 
@@ -175,7 +176,8 @@ fn image(architecture: helper_kit::Architecture) -> Result<HelperImage> {
 pub async fn prepare(context: &Context) -> Result<Prepared> {
     let service = context.service();
     let (definition, spec) = stored(service)?.ok_or_else(|| Failure::new("notFound", "not registered"))?;
-    let secrets = patterns(spec::secrets(&definition));
+    let mut secrets = patterns(spec::secrets(&definition));
+    secrets.extend(switch::secrets_of(service));
     drop(definition);
     clean(context, GRACE, Duration::from_secs(40), Probes::Remove).await?;
     // `site` starts a distribution on Windows, so the first look at the memory

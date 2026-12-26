@@ -1214,6 +1214,38 @@ static void a_connection_wakes_and_quiet_ends(void)
           strcmp(process.seen, "PAICSDNR") == 0);
 }
 
+/* A new version can print what the one before has left on the data disk. */
+static void the_secrets_of_the_version_before_are_hidden(void)
+{
+    char reason[SERVICE_REASON_CAP];
+    begin("the replaced version had another secret");
+    char *config = read_all(at("config.yaml"));
+    char *secret = strstr(config, SECRET);
+    CHECK(secret);
+    size_t before = (size_t)(secret - config);
+    char *previous = malloc(strlen(config) + 1);
+    CHECK(previous);
+    sprintf(previous, "%.*skey%s", (int)before, config,
+            secret + strlen(SECRET));
+    write_text(at("config.yaml"), previous);
+    CHECK(service_replacement_begin("web", 1, reason) == 0);
+    write_text(at("config.yaml"), config);
+    free(previous);
+    free(config);
+    int client = request();
+    launch(0, DEFAULT_LIMITS);
+    int control = boot_ready();
+    serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nhello");
+    power_off(control);
+    await_exit(0);
+    char *printed = read_all(at("logs/service.log"));
+    CHECK(strcmp(printed, "[redacted]=[redacted]\n") == 0);
+    free(printed);
+    printed = read_all(at("logs/serial.log"));
+    CHECK(strcmp(printed, "boot [redacted]=[redacted]\n") == 0);
+    free(printed);
+}
+
 static void define_other(const char *name, const char *extra);
 
 static void a_connection_during_the_sleep(enum caller caller)
@@ -2445,6 +2477,7 @@ static const struct {
     CASE(configurations),
     CASE(a_process_without_work_ends),
     CASE(a_connection_wakes_and_quiet_ends),
+    CASE(the_secrets_of_the_version_before_are_hidden),
     CASE(a_connection_during_the_sleep_is_not_lost),
     CASE(a_service_that_connects_during_the_sleep_is_not_lost),
     CASE(one_that_never_sleeps_wakes_by_itself),

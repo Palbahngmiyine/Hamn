@@ -403,6 +403,25 @@ async fn the_log_hides_the_secrets_of_the_version_that_runs() {
     assert_eq!(lines(), ["key [redacted]"]);
 }
 
+/// A new version can print what the one before has left in the data volume, and
+/// after its answer nothing names the old value any more.
+#[tokio::test]
+async fn the_log_hides_the_secrets_of_the_version_before_too() {
+    let bench = Bench::new("d-before").await;
+    bench.engine.app(App { prints: b"was hunter1, is hunter2\n".to_vec(), ..App::default() });
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let previous_config = service.config().unwrap().unwrap().replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+    let previous_config = previous_config.replace("  rootDisk", "  secrets: {KEY: hunter1}\n  rootDisk");
+    let left = Replacement { schema_version: 1, previous_config, was_stopped: false };
+    service.write(Record::Replacement, &left).unwrap();
+    let (_, waiting) = attaching(&bench, web).await;
+    assert!(waiting.await.unwrap());
+    let lines = || output::tail(&service.dir().join("logs"), 50, &[]).unwrap().0;
+    until("its line", async || !lines().is_empty()).await;
+    assert_eq!(lines(), ["was [redacted], is [redacted]"]);
+}
+
 /// The same for what the engine says, and one that cannot be read.
 #[tokio::test]
 async fn the_outcome_hides_the_secrets_of_the_version_that_ran() {
