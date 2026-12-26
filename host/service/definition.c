@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -258,10 +259,16 @@ int service_kind_lost(const char *name, char reason[SERVICE_REASON_CAP])
         return 0;
     memset(&profile, 0, sizeof(profile));
     snprintf(profile.name, sizeof(profile.name), "%s", name);
-    DIR *directory = profile_locate(&profile) == 0 ? opendir(profile.dir) :
-        NULL;
-    if (!directory)
+    /* Every reader refuses a profile behind a link; what is there is not of
+     * Hamn. */
+    int fd = profile_locate(&profile) == 0 ?
+        open(profile.dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    DIR *directory = fd < 0 ? NULL : fdopendir(fd);
+    if (!directory) {
+        if (fd >= 0)
+            close(fd);
         return 0;
+    }
     int found = 0;
     for (struct dirent *entry; !found && (entry = readdir(directory));)
         found = service_file_name(entry->d_name);

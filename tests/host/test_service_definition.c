@@ -1507,6 +1507,12 @@ static void a_service_is_one_without_its_kind_too(void)
     REQUIRE(!service_kind_lost("lost", reason));
     write_file(at_home(".hamn/lost/config.yaml"), "kind: Service\nport: x\n");
     REQUIRE(!service_kind_lost("lost", reason));
+    /* Behind a link the files are those of somebody else. */
+    write_file(at_home(".hamn/lost/config.yaml"), "[");
+    REQUIRE(service_kind_lost("lost", reason) &&
+            symlink("lost", at_home(".hamn/behind")) == 0 &&
+            !service_kind_lost("behind", reason) &&
+            unlink(at_home(".hamn/behind")) == 0);
     REQUIRE(unlink(at_home(".hamn/lost/data.img")) == 0 &&
             unlink(at_home(".hamn/lost/disk.img")) == 0 &&
             unlink(at_home(".hamn/lost/config.yaml")) == 0 &&
