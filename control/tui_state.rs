@@ -287,6 +287,9 @@ pub struct State {
     pub connection_status: String,
     pub runtime: Value,
     pub request: Request,
+    /// The profile of the last read that a command or a key asked for, when it is
+    /// a service.
+    pub typed_service: Option<String>,
     pub data: Value,
     pub selected: Option<usize>,
     pub filter: String,
@@ -376,6 +379,7 @@ impl State {
             detail: None,
             row_detail: None,
             pending: None,
+            typed_service: None,
             pending_native: None,
             loading: false,
             refreshing: false,
@@ -578,9 +582,12 @@ impl State {
             self.request.profile = None;
         }
         // A service has no containers to return to: the Docker environment
-        // stays the one that was shown before the panel.
+        // stays the one that was shown before the panel. What a typed command
+        // reads has no rows that would tell.
         let left = self.request.profile.as_deref();
-        if self.data.as_array().into_iter().flatten().any(|row| is_service(row) && row["name"].as_str() == left) {
+        if (left.is_some() && left == self.typed_service.as_deref())
+            || self.data.as_array().into_iter().flatten().any(|row| is_service(row) && row["name"].as_str() == left)
+        {
             self.request.profile = self.browser.as_ref()
                 .map_or_else(|| Some("default".into()), |browser| browser.request.profile.clone());
         }
@@ -894,6 +901,10 @@ impl State {
                 }
                 self.docker_context = request.context.clone();
                 self.docker_config = request.docker_config.clone();
+            }
+            // What `return_to_browser` goes back to, as after `v`.
+            if request.words.first().is_some_and(|word| word == "vm") {
+                self.save_browser();
             }
             self.native = None;
             self.environment_picker = false;
@@ -3300,6 +3311,23 @@ mod tests {
         state.return_to_browser();
         assert_eq!(state.request.profile.as_deref(), Some("default"));
         assert_eq!(state.native.as_ref().and_then(|i| i.hamn_profile.as_deref()), Some("default"));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_service_that_a_command_names_does_not_become_the_docker_environment() {
+        for command in ["vm logs --profile web", "vm status --profile web"] {
+            let mut state = State::new(Request { profile: Some("work".into()), ..Request::default() });
+            state.native = Some(crate::native::parse("ps --filter label=kept", &state).unwrap());
+            assert_eq!(state.view(command).unwrap().profile.as_deref(), Some("web"));
+            // `dispatch` asks whether it is one.
+            state.typed_service = Some("web".into());
+            state.accept(Ok(serde_json::json!({"profile": "web", "lines": ["x"], "truncated": false})));
+            assert!(rendered(&state, 120, 32).join("\n").contains("Profile web"));
+            state.return_to_browser();
+            assert_eq!(state.request.profile.as_deref(), Some("work"));
+            let native = state.native.unwrap();
+            assert!(native.hamn_profile.as_deref() == Some("work") && native.args.iter().any(|arg| arg == "label=kept"));
+        }
     }
     #[cfg(target_os = "macos")]
     #[test]
