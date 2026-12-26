@@ -19,13 +19,17 @@ pub const LINE: usize = 64;
 /// holds.
 const FAREWELL: usize = 2 << 20;
 
+/// A variable of the environment.
+pub const ENDS: &str = "LX_ENDS";
+
 /// `spec.command`. The modes, each with a port but `exit`, `tell` and `never`:
 /// `serve`; `once`, which ends with 4 from its second start on; `gap`, which ends
 /// with 5 at its second start only; `front`, which
 /// needs the service `db` before it opens its port and writes `bye` to it after
 /// SIGTERM; `stubborn`, which ignores SIGTERM; `chatty`, which prints much after one; `exit CODE`;
 /// `tell NAME`, which prints this variable of its environment and ends with 6;
-/// `never`, which opens no port.
+/// `never`, which opens no port. A number after the port: for so many seconds it
+/// does nothing first. With `ENDS` in its environment it ends with that code.
 pub fn command(mode: &[&str]) -> Vec<String> {
     [PROGRAM].iter().chain(mode).map(|word| word.to_string()).collect()
 }
@@ -72,6 +76,7 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// output first; `/keep/WORD` writes to the root disk and `/kept` reads it,
 /// `/store/WORD` and `/stored` do the same below `/data`; `/env/NAME` has this
 /// variable;
+/// `/use/N` keeps N MiB of memory from then on;
 /// `/ask/PATH` has what `db` answers to `/PATH`.
 pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     let mode = arguments.first().map_or("", String::as_str);
@@ -103,6 +108,14 @@ pub fn main(_: &str, arguments: &[String]) -> ExitCode {
     if mode == "gap" && start == 2 {
         println!("ends at start 2");
         return ExitCode::from(5);
+    }
+    if let Ok(code) = std::env::var(ENDS) {
+        println!("ends at start {start}, as {ENDS} says");
+        return ExitCode::from(code.parse::<u8>().expect("a code"));
+    }
+    if let Some(seconds) = arguments.get(2) {
+        println!("waits {seconds} s first");
+        std::thread::sleep(Duration::from_secs(seconds.parse().expect("a number")));
     }
     if mode == "front" {
         println!("db answers {}", of_db("").expect("an answer of db"));
@@ -185,6 +198,7 @@ fn answer(mut client: TcpStream, start: u64) -> io::Result<()> {
         "print" => print(count())?,
         "keep" => append("/kept", value)?,
         "store" => append("/data/kept", value)?,
+        "use" => std::mem::forget(vec![1_u8; count() << 20]),
         "ask" => body = of_db(value)?,
         "env" => body = std::env::var(value).unwrap_or_default(),
         "kept" => body = fs::read_to_string("/kept")?,
