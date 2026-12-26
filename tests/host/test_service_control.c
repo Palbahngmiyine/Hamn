@@ -422,6 +422,35 @@ static void targets_are_opened_first_and_stay(void)
             strstr(said, "\"startedTargets\":[{"));
 }
 
+/* Regression: web was started, and store was not even registered. */
+static void targets_that_change_meanwhile_are_not_passed_over(void)
+{
+    apply("db", "");
+    apply("store", SLEEPS);
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-db"), "hold");
+    pid_t start = begin(run_start, "web");
+    wait_for(at("holds-db"), 1);
+    apply("web", SLEEPS "  connects: [store]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == FAILED && strstr(why, "run vm start again"));
+    NOT_OPEN("web");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(registered("web") && registered("store"));
+    /* Any other change is just what is started. */
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    EXPECT(hamn_control_stop, "db", OK, NULL);
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-db"), "hold");
+    unlink(at("go"));
+    unlink(at("holds-db"));
+    start = begin(run_start, "web");
+    wait_for(at("holds-db"), 1);
+    apply("web", SLEEPS "  connects: [db]\n  args: [other]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && registered("web"));
+}
+
 static pid_t process_of(const char *name)
 {
     return atoi(text_of(at("pid-%s", job(name).label)));
@@ -1203,6 +1232,7 @@ static const struct world_case cases[] = {
     CASE(a_start_does_not_undo_a_later_registration),
     CASE(an_answer_of_another_version_is_not_that_of_the_start),
     CASE(targets_are_opened_first_and_stay),
+    CASE(targets_that_change_meanwhile_are_not_passed_over),
     CASE(a_target_that_is_refused_does_not_stop_the_start),
     CASE(a_start_waits_for_a_target_that_wakes_slowly),
     CASE(memory_that_cannot_be_there_at_once_is_a_warning),

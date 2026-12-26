@@ -712,12 +712,25 @@ static const char *phase_of(enum opened how, enum purpose purpose)
         "running" : SERVICE_PHASE_REGISTERED;
 }
 
+static int same_names(const struct service_list *a,
+                      const struct service_list *b)
+{
+    if (a->count != b->count)
+        return 0;
+    for (size_t i = 0; i < a->count; i++)
+        if (strcmp(a->items[i], b->items[i]) != 0)
+            return 0;
+    return 1;
+}
+
 /* Opens service name, and with *how OPEN_LAUNCHED waits for its answer, for
- * which as many services may have to wake. wishes: see start.h. *failed and
- * *stopped, both empty, are those of the report. opened, unless NULL, says
- * after 0 which version it was. */
+ * which as many services may have to wake. connects, unless NULL: what the
+ * service connected to when vm start opened its targets, without which it must
+ * not start. wishes: see start.h. *failed and *stopped, both empty, are those of
+ * the report. opened, unless NULL, says after 0 which version it was. */
 static int open_service(const char *name, enum purpose purpose,
-                        unsigned services, struct service_wishes *wishes,
+                        unsigned services, const struct service_list *connects,
+                        struct service_wishes *wishes,
                         enum opened *how, struct service_outcome *failed,
                         int *stopped, struct opened_version *opened)
 {
@@ -739,6 +752,11 @@ static int open_service(const char *name, enum purpose purpose,
     int rc = FAILED, mutation = -1;
     if (definition_read(name, &wake.definition, NULL) != 0)
         goto unlock;
+    if (connects && !same_names(connects, &wake.definition.connects)) {
+        logerr("the services that %s connects to were changed while it "
+               "started; run vm start again", name);
+        goto unlock;
+    }
     service_definition_profile(&wake.definition, &wake.handle);
     if (wishes) {
         service_wishes_read(&wake.handle, wishes);
@@ -832,8 +850,8 @@ static int open_target(const char *name, unsigned services,
     enum opened how;
     struct service_outcome failed = { 0 };
     int stopped;
-    int rc = open_service(name, TO_CONNECT, services, NULL, &how, &failed,
-                          &stopped, NULL);
+    int rc = open_service(name, TO_CONNECT, services, NULL, NULL, &how,
+                          &failed, &stopped, NULL);
     service_outcome_free(&failed);
     if (rc == CANCELLED)
         return CANCELLED;
@@ -921,7 +939,8 @@ int service_control_start(const char *name, struct service_wishes *wishes,
         enum opened how;
         struct opened_version opened;
         rc = open_service(name, wishes ? TO_REPLACE : TO_START,
-                          1 + (unsigned)targets.count, wishes, &how,
+                          1 + (unsigned)targets.count,
+                          wishes ? NULL : &definition.connects, wishes, &how,
                           &report->outcome, &report->stopped, &opened);
         if (rc == REFUSED) {
             report->refusal = report->outcome.refusal;
@@ -945,8 +964,8 @@ int service_control_open(const char *name, struct service_wishes *wishes,
 {
     enum opened how;
     struct service_outcome failed = { 0 };
-    int rc = open_service(name, TO_RESTORE, 1, wishes, &how, &failed, stopped,
-                          NULL);
+    int rc = open_service(name, TO_RESTORE, 1, NULL, wishes, &how, &failed,
+                          stopped, NULL);
     service_outcome_free(&failed);
     if (rc == OK)
         logmsg("service %s is registered again", name);
