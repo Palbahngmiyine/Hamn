@@ -157,11 +157,11 @@ struct Side {
 struct Entry {
     data: VecDeque<u8>,
     ended: bool,
-    answer: Option<bool>,
+    answer: Option<Result<(), Refusal>>,
     signals: Arc<Signals>,
 }
 enum News {
-    Answer(bool),
+    Answer(Result<(), Refusal>),
     Data(Vec<u8>),
     End,
     Reset,
@@ -342,8 +342,8 @@ impl State {
                 return;
             }
             mux::Event::Open { .. } => unreachable!("it needs a task"),
-            mux::Event::Opened(id) => (id, News::Answer(true)),
-            mux::Event::Refused(id, _) => (id, News::Answer(false)),
+            mux::Event::Opened(id) => (id, News::Answer(Ok(()))),
+            mux::Event::Refused(id, why) => (id, News::Answer(Err(why))),
             mux::Event::Data(id, bytes) => (id, News::Data(bytes)),
             mux::Event::End(id) => (id, News::End),
             mux::Event::Reset(id) => (id, News::Reset),
@@ -507,7 +507,7 @@ impl Shared {
         side.lost = true;
         side.ports.clear();
         for entry in side.lines.values_mut() {
-            entry.answer.get_or_insert(false);
+            entry.answer.get_or_insert(Err(Refusal::Failed));
             entry.signals.cut.cancel();
             entry.signals.news.notify_one();
         }
@@ -622,7 +622,7 @@ impl Line {
         look(state.side(self.which).lines.get_mut(&self.id).expect("there until the line is dropped"))
     }
     /// Whether the service took the connection.
-    async fn answer(&self) -> bool {
+    async fn answer(&self) -> Result<(), Refusal> {
         loop {
             if let Some(answer) = self.entry(|entry| entry.answer) {
                 return answer;
@@ -733,23 +733,24 @@ async fn incoming_connection(incoming: Incoming, mut place: Place) {
     };
     let answer = async {
         match &line {
-            Some(line) => timeout(OPENING, line.answer()).await.unwrap_or(false),
-            None => false,
+            Some(line) => timeout(OPENING, line.answer()).await.unwrap_or(Err(Refusal::Failed)),
+            None => Err(Refusal::Failed),
         }
     };
     let opened = tokio::select! {
         () = gone => return,
         answer = answer => answer,
-        () = shared.ending.cancelled() => false,
+        () = shared.ending.cancelled() => Err(Refusal::Failed),
     };
+    let why = opened.err().unwrap_or(Refusal::Failed);
     let (line, client) = match (line, client) {
-        (Some(line), client) if opened => (line, client),
+        (Some(line), client) if opened.is_ok() => (line, client),
         (_, Client::Address(conn)) => {
-            tokio::spawn(conn.refuse(settings.protocol, Refusal::Failed, RETRY_SOON_MS));
+            tokio::spawn(conn.refuse(settings.protocol, why, RETRY_SOON_MS));
             return;
         }
         (_, Client::Service(asked)) => {
-            tokio::spawn(asked.refuse(Refusal::Failed));
+            tokio::spawn(asked.refuse(why));
             return;
         }
     };

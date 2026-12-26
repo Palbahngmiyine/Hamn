@@ -3,7 +3,7 @@ use super::*;
 use crate::service::{
     fake_engine::{App, How, Image, When},
     policy::identity::Object,
-    store::Start,
+    store::{Replacement, Start},
     wake::bench::{Bench, HURRY, client, until},
 };
 use std::time::Duration;
@@ -350,4 +350,107 @@ async fn the_output_of_a_start_that_failed_is_not_written_by_the_next() {
     bench.stop("web").await.unwrap();
     let (lines, _) = output::tail(&service.dir().join("logs"), 50, &[]).unwrap();
     assert_eq!(lines, ["hello"]);
+}
+
+/// `web` with the secret `hunter2`, while a wake waits for the output of the
+/// container, which has the environment already. The ID of the container and that
+/// client.
+async fn attaching(bench: &Bench, web: std::net::SocketAddr) -> (String, tokio::task::JoinHandle<bool>) {
+    let service = bench.store.service("web").unwrap();
+    let text = service.config().unwrap().unwrap().replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+    service.set_config(&text.replace("  rootDisk", "  secrets: {KEY: hunter2}\n  rootDisk")).unwrap();
+    let container = service.holdings().unwrap().unwrap().containers["7"].id.clone();
+    let attach = format!("POST /containers/{container}/attach");
+    bench.engine.fail(&attach, 1, When::Before, How::Slow(Duration::from_millis(500)));
+    bench.open("web").await;
+    let waiting = tokio::spawn(async move { client(web).await.is_ok() });
+    until("it is attached to", async || bench.engine.requests().iter().any(|one| one.starts_with(&attach))).await;
+    (container, waiting)
+}
+
+/// Requirement 12.13, also when somebody has removed config.yaml by then.
+#[tokio::test]
+async fn the_log_hides_the_secrets_of_the_version_that_runs() {
+    let bench = Bench::new("d-gone").await;
+    bench.engine.app(App { prints: b"key hunter2\n".to_vec(), ..App::default() });
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let (_, waiting) = attaching(&bench, web).await;
+    let folder = bench.store.service("web").unwrap().dir();
+    std::fs::remove_file(folder.join("config.yaml")).unwrap();
+    assert!(waiting.await.unwrap());
+    let lines = || output::tail(&folder.join("logs"), 50, &[]).unwrap().0;
+    until("its line", async || !lines().is_empty()).await;
+    assert_eq!(lines(), ["key [redacted]"]);
+}
+
+/// The same for what the engine says, and one that cannot be read.
+#[tokio::test]
+async fn the_outcome_hides_the_secrets_of_the_version_that_ran() {
+    let bench = Bench::new("d-outcome").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let (container, waiting) = attaching(&bench, web).await;
+    let start = format!("POST /containers/{container}/start");
+    bench.engine.fail(&start, 1, When::Before, How::Status(500, "no such program: hunter2"));
+    std::fs::write(bench.store.service("web").unwrap().dir().join("config.yaml"), "damaged").unwrap();
+    assert!(!waiting.await.unwrap());
+    let message = bench.outcome("web").unwrap().message.unwrap();
+    assert!(message.contains("no such program: [redacted]"), "{message}");
+}
+
+/// A `vm apply --start` was killed, and its version answers later, while the
+/// note of that cannot be written.
+#[tokio::test]
+async fn a_version_that_answers_is_the_one_to_go_back_to_without_the_note() {
+    let bench = Bench::new("d-note").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let previous_config = service.config().unwrap().unwrap().replace("idleSeconds: 60", "idleSeconds: 61");
+    let left = Replacement { schema_version: 1, previous_config, was_stopped: false };
+    service.write(Record::Replacement, &left).unwrap();
+    // Nothing can take the place of a folder that is not empty.
+    std::fs::create_dir_all(service.dir().join("service-answered.json/x")).unwrap();
+    bench.open("web").await;
+    drop(client(web).await.unwrap());
+    assert!(service.unsettled().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_time_of_the_last_failure_that_no_clock_has_ends_nothing() {
+    let bench = Bench::new("d-time").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let last = Outcome { schema_version: 1, failures: 1, last_failure_ms: Some(i64::MIN), ..Outcome::default() };
+    bench.store.service("web").unwrap().write(Record::Outcome, &last).unwrap();
+    bench.open("web").await;
+    client(web).await.unwrap();
+}
+
+/// As when no descriptor is left: one waits for as long as the run lasts, and
+/// every accept fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_connection_that_cannot_be_accepted_does_not_keep_a_stop_waiting() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let bench = Bench::new("d-accept").await;
+    let address = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let listen = crate::service::policy::Listen { ipv6: false, port: address.port() };
+    let mut listener = Listener::bind(Some(listen), mpsc::channel(1).1).unwrap();
+    // Its descriptor becomes that of a pipe at its end.
+    let is_listener = |fd: &libc::c_int| {
+        // SAFETY: borrowed for one question, which a number that is no socket fails.
+        let socket = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(*fd) });
+        socket.local_addr().is_ok_and(|there| there == address)
+    };
+    let fd = (3..4096).find(is_listener).expect("the listener");
+    let (end, _) = std::io::pipe().unwrap();
+    // SAFETY: two open descriptors, and the listener keeps the number.
+    assert_eq!(unsafe { libc::dup2(end.as_raw_fd(), fd) }, fd);
+    bench.engine.off(true);
+    let (status, stop) = (watch::channel(Status::default()).0, CancellationToken::new());
+    let ended = run(bench.context("web"), &mut listener, &LIMITS, &status, &stop);
+    let stops = async {
+        until("a failure", async || bench.outcome("web").is_some_and(|last| last.result == "failed")).await;
+        stop.cancel();
+    };
+    let both = async { tokio::join!(ended, stops).0 };
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), both).await.expect("in time"), End::Stopped);
 }

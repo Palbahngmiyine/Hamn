@@ -387,7 +387,14 @@ impl Job {
                 }
                 state.pending = Some(request);
             }
-            Ok(request) => self.start(request, state),
+            Ok(request) => {
+                // Only there is a profile a Docker environment.
+                if CURRENT == Platform::MacVm {
+                    let profile = request.profile.clone().filter(|_| request.words[0] == "vm");
+                    state.typed_service = profile.filter(|name| crate::platform::is_service_profile(name));
+                }
+                self.start(request, state)
+            }
             Err(error) => state.fail(error),
         }
     }

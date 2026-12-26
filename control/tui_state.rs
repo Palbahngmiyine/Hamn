@@ -287,6 +287,9 @@ pub struct State {
     pub connection_status: String,
     pub runtime: Value,
     pub request: Request,
+    /// The profile of the last read that a command or a key asked for, when it is
+    /// a service.
+    pub typed_service: Option<String>,
     pub data: Value,
     pub selected: Option<usize>,
     pub filter: String,
@@ -376,6 +379,7 @@ impl State {
             detail: None,
             row_detail: None,
             pending: None,
+            typed_service: None,
             pending_native: None,
             loading: false,
             refreshing: false,
@@ -578,9 +582,12 @@ impl State {
             self.request.profile = None;
         }
         // A service has no containers to return to: the Docker environment
-        // stays the one that was shown before the panel.
+        // stays the one that was shown before the panel. What a typed command
+        // reads has no rows that would tell.
         let left = self.request.profile.as_deref();
-        if self.data.as_array().into_iter().flatten().any(|row| is_service(row) && row["name"].as_str() == left) {
+        if (left.is_some() && left == self.typed_service.as_deref())
+            || self.data.as_array().into_iter().flatten().any(|row| is_service(row) && row["name"].as_str() == left)
+        {
             self.request.profile = self.browser.as_ref()
                 .map_or_else(|| Some("default".into()), |browser| browser.request.profile.clone());
         }
@@ -895,6 +902,10 @@ impl State {
                 self.docker_context = request.context.clone();
                 self.docker_config = request.docker_config.clone();
             }
+            // What `return_to_browser` goes back to, as after `v`.
+            if request.words.first().is_some_and(|word| word == "vm") {
+                self.save_browser();
+            }
             self.native = None;
             self.environment_picker = false;
             self.request = request.clone();
@@ -1060,6 +1071,15 @@ impl State {
                 self.help = false;
                 if let Some((text, lines)) = service_log(&value) {
                     self.detail = Some(text);
+                    // The selection can have moved since it was asked for, and
+                    // the title and the keys are those of the selected row.
+                    let is_of = |row: &&Value| is_service(row) && row["name"] == value["profile"];
+                    if !self.rows().iter().any(is_of) && !self.filter.is_empty() {
+                        self.clear_filter();
+                    }
+                    if self.data.is_array() {
+                        self.selected = self.rows().iter().position(|row| is_of(row));
+                    }
                     // The last lines are the ones asked for: ten of them stay
                     // in view, and more when none is wrapped.
                     self.scroll = u16::try_from(lines.saturating_sub(10)).unwrap_or(u16::MAX);
@@ -1587,7 +1607,8 @@ fn label(value: &Value) -> String {
         let availability = if value["targetable"] == true { "" } else { "  start/stop unavailable" };
         return clean(&format!("{name}  WSL {}  {status}{availability}", value["wslVersion"]));
     }
-    if is_service(value) && !value["configurationError"].is_string() {
+    // A Service of Kubernetes has its name in `metadata`.
+    if is_service(value) && value["name"].is_string() && !value["configurationError"].is_string() {
         return clean(&service_label(value));
     }
     let docker = match guest_disk_problem(value) {
@@ -3328,6 +3349,53 @@ mod tests {
         state.return_to_browser();
         assert_eq!(state.request.profile.as_deref(), Some("default"));
         assert_eq!(state.native.as_ref().and_then(|i| i.hamn_profile.as_deref()), Some("default"));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_service_that_a_command_names_does_not_become_the_docker_environment() {
+        for command in ["vm logs --profile web", "vm status --profile web"] {
+            let mut state = State::new(Request { profile: Some("work".into()), ..Request::default() });
+            state.native = Some(crate::native::parse("ps --filter label=kept", &state).unwrap());
+            assert_eq!(state.view(command).unwrap().profile.as_deref(), Some("web"));
+            // `dispatch` asks whether it is one.
+            state.typed_service = Some("web".into());
+            state.accept(Ok(serde_json::json!({"profile": "web", "lines": ["x"], "truncated": false})));
+            assert!(rendered(&state, 120, 32).join("\n").contains("Profile web"));
+            state.return_to_browser();
+            assert_eq!(state.request.profile.as_deref(), Some("work"));
+            let native = state.native.unwrap();
+            assert!(native.hamn_profile.as_deref() == Some("work") && native.args.iter().any(|arg| arg == "label=kept"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn logs_belong_to_the_service_that_was_asked_when_the_selection_moves() {
+        let rows = ["db", "web"].map(|name| service_row(name, serde_json::json!({})));
+        let mut state = services(serde_json::json!(rows));
+        state.selected = Some(1);
+        assert_eq!(state.action("logs").unwrap().profile.as_deref(), Some("web"));
+        state.move_by(-1);
+        let answer = serde_json::json!({"profile": "web", "lines": ["x"], "truncated": false});
+        state.accept(Ok(answer.clone()));
+        assert!(rendered(&state, 120, 32).join("\n").contains("Profile web"));
+        assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("web"));
+        // Also when a filter hides it by then.
+        state.detail = None;
+        state.selected = Some(0);
+        state.filter = "db".into();
+        state.accept(Ok(answer));
+        assert_eq!(state.action("stop").unwrap().profile.as_deref(), Some("web"));
+    }
+    #[test]
+    fn a_service_of_kubernetes_is_found_by_its_name() {
+        let mut state = State::new(Request::default());
+        state.data = serde_json::json!([
+            {"kind": "Service", "metadata": {"name": "web", "namespace": "default"}, "spec": {}},
+            {"kind": "Service", "metadata": {"name": "db", "namespace": "default"}, "spec": {}},
+        ]);
+        state.native = Some(crate::native::parse("kubectl get service", &state).unwrap());
+        state.filter = "web".into();
+        assert_eq!(state.rows().len(), 1);
     }
     #[cfg(target_os = "macos")]
     #[test]
