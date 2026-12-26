@@ -255,6 +255,9 @@ struct Child {
     output: ChildStdout,
     /// Until the first bytes of an answer have been handed on.
     beginning: Option<Beginning>,
+    /// Reads all of standard error for as long as the child runs, so that nothing
+    /// there can block or end it, and gives its first `SAID_BYTES`.
+    errors: AbortOnDropHandle<Vec<u8>>,
     _process: tokio::process::Child,
 }
 struct Beginning {
@@ -262,9 +265,6 @@ struct Beginning {
     output: Vec<u8>,
     /// `output` began with `HTTP`.
     is_answer: bool,
-    /// Reads all of standard error, so that nothing there can block the child,
-    /// and gives its first `SAID_BYTES`.
-    errors: AbortOnDropHandle<Vec<u8>>,
 }
 /// How every answer begins.
 const HTTP: &[u8] = b"HTTP/";
@@ -285,8 +285,8 @@ impl Child {
             let _ = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await;
             kept
         });
-        let beginning = Some(Beginning { output: Vec::new(), is_answer: false, errors: AbortOnDropHandle::new(errors) });
-        Ok(Self { input: process.stdin.take(), output, beginning, _process: process })
+        let beginning = Some(Beginning { output: Vec::new(), is_answer: false });
+        Ok(Self { input: process.stdin.take(), output, beginning, errors: AbortOnDropHandle::new(errors), _process: process })
     }
 }
 impl AsyncRead for Child {
@@ -312,7 +312,7 @@ impl AsyncRead for Child {
             let mut piece = ReadBuf::new(&mut bytes);
             ready!(Pin::new(&mut this.output).poll_read(context, &mut piece))?;
             if piece.filled().is_empty() {
-                let errors = ready!(Pin::new(&mut beginning.errors).poll(context)).unwrap_or_default();
+                let errors = ready!(Pin::new(&mut this.errors).poll(context)).unwrap_or_default();
                 return Poll::Ready(Err(no_answer(said, &errors)));
             }
             let room = SAID_BYTES.saturating_sub(said.len());
@@ -765,7 +765,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_of_a_child_can_come_in_any_pieces() {
         let script = "printf HT; sleep 0.1; printf 'TP/1.1 200 OK\\r\\nContent-Le'; sleep 0.1; printf 'ngth: 2\\r\\n\\r\\n[]'; \
-                      head -c 200000 /dev/zero >&2; printf '{}'";
+                      head -c 200000 /dev/zero >&2 && printf '{}'";
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         let mut child = Child::start(command).unwrap();
