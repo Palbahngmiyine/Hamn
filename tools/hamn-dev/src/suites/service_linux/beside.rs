@@ -110,7 +110,8 @@ fn both_prepare(lab: &Lab) {
     is_the_version(&home, "value-two");
 }
 
-/// `vm apply` of a stopped service has its lock, so the start gets the new version.
+/// `vm apply` of a stopped service has its lock, so the start gets the new version,
+/// as one after it does.
 fn start_in_a_change(lab: &Lab) {
     let home = running(Home::behind_proxy(lab, "bchange", "serve 80", true), "serve 80", ONE);
     let there = home.container().id;
@@ -127,7 +128,7 @@ fn start_in_a_change(lab: &Lab) {
     assert_eq!(home.get("/").start(), 1);
     is_the_version(&home, "value-two");
 }
-/// The start has opened the address, so that `vm apply` alone changes nothing.
+/// The start has opened the address, so that `vm apply` alone is refused at once.
 fn change_in_a_start(lab: &Lab) {
     let home = running(Home::behind_proxy(lab, "bstart", "serve 80", true), "serve 80", ONE);
     let there = home.container().id;
@@ -135,11 +136,11 @@ fn change_in_a_start(lab: &Lab) {
     home.edit("value-one", "value-two");
     let hold = home.proxy().hold(1, At::Request, "/start");
     let mut start = home.begin_vm("start");
-    hold.reached(|| start.is_over()).expect("a container starts");
-    let apply = home.begin_apply(&[]);
+    let line = hold.reached(|| start.is_over()).expect("a container starts");
+    conflict(home.begin_apply(&[]).end(), "service web is not stopped, and nothing was changed");
+    assert!(!start.is_over(), "{line}: it was not held");
     drop(hold);
     data(start.end());
-    conflict(apply.end(), "service web is not stopped, and nothing was changed");
     is_the_original(&home, &there);
     is_the_version(&home, "value-one");
 }
