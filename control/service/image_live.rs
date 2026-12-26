@@ -59,7 +59,10 @@ fn engine(program: &std::ffi::OsStr) -> Engine {
     let socket = std::env::var("HAMN_ENGINE_TEST_SOCKET").expect("HAMN_ENGINE_TEST_SOCKET is not set");
     Engines { program: program.into(), ..Default::default() }.engine(&Place::Unix(socket)).unwrap()
 }
+/// One at a time: both build the same image, and look for tags in the whole engine.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn builds(label: &str, engine: &Engine, windows: &Windows) {
+    let _alone = ALONE.lock().await;
     let home = TestHome::new(label);
     let never = CancellationToken::new();
     let mount = format!("RUN --mount=type=secret,id={IMAGE}");
