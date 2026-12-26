@@ -1512,7 +1512,14 @@ fn service_detail(row: &Value, rows: &[Value]) -> String {
     if !left.is_empty() {
         add("Still running", format!("{}; stop ends it", left.join(", ")));
     } else if row["left"]["error"].is_string() {
-        add("Still running", "not checked, the Docker Engine did not tell".into());
+        let why = if row["engine"].is_null() {
+            "its Docker Engine is not known"
+        } else if CURRENT == Platform::Wsl {
+            "hamn does not ask an engine on Windows for this"
+        } else {
+            "the Docker Engine did not tell"
+        };
+        add("Still running", format!("not checked, {why}"));
     }
     // Of an address that is not open the record names who opened it last.
     if let Some(holder) = text(&row["openedBy"]).filter(|_| row["state"] != "closed" && row["state"] != "stopped") {
@@ -2743,7 +2750,9 @@ mod tests {
                 assert!(!closed.contains("held by"), "{closed}");
             }
             // Nothing is known of an engine before the first record.
-            let bare = service_detail(&container_row("web", json!({"engine": null, "openedBy": null, "notApplied": []})), &[]);
+            let bare = service_detail(&container_row("web", json!({"engine": null, "openedBy": null, "notApplied": [],
+                "left": {"containers": [], "error": "notChecked"}})), &[]);
+            assert!(bare.contains("\nStill running: not checked, its Docker Engine is not known"), "{bare}");
             assert!(bare.contains("\nDocker Engine: -\n") && !bare.contains("Mac") && !bare.contains("held by"), "{bare}");
         }
 
