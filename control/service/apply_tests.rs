@@ -453,7 +453,7 @@ async fn the_example_can_be_registered_as_it_is() {
 #[tokio::test]
 async fn what_the_image_keeps_outside_of_data_is_told_with_every_change_that_loses_it() {
     let bench = Bench::new("a-volumes").await;
-    bench.engine.image("app", FakeImage { volumes: vec!["/data/sub".into(), "/var/cache".into()], ..Default::default() });
+    bench.engine.image("app", FakeImage { volumes: vec!["/data/sub".into(), "/data/".into(), "/var/cache".into()], ..Default::default() });
     let more = |lines: &str| file(&format!("{DATA}{lines}"));
     for (text, is_new) in [
         (more(""), true),
@@ -462,8 +462,11 @@ async fn what_the_image_keeps_outside_of_data_is_told_with_every_change_that_los
     ] {
         for answer in [looked(&bench, &text).await, applied(&bench, &text).await] {
             let told = warnings(&answer.unwrap());
-            assert_eq!(told.contains("/var/cache (VOLUME)"), is_new, "{told}");
-            assert!(!told.contains("/data/sub"), "{told}");
+            // The engine gives the folder below that of `data` a volume of its own.
+            for lost in ["/var/cache (VOLUME)", "/data/sub (VOLUME)"] {
+                assert_eq!(told.contains(lost), is_new, "{lost}: {told}");
+            }
+            assert!(!told.contains("/data (VOLUME)"), "{told}");
             if is_new {
                 says(&told, &["image, rootGiB, env, secretEnv, command, args, connects", "vm reset and vm delete"]);
             }
@@ -1175,7 +1178,7 @@ async fn says_what_inspect_shows() {
     let answer = applied(&bench, &file(&format!("{DATA}  env: {{A: b}}\n  connects: [db]\n"))).await.unwrap();
     let told = warnings(&answer);
     says(&told, &["docker inspect", "169.254.169.254", "/var/cache (VOLUME)", "is new; data.sizeGiB is fixed until vm delete --purge"]);
-    assert!(!told.contains("/data/sub"), "{told}");
+    says(&told, &["/data/sub (VOLUME)"]);
     // Whatever the change is, and before it is made.
     let env = "  env: {A: b}\n";
     let bench = Bench::new("a-inspect-all").await;

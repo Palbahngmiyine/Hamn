@@ -1039,9 +1039,10 @@ impl Work<'_> {
     }
 }
 /// Requirement 7.10, for a container that is made: the `volumes` of its image that
-/// `data` does not hold, and what makes the next one (row 12.18).
+/// `data` does not hold, and what makes the next one (row 12.18). The engine gives a
+/// folder below that of `data` a volume of its own.
 pub fn unkept(volumes: &[String], spec: &Spec) -> impl Iterator<Item = String> {
-    let is_lost = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| !Path::new(folder).starts_with(mount));
+    let is_lost = |folder: &&String| spec.data_mount.as_ref().is_none_or(|mount| Path::new(folder) != Path::new(mount));
     volumes.iter().filter(is_lost).map(|folder| {
         // The path comes from the image and goes to a terminal.
         let shown = if folder.bytes().all(|byte| (b' '..0x7f).contains(&byte)) { folder } else { "a folder" };
