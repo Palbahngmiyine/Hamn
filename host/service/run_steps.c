@@ -236,6 +236,7 @@ static int fill_boot(const struct service_steps *steps,
     boot->text_redactor = service_redactor_create(&definition->secrets);
     if (!boot->redactor || !boot->console_redactor || !boot->text_redactor)
         return fail(reason, "out of memory");
+    service_redactor_ascii(boot->text_redactor); /* init and the scan do that */
     if (check_address(steps, definition, reason) != 0)
         return -1;
     if (!definition->image_id || !definition->root_disk)

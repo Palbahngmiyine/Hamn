@@ -232,6 +232,13 @@ void service_redactor_end(struct service_redactor *redactor,
     take(redactor, redactor->used, write, context);
 }
 
+void service_redactor_ascii(struct service_redactor *redactor)
+{
+    for (size_t i = 0; i < redactor->copied; i++)
+        if (redactor->copies[i] < 0x20 || redactor->copies[i] > 0x7e)
+            redactor->copies[i] = '?';
+}
+
 struct shown {
     char *text;
     size_t length, cap;
