@@ -415,7 +415,14 @@ mod process {
     /// The command took the last entry away and was killed before it said so.
     #[tokio::test]
     async fn a_process_without_an_address_ends_untold() {
-        let home = TestHome::new("r-untold");
+        ends_untold("r-untold", Command::Halt { service: named("web") }, true).await;
+    }
+    #[tokio::test]
+    async fn a_process_with_an_address_that_it_could_not_open_ends_untold() {
+        ends_untold("r-unopened", Command::Sync { service: named("web") }, false).await;
+    }
+    async fn ends_untold(label: &str, last: Command, is_done: bool) {
+        let home = TestHome::new(label);
         let store = &home.store;
         home.add("web", "no definition");
         change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
@@ -423,7 +430,7 @@ mod process {
         let process = tokio::spawn(host.serve(false, CancellationToken::new()));
         let mut client = Client::new(store.clone());
         client.program = "/usr/bin/true".into();
-        client.ask(true, Command::Halt { service: named("web") }).await.unwrap().unwrap();
+        assert_eq!(client.ask(true, last).await.is_ok(), is_done);
         change_list(store, |open| open.clear()).await.unwrap();
         assert!(timeout(AGAIN + Duration::from_secs(10), process).await.expect("it stays").unwrap().unwrap());
     }
