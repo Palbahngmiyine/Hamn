@@ -248,6 +248,16 @@ async fn the_next_build_removes_the_secret_of_one_that_was_killed() {
     let _ = fs::remove_dir_all(from.parent().unwrap());
     assert!(!is_left && theirs.exists());
 }
+/// The folder of a user that only begins as those of Hamn do.
+#[test]
+fn a_folder_of_somebody_else_is_no_build_that_was_killed() {
+    let theirs = std::env::temp_dir().join(format!("hamn-build-cache-{}", std::process::id()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&theirs).unwrap();
+    drop(private_files::try_lock(&theirs.join(LOCK)).unwrap().unwrap());
+    let is_taken = Private::left().iter().any(|left| left.folder.0 == theirs);
+    let _ = fs::remove_dir_all(&theirs);
+    assert!(!is_taken);
+}
 /// Windows ends a process about 5 s after its console was closed, whatever it
 /// still does.
 #[tokio::test]
@@ -289,7 +299,7 @@ async fn a_check_in_a_distribution_writes_no_secret() {
     let (here, _wsl) = in_a_distribution("i-wsl-check", r#"echo '{"warnings":[]}'"#).await;
     let source = build(&here.home.path, &["HOME"]);
     let never = CancellationToken::new();
-    let found = check(&here.engine, &here.windows, source.build.as_ref().unwrap(), Duration::from_secs(30), &never).await;
+    let found = check(&here.engine, &here.windows, source.build.as_ref().unwrap(), &[], Duration::from_secs(30), &never).await;
     assert_eq!(found["checked"], json!(true), "{found}");
     assert!(here.said().contains("--call check,format=json") && !here.said().contains("--secret"), "{}", here.said());
 }

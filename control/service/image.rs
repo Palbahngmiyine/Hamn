@@ -281,8 +281,11 @@ impl Private {
     /// Those of processes that were killed.
     fn left() -> Vec<Self> {
         let all = std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten();
+        // A folder of somebody else can begin so too.
+        let is_random = |rest: &str| rest.len() == 32 && rest.bytes().all(|byte| byte.is_ascii_hexdigit());
         let ours = all.filter(|entry| {
-            entry.file_name().to_string_lossy().starts_with(FOLDER) && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            entry.file_name().to_string_lossy().strip_prefix(FOLDER).is_some_and(is_random)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
         });
         ours.filter_map(|entry| {
             let path = entry.path().join(LOCK);
