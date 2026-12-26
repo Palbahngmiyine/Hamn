@@ -1293,6 +1293,25 @@ static int bundle_disk(const struct call *call, const struct cache *cache,
     return -1;
 }
 
+/* Whether the cache says about running the image what image says: the digest of
+ * the disk does not cover that. Also when it cannot be told. */
+static int bundle_agrees(const struct cache *cache,
+                         const struct service_image *image, unsigned gib)
+{
+    struct service_image stored;
+    char digest[DIGEST_CAP];
+    int bundle = bundle_open(cache, image->id, gib, &stored, digest);
+    if (bundle < 0)
+        return 1;
+    char *one = image_text(&stored, gib, ""), *other = image_text(image, gib, "");
+    int agrees = !one || !other || strcmp(one, other) == 0;
+    free(one);
+    free(other);
+    service_image_free(&stored);
+    close(bundle);
+    return agrees;
+}
+
 static int write_metadata(int stage, const struct service_image *image,
                           unsigned gib, const char *digest)
 {
@@ -1417,12 +1436,16 @@ enum service_image_status service_image_convert(
         goto out;
     }
     disk = bundle_disk(&call, &cache, image->id, root_gib);
-    if (disk >= 0)
-        goto out;
     /* A damaged one keeps its name until the new one takes it: what
      * service_image_load reads is often whole, and services need it. */
-    int damaged = errno == EBADMSG;
-    if (!damaged && errno != ENOENT) {
+    int damaged = disk < 0 ? errno == EBADMSG :
+        !bundle_agrees(&cache, image, root_gib);
+    if (disk >= 0) {
+        if (!damaged)
+            goto out;
+        close(disk);
+        disk = -1;
+    } else if (!damaged && errno != ENOENT) {
         status = io_failure(&call, "read the converted image");
         goto out;
     }

@@ -722,6 +722,28 @@ static void test_damaged_metadata(void)
     clear_cache();
 }
 
+/* A damaged user in the metadata would run the service as another one. The
+ * digest of the disk does not show it, but what Docker says does. */
+static void test_metadata_of_another_user(void)
+{
+    char path[PATH_MAX], text[4096] = "";
+    struct service_image image;
+    vm_script(stream, stream_size, "", 0, 0);
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK);
+    snprintf(path, sizeof(path), "%s", bundle(ID_A, 1, "image.json"));
+    REQUIRE(chmod(path, 0600) == 0);
+    int fd = open(path, O_RDWR);
+    REQUIRE(fd >= 0 && read(fd, text, sizeof(text) - 1) > 0);
+    char *user = strstr(text, "app:app");
+    REQUIRE(user && pwrite(fd, "0000000", 7, user - text) == 7 &&
+            close(fd) == 0);
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK);
+    REQUIRE(service_image_load(ID_A, 1, &image, error, sizeof(error)) ==
+            SERVICE_IMAGE_OK && strcmp(image.user, "app:app") == 0);
+    service_image_free(&image);
+    clear_cache();
+}
+
 static void expect_refusal(const char *what, const struct call_expectation *e)
 {
     current = what;
@@ -1727,6 +1749,7 @@ int main(int argc, char **argv)
     make_disk();
     test_conversion();
     test_damaged_metadata();
+    test_metadata_of_another_user();
     test_streams();
     test_interruptions();
     test_two_conversions_at_once();
