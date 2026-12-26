@@ -1578,6 +1578,7 @@ static void a_start_that_fails(void)
  * line is said first. */
 static void a_guest_is_not_trusted(void)
 {
+    enum { AFTER_HELLO, INSTEAD_OF_HELLO, WITH_HELLO };
     static const struct {
         int first;
         const char *line, *detail;
@@ -1593,7 +1594,9 @@ static void a_guest_is_not_trusted(void)
         { 0, NULL, "too long" },
         { 0, "{\"type\":\"failed\",\"stage\":\"mount\",\"detail\":\"no vda\"}\n",
           "(mount): no vda" },
-        { 0, "", "closed its control connection" },
+        /* Before it can have read the configuration. */
+        { WITH_HELLO, "{\"type\":\"hello\",\"protocol\":1}\n"
+          "{\"type\":\"ready\"}\n", "ready at a wrong time" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         begin(cases[i].detail);
@@ -1617,7 +1620,7 @@ static void a_guest_is_not_trusted(void)
         }
         if (cases[i].line && !cases[i].line[0])
             shutdown(control, SHUT_WR);
-        if (cases[i].first) {
+        if (cases[i].first == INSTEAD_OF_HELLO) {
             await('F');
             command('f', 0, -1);
         } else {
