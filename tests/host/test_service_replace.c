@@ -583,6 +583,8 @@ static int once(int chosen, enum fault fault, enum state state,
             return 1;
         }
         REQUIRE(!there(at("step")));
+        REQUIRE(WIFEXITED(status) &&
+                WEXITSTATUS(status) == (answers ? OK : FAILED));
         return 0;
     }
     int rc = finish(command);
