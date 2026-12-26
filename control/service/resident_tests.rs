@@ -567,7 +567,12 @@ mod process {
             }
             let row = view::status(&bench.context("web"), &bench.openers, None).await.unwrap();
             assert_eq!(row["state"], "closed");
-            let told = if engine_is_on { name.as_str() } else { "was not checked" };
+            // On Windows no engine is asked, on or off: `admission::outlook`.
+            let told = match engine_is_on {
+                _ if cfg!(windows) => "not ask an engine on Windows for this; vm stop --profile web ends what runs",
+                true => name.as_str(),
+                false => "was not checked",
+            };
             assert!(row["warnings"].to_string().contains(told), "{row}");
             assert!(!row["warnings"].to_string().contains("keeps this address open"), "{row}");
         }
