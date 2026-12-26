@@ -258,6 +258,25 @@ async fn a_failed_clean_up_says_no_secret() {
     assert!(failure.message.contains("today") && !failure.message.contains("hunter2"), "{}", failure.message);
 }
 
+/// The address was busy, and the command that closed the service was killed
+/// before it said so.
+#[tokio::test]
+async fn a_closed_service_is_not_opened_later() {
+    let bench = Bench::new("r-later").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let is_open = async || {
+        let busy = Err(Failure::new("operationFailed", "busy"));
+        bench.host.open.lock().unwrap().insert(named("web"), busy);
+        bench.host.clone().take_later("web").await;
+        client(web).await.is_ok()
+    };
+    // Another one keeps the process.
+    change_list(&bench.store, |open| { open.insert(named("db"), Opened::default()); }).await.unwrap();
+    assert!(!is_open().await);
+    change_list(&bench.store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+    assert!(is_open().await);
+}
+
 /// Requirement 5.6.
 #[tokio::test]
 async fn a_list_closes_what_has_no_service() {

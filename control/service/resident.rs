@@ -331,7 +331,9 @@ impl Host {
             let Ok(_turn) = self.turn(name).await else { return };
             // A command has opened or closed it since.
             let still_fails = matches!(self.open.lock().unwrap().get(name), Some(Err(_)));
-            if self.ending.is_cancelled() || !still_fails || self.takes(name) {
+            // A command that was killed can have closed it in the list only.
+            let is_closed = listed(&self.store).is_ok_and(|list| !list.open.contains_key(name));
+            if self.ending.is_cancelled() || !still_fails || is_closed || self.takes(name) {
                 return;
             }
         }
