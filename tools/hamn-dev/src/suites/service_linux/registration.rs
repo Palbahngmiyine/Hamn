@@ -53,6 +53,29 @@ impl Drop for Image<'_> {
     }
 }
 
+/// Something in the engine that is of no home, until this is dropped: the end of
+/// a home would not find it.
+struct Foreign<'a> {
+    engine: &'a Engine,
+    path: String,
+}
+impl<'a> Foreign<'a> {
+    fn new(home: &'a Home, kind: &str, name: &str, body: &Value) -> Self {
+        let path = format!("/{kind}/create?name={name}");
+        let (status, said) = home.engine.send("POST", &path, "application/json", body.to_string().as_bytes());
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&said));
+        Self { engine: &home.engine, path: format!("/{kind}/{name}") }
+    }
+}
+impl Drop for Foreign<'_> {
+    fn drop(&mut self) {
+        clean_up(|| {
+            self.engine.change("DELETE", &self.path);
+            Vec::new()
+        });
+    }
+}
+
 fn text(got: &str) -> Got {
     Got::Answer(200, got.into())
 }
@@ -70,16 +93,13 @@ fn volume_of_somebody_else(lab: &Lab) {
     home.define("caller", "serve 80", true, "");
     home.done_of("caller", "apply");
     let name = format!("hamn.{}.web.data", home.hash().expect("a registered service"));
-    let body = json!({"Name": name}).to_string();
-    let (status, said) = home.engine.send("POST", "/volumes/create", "application/json", body.as_bytes());
-    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&said));
+    let volume = Foreign::new(&home, "volumes", &name, &json!({"Name": name}));
     let there = || home.engine.get(&format!("/volumes/{name}"));
     let before = there();
     home.define("web", "serve 80", true, DATA);
     let answers = [home.vm("apply"), home.begin_apply(&["--start"]).end()];
     let after = there();
-    // Before anything can fail: it has no label of this home.
-    home.engine.change("DELETE", &format!("/volumes/{name}"));
+    drop(volume);
     for answer in answers {
         let error = error(answer);
         let message = error["message"].as_str().expect("a message");
@@ -180,21 +200,16 @@ fn reset_delete(lab: &Lab) {
     // Somebody else has the data in a container, which needs not run.
     let copy = format!("hamn-lx-copy-{}", home.port);
     let body = json!({"Image": lab.image, "Cmd": ["/app"], "HostConfig": {"Binds": [format!("{}:/data", data[0])], "NetworkMode": "none"}});
-    let (status, said) = home.engine.send(
-        "POST",
-        &format!("/containers/create?name={copy}"),
-        "application/json",
-        body.to_string().as_bytes(),
-    );
-    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&said));
+    let copy = Foreign::new(&home, "containers", &copy, &body);
     let refused = home.vm("delete --purge");
     let is_kept = is_there(&data[0]);
-    home.engine.change("DELETE", &format!("/containers/{copy}"));
+    drop(copy);
     assert!(is_kept && refused["ok"] == false, "{refused}");
     home.refused("after a purge that failed");
 
     let gone = home.done("delete --purge");
-    assert!(home.engine.remove_all_of(&hash).is_empty() && !is_there(&data[0]), "{gone}");
+    assert!(!is_there(&data[0]), "{gone}");
+    assert_eq!(home.engine.all_of(&hash), Vec::<String>::new(), "{gone}");
     assert!(!home.folder().exists() && home.units().is_empty() && !home.listens());
     let absent = home.done("delete --purge");
     assert_eq!(absent["alreadyAbsent"], true, "{absent}");

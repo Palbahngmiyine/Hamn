@@ -1047,10 +1047,16 @@ static int world_main(int argc, char **argv, const struct world_case *cases,
         if (argc == 3 && strcmp(argv[1], "service-run") == 0)
             return play_service(argv[2]);
     }
-    int failed = 0;
+    int failed = 0, ran = 0;
     for (size_t i = 0; i < count; i++)
-        if (argc < 2 || strstr(cases[i].name, argv[1]))
+        if (argc < 2 || strstr(cases[i].name, argv[1])) {
             failed += run_case(&cases[i]);
+            ran++;
+        }
+    if (ran == 0) {
+        fprintf(stderr, "%s: no case has %s in its name\n", title, argv[1]);
+        return 2;
+    }
     if (!failed)
         printf("%s: all cases passed\n", title);
     return failed != 0;

@@ -190,6 +190,34 @@ mod tests {
         assert!(error.contains(message), "{message:?}: {error}");
     }
 
+    /// `make -C guest boot-kit` with a program in the place of its tool, which
+    /// prints the kernel that it was given.
+    #[test]
+    fn a_kernel_is_unpacked_to_a_file_that_nobody_else_has() {
+        let directory = TempDir::new("hamn-boot-kit-");
+        let path = |name: &str| directory.path().join(name);
+        for name in ["out", "modules"] {
+            fs::create_dir(path(name)).unwrap();
+        }
+        for (name, text) in [("kernel", "a kernel"), ("init", ""), ("other", "of the user"), ("tool", "#!/bin/sh\ncat \"$2\"\n")] {
+            fs::write(path(name), text).unwrap();
+        }
+        fs::set_permissions(path("tool"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(path("other"), path("out/.unpacked")).unwrap();
+        let mut command = std::process::Command::new("make");
+        command.args(["-C", concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest"), "boot-kit"]);
+        for (variable, name) in
+            [("KIT_TOOL", "tool"), ("INIT", "init"), ("KERNEL", "kernel"), ("MODULES", "modules"), ("OUT", "out")]
+        {
+            command.arg(format!("{variable}={}", path(name).display()));
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("a kernel"), "{output:?}");
+        assert_eq!(fs::read_to_string(path("other")).unwrap(), "of the user");
+        let left: Vec<_> = fs::read_dir(path("out")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, [".unpacked"]);
+    }
+
     #[test]
     fn a_kit_must_match_its_manifest_and_hold_bootable_formats() {
         let directory = TempDir::new("hamn-boot-kit-");

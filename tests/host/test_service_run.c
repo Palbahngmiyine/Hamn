@@ -2486,9 +2486,16 @@ int main(int argc, char **argv)
     seed = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10)
                     : (uint32_t)time(NULL);
     fprintf(stderr, "seed %u\n", seed);
+    int ran = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
-        if (argc < 3 || strcmp(argv[2], cases[i].name) == 0)
+        if (argc < 3 || strcmp(argv[2], cases[i].name) == 0) {
             cases[i].run();
+            ran++;
+        }
+    if (ran == 0) {
+        fprintf(stderr, "no case is named %s\n", argv[2]);
+        return 2;
+    }
     printf("PASS: a service wakes, sleeps and ends, whatever fails\n");
     return 0;
 }
