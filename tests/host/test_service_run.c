@@ -1235,11 +1235,18 @@ static void the_secrets_of_the_version_before_are_hidden(void)
     int client = request();
     launch(0, DEFAULT_LIMITS);
     int control = boot_ready();
+    int refused = guest_connects('6');
+    say(refused, "{\"connect\":\"key\"}\n");
+    expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
+    close(refused);
     serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nhello");
     power_off(control);
     await_exit(0);
     char *printed = read_all(at("logs/service.log"));
     CHECK(strcmp(printed, "[redacted]=[redacted]\n") == 0);
+    free(printed);
+    printed = read_all(at("logs/service-run.log"));
+    CHECK(strstr(printed, "a connection to an unnamed service was refused"));
     free(printed);
     printed = read_all(at("logs/serial.log"));
     CHECK(strcmp(printed, "boot [redacted]=[redacted]\n") == 0);
@@ -1419,6 +1426,18 @@ static void what_is_wrong_on_disk_is_told(void)
     await_exit(0);
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PREPARE, "root-1.img",
                    1);
+
+    /* The data disk can have secrets that only this record knows. */
+    begin("a replacement record that cannot be read");
+    write_text(at("service-replacement.json"), "{}");
+    CHECK(chmod(at("service-replacement.json"), 0) == 0);
+    client = request();
+    launch(0, DEFAULT_LIMITS);
+    expect_unavailable(client);
+    await_exit(0);
+    CHECK(!strchr(process.seen, 'C'));
+    expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PREPARE,
+                   "service-replacement.json", 1);
 
     begin("damaged admission limits");
     write_text(at("service-admission.json"), "{}");
@@ -1783,6 +1802,9 @@ static void a_running_service_ends(void)
         expect_clean();
         expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC,
                        "panicked: lost [redacted]", 1);
+        char *printed = read_all(at("logs/serial.log"));
+        CHECK(strstr(printed, "lost [redacted]") && !strstr(printed, "s3cret"));
+        free(printed);
     }
 
     begin("the VM process crashes");

@@ -59,6 +59,10 @@ void service_redactor_next(struct service_redactor *redactor,
 /* No more comes: hands on what was held back, which is no whole value. */
 void service_redactor_end(struct service_redactor *redactor,
                           service_redacted_fn write, void *context);
+/* The same for a text that can have lost its end: an end that can begin a value
+ * is hidden. */
+void service_redactor_end_cut(struct service_redactor *redactor,
+                              service_redacted_fn write, void *context);
 /* From now on for texts in which every byte that is not printable ASCII became
  * '?', and which are looked through for values that went the same way. */
 void service_redactor_ascii(struct service_redactor *redactor);
