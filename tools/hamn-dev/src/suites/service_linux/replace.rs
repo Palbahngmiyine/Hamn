@@ -1,5 +1,6 @@
 //! `vm apply --start` over a service that is there: what the new version gets,
 //! the way back, and what a killed one leaves to the next command.
+use super::app;
 use super::home::{Got, Home, Lab, data, error};
 use super::proxy::At;
 use super::{Scenario, When, scenario};
@@ -19,13 +20,16 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("replace_failure/without_a_port", When::Shared, failure_without_a_port),
         scenario("replace_failure/cancelled", When::Shared, cancelled),
         scenario("replace_failure/without_the_time", When::Shared, without_the_time),
+        scenario("kill_replacement/memory_after_env", When::Shared, memory_after_env),
         scenario("kill_replacement/the_original_again", When::Shared, the_original_again),
         scenario("kill_replacement/that_a_connection_wakes", When::Shared, that_a_connection_wakes),
     ];
-    for point in [Point::Stopping, Point::Written, Point::Starting] {
-        for act in [Act::Start, Act::Stop, Act::Delete, Act::Apply] {
-            let title = format!("kill_replacement/{point:?}_{act:?}").to_lowercase();
-            all.push(scenario(title, When::Shared, move |lab| killed(lab, point, act)));
+    for (name, change) in [("kill_replacement", Next::Value), ("kill_limits", Next::Limits)] {
+        for point in [Point::Preparing, Point::Stopping, Point::Written, Point::Starting] {
+            for act in [Act::Start, Act::Stop, Act::Delete, Act::Apply] {
+                let title = format!("{name}/{point:?}_{act:?}").to_lowercase();
+                all.push(scenario(title, When::Shared, move |lab| killed(lab, point, act, change)));
+            }
         }
     }
     all
@@ -216,6 +220,9 @@ fn without_the_time(lab: &Lab) {
 /// Where a `vm apply --start` is killed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Point {
+    /// Nothing is written yet. For a new container: the engine has made it, and
+    /// nobody knows its ID.
+    Preparing,
     /// The old version is being stopped, and is still the registered one.
     Stopping,
     /// The new version is registered. If it has a run already, that one is killed
@@ -231,20 +238,43 @@ enum Act {
     Delete,
     Apply,
 }
-/// The version with `value-one` runs, and the replacement by that with
-/// `value-two` is killed.
-fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point) -> Home<'a> {
+/// What the replacement changes that is killed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// `value-two`, which needs a new container.
+    Value,
+    /// The same, and it ends with 7 at once.
+    Broken,
+    /// 160 MiB for the same container.
+    Limits,
+}
+impl Next {
+    fn write(self, home: &Home) {
+        match self {
+            Self::Value => home.edit("value-one", "value-two"),
+            Self::Broken => home.edit("value-one", &format!("value-two, {}: \"7\"", app::ENDS)),
+            Self::Limits => home.edit("memoryMiB: 128", "memoryMiB: 160"),
+        }
+    }
+    /// Only the config.yaml of the new version has it.
+    fn mark(self) -> &'static str {
+        if self == Self::Limits { "memoryMiB: 160" } else { "value-two" }
+    }
+}
+/// The version with `value-one` and 128 MiB runs, and its replacement is killed.
+/// With the ID of its container.
+fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point, change: Next) -> (Home<'a>, String) {
     let home = running(Home::behind_proxy(lab, label, "serve 80", true), "serve 80", ONE);
-    home.edit("value-one", "value-two");
+    let there = home.container().id;
+    change.write(&home);
     let config = || fs::read_to_string(home.folder().join("config.yaml")).expect("a stored definition");
-    let is_written = || config().contains("value-two");
-    let next = || {
-        home.proxy().hold(1, At::Request, match point {
-            Point::Stopping => "/stop",
-            Point::Written => "",
-            // Those of helpers and probes as well.
-            Point::Starting => "/start",
-        })
+    let is_written = || config().contains(change.mark());
+    let next = || match point {
+        Point::Preparing if change != Next::Limits => home.proxy().hold(1, At::Answer, "/containers/create"),
+        Point::Stopping => home.proxy().hold(1, At::Request, "/stop"),
+        Point::Preparing | Point::Written => home.proxy().hold(1, At::Request, ""),
+        // Those of helpers and probes as well.
+        Point::Starting => home.proxy().hold(1, At::Request, "/start"),
     };
     let mut hold = next();
     // Else it can be asleep by then, and nothing has to be stopped.
@@ -253,9 +283,13 @@ fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point) -> Home<'a> {
     let line = loop {
         let line = hold.reached(|| apply.is_over()).expect("the replacement was not held");
         let is_there = match point {
+            Point::Preparing => change == Next::Limits || !the_new_one(&home).is_empty(),
             Point::Stopping => record(&home),
             Point::Written => is_written(),
-            Point::Starting => is_written() && line.contains(&the_new_one(&home)),
+            Point::Starting => {
+                let started = if change == Next::Limits { there.clone() } else { the_new_one(&home) };
+                is_written() && line.contains(&started)
+            }
         };
         if is_there {
             break line;
@@ -267,16 +301,17 @@ fn interrupted<'a>(lab: &'a Lab, label: &str, point: Point) -> Home<'a> {
         hold = next();
     };
     eprintln!("   {point:?}: {line}");
-    assert!(record(&home) && is_written() == (point != Point::Stopping), "{line}");
+    let is_later = matches!(point, Point::Written | Point::Starting);
+    assert!(record(&home) == (point != Point::Preparing) && is_written() == is_later, "{line}");
     apply.kill();
     match point {
-        Point::Stopping => client.shutdown(Shutdown::Both).expect("end the connection"),
+        Point::Preparing | Point::Stopping => client.shutdown(Shutdown::Both).expect("end the connection"),
         Point::Written => drop(home.signal("service-run", libc::SIGKILL)),
         Point::Starting => home.kill_the_run(),
     }
     thread::sleep(Duration::from_millis(300));
     drop(hold);
-    home
+    (home, there)
 }
 /// ID of the container that has never run.
 fn the_new_one(home: &Home) -> String {
@@ -287,18 +322,37 @@ fn services(home: &Home) -> usize {
     home.containers().iter().filter(|container| container.is_service()).count()
 }
 
-fn killed(lab: &Lab, point: Point, act: Act) {
-    let label = format!("kr{}{}", point as u8, act as u8);
-    let home = interrupted(lab, &label, point);
-    // The one that is registered.
-    let present = if point == Point::Stopping { "value-one" } else { "value-two" };
+/// `value-one` again in its container, with its contents and 128 MiB.
+fn is_the_original(home: &Home, there: &str) {
+    assert_eq!((home.container().id.as_str(), memory_mib(home)), (there, 128));
+    assert_eq!((value(home), home.get("/kept")), (has("value-one"), has("old")));
+}
+
+fn killed(lab: &Lab, point: Point, act: Act, change: Next) {
+    let label = format!("k{change:?}{}{}", point as u8, act as u8).to_lowercase();
+    let (home, there) = interrupted(lab, &label, point, change);
+    let is_later = matches!(point, Point::Written | Point::Starting);
+    let is_new = is_later && change == Next::Value;
+    // The version that is registered answers, in its container.
     let answers = || {
         home.done("start");
-        assert_eq!(value(&home), has(present));
-        home.container();
+        if point == Point::Preparing && matches!(act, Act::Start) {
+            assert_eq!(home.get("/").start(), 1, "the one that ran was disturbed");
+        }
+        assert_eq!(value(&home), has(if is_new { "value-two" } else { "value-one" }));
         assert!(!record(&home), "it has answered");
-        if point == Point::Stopping {
-            assert_eq!(home.get("/kept"), has("old"));
+        if point == Point::Preparing {
+            // What was made for the other one goes with the next registration.
+            assert_eq!(services(&home), if change == Next::Value { 2 } else { 1 }, "{:?}", home.containers());
+            home.define("web", "serve 80", true, ONE);
+            home.done("apply");
+        }
+        if is_new {
+            assert_ne!(home.container().id, there);
+        } else if is_later {
+            assert_eq!((home.container().id, memory_mib(&home), home.get("/kept")), (there.clone(), 160, has("old")));
+        } else {
+            is_the_original(&home, &there);
         }
     };
     match act {
@@ -306,7 +360,10 @@ fn killed(lab: &Lab, point: Point, act: Act) {
         Act::Stop => {
             home.stopped("after vm stop");
             // What answered last can still come back.
-            assert!(services(&home) == 2 && record(&home), "{:?}", home.containers());
+            let count = if change == Next::Value { 2 } else { 1 };
+            let is_kept = record(&home) == (point != Point::Preparing);
+            assert!(services(&home) == count && is_kept, "{:?}", home.containers());
+            assert_eq!(home.networks().len(), 1);
             answers();
         }
         Act::Delete => {
@@ -315,18 +372,48 @@ fn killed(lab: &Lab, point: Point, act: Act) {
             home.nothing_is_on("after vm delete");
             let hash = home.hash().expect("the record of a deleted service");
             assert!(home.containers().is_empty() && home.engine.tags(&hash).is_empty() && !record(&home));
+            assert!(home.networks().is_empty(), "{:?}", home.networks());
+        }
+        // The same again, for which nothing is in the way.
+        Act::Apply if point == Point::Preparing => {
+            data(replaced(&home));
+            assert!(!record(&home));
+            if change == Next::Limits {
+                assert_eq!((home.container().id, memory_mib(&home), home.get("/kept")), (there, 160, has("old")));
+            } else {
+                assert_ne!(home.container().id, there);
+                assert_eq!((value(&home), home.get("/").start()), (has("value-two"), 1));
+            }
+        }
+        Act::Apply if change == Next::Limits => {
+            home.edit("value-one", &format!("value-one, {}: \"7\"", app::ENDS));
+            let details = gone_back(&home, replaced(&home), "operationFailed");
+            assert_eq!(details["exitCode"], 7, "{details}");
+            is_the_original(&home, &there);
         }
         Act::Apply => {
             home.define("web", "exit 3", true, TWO);
             let details = gone_back(&home, replaced(&home), "operationFailed");
             assert_eq!(details["exitCode"], 3, "{details}");
-            assert_eq!((value(&home), home.get("/kept")), (has("value-one"), has("old")));
+            is_the_original(&home, &there);
         }
     }
 }
+/// The version whose environment is wrong never answers, and then gets more
+/// memory alone, which does not help it. The record decides the way back, and not
+/// what was changed last.
+fn memory_after_env(lab: &Lab) {
+    let (home, there) = interrupted(lab, "memoryenv", Point::Starting, Next::Broken);
+    Next::Limits.write(&home);
+    let answer = replaced(&home);
+    assert!(!answer.to_string().contains(LOST), "a third container was made: {answer}");
+    let details = gone_back(&home, answer, "operationFailed");
+    assert_eq!((&details["stage"], &details["exitCode"]), (&json!("start"), &json!(7)), "{details}");
+    is_the_original(&home, &there);
+}
 /// Its container is there with its contents, and nothing else is.
 fn the_original_again(lab: &Lab) {
-    let home = interrupted(lab, "original", Point::Starting);
+    let (home, _) = interrupted(lab, "original", Point::Starting, Next::Value);
     home.edit("value-two", "value-one");
     let answer = data(replaced(&home));
     assert!(!warnings(&answer).contains(LOST), "{answer}");
@@ -337,7 +424,7 @@ fn the_original_again(lab: &Lab) {
 /// The new version has answered then, without any command, and is the one to come
 /// back to.
 fn that_a_connection_wakes(lab: &Lab) {
-    let home = interrupted(lab, "woken", Point::Starting);
+    let (home, _) = interrupted(lab, "woken", Point::Starting, Next::Value);
     if home.get("/") == Got::Refused {
         panic!("the address is closed");
     }

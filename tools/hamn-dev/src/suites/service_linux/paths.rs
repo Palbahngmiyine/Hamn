@@ -5,6 +5,7 @@ use super::{Scenario, When, scenario};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -15,6 +16,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("client_leaves_a_wake", When::Shared, client_leaves_a_wake),
         scenario("root_contents_stay", When::Shared, root_contents_stay),
         scenario("never_sleeps/killed", When::Shared, comes_back_by_itself),
+        scenario("never_sleeps/token_that_was_left", When::Shared, token_that_was_left),
         scenario("exits_at_once/in_a_start", When::Shared, exits_at_once),
         scenario("exits_at_once/in_a_wake", When::Shared, exits_in_a_wake),
         scenario("exits_at_once/on_another_port", When::Shared, |lab| is_never_ready(lab, "serve 81", &[81])),
@@ -128,6 +130,63 @@ fn comes_back_by_itself(lab: &Lab) {
     home.stopped("after vm stop");
     std::thread::sleep(Duration::from_secs(5));
     home.nothing_is_on("5 s after vm stop");
+}
+
+/// What a `vm start` leaves behind that was killed.
+#[derive(Clone, Copy, Debug)]
+enum Token {
+    None,
+    Left,
+    /// For comparison: one that no run has used.
+    Fresh,
+}
+/// A service that never sleeps ends at each start, until it has to wait 32 s for
+/// the next one. Its run is killed then: how many seconds after the last failure
+/// the run after that starts it.
+fn waits_after_a_kill(lab: &Lab, token: Token) -> u64 {
+    let home = Home::new(lab, &format!("token{token:?}").to_lowercase(), "once 80", false).started();
+    let write = |number: u64| {
+        let start = json!({"schemaVersion": 1, "token": format!("{number:032x}"), "opens": false});
+        let path = home.folder().join("service-start.json");
+        // Hamn reads no record that others could read.
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path);
+        file.and_then(|mut file| file.write_all(start.to_string().as_bytes())).expect("write a record");
+    };
+    if matches!(token, Token::Left) {
+        write(1);
+    }
+    home.kill_the_run();
+    let log = || std::fs::read_to_string(home.folder().join("logs/service.log")).expect("a log");
+    let count = || log().matches("ends at start").count();
+    let outcome = || {
+        let record = std::fs::read(home.folder().join("service-result.json")).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&record).ok()
+    };
+    home.until("six failures", 200, || outcome().is_some_and(|outcome| outcome["failures"] == 6));
+    let failed = Instant::now();
+    if matches!(token, Token::Left) {
+        assert_eq!(outcome().unwrap()["token"], format!("{:032x}", 1), "no run has used the token");
+    }
+    if matches!(token, Token::Fresh) {
+        write(2);
+    }
+    let before = count();
+    home.kill_the_run();
+    home.until("the next start", 100, || count() > before);
+    let waited = failed.elapsed().as_secs();
+    home.stopped("after vm stop");
+    waited
+}
+/// A token means one start without the wait after failures, and not one at each
+/// run that finds it.
+fn token_that_was_left(lab: &Lab) {
+    let [none, left, fresh] = std::thread::scope(|scope| {
+        [Token::None, Token::Left, Token::Fresh]
+            .map(|token| scope.spawn(move || waits_after_a_kill(lab, token)))
+            .map(|waited| waited.join().expect("a service"))
+    });
+    eprintln!("   started after {none} s, {left} s with a token that was left, {fresh} s with a new one");
+    assert!(none >= 28 && left >= 28 && fresh + 5 < left, "{none} s, {left} s with a token, {fresh} s with a new one");
 }
 
 fn exits_at_once(lab: &Lab) {

@@ -12,6 +12,7 @@ pub mod app;
 mod disposable;
 pub mod dockerfile;
 mod engine;
+mod helpers;
 mod home;
 mod kills;
 mod output;
@@ -56,6 +57,7 @@ pub fn main(filters: &[String]) -> ExitCode {
         paths::scenarios(),
         together::scenarios(),
         kills::scenarios(),
+        helpers::scenarios(),
         address::scenarios(),
         output::scenarios(),
         replace::scenarios(),

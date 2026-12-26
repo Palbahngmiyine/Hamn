@@ -1,6 +1,6 @@
 //! The address: no connection is lost, and it stays as `vm start` and `vm stop`
 //! say, whatever happens to a run.
-use super::home::{Got, Home, IDLE, Lab, data, error, free_port, runtime_units, served, sudo, systemctl, user, user_units};
+use super::home::{Got, Home, IDLE, Lab, data, error, free_port, run, runtime_units, served, sudo, systemctl, user, user_units};
 use super::proxy::At;
 use super::{Scenario, When, scenario};
 use std::net::TcpListener;
@@ -12,6 +12,7 @@ pub fn scenarios() -> Vec<Scenario> {
     let mut all = vec![
         scenario("e1_queue/fifty_wait_at_a_kill", When::Shared, fifty_wait_at_a_kill),
         scenario("e1_queue/start_replaces_the_run", When::Shared, start_replaces_the_run),
+        scenario("e1_queue/start_moves_the_address", When::Shared, start_moves_the_address),
         scenario("e1_queue/four_hundred_at_a_wake", When::Alone, four_hundred_at_a_wake),
         scenario("e2_address_stays_open/no_program", When::Shared, |lab| broken_program(lab, None)),
         scenario("e2_address_stays_open/exits_with_0", When::Shared, |lab| broken_program(lab, Some("exit 0"))),
@@ -25,6 +26,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("reopen/not_after_a_stop", When::Shared, stays_closed_after_a_stop),
         scenario("stop_from_su/manager_is_reached", When::Shared, stop_without_variables),
         scenario("stop_from_su/manager_is_not_reached", When::Shared, stop_without_a_manager),
+        scenario("stop_with_another_machine_id", When::Shared, stop_with_another_machine_id),
         scenario("address_in_use", When::Shared, address_in_use),
         scenario("orphan_units", When::Shared, orphan_units),
         scenario("address_change/listen", When::Shared, listen_changes),
@@ -34,6 +36,10 @@ pub fn scenarios() -> Vec<Scenario> {
         all.push(scenario(format!("e1_queue/at_each_step_of_a_sleep_{first}"), When::Shared, move |lab| {
             connects_at_each_step(lab, first);
         }));
+    }
+    for part in 1..=PARTS {
+        all.push(scenario(format!("e1_queue/two_thousand_at_the_end_{part}"), When::Shared, clients_at_the_end));
+        all.push(scenario(format!("e1_queue/hundred_kills_{part}"), When::Shared, clients_at_a_kill));
     }
     // Milliseconds around the moment at which an unused service begins to end.
     for (index, first) in [-20, -8, 4, 16].into_iter().enumerate() {
@@ -75,6 +81,66 @@ fn connects_at_each_step(lab: &Lab, first: usize) {
     assert!(held > 1, "only {held} requests were held");
 }
 
+/// Homes among which the numbers of E1 are divided: 1000 connections over TCP
+/// and 1000 of another service over the Unix socket while runs end, and 100 runs
+/// that are killed.
+const PARTS: usize = 5;
+
+/// Clients of both kinds come from the moment when a run is told to end, as
+/// systemd does it, until the next one has begun.
+fn clients_at_the_end(lab: &Lab) {
+    let home = with_a_caller(Home::new(lab, "thousand", "serve 80", true));
+    // Moments at which the run that ends, none and the next one was there.
+    let (mut tcp, mut unix, mut moments) = (0, 0, [0; 3]);
+    for _ in 0..10 {
+        // systemd closes the address of a service at its sixth start within 10 s.
+        let next = Instant::now() + Duration::from_millis(3500);
+        let start = home.get("/").start();
+        home.until("ready", 5, || home.state() == "running");
+        let of_a_run = || home.processes().into_iter().find(|(_, mode)| mode == "service-run").map(|(pid, _)| pid);
+        let old = of_a_run();
+        assert_eq!(home.signal("service-run", libc::SIGTERM), 1);
+        let (mut clients, mut callers) = (Vec::new(), Vec::new());
+        for _ in 0..20 {
+            let now = of_a_run();
+            moments[if now.is_none() { 1 } else if now == old { 0 } else { 2 }] += 1;
+            clients.push(home.client("/"));
+            callers.push(home.client_of_the_mesh());
+            thread::sleep(Duration::from_millis(50));
+        }
+        let starts = [served(clients, &format!("TCP, start {start}")), served(callers, &format!("Unix, start {start}"))];
+        // The first ones can still get the service that ends.
+        assert!(starts.iter().flatten().all(|one| (start..=start + 1).contains(one)), "start {start}: {starts:?}");
+        (tcp, unix) = (tcp + starts[0].len(), unix + starts[1].len());
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    eprintln!("   served: {tcp} over TCP and {unix} over Unix sockets, while the old run was there {}, none {} and the next {} times", moments[0], moments[1], moments[2]);
+    assert_eq!((tcp, unix), (200, 200));
+}
+
+/// Both clients have no answer when the run is killed, and the next one has it.
+fn clients_at_a_kill(lab: &Lab) {
+    let home = with_a_caller(Home::behind_proxy(lab, "kills", "serve 80", true));
+    let (mut kills, mut answers) = (0, 0);
+    for round in 0..20 {
+        let next = Instant::now() + Duration::from_millis(4500);
+        home.sleep_now();
+        let hold = home.proxy().hold(1 + round % 12, At::Request, "");
+        let clients = [home.client("/"), home.client_of_the_mesh()];
+        let line = hold.reached(|| clients.iter().any(|client| client.is_finished())).expect("a request of the wake");
+        // The second one can have come after the wake had begun.
+        thread::sleep(Duration::from_millis(100));
+        home.kill_the_run();
+        assert!(!clients.iter().any(|client| client.is_finished()), "{line}: a client did not wait");
+        drop(hold);
+        kills += 1;
+        answers += served(clients, &line).len();
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    eprintln!("   {kills} kills, {answers} clients that waited at one and were served, one of each kind");
+    assert_eq!((kills, answers), (20, 40));
+}
+
 fn connects_around_the_end(lab: &Lab, first: i64) {
     let home = with_a_caller(Home::new(lab, "end", "serve 80", true));
     let mut starts = Vec::new();
@@ -107,6 +173,47 @@ fn fifty_wait_at_a_kill(lab: &Lab) {
     }
 }
 
+/// The resident process opened the address, as on a computer without systemd, and
+/// the next `vm start` finds systemd. A service that runs keeps its opener. One
+/// that is on its way gets the other one: who waits for it has its answer or is cut,
+/// and the next client is served.
+fn start_moves_the_address(lab: &Lab) {
+    let home = Home::behind_proxy(lab, "moves", "serve 80", true);
+    home.done("apply");
+    let answer = without_systemd(&home, "start");
+    assert_eq!(answer["ok"], true, "{answer}");
+    let resident = |home: &Home| home.processes().iter().filter(|(_, mode)| mode == "service-host").count();
+    let opened = |home: &Home| (resident(home), !home.units().is_empty());
+    assert_eq!((home.get("/").start(), opened(&home)), (1, (1, false)));
+    home.done("start");
+    assert_eq!((home.get("/").start(), opened(&home)), (1, (1, false)), "one that runs was moved");
+
+    home.stopped("after vm stop");
+
+    for nth in [1, 6, 12] {
+        let answer = without_systemd(&home, "start");
+        assert_eq!(answer["ok"], true, "{answer}");
+        home.until("asleep", IDLE + 20, || home.left_on().is_empty() && home.state() == "asleep");
+        assert_eq!(opened(&home), (1, false));
+        let hold = home.proxy().hold(nth, At::Request, "");
+        let clients = [home.client("/"), home.client("/wait/20")];
+        let line = hold.reached(|| clients.iter().all(|client| client.is_finished())).expect("a request of the wake");
+        let start = home.begin_vm("start");
+        thread::sleep(Duration::from_millis(500));
+        drop(hold);
+        let answer = start.end();
+        assert_eq!(answer["ok"], true, "{line}: {answer}");
+        // None waits for ever.
+        let got = clients.map(|client| client.join().unwrap());
+        eprintln!("   who waited at {line} had, for a short and a long question: {got:?}");
+        assert!(got.iter().all(|got| matches!(got, Got::Answer(200, _) | Got::Cut(_))), "{got:?}");
+        home.get("/").start();
+        assert_eq!(opened(&home), (0, true), "both have it: {:?} {:?}", home.processes(), home.units());
+        home.stopped("after vm stop");
+        assert!(home.units().is_empty(), "{:?}", home.units());
+    }
+}
+
 /// `vm start` ends a run that is not ready, and what waits is served by the next.
 fn start_replaces_the_run(lab: &Lab) {
     let home = with_a_caller(Home::behind_proxy(lab, "replaced", "serve 80", true));
@@ -124,9 +231,10 @@ fn start_replaces_the_run(lab: &Lab) {
     }
 }
 
-/// All of them wait in the queue of the socket and get an answer. A service has
-/// places for 200 connections: who finds none is told to come again, or is reset
-/// while 128 are being told.
+/// All of them wait in the queue of the socket until the service is ready, and
+/// get an answer then. A service has places for 200 connections: who finds none
+/// is told to come again, or is reset while 128 are being told. Who does come
+/// again is served, so that nobody goes without an answer of the service.
 fn four_hundred_at_a_wake(lab: &Lab) {
     let home = Home::behind_proxy(lab, "many", "serve 80", true).started();
     home.sleep_now();
@@ -134,14 +242,27 @@ fn four_hundred_at_a_wake(lab: &Lab) {
     let clients: Vec<_> = (0..400).map(|_| home.client("/")).collect();
     hold.reached(|| clients.iter().all(|client| client.is_finished())).expect("a request");
     thread::sleep(Duration::from_secs(1));
+    assert!(!clients.iter().any(|client| client.is_finished()), "one was not left to wait for the wake");
     drop(hold);
     let got: Vec<Got> = clients.into_iter().map(|client| client.join().unwrap()).collect();
     let count = |wanted: Got| got.iter().filter(|got| **got == wanted).count();
     let (answered, told) = (count(Got::Answer(200, "start 2".into())), count(Got::Answer(503, "busy".into())));
     let reset = got.iter().filter(|got| matches!(got, Got::Cut(why) if why.contains("reset"))).count();
     let all_are_told = answered + told + reset == 400 && (reset == 0 || told >= 128);
+    eprintln!("   of 400 clients {answered} were served, {told} were told to come again, {reset} were reset");
     assert!(answered >= 200 && all_are_told, "{answered}, {told} and {reset} of {got:?}");
-    assert_eq!(home.get("/").start(), 2);
+    let mut left = 400 - answered;
+    for round in 1.. {
+        let clients: Vec<_> = (0..left).map(|_| home.client("/")).collect();
+        let got = clients.into_iter().map(|client| client.join().unwrap());
+        left = got.filter(|got| *got != Got::Answer(200, "start 2".into())).count();
+        eprintln!("   {left} are left after they came again {round} times");
+        if left == 0 {
+            break;
+        }
+        assert!(round < 5, "{left} clients have no answer");
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// The program is away, or something else is in its place. A client waits, the
@@ -170,9 +291,29 @@ fn broken_program(lab: &Lab, script: Option<&str>) {
         // `service-run` and `service-clean` of at least four attempts.
         assert!(runs >= 8, "only {runs} runs");
     }
+    if script.is_none() {
+        waits_between_attempts(&home);
+    }
     fs::rename(&away, &home.hamn).unwrap();
     assert_eq!(client.join().unwrap().start(), 2);
     assert_eq!(home.socket(), socket);
+}
+
+/// systemd cannot run the program, neither for the service nor for the clean-up
+/// after it, and the second `ExecStopPost` waits for 3 s all the same. By the
+/// monotonic times of the journal at which the service failed to start.
+fn waits_between_attempts(home: &Home) {
+    let unit = format!("--user-unit={}", home.unit("service"));
+    let output = run("journalctl", &["--user", "--no-pager", "--quiet", "--output=json", "--since=-30s", &unit]);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let entries = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON"));
+    let failed = entries.filter(|entry| {
+        entry["MESSAGE"].as_str().is_some_and(|message| message.contains("Main process exited") && message.contains("203/EXEC"))
+    });
+    let times: Vec<u64> = failed.map(|entry| entry["__MONOTONIC_TIMESTAMP"].as_str().unwrap().parse().unwrap()).collect();
+    let waits: Vec<f64> = times.windows(2).map(|pair| (pair[1] - pair[0]) as f64 / 1e6).collect();
+    eprintln!("   seconds between two attempts without the program: {waits:.2?}");
+    assert!(waits.len() >= 4 && waits.iter().all(|wait| (3.0..5.0).contains(wait)), "{waits:?} in {text}");
 }
 
 /// Without `reset-failed` the sixth start within 10 s would close the address.
@@ -244,15 +385,23 @@ fn orphan_units(lab: &Lab) {
     assert!(home.units().is_empty(), "{:?}", home.units());
 }
 
-/// `vm stop` with nothing in the environment but what `command` gives it.
-/// `within` is a command that runs it.
 fn stop_as_from_su(home: &Home, within: &[&str]) -> serde_json::Value {
+    as_from_su(home, "stop", within)
+}
+/// systemd is there, and this command does not see it: nor does the process that
+/// it starts.
+fn without_systemd(home: &Home, operation: &str) -> serde_json::Value {
+    as_from_su(home, operation, &["unshare", "--mount", "sh", "-c", "mount -t tmpfs none /run/systemd && exec \"$@\"", "sh"])
+}
+/// `vm OPERATION` with nothing in the environment but what `command` gives it.
+/// `within` is a command that runs it.
+fn as_from_su(home: &Home, operation: &str, within: &[&str]) -> serde_json::Value {
     let variables = home.environment().map(|(name, value)| format!("{name}={value}"));
     let id = user().to_string();
     let name = super::home::run("id", &["-un", &id]);
     let name = String::from_utf8(name.stdout).unwrap().trim().to_owned();
     let hamn = format!(
-        "env -i PATH=/usr/bin:/bin {} {} --headless vm stop --profile web --yes; true",
+        "env -i PATH=/usr/bin:/bin {} {} --headless vm {operation} --profile web --yes; true",
         variables.join(" "),
         home.hamn.display()
     );
@@ -278,6 +427,29 @@ fn stop_without_a_manager(lab: &Lab) {
     assert!(home.listens());
     home.get("/").start();
     home.stopped("after a vm stop that reaches the manager");
+}
+
+/// The names of everything in the engine have a hash with the machine-id in it.
+/// With another one nothing can be confirmed: the address is closed, the command
+/// fails and says both hashes, and all that was recorded stays for the next one.
+fn stop_with_another_machine_id(lab: &Lab) {
+    let home = Home::new(lab, "machine", "serve 80", true).started();
+    home.get("/keep/a").start();
+    let (hash, container, file) = (home.hash().unwrap(), home.container(), home.path.join("machine-id"));
+    let records = || ["config.yaml", "service-engine.json"].map(|name| fs::read_to_string(home.folder().join(name)).unwrap());
+    let before = records();
+    fs::write(&file, "0123456789abcdef0123456789abcdef\n").unwrap();
+    let file = file.display().to_string();
+    let bound = "mount --bind \"$1\" /etc/machine-id && shift && exec \"$@\"";
+    let error = error(stop_as_from_su(&home, &["unshare", "--mount", "sh", "-c", bound, "sh", &file]));
+    let message = error["message"].as_str().expect("a message");
+    eprintln!("   {error}");
+    assert!(message.contains(&hash) && message.contains("address is closed"), "{error}");
+    home.refused("after a vm stop that failed");
+    assert_eq!((records(), home.container().id), (before, container.id));
+    home.stopped("with the machine-id of before");
+    home.done("start");
+    assert_eq!(home.get("/kept"), Got::Answer(200, "a".into()));
 }
 
 fn address_in_use(lab: &Lab) {

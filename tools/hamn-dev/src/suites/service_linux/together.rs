@@ -1,7 +1,8 @@
 //! Services beside each other: one that connects to another, and two for which
 //! the memory of this computer is not enough.
-use super::home::{Got, Home, Lab, error, free_port, get};
+use super::home::{Got, Home, Lab, data, error, free_port, get};
 use super::{Scenario, When, scenario};
+use serde_json::Value;
 use std::fs;
 use std::net::TcpStream;
 use std::thread;
@@ -11,7 +12,11 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![
         scenario("web_db_at_start", When::Shared, web_db_at_start),
         scenario("web_writes_while_stopping", When::Shared, web_writes_while_stopping),
+        scenario("target_that_opens_late", When::Shared, target_that_opens_late),
         scenario("admission_refusal", When::Alone, admission_refusal),
+        scenario("admission/another_memory_alone", When::Alone, another_memory_alone),
+        scenario("admission/replaces_what_uses_much", When::Alone, |lab| replaced_without_room(lab, true)),
+        scenario("admission/replaces_what_uses_little", When::Alone, |lab| replaced_without_room(lab, false)),
         scenario("two_at_once", When::Alone, two_at_once),
     ]
 }
@@ -67,15 +72,116 @@ fn web_writes_while_stopping(lab: &Lab) {
     home.stopped_with("db", "after vm stop");
 }
 
-/// The service gets this part of the memory of this computer.
-pub fn takes(home: &Home, name: &str, part: f64) {
+/// `web` needs 30 s before it asks `db`, and `db` then 45 s before it answers:
+/// more than the 60 s in which a service has to be ready, and each of them
+/// less. The time that `web` waits for a target that sleeps does not count.
+fn target_that_opens_late(lab: &Lab) {
+    let home = Home::new(lab, "late", "serve 80", true);
+    home.define("db", "serve 80 45", true, "");
+    home.define("web", "front 80 30", true, "  connects: [db]\n");
+    home.done_of("db", "apply");
+    home.done("apply");
+    home.done_of("db", "start");
+    home.until("db asleep", 40, || home.done_of("db", "status")["state"] == "asleep");
+    let began = Instant::now();
+    home.done("start");
+    let took = began.elapsed();
+    eprintln!("   web was ready after {took:?}");
+    assert!(took.as_secs() >= 75, "nothing was late: {took:?}");
+    assert_eq!((home.get("/").start(), of_db(&home, "").as_str()), (1, "start 2"));
+    home.stopped_with("db", "after vm stop");
+}
+
+/// A value of /proc/meminfo in MiB.
+fn memory(name: &str) -> u64 {
     let table = fs::read_to_string("/proc/meminfo").expect("/proc/meminfo");
-    let kib: f64 = table.split_whitespace().nth(1).and_then(|number| number.parse().ok()).expect("MemTotal");
+    let value: Option<u64> = table.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.split_whitespace().next()?.parse().ok());
+    value.unwrap_or_else(|| panic!("no {name}")) / 1024
+}
+fn takes_mib(home: &Home, name: &str, mib: u64) {
     let path = home.path.join(format!("{name}.yaml"));
     let text = fs::read_to_string(&path).expect("a definition");
-    let changed = text.replace("memoryMiB: 128", &format!("memoryMiB: {}", (kib / 1024.0 * part) as u64));
+    let changed = text.replace("memoryMiB: 128", &format!("memoryMiB: {mib}"));
     assert_ne!(text, changed);
     fs::write(&path, changed).expect("write a definition");
+}
+/// The service gets this part of the memory of this computer.
+pub fn takes(home: &Home, name: &str, part: f64) {
+    takes_mib(home, name, (memory("MemTotal") as f64 * part) as u64);
+}
+fn refusal(home: &Home, name: &str, operation: &str) -> Value {
+    let mut error = error(home.begin_vm_of(name, operation).end());
+    assert_eq!(error["code"], "admissionRefused", "{error}");
+    error["details"].take()
+}
+
+/// `memoryMiB` alone was changed: what counts is what the container has, which
+/// no label of the container says.
+fn another_memory_alone(lab: &Lab) {
+    let home = Home::new(lab, "applied", "serve 80", false);
+    let large = (memory("MemTotal") as f64 * 0.58) as u64;
+    home.define("other", "serve 80", true, "");
+    takes_mib(&home, "other", large);
+    home.done_of("other", "apply");
+    let home = home.started();
+    let with = |mib: u64| {
+        home.define("web", "serve 80", false, "");
+        takes_mib(&home, "web", mib);
+    };
+    // There is room beside the 128 MiB of before.
+    home.done_of("other", "start");
+    home.done_of("other", "stop");
+    let there = home.container().id;
+    with(large);
+    data(home.begin_apply(&["--start"]).end());
+    assert_eq!(home.container().id, there);
+    let details = refusal(&home, "other", "start");
+    let running = &details["runningProfiles"];
+    assert_eq!((&running[0]["name"], &running[0]["memoryMiB"]), (&"web".into(), &large.into()), "{details}");
+    assert_eq!(running.as_array().map(Vec::len), Some(1), "{details}");
+    with(130);
+    data(home.begin_apply(&["--start"]).end());
+    assert_eq!(home.container().id, there);
+    home.done_of("other", "start");
+    home.stopped_with("other", "after vm stop");
+}
+
+/// There is not enough memory for another service of this size beside `web`, and
+/// enough for the next version of `web` in place of this one: what this one uses
+/// comes back, and what it does not use is its own already.
+fn replaced_without_room(lab: &Lab, uses_much: bool) {
+    let home = Home::new(lab, "room", "serve 80", false);
+    let there = memory("MemAvailable");
+    // Two of the first kind fit into the computer, so that only what is used
+    // stands in the way.
+    let size = if uses_much { memory("MemTotal") * 48 / 100 } else { there - 200 };
+    home.define("web", "serve 80", false, "  env: {LX_VALUE: one}\n");
+    takes_mib(&home, "web", size);
+    let beside = if uses_much { size } else { 300 };
+    home.define("other", "serve 80", true, "");
+    takes_mib(&home, "other", beside);
+    home.done_of("other", "apply");
+    let home = home.started();
+    if uses_much {
+        home.get(&format!("/use/{}", size - 60)).start();
+        let left = memory("MemAvailable");
+        assert!(left < size, "{left} MiB are left, enough for {size}");
+    }
+    let is_refused = || {
+        let details = refusal(&home, "other", "start");
+        assert_eq!(details["reasons"], serde_json::json!(["memoryPressure"]), "{details}");
+    };
+    is_refused();
+    let container = home.container().id;
+    home.edit("LX_VALUE: one", "LX_VALUE: two");
+    eprintln!("   {size} MiB with {} of {} MiB available", memory("MemAvailable"), memory("MemTotal"));
+    data(home.begin_apply(&["--start"]).end());
+    assert_ne!(home.container().id, container);
+    assert_eq!(home.get("/env/LX_VALUE"), Got::Answer(200, "two".into()));
+    if !uses_much {
+        is_refused();
+    }
+    home.stopped("after vm stop");
 }
 /// `web` and `other`, of which only one fits, and the port of the second.
 fn two_large<'a>(lab: &'a Lab, label: &str) -> (Home<'a>, u16) {

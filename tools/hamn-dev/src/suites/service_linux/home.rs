@@ -222,6 +222,32 @@ impl<'a> Home<'a> {
         let volumes = self.engine.labelled("/volumes?", &self.hash().expect("a registered service"));
         volumes.iter().filter_map(|volume| volume["Name"].as_str()).map(str::to_owned).collect()
     }
+    /// Names of its networks, by the label or by the name, whatever they are for.
+    pub fn networks(&self) -> Vec<String> {
+        let Some(hash) = self.hash() else { return Vec::new() };
+        let all = self.engine.get("/networks").expect("a list");
+        let ours = all.as_array().into_iter().flatten().filter(|network| {
+            network["Labels"]["dev.hamn.home"] == hash.as_str() || network["Name"].as_str().is_some_and(|name| name.contains(&hash))
+        });
+        let mut names: Vec<String> = ours.filter_map(|network| Some(network["Name"].as_str()?.to_owned())).collect();
+        names.sort();
+        names
+    }
+    /// The containers that look something up, of any state.
+    pub fn probes(&self) -> Vec<Container> {
+        self.containers().into_iter().filter(|container| container.name.contains(".probe-")).collect()
+    }
+    /// As after a restart of the computer: the next start or wake tries again
+    /// whether other containers are kept out of the network. While it is asleep.
+    pub fn isolation_is_old(&self) {
+        let path = self.folder().join("service-engine.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).expect("a record")).expect("JSON");
+        if !record["isolation"].is_null() {
+            record["isolation"]["bootId"] = "00000000-0000-0000-0000-000000000000".into();
+        }
+        // In place, so that it stays the private file that it is.
+        fs::write(path, record.to_string()).expect("write a record");
+    }
     pub fn folder(&self) -> PathBuf {
         self.path.join(".hamn/web")
     }

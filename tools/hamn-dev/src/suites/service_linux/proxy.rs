@@ -54,24 +54,30 @@ struct Seen {
 
 pub struct Proxy {
     socket: PathBuf,
+    /// Where each new connection goes.
+    engine: Arc<Mutex<PathBuf>>,
     seen: Arc<Mutex<Seen>>,
 }
 
 impl Proxy {
     pub fn new(socket: &Path, engine: &Path) -> Self {
         let listener = UnixListener::bind(socket).unwrap_or_else(|error| panic!("{}: {error}", socket.display()));
-        let (seen, engine) = (Arc::new(Mutex::new(Seen::default())), engine.to_owned());
-        let shared = seen.clone();
+        let (seen, engine) = (Arc::new(Mutex::new(Seen::default())), Arc::new(Mutex::new(engine.to_owned())));
+        let (shared, target) = (seen.clone(), engine.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let (seen, engine) = (shared.clone(), engine.clone());
+                let (seen, engine) = (shared.clone(), target.lock().unwrap().clone());
                 std::thread::spawn(move || {
                     // Either side went away, which is what the other one sees.
                     let _ = pass(client, &engine, &seen);
                 });
             }
         });
-        Self { socket: socket.to_owned(), seen }
+        Self { socket: socket.to_owned(), engine, seen }
+    }
+    /// From now on another engine answers here.
+    pub fn turn_to(&self, engine: &Path) {
+        *self.engine.lock().unwrap() = engine.to_owned();
     }
     /// The `nth` request from now on whose first line has `has`.
     pub fn hold(&self, nth: usize, at: At, has: &str) -> Hold {
@@ -204,6 +210,19 @@ mod tests {
         let text = "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc and what an attachment sends";
         assert_eq!(ask(&socket, text).join().unwrap(), text);
         assert_eq!(proxy.last(5), ["POST /a HTTP/1.1"]);
+    }
+
+    #[test]
+    fn another_engine_answers_after_a_turn() {
+        let directories = [TempDir::new("hamn-proxy-"), TempDir::new("hamn-proxy-")];
+        let [(proxy, first, socket), (_, second, _)] = [between(&directories[0]), between(&directories[1])];
+        let get = || ask(&socket, "GET /a HTTP/1.1\r\n\r\n").join().unwrap();
+        get();
+        proxy.turn_to(&directories[1].path().join("engine"));
+        get();
+        proxy.turn_to(&directories[0].path().join("engine"));
+        get();
+        assert_eq!((first.lock().unwrap().len(), second.lock().unwrap().len()), (2, 1));
     }
 
     #[test]

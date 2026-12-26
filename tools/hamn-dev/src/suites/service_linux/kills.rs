@@ -19,6 +19,7 @@ pub fn scenarios() -> Vec<Scenario> {
         scenario("stop_while_cleaning/start", When::Shared, start_while_cleaning),
         scenario("helper_killed/inner", When::Shared, |lab| helper_killed(lab, "inner")),
         scenario("helper_killed/outer", When::Shared, |lab| helper_killed(lab, "outer")),
+        scenario("cancelled_start_and_the_next", When::Shared, cancelled_start_and_the_next),
     ];
     /// What is killed or stopped at a request; how many requests it has at least,
     /// so that a lane that holds nothing is seen, and how many are enough, since
@@ -27,12 +28,14 @@ pub fn scenarios() -> Vec<Scenario> {
     type Step<'a> = (&'a str, RangeInclusive<usize>, usize, &'a [At], fn(&Lab, &mut Lane));
     const ALL: usize = 99;
     let both = [At::Request, At::Answer];
-    let steps: [Step; 14] = [
+    let steps: [Step; 16] = [
         ("wake", 15..=ALL, 2, &both, wake_is_killed),
-        ("wake_then_stop", 15..=ALL, 2, &both, wake_is_killed_then_stop),
+        ("wake_then_stop", 15..=ALL, 2, &both, |lab, lane| wake_is_killed_then_stop(lab, lane, false)),
+        ("wake_with_check_then_stop", 25..=ALL, 4, &both, |lab, lane| wake_is_killed_then_stop(lab, lane, true)),
         ("sleep", 5..=40, 4, &both, sleep_is_killed),
         ("apply", 15..=ALL, 2, &both, apply_is_killed),
         ("change", 15..=ALL, 2, &both, change_is_killed),
+        ("replacement_cancelled", 25..=249, 8, &both, replacement_is_cancelled),
         ("reset", 15..=ALL, 2, &both, reset_is_killed),
         ("delete", 5..=ALL, 2, &both, |lab, lane| delete_is_killed(lab, lane, "delete")),
         ("purge", 5..=ALL, 2, &both, |lab, lane| delete_is_killed(lab, lane, "delete --purge")),
@@ -110,12 +113,23 @@ fn wake_is_killed(lab: &Lab, lane: &mut Lane) {
     home.stopped("at the end");
 }
 
-fn wake_is_killed_then_stop(lab: &Lab, lane: &mut Lane) {
-    let home = asleep_behind_proxy(lab, "wakestop");
+/// `checks`: each wake tries whether other containers are kept out of the
+/// network, which one does only under other conditions than those of the last
+/// time.
+fn wake_is_killed_then_stop(lab: &Lab, lane: &mut Lane, checks: bool) {
+    let home = asleep_behind_proxy(lab, if checks { "checkstop" } else { "wakestop" });
+    let networks = home.networks();
+    assert_eq!(networks.len(), 1, "{networks:?}");
+    let mut in_the_check = 0;
     lane.go(|nth, at| {
+        if checks {
+            home.isolation_is_old();
+        }
         let hold = home.proxy().hold(nth, at, "");
         let client = home.client("/");
         let line = hold.reached(|| client.is_finished())?;
+        let probes = home.probes();
+        in_the_check += usize::from(!probes.is_empty());
         home.kill_the_run();
         let stop = home.begin_vm("stop");
         thread::sleep(LATE);
@@ -124,12 +138,15 @@ fn wake_is_killed_then_stop(lab: &Lab, lane: &mut Lane) {
         assert_eq!(answer["ok"], true, "{line}: {answer}");
         client.join().unwrap();
         home.refused(&line);
+        // Of a helper not even one that never ran is left.
         home.nothing_is_on(&line);
+        assert_eq!(home.networks(), networks, "{line}");
         home.done("start");
         home.get("/").start();
         home.sleep_now();
-        Some(line)
+        Some(format!("{line} {:?}", probes.iter().map(|probe| (&probe.name, &probe.state)).collect::<Vec<_>>()))
     });
+    assert_eq!(in_the_check > 0, checks, "{in_the_check} kills in the check");
 }
 
 fn sleep_is_killed(lab: &Lab, lane: &mut Lane) {
@@ -208,6 +225,55 @@ fn change_is_killed(lab: &Lab, lane: &mut Lane) {
         Some(line)
     });
     has_its_data(&home, "at the end");
+}
+
+/// Ctrl-C at each request of a `vm apply --start` with another container: one of
+/// the two versions is there as a whole, and nothing of the other one.
+fn replacement_is_cancelled(lab: &Lab, lane: &mut Lane) {
+    let variable = |value: &str| format!("  env: {{LX_VALUE: {value}}}\n");
+    let home = Home::behind_proxy(lab, "ctrlc", "serve 80", true);
+    home.define("web", "serve 80", true, &variable("v0"));
+    let home = home.started();
+    let mut present = "v0".to_owned();
+    let (mut back, mut forward, mut is_through) = (0, 0, false);
+    lane.go(|nth, at| {
+        home.get("/keep/a").start();
+        let (container, kept) = (home.container().id, home.get("/kept"));
+        let next = format!("v{nth}");
+        home.define("web", "serve 80", true, &variable(&next));
+        let hold = home.proxy().hold(nth, at, "");
+        let mut apply = home.begin_apply(&["--start"]);
+        let Some(line) = hold.reached(|| apply.is_over()) else {
+            let answer = apply.end();
+            assert_eq!(answer["ok"], true, "{answer}");
+            is_through = true;
+            return None;
+        };
+        apply.interrupt();
+        thread::sleep(LATE);
+        drop(hold);
+        let answer = apply.end();
+        let what = if answer["ok"] == true {
+            assert_ne!(home.container().id, container, "{line}");
+            forward += 1;
+            present = next;
+            "is there".to_owned()
+        } else {
+            let failure = error(answer);
+            assert_eq!(failure["code"], "cancelled", "{line}: {failure}");
+            assert_eq!(home.container().id, container, "{line}: {failure}");
+            assert_eq!(home.get("/kept"), kept, "{line}: {failure}");
+            back += 1;
+            failure["message"].as_str().expect("a message").to_owned()
+        };
+        assert_eq!(home.get("/env/LX_VALUE"), Got::Answer(200, present.clone()), "{line}: {what}");
+        assert!(!home.folder().join("service-replacement.json").exists(), "{line}: a replacement is left");
+        assert!(home.probes().is_empty() && home.networks().len() == 1, "{line}: {:?}", home.containers());
+        Some(format!("{line}: {what}"))
+    });
+    eprintln!("   {back} went back, {forward} forward");
+    assert!(back > 0 && is_through, "it has more requests than were held");
+    home.stopped("at the end");
 }
 
 fn reset_is_killed(lab: &Lab, lane: &mut Lane) {
@@ -390,6 +456,44 @@ fn start_in_the_stop(lab: &Lab, lane: &mut Lane) {
         home.stopped(&line);
         Some(line)
     });
+}
+
+/// The second one waits for the first, which is cancelled then, and does not end
+/// with it. Nor does a cancelled one keep the one after it from starting.
+fn cancelled_start_and_the_next(lab: &Lab) {
+    let home = Home::behind_proxy(lab, "nextstart", "serve 80", true);
+    home.done("apply");
+    let interrupted = |start: Begun, line: &str| {
+        let failure = error(start.end());
+        assert_eq!(failure["code"], "cancelled", "{line}: {failure}");
+    };
+    for (nth, overlaps) in [1, 6, 11, 16].into_iter().flat_map(|nth| [(nth, true), (nth, false)]) {
+        let hold = home.proxy().hold(nth, At::Request, "");
+        let mut first = home.begin_vm("start");
+        let line = hold.reached(|| first.is_over()).expect("a request of the start");
+        let line = format!("{nth} {line}, {}", if overlaps { "beside the next" } else { "before the next" });
+        let next = if overlaps {
+            let next = home.begin_vm("start");
+            thread::sleep(Duration::from_millis(700));
+            first.interrupt();
+            thread::sleep(LATE);
+            drop(hold);
+            interrupted(first, &line);
+            next
+        } else {
+            first.interrupt();
+            thread::sleep(LATE);
+            drop(hold);
+            interrupted(first, &line);
+            home.begin_vm("start")
+        };
+        let answer = next.end();
+        assert_eq!(answer["ok"], true, "{line}: {answer}");
+        home.get("/").start();
+        assert_eq!(home.state(), "running", "{line}");
+        home.stopped(&line);
+        eprintln!("   {line}");
+    }
 }
 
 fn killed_with_an_open_client(lab: &Lab) {
