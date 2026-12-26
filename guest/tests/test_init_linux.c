@@ -158,7 +158,7 @@ struct router {
     volatile uint32_t seconds;
     volatile uint8_t host;
     volatile uint8_t dns;      /* 0: the same as host */
-    volatile uint8_t gateway;  /* network 10.GATEWAY.0.0 has it */
+    volatile uint8_t gateway;  /* network 10.GATEWAY.0.0 has it; 0: none */
 };
 
 static size_t option(uint8_t *at, uint8_t code, const void *value, uint8_t size)
@@ -220,7 +220,8 @@ static void route(struct router *router)
         at += option(packet + at, 54, self, 4);
         at += option(packet + at, 51, &seconds, 4);
         at += option(packet + at, 1, mask, 4);
-        at += option(packet + at, 3, gateway, 4);
+        if (router->gateway)
+            at += option(packet + at, 3, gateway, 4);
         at += option(packet + at, 6, dns, 4);
         packet[at++] = 255;
         sendto(fd, packet, at, 0, (struct sockaddr *)&all, sizeof(all));
@@ -1184,7 +1185,7 @@ static int resolver_comes_to_say(const struct guest *guest, const char *want)
 static void test_failed_renewal(void)
 {
     struct guest g;
-    guest_prepare(&g, "a new route or name server that cannot be set at once");
+    guest_prepare(&g, "a route or name server that cannot be set at once");
     g.router->seconds = 4;
     guest_go(&g);
     configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
@@ -1199,6 +1200,12 @@ static void test_failed_renewal(void)
     in_guest_network(&g, "ip addr add 10.88.0.9/24 dev eth0");
     CHECK(comes_to_say(&g, "ip route show default",
                        "default via 10.88.0.1 dev eth0"));
+    /* A lease without a gateway takes the old route away. */
+    g.router->gateway = 0;
+    CHECK(comes_to_say(&g, "ip route show default | grep -q . || echo none",
+                       "none\n"));
+    CHECK(strstr(in_guest_network(&g, "ip -4 addr show dev eth0"),
+                 "10.77.0.9/24"));
     /* A file system without room does not take the servers. */
     struct rlimit none = { 0, RLIM_INFINITY }, before;
     must(prlimit(g.pid, RLIMIT_FSIZE, &none, &before) == 0, "prlimit");

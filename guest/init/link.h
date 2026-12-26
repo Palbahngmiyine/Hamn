@@ -15,7 +15,8 @@ int link_up(const char *device);
 int link_mac(const char *device, uint8_t mac[6]);
 int link_add_address(const char *device, const uint8_t address[4],
                      unsigned prefix);
-/* Adds the lease's address and, when it names one, its default route. */
+/* Adds the lease's address and, when it names one, its default route; otherwise
+ * the default route of an earlier lease goes. */
 int link_configure(const char *device, const struct dhcp_lease *lease);
 /* Removes them again; the kernel drops the route with the address. */
 int link_forget(const char *device, const struct dhcp_lease *lease);
