@@ -123,7 +123,10 @@ pub async fn switch(reach: &Reach, path: &str) -> Result<impl AsyncRead + AsyncW
     if status == StatusCode::SWITCHING_PROTOCOLS {
         return Ok(TokioIo::new(hyper::upgrade::on(response).await?));
     }
-    whole(response).await?;
+    // What a success says instead has no limit, and nobody needs it.
+    if !status.is_success() {
+        whole(response).await?;
+    }
     Err(Error::DockerResponseServerError { status_code: status.as_u16(), message: "it opened no stream".into() })
 }
 
@@ -434,6 +437,20 @@ mod tests {
         assert_eq!(whole.len(), 2 * ANSWER_MAX);
         let mut stream = pin!(switch(&endless_answer(HTTP_101).await, "/v1.44/containers/a/attach").await.unwrap());
         assert_eq!(tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap(), 2 * ANSWER_MAX as u64);
+    }
+
+    /// A success without a stream, whose body may be of any size.
+    #[tokio::test]
+    async fn what_comes_instead_of_a_stream_is_not_read() {
+        let reach = serve(|_, mut stream| async move {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+            while stream.write_all(&[b' '; 1024]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let error = timeout(SOON, switch(&reach, "/v1.44/containers/a/attach")).await.expect("it reads on").err();
+        assert!(matches!(error, Some(Error::DockerResponseServerError { status_code: 200, .. })), "{error:?}");
     }
 
     /// Also from a request whose success may have any size.
