@@ -6,6 +6,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -30,10 +31,24 @@ enum { SHORT_MS = 300 };
 static int fake_launch_activate_socket(const char *name, int **fds,
                                        size_t *count);
 
+/* The readdir call, from 1, that fails with EIO; 0: none does. */
+static int failing_readdir;
+
+static struct dirent *fake_readdir(DIR *directory)
+{
+    if (failing_readdir && --failing_readdir == 0) {
+        errno = EIO;
+        return NULL;
+    }
+    return readdir(directory);
+}
+
 #define PROCESS_END_MS process_end_ms
 #define MESH_SOCKET_MS mesh_socket_ms
 #define launch_activate_socket fake_launch_activate_socket
+#define readdir fake_readdir
 #include "../../host/service/launchd.c"
+#undef readdir
 
 static char root[PATH_MAX];
 
@@ -409,6 +424,15 @@ static void login_files_of_this_home_name_their_services(void)
     assert(service_job_login_names(&names) == 0 && names.count == 1 &&
            strcmp(names.items[0], job.name) == 0);
     service_list_free(&names);
+    /* A folder that cannot be read to its end is not one without services. */
+    for (int call = 1; call <= 9; call++) {
+        failing_readdir = call;
+        errno = 0;
+        assert(service_job_login_names(&names) == -1 && errno == EIO);
+        assert(names.count <= 1);
+        service_list_free(&names);
+    }
+    failing_readdir = 0;
     expect_calls("");
 }
 
