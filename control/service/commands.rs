@@ -342,11 +342,8 @@ pub async fn delete(
         return if purge { absent(context).await } else { gone(context).await };
     }
     is_unused(service)?;
-    if purge && !is_known(service) {
-        return Err(Failure::new(
-            "conflict",
-            format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
-        ));
+    if !is_known(service) {
+        return Err(unknown(service));
     }
     if let Err(failure) = switch::note(service, "vm delete", "stopping") {
         switch::report(service, &failure.message);
@@ -470,8 +467,11 @@ pub async fn forget(context: &Context, openers: &Openers, cancel: &CancellationT
     let service = context.service();
     let _registration = context.store.lock(LockName::Registration, Duration::from_secs(60), cancel).await?;
     is_unused(service)?;
-    if is_gone(service) || !is_known(service) {
+    if is_gone(service) {
         return Err(switch::missing(&context.name));
+    }
+    if !is_known(service) {
+        return Err(unknown(service));
     }
     let left = maybe_left(context);
     let _lifecycle = switch::close(context, openers, cancel).await?;
@@ -550,10 +550,20 @@ fn is_unused(service: Service<'_>) -> Result<()> {
         ),
     ))
 }
-/// Whether its folder is one of ours, before all of it is removed.
+/// Whether its folder is one of ours, before all of it is removed or anything is
+/// written there. A config.yaml alone does not say so: a home that comes from a Mac has
+/// one for each Docker VM, beside its disks.
 fn is_known(service: Service<'_>) -> bool {
-    let is_there = |found: Result<bool>| found.unwrap_or(false);
-    !matches!(service.recorded(), Ok(None)) || is_there(service.is_registered()) || is_there(service.is_deleted())
+    let is_ours = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("service-");
+    std::fs::read_dir(service.dir()).is_ok_and(|dir| dir.flatten().any(is_ours))
+        || service.is_deleted().unwrap_or(false)
+        || matches!(service.definition(), Ok(Some(_)))
+}
+fn unknown(service: Service<'_>) -> Failure {
+    Failure::new(
+        "conflict",
+        format!("nothing in {} says that it is the folder of a service, and nothing was removed", service.dir().display()),
+    )
 }
 pub fn schema(host: Host) -> Result<Value> {
     let failed = |why: String| Failure::new("operationFailed", why);
