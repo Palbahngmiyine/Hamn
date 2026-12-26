@@ -814,7 +814,7 @@ static void test_random_control(void)
                 }
                 break;
             case 2:
-                refusals_say(&refusals, &output, targets, count);
+                refusals_say(&refusals, &output, targets, count, 0);
                 cut += output.length > 0;
                 kept += refusals_pending(&refusals);
                 break;
@@ -833,7 +833,7 @@ static void test_random_control(void)
                                      refusals_pending(&refusals)); i++) {
             hear(&host, sizeof(output.rest));
             CHECK(control_flush(&output) == 0);
-            refusals_say(&refusals, &output, targets, count);
+            refusals_say(&refusals, &output, targets, count, 0);
         }
         CHECK(output.length == 0 && !refusals_pending(&refusals));
         for (int i = 0; i < 100; i++)
@@ -873,7 +873,7 @@ static void test_control(void)
     struct listener host = { .fd = pair[1], .lines.limit = INIT_GUEST_LINE_MAX };
 
     /* Nothing to say is no line. */
-    refusals_say(&refusals, &output, targets, 2);
+    refusals_say(&refusals, &output, targets, 2, 0);
     CHECK(read(pair[1], filler, 1) == -1 && errno == EAGAIN);
 
     /* More than one line may name stays for the next. */
@@ -881,7 +881,7 @@ static void test_control(void)
     refusals.targets[1].count = 2 * (uint64_t)INIT_REFUSED_MAX + 1;
     for (int i = 0; i < 3; i++) {
         CHECK(refusals_pending(&refusals));
-        refusals_say(&refusals, &output, targets, 2);
+        refusals_say(&refusals, &output, targets, 2, 0);
         hear(&host, sizeof(output.rest));
     }
     CHECK(!refusals_pending(&refusals) && host.refused == 3 &&
@@ -891,15 +891,28 @@ static void test_control(void)
      * added. */
     fill(pair[0]);
     refusals_add(&refusals, 0, REFUSAL_BUSY);
-    refusals_say(&refusals, &output, targets, 2);
+    refusals_say(&refusals, &output, targets, 2, 0);
     CHECK(refusals_pending(&refusals) && output.length == 0);
     refusals_add(&refusals, 0, REFUSAL_FAILED);
     while (read(pair[1], filler, sizeof(filler)) > 0)
         ;
-    refusals_say(&refusals, &output, targets, 2);
+    refusals_say(&refusals, &output, targets, 2, 0);
     hear(&host, sizeof(output.rest));
     CHECK(host.refused == 4 && host.told[0] == 2 &&
           strcmp(host.last[0], "failed") == 0);
+
+    /* The last time nothing comes later, so it waits like any other line, and
+     * goes out before what is said after it. */
+    fill(pair[0]);
+    refusals_add(&refusals, 0, REFUSAL_BUSY);
+    refusals_say(&refusals, &output, targets, 2, 1);
+    CHECK(!refusals_pending(&refusals) && output.length > 0);
+    say_number(&output, 1);
+    while (read(pair[1], filler, sizeof(filler)) > 0)
+        ;
+    CHECK(control_flush(&output) == 0 && output.length == 0);
+    hear(&host, sizeof(output.rest));
+    CHECK(host.refused == 5 && host.told[0] == 3 && host.others == 1);
 
     /* Other lines are queued instead, until there are too many. */
     fill(pair[0]);
@@ -912,7 +925,7 @@ static void test_control(void)
     /* A host that is gone is an error for them, but not for the refusals. */
     close(pair[1]);
     refusals_add(&refusals, 0, REFUSAL_BUSY);
-    refusals_say(&refusals, &output, targets, 2);
+    refusals_say(&refusals, &output, targets, 2, 0);
     CHECK(refusals_pending(&refusals));
     CHECK(control_say(&output, "x\n", 2) == -1);
     close(pair[0]);

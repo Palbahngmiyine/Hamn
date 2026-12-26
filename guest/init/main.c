@@ -243,12 +243,12 @@ static void send_rest(int64_t end)
     }
 }
 
-static void say_refusals(void)
+static void say_refusals(int last)
 {
     if (app.control.fd < 0)
         return;
     refusals_say(&app.refusals, &app.control, app.host.config.targets,
-                 app.host.config.target_count);
+                 app.host.config.target_count, last);
     watch_control();
 }
 
@@ -891,7 +891,7 @@ static void finish(void)
     int64_t end = now_ms() + INIT_LAST_LINE_MS;
     if (refusals_pending(&app.refusals)) {
         send_rest(end); /* what waits would keep them from being said */
-        say_refusals();
+        say_refusals(1);
     }
     send_line(line, message_exited(line, sizeof(line), outcome.code,
                                    outcome.signal, outcome.oom));
@@ -1080,7 +1080,7 @@ static void run_deadlines(void)
     if (now >= app.probe_at)
         probe_service();
     if (now >= app.refusals_due) {
-        say_refusals();
+        say_refusals(0);
         app.refusals_said = now;
         app.refusals_due = refusals_pending(&app.refusals)
                                ? now + INIT_REFUSED_PAUSE_MS : NEVER;
