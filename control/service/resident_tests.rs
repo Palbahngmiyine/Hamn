@@ -231,6 +231,19 @@ async fn a_task_that_broke_is_not_open_and_the_next_start_opens_it() {
     client(web).await.unwrap();
 }
 
+/// On Windows the name of the folder decides whether it is one of a service.
+#[tokio::test]
+async fn an_open_service_is_closed_also_when_its_folder_is_renamed() {
+    let (bench, _wsl) = Bench::in_wsl("r-renamed").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.open("web").await;
+    let folder = bench.store.service("web").unwrap().dir();
+    std::fs::rename(&folder, folder.with_file_name("WEB")).unwrap();
+    assert!(bench.store.service("web").is_err());
+    bench.host.command(Command::Halt { service: named("web") }).await.unwrap();
+    assert!(client(web).await.is_err());
+}
+
 /// Requirement 5.6.
 #[tokio::test]
 async fn a_list_closes_what_has_no_service() {

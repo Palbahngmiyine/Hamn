@@ -213,7 +213,10 @@ impl Host {
         }
     }
     async fn turn(&self, name: &str) -> Result<OwnedMutexGuard<()>> {
-        self.store.service(name)?;
+        // One that is open is closed whatever became of its folder.
+        if !self.open.lock().unwrap().contains_key(name) {
+            self.store.service(name)?;
+        }
         let turn = self.turns.lock().unwrap().entry(name.to_owned()).or_default().clone();
         Ok(turn.lock_owned().await)
     }
