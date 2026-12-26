@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mount.h>
@@ -63,6 +64,17 @@ ssize_t __wrap_read(int fd, void *buffer, size_t size)
         return __real_read(fd, buffer, 1);
     errno = EIO;
     return -1;
+}
+
+/* glibc's read of a program with _FORTIFY_SOURCE, which Ubuntu's compiler sets
+ * by itself, wherever only the run tells how much room there is. */
+ssize_t __wrap___read_chk(int fd, void *buffer, size_t size, size_t room);
+
+ssize_t __wrap___read_chk(int fd, void *buffer, size_t size, size_t room)
+{
+    if (size > room)
+        abort();
+    return __wrap_read(fd, buffer, size);
 }
 
 int __real_connect(int fd, const struct sockaddr *to, socklen_t size);
