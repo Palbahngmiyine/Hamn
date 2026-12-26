@@ -190,13 +190,8 @@ async fn applied(
         stopped(context, openers).await?;
     }
     let recorded = built_images(store, &context.name, &described.id)?;
-<<<<<<< HEAD
     let chosen = image::choose(&engine, &context.engines.windows, &source, &recorded, cancel, events).await?;
-    let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
-=======
-    let chosen = image::choose(&engine, &source, &recorded, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel, hidden: switch::secrets_of(service) };
->>>>>>> origin/fix/5
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();
     let changed = match usable(&chosen.image, &described, &next) {
