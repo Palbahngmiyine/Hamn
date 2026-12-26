@@ -212,18 +212,7 @@ fn address(listen: Listen) -> SocketAddr {
 /// Whether a connection to this socket would start what is behind it: systemd
 /// listens there, and the service has not run since.
 pub async fn holds(socket: &Path) -> Result<bool> {
-    let manager = Manager::here();
-    // Without the file nothing is reached, and so nothing starts.
-    let Some(socket) = fs::canonicalize(socket).ok().filter(|_| manager.booted) else { return Ok(false) };
-    // The runtime folder of a user is `/run/user/<number>`.
-    let scope = if socket.starts_with("/run/user") { "--user" } else { "--system" };
-    let asked = [scope, "show", "--property=Listen,SubState", "*.socket"].map(str::to_owned).to_vec();
-    let doing = "ask systemd for its sockets";
-    let output = (manager.call)("systemctl", asked).await.map_err(|error| failed(doing, error))?;
-    if !output.status.success() {
-        return Err(failed(doing, complaint(&output)));
-    }
-    Ok(waits_at(&String::from_utf8_lossy(&output.stdout), &socket))
+    Manager::here().holds(socket).await
 }
 /// `shown`: one unit after the other, with an empty line between them.
 fn waits_at(shown: &str, socket: &Path) -> bool {
@@ -333,6 +322,32 @@ impl Manager {
     async fn run(&self, arguments: &[&str]) -> io::Result<Output> {
         let arguments = std::iter::once("--user").chain(arguments.iter().copied()).map(str::to_owned).collect();
         (self.call)("systemctl", arguments).await
+    }
+    /// `holds`.
+    async fn holds(&self, socket: &Path) -> Result<bool> {
+        // Without the file nothing is reached, and so nothing starts.
+        let Some(socket) = fs::canonicalize(socket).ok().filter(|_| self.booted) else { return Ok(false) };
+        // The runtime folder of a user is `/run/user/<number>`. Elsewhere the
+        // socket of either can lie, and that of the user manager is the user's.
+        let scopes: &[_] = if socket.starts_with("/run/user") {
+            &["--user"]
+        } else if is_of_this_user(&socket) && self.runs() {
+            &["--system", "--user"]
+        } else {
+            &["--system"]
+        };
+        let doing = "ask systemd for its sockets";
+        for scope in scopes {
+            let asked = [scope, "show", "--property=Listen,SubState", "*.socket"].map(str::to_owned).to_vec();
+            let output = (self.call)("systemctl", asked).await.map_err(|error| failed(doing, error))?;
+            if !output.status.success() {
+                return Err(failed(doing, complaint(&output)));
+            }
+            if waits_at(&String::from_utf8_lossy(&output.stdout), &socket) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Its standard output after a success.
     async fn systemctl(&self, doing: &str, arguments: &[&str]) -> Result<String> {
@@ -473,12 +488,14 @@ impl Manager {
         let doing = format!("start service {}", service.name);
         self.systemctl(&doing, &["restart", "--no-block", &names.service]).await.map(drop)
     }
+    fn runs(&self) -> bool {
+        // Of the manager itself, and there as long as it runs.
+        self.booted && self.runtime.with_file_name("private").exists()
+    }
     /// No manager of this user runs, and no file of the service is there for the
     /// next one. Asks nobody.
     pub fn has_nothing(&self, service: Service<'_>) -> bool {
-        // Of the manager itself, and there as long as it runs.
-        let runs = self.booted && self.runtime.with_file_name("private").exists();
-        !runs && self.paths(&recorded(service)).all(|path| path.symlink_metadata().is_err())
+        !self.runs() && self.paths(&recorded(service)).all(|path| path.symlink_metadata().is_err())
     }
     /// Closed now, and no run of the service is left. Changes no file.
     pub async fn halt(&self, service: Service<'_>) -> Result<()> {
@@ -644,6 +661,12 @@ fn put(path: &Path, text: &str) -> io::Result<()> {
 fn is_socket(_file: &fs::Metadata) -> bool {
     #[cfg(unix)]
     return std::os::unix::fs::FileTypeExt::is_socket(&_file.file_type());
+    #[cfg(windows)]
+    false
+}
+fn is_of_this_user(_path: &Path) -> bool {
+    #[cfg(unix)]
+    return _path.metadata().is_ok_and(|found| std::os::unix::fs::MetadataExt::uid(&found).to_string() == user());
     #[cfg(windows)]
     false
 }
@@ -1139,6 +1162,39 @@ Unit=hamn-0a1b-web.socket
         let there = service.recorded().unwrap().unwrap();
         service.set_first_holdings(&Holdings { home: String::new(), ..there }).unwrap();
         assert_eq!(recorded(service).socket, format!("hamn-{}-web.socket", home.store.home));
+    }
+
+    /// The user manager can hold the socket of an engine anywhere.
+    #[tokio::test]
+    async fn a_socket_of_the_user_is_looked_for_in_both_managers() {
+        let home = TestHome::new("holds");
+        let socket = home.path.join("docker.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let manager = |of: &'static str| {
+            let (asked, socket) = (asked.clone(), socket.clone());
+            let call: Call = Arc::new(move |_, arguments| {
+                asked.lock().unwrap().push(arguments[0].clone());
+                let shown = if arguments[0] == of {
+                    format!("Listen={} (Stream)\nSubState=listening\n", socket.display())
+                } else {
+                    String::new()
+                };
+                let output = Output { status: ExitStatus::from_raw(0), stdout: shown.into_bytes(), stderr: Vec::new() };
+                Box::pin(async move { Ok(output) }) as Pin<Box<dyn Future<Output = _> + Send>>
+            });
+            Manager { call, runtime: home.path.join("systemd/user"), ..Manager::here() }
+        };
+        let both = |of| Manager { booted: true, ..manager(of) };
+        // No user manager runs, so it holds nothing, and it would not answer.
+        assert!(!both("--user").holds(&socket).await.unwrap());
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["--system"]);
+        fs::create_dir_all(home.path.join("systemd")).unwrap();
+        fs::write(home.path.join("systemd/private"), "").unwrap();
+        assert!(both("--user").holds(&socket).await.unwrap());
+        assert!(both("--system").holds(&socket).await.unwrap());
+        assert!(!both("--none").holds(&socket).await.unwrap());
+        assert_eq!(*asked.lock().unwrap(), ["--system", "--user", "--system", "--system", "--user"]);
     }
     const RUNTIME: [&str; 3] = ["run/hamn-H-web-reopen.timer", "run/hamn-H-web.service", "run/hamn-H-web.socket"];
 
