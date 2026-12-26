@@ -4,7 +4,7 @@ use super::{
     driver::Report,
     resident::{self, Command},
     spec::Spec,
-    store::{Kind, LockName, Service, Store},
+    store::{Holdings, Kind, LockName, Service, Store},
     systemd,
 };
 use crate::{
@@ -77,11 +77,20 @@ impl Openers {
         }
     }
     /// Those that may have opened this service: the recorded one, which fails
-    /// later when it cannot be reached; none when no start was ever recorded;
+    /// later when it cannot be reached; none when no start was ever recorded and
+    /// nothing is open;
     /// every one that can have done it when the record cannot be read or is gone.
     pub fn of(&self, service: Service<'_>, store: &Arc<Store>) -> Vec<Opener> {
         let kinds: Vec<Kind> = match service.recorded() {
-            Ok(Some(holdings)) => holdings.opener.into_iter().collect(),
+            Ok(Some(Holdings { opener: Some(kind), .. })) => vec![kind],
+            // Before the first start. An address that is open all the same has one
+            // that the record does not name.
+            Ok(Some(_)) => {
+                let is_listed = resident::listed(store).is_ok_and(|list| list.open.contains_key(service.name));
+                let has_units = !cfg!(windows) && systemd::Manager::here().has_files(service);
+                let kinds = [(is_listed, Kind::Resident), (has_units, Kind::Systemd)];
+                kinds.into_iter().filter_map(|(is_so, kind)| is_so.then_some(kind)).collect()
+            }
             Ok(None) if matches!(service.lost_holdings(), Ok(None)) => Vec::new(),
             #[cfg(test)]
             _ if self.instead.is_some() => return self.instead.iter().cloned().collect(),
@@ -429,6 +438,19 @@ mod tests {
         drop(Door::open(&path).unwrap());
         assert!(path.exists());
         Door::open(&path).unwrap();
+    }
+
+    /// The record does not say who opened it, and the open list does.
+    #[tokio::test]
+    async fn an_open_service_whose_record_names_no_opener_has_one() {
+        let home = TestHome::new("a-unnamed");
+        home.add("web", TestHome::CONFIG);
+        let (store, service) = (&home.store, home.store.service("web").unwrap());
+        let kinds = || Openers::default().of(service, store).iter().map(Opener::kind).collect::<Vec<_>>();
+        assert_eq!(service.recorded().unwrap().unwrap().opener, None);
+        assert_eq!(kinds(), [], "before the first start");
+        resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
+        assert_eq!(kinds(), [Kind::Resident]);
     }
 
     #[tokio::test]

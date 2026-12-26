@@ -495,7 +495,10 @@ impl Manager {
     /// No manager of this user runs, and no file of the service is there for the
     /// next one. Asks nobody.
     pub fn has_nothing(&self, service: Service<'_>) -> bool {
-        !self.runs() && self.paths(&recorded(service)).all(|path| path.symlink_metadata().is_err())
+        !self.runs() && !self.has_files(service)
+    }
+    pub fn has_files(&self, service: Service<'_>) -> bool {
+        self.paths(&recorded(service)).any(|path| path.symlink_metadata().is_ok())
     }
     /// Closed now, and no run of the service is left. Changes no file.
     pub async fn halt(&self, service: Service<'_>) -> Result<()> {
