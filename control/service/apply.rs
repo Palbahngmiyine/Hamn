@@ -182,7 +182,7 @@ async fn applied(
     let hidden = patterns(hidden.into_iter().map(|value| value.into_encoded_bytes()).collect());
 
     let recorded = built_images(store, &context.name, &described.id)?;
-    let chosen = image::choose(&engine, &context.engines.windows, &source, &recorded, cancel, events).await?;
+    let chosen = image::choose(&engine, &context.engines.windows, &source, &recorded, &hidden, cancel, events).await?;
     let work = Work { context, openers, engine: &engine, settings, until: request.until, cancel };
     let first = first_holdings(store, place, described.id.clone());
     let mut told = Told::default();

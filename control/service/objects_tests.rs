@@ -11,7 +11,7 @@ use crate::service::{
 };
 use bollard::{
     models::NetworkDisconnectRequest,
-    query_parameters::{RemoveContainerOptions, RenameContainerOptions},
+    query_parameters::{InspectContainerOptions, RemoveContainerOptions, RenameContainerOptions},
 };
 
 fn with(label: &str, config: &str, check: impl FnOnce(ContainerCreateBody, Service<'_>)) {
@@ -432,6 +432,88 @@ async fn anonymous_volumes() {
     assert!(web.holdings().volume.is_some() && web.holdings().containers.is_empty());
     remove_all(web.engine(), web.service(), true, &mut Vec::new()).await.unwrap();
     assert!(web.bench.engine.snapshot().volumes.is_empty() && web.holdings().volume.is_none());
+}
+
+/// The record is a file, and only the engine's own names are of volumes without one.
+#[tokio::test]
+async fn a_recorded_name_is_no_reason_to_remove_a_volume_that_has_one() {
+    let web = Web::new("ob-named", DATA).await;
+    web.engine().create_volume("theirs", HashMap::new()).await.unwrap();
+    let names = [web.volume(), "theirs".into()];
+    web.service()
+        .update_holdings(|holdings| holdings.containers.get_mut("7").unwrap().anonymous_volumes.extend(names))
+        .unwrap();
+    remove_all(web.engine(), web.service(), false, &mut Vec::new()).await.unwrap();
+    let volumes: Vec<_> = web.bench.engine.snapshot().volumes.into_keys().collect();
+    assert_eq!(volumes, [web.volume(), "theirs".into()]);
+}
+
+/// The engine gives the ID of a container of the user for the one that it made.
+#[tokio::test]
+async fn another_container_is_not_taken_for_the_one_that_was_made() {
+    let web = Web::without_container("ob-other-id", DATA).await;
+    register_volume(web.engine(), web.service(), 1).await.unwrap();
+    let body = ContainerCreateBody { image: Some(web.bench.app.clone()), ..ContainerCreateBody::default() };
+    let (theirs, _) = web.engine().create("theirs", body).await.unwrap();
+    let answer = serde_json::json!({"Id": theirs, "Warnings": []}).to_string();
+    web.bench.engine.fail("POST /containers/create?name=hamn", 1, When::Before, How::Answer(answer.into()));
+    let failure = make(&web.site, web.service(), &web.spec).await.err().unwrap();
+    assert_eq!(failure.code, "invalidResponse", "{}", failure.message);
+    assert!(web.engine().container(&theirs).await.unwrap().is_some(), "it was removed");
+    assert!(web.holdings().containers.is_empty());
+}
+
+/// It has the name of the service, and what it is cannot be told: nobody can say
+/// that nothing runs.
+#[tokio::test]
+async fn a_container_that_cannot_be_told_is_no_stopped_service() {
+    let web = Web::new("ob-unlabelled", PLAIN).await;
+    let id = web.ensure().await.unwrap().id;
+    web.engine().start(&id).await.unwrap();
+    let mut said = web.engine().docker().inspect_container(&id, None::<InspectContainerOptions>).await.unwrap();
+    said.config.as_mut().unwrap().labels = None;
+    let answer = serde_json::to_vec(&said).unwrap();
+    web.bench.engine.fail(&format!("GET /containers/{id}/json"), 1, When::Before, How::Answer(answer));
+    assert!(matches!(web.quiet().await, Err(Fault::Broken(_))));
+}
+
+/// Requirement 12.17: a tag that looks like one of Hamn's, and one of Hamn's that
+/// the user gave to another image.
+#[tokio::test]
+async fn a_tag_that_is_not_on_its_image_stays() {
+    let web = Web::new("ob-tag", PLAIN).await;
+    let service = web.service();
+    let names = service.names();
+    let id = web.bench.engine.image("theirs", Image::default());
+    let tags = [format!("{}:release-test-web", names.image_repository()), names.image_tag(&web.bench.app).unwrap()];
+    for tag in &tags {
+        web.engine().tag(&id, tag).await.unwrap();
+    }
+    let mut left = Vec::new();
+    remove_all(web.engine(), web.service(), false, &mut left).await.unwrap();
+    let there = web.bench.engine.snapshot().tags;
+    assert!(tags.iter().all(|tag| there.contains(tag)), "{there:?}");
+    assert!(left.len() == 2 && left.iter().all(|left| left.contains("Hamn did not give it")), "{left:?}");
+}
+
+/// Between the empty image of Hamn and its removal the tag is given to an image of
+/// the user, which has no other name.
+#[tokio::test]
+async fn a_tag_that_moves_on_takes_no_image_with_it() {
+    let web = Web::new("ob-moves", PLAIN).await;
+    let theirs = web.bench.engine.image("theirs", Image { user: "7".into(), ..Image::default() });
+    let tag = web.service().names().image_tag(&web.bench.app).unwrap();
+    web.engine().tag(&web.bench.app, &tag).await.unwrap();
+    web.bench.engine.fail("POST /images/create?fromSrc", 1, When::After, How::Hold);
+    let (left, ()) = tokio::join!(web.engine().drop_tag(&tag, |_| false), async {
+        until("the empty image", async || !web.engine().labelled_images().await.unwrap().is_empty()).await;
+        web.engine().tag(&theirs, &tag).await.unwrap();
+        web.engine().untag("theirs:latest").await.unwrap();
+        web.bench.engine.release();
+    });
+    assert_eq!(left.unwrap(), None);
+    assert_eq!(web.engine().image(&tag).await.unwrap().map(|image| image.id), Some(theirs));
+    assert_eq!(web.engine().labelled_images().await.unwrap(), [], "the empty image stays without a name");
 }
 
 #[tokio::test]

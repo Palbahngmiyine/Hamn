@@ -327,6 +327,26 @@ async fn a_run_that_ended_unconfirmed_does_not_touch_the_next() {
     assert!(bench.container("web").0 && bench.promised("web"));
 }
 
+/// Requirement 13.21: the engine can carry out a start long after the run that
+/// asked for it was told to end.
+#[tokio::test]
+async fn a_start_that_comes_late_is_stopped_too() {
+    let bench = Bench::new("d-late").await;
+    let _web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let id = bench.store.service("web").unwrap().holdings().unwrap().unwrap().containers["7"].id.clone();
+    let start = format!("POST /containers/{id}/start");
+    bench.engine.fail(&start, 1, When::Before, How::Slow(Duration::from_secs(4)));
+    let stop = async {
+        until("the start", async || bench.engine.requests().iter().any(|one| one.starts_with(&start))).await;
+        bench.stop("web").await.unwrap();
+        assert!(!bench.container("web").0 && !bench.promised("web"));
+    };
+    assert!(tokio::join!(bench.start("web"), stop).0.is_err());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (runs, starts) = bench.container("web");
+    assert!(!runs, "it runs after the stop: {starts:?}");
+}
+
 /// The engine keeps the attachment of a container that it did not start.
 #[tokio::test]
 async fn the_output_of_a_start_that_failed_is_not_written_by_the_next() {
