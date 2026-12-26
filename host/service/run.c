@@ -53,6 +53,7 @@ struct vm {
     struct vm_owner owner;
     struct service_boot *boot; /* NULL once the VM was created */
     char *config;              /* until it was sent */
+    struct service_redactor *texts; /* for what the guest says; until RELEASE_VM */
     unsigned port;
     vz_vm *vz;                 /* NULL: not created, or released */
     struct service_guest *guest;
@@ -156,6 +157,16 @@ static void explain(const char *format, ...)
     logmsg("service-run: %s", text);
     if (!run.finding.detail[0])
         snprintf(run.finding.detail, sizeof(run.finding.detail), "%s", text);
+}
+
+/* explain with words of the guest, which knows the secrets of the service. */
+static void explain_guest(const struct vm *vm, const char *before,
+                          const char *words, size_t cut_at)
+{
+    char shown[SERVICE_DETAIL_CAP];
+    service_redactor_text(vm->texts, words, strlen(words) >= cut_at, shown,
+                          sizeof(shown));
+    explain("%s: %s", before, shown);
 }
 
 static void forget_finding(void)
@@ -435,10 +446,14 @@ static void guest_said(void *context,
                                     message->refused[i].count,
                                     message->refused[i].reason);
         break;
-    case SERVICE_GUEST_FAILED:
-        explain("the guest failed (%s): %s", message->stage, message->detail);
+    case SERVICE_GUEST_FAILED: {
+        char before[64];
+        snprintf(before, sizeof(before), "the guest failed (%s)",
+                 message->stage);
+        explain_guest(vm, before, message->detail, SERVICE_GUEST_DETAIL_MAX);
         report(SERVICE_EVENT_GUEST_FAILED);
         break;
+    }
     case SERVICE_GUEST_EXITED:
         /* After a stop it is what was asked for. */
         if (!vm->told_to_stop) {
@@ -534,8 +549,9 @@ static void vm_off(void *context, const char *error)
 
 static void guest_panicked(const char *reason, void *context)
 {
-    (void)context;
-    explain("the guest's kernel panicked: %s", reason);
+    /* The console keeps so much of the line, of which ": " is not shown. */
+    explain_guest(context, "the guest's kernel panicked", reason,
+                  CONSOLE_PANIC_REASON_CAP - 1 - 2);
     report(SERVICE_EVENT_GUEST_PANIC);
 }
 
@@ -684,6 +700,8 @@ static void begin_vm(void)
     vm->owner.name = "service-run";
     vm->boot = run.boot;
     run.boot = NULL;
+    vm->texts = vm->boot->text_redactor;
+    vm->boot->text_redactor = NULL;
     run.vm = vm;
     run.waiting = 1;
     dispatch_async(run.worker, ^{
@@ -747,6 +765,8 @@ static void release_vm(void)
     vm->vz = NULL;
     free(vm->config);
     vm->config = NULL;
+    service_redactor_free(vm->texts);
+    vm->texts = NULL;
     run.open_logs++;
     dispatch_group_enter(run.logs);
     vm_owner_when_logs_end(&vm->owner, logs_ended, vm);

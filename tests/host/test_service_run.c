@@ -84,7 +84,8 @@ enum {
  * To them: m value is the new set of bits, s the VM started, e it did not, o
  * it is off, x off with an error, f the answer to F with off, c a connection
  * to port 1024 and 6 to 1026 (the host's end), d and n the connection that was
- * asked for as value is made or refused, b the kernel panics, w the Mac woke.
+ * asked for as value is made or refused, b the kernel panics, with the secret
+ * in its reason for value 1, w the Mac woke.
  *
  * Who sends a descriptor keeps its own copy until it has arrived: macOS shuts
  * down a Unix socket that is only on its way when another one is closed. */
@@ -215,11 +216,11 @@ static void take_command(void *context)
         int port = message.kind == '6';
         vm->ports[port].incoming(vm->ports[port].context, fd);
     } else if (message.kind == 'b') {
-        static const char text[] =
-            "[    1.0] Kernel panic - not syncing: test panic\n"
-            "[    1.0] ---[ end Kernel panic - not syncing: test panic ]---\n";
-        assert(write(vm->serial, text, sizeof(text) - 1) ==
-               (ssize_t)sizeof(text) - 1);
+        const char *said = message.value ? "lost " SECRET : "test panic";
+        assert(dprintf(vm->serial,
+                       "[    1.0] Kernel panic - not syncing: %s\n"
+                       "[    1.0] ---[ end Kernel panic - not syncing: %s ]---\n",
+                       said, said) > 0);
     } else if (message.kind == 's') {
         vm->events.started(vm->events.context, NULL);
     } else if (message.kind == 'e') {
@@ -1578,6 +1579,10 @@ static void a_start_that_fails(void)
  * line is said first. */
 static void a_guest_is_not_trusted(void)
 {
+#define FAILED(detail)                                                      \
+    "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"" detail "\"}\n"
+#define TEN "0123456789"
+#define FIFTY TEN TEN TEN TEN TEN
     enum { AFTER_HELLO, INSTEAD_OF_HELLO, WITH_HELLO };
     static const struct {
         int first;
@@ -1597,6 +1602,12 @@ static void a_guest_is_not_trusted(void)
         /* Before it can have read the configuration. */
         { WITH_HELLO, "{\"type\":\"hello\",\"protocol\":1}\n"
           "{\"type\":\"ready\"}\n", "ready at a wrong time" },
+        { AFTER_HELLO, FAILED("no file /" SECRET "/x"),
+          "(exec): no file /[redacted]/x" },
+        /* init cuts its text after 200 bytes, here within the secret. */
+        { AFTER_HELLO, FAILED(FIFTY FIFTY FIFTY TEN TEN TEN TEN " s3cret-va"),
+          TEN " [redacted]" },
+        { 0, "", "closed its control connection" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         begin(cases[i].detail);
@@ -1632,7 +1643,13 @@ static void a_guest_is_not_trusted(void)
         expect_clean();
         expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_GUEST,
                        cases[i].detail, 1);
+        char *log = read_all(at("logs/service-run.log"));
+        CHECK(!strstr(log, "s3cret-va"));
+        free(log);
     }
+#undef FIFTY
+#undef TEN
+#undef FAILED
 }
 
 static void a_running_service_ends(void)
@@ -1673,6 +1690,23 @@ static void a_running_service_ends(void)
     expect_clean();
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC, "test panic",
                    1);
+
+    begin("the kernel panics with a secret in its reason");
+    client = request();
+    launch(0, DEFAULT_LIMITS);
+    control = boot_ready();
+    guest = take_dial();
+    command('b', 1, -1);
+    await('F');
+    CHECK(strcmp(read_to_end(client), "") == 0);
+    command('f', 0, -1);
+    await('R');
+    close(guest);
+    close(control);
+    await_exit(0);
+    expect_clean();
+    expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC,
+                   "panicked: lost [redacted]", 1);
 
     begin("the VM process crashes");
     client = request();

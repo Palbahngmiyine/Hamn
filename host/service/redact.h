@@ -58,6 +58,12 @@ void service_redactor_next(struct service_redactor *redactor,
 /* No more comes: hands on what was held back, which is no whole value. */
 void service_redactor_end(struct service_redactor *redactor,
                           service_redacted_fn write, void *context);
+/* A text that is there as a whole goes into out, cut to cap bytes with its NUL.
+ * With was_cut, for a text that lost its end before, an end that can begin a
+ * value is hidden as well. Not between the pieces of another text; the redactor
+ * can be used again afterwards. */
+void service_redactor_text(struct service_redactor *redactor, const char *text,
+                           int was_cut, char *out, size_t cap);
 /* NULL is allowed. */
 void service_redactor_free(struct service_redactor *redactor);
 

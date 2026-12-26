@@ -231,3 +231,30 @@ void service_redactor_end(struct service_redactor *redactor,
 {
     take(redactor, redactor->used, write, context);
 }
+
+struct shown {
+    char *text;
+    size_t length, cap;
+};
+
+static void show(void *context, const void *bytes, size_t length)
+{
+    struct shown *shown = context;
+    size_t room = shown->cap - 1 - shown->length;
+    if (length > room)
+        length = room;
+    memcpy(shown->text + shown->length, bytes, length);
+    shown->length += length;
+}
+
+void service_redactor_text(struct service_redactor *redactor, const char *text,
+                           int was_cut, char *out, size_t cap)
+{
+    struct shown shown = { out, 0, cap };
+    service_redactor_next(redactor, text, strlen(text), show, &shown);
+    if (was_cut)
+        memset(redactor->marks, 1, redactor->used);
+    service_redactor_end(redactor, show, &shown);
+    redactor->within = 0;
+    out[shown.length] = '\0';
+}
