@@ -186,13 +186,31 @@ static void log_ended(void *context)
     dispatch_group_leave(owner->logs);
 }
 
+/* path as an empty file with no other name, open for writing. Whatever else has
+ * its name, such as a link to a disk, loses only the name: emptying that would
+ * lose a file of the user's. */
+static int open_serial_log(const char *path)
+{
+    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    struct stat sb;
+    int fd = open(path, flags, 0644);
+    if (fd < 0 && errno != ELOOP && errno != ENXIO && errno != EOPNOTSUPP)
+        return -1;
+    if (fd >= 0) {
+        if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_nlink == 1 &&
+            ftruncate(fd, 0) == 0)
+            return fd;
+        close(fd);
+    }
+    return unlink(path) == 0 ? open(path, flags | O_EXCL, 0644) : -1;
+}
+
 int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
                           const char *panic_record, vm_owner_panic_fn on_panic,
                           void *context, char **err)
 {
     assert(owner->name);
-    int log_fd = open(serial_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                      0644);
+    int log_fd = open_serial_log(serial_log);
     if (log_fd < 0)
         return fail(err, "cannot open serial log %s: %s", serial_log,
                     strerror(errno));

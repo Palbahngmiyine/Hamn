@@ -733,6 +733,36 @@ static void the_logs_are_complete_when_their_end_is_told(void)
            unlink(previous) == 0);
 }
 
+/* The console begins its log anew, and must not empty another file for it. */
+static void a_serial_log_that_is_another_file_is_replaced(void)
+{
+    enum { HARD, SYMBOLIC, FIFO, KINDS };
+    char *serial = at("linked.log"), *disk = at("data.img"), text[64];
+    for (int kind = 0; kind < KINDS; kind++) {
+        struct vm_owner *owner = calloc(1, sizeof(*owner));
+        dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+        char *err = NULL;
+        assert(owner);
+        owner->name = "test";
+        write_file(disk, "of the user\n");
+        assert((kind == HARD ? link(disk, serial) :
+                kind == SYMBOLIC ? symlink(disk, serial) :
+                mkfifo(serial, 0600)) == 0);
+        int console = vm_owner_open_console(owner, serial, NULL, never_panics,
+                                            NULL, &err);
+        assert(console > STDERR_FILENO && !err);
+        assert(write(console, "boot\n", 5) == 5);
+        close(console);
+        vm_owner_when_logs_end(owner, signal_event, ended);
+        wait_for(ended);
+        read_file(disk, text, sizeof(text));
+        assert(strcmp(text, "of the user\n") == 0);
+        read_file(serial, text, sizeof(text));
+        assert(strcmp(text, "boot\n") == 0);
+        assert(unlink(serial) == 0 && unlink(disk) == 0);
+    }
+}
+
 struct counting {
     int pieces, ends, frees;
 };
@@ -805,6 +835,7 @@ static void run_beside_the_main_queue(void *unused)
     served_sockets_do_not_add_up();
     the_logs_are_complete_when_their_end_is_told();
     a_filter_has_the_last_word_and_is_freed_once();
+    a_serial_log_that_is_another_file_is_replaced();
     a_panic_is_recorded_and_handed_over_once();
     if (rmdir(root) != 0) {
         fprintf(stderr, "FAIL: %s is not empty\n", root);

@@ -113,8 +113,9 @@ int vm_owner_serve_control(struct vm_owner *owner, const char *path,
                            const struct ctlsock_handlers *handlers);
 
 /*
- * Creates or truncates serial_log (mode 0644) and starts the relay
- * (vmrun/console.h) that copies the guest's console into it. Returns the
+ * Begins serial_log anew (mode 0644) and starts the relay (vmrun/console.h)
+ * that copies the guest's console into it. What is there in place of a file of
+ * its own, such as a link, is replaced and not written through. Returns the
  * close-on-exec descriptor for vz_vm_spec.serial_fd, always above 2, which
  * the caller closes once the VM has its duplicate. Returns -1 on failure,
  * with every descriptor closed and *err a malloc'd message (NULL when memory
