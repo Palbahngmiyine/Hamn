@@ -26,6 +26,7 @@ struct profile_hook {
     int warn;
 };
 
+#define PROFILE_DEFINITION_KIND "Profile"
 /* What the one VM of a profile runs. */
 enum profile_kind {
     PROFILE_KIND_DOCKER = 0, /* kind: Profile; its config.yaml has no kind */
@@ -201,6 +202,7 @@ int profile_config_read(const struct profile *profile, char **text,
 struct profile_yaml_root {
     enum profile_kind kind; /* SERVICE for a plain or quoted `Service` */
     int has_kind;           /* a kind key was met, whatever its value */
+    int is_docker;          /* it is PROFILE_DEFINITION_KIND */
     unsigned cpus;          /* 0 when absent or not a positive integer */
     unsigned mem_mib;       /* memoryMiB, likewise */
 };

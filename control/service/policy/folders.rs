@@ -18,7 +18,7 @@
 //! name too: a bind mount, or `\\localhost\C$\Users` for `C:\Users`. The caller has to
 //! compare the identity of the context, and of the Dockerfile's folder, with
 //! that of the home and each folder above it as well.
-#![cfg_attr(not(test), allow(dead_code, reason = "tasks 15 and 16 use it"))]
+#![cfg_attr(all(target_os = "macos", not(test)), allow(dead_code, reason = "services in an engine use it"))]
 use super::system::System;
 use std::fmt;
 
@@ -235,64 +235,6 @@ fn plain_on_windows(name: &str) -> bool {
 mod tests {
     use super::{super::random::Random, *};
     use Refusal::*;
-
-    /// The cases that the C test reads too, on files of this computer.
-    #[cfg(unix)]
-    #[test]
-    fn judges_the_shared_cases_like_the_c_core() {
-        use std::{fs, os::unix::fs::symlink, path::Path};
-        struct Temporary(std::path::PathBuf);
-        impl Drop for Temporary {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let made = std::env::temp_dir().join(format!("hamn-service-folders-{}", std::process::id()));
-        fs::create_dir(&made).unwrap();
-        let _temporary = Temporary(made.clone());
-        let home = fs::canonicalize(&made).unwrap();
-        // What the caller does around the two decisions, in the C order.
-        let resolve = |definition: &str, context: &str, dockerfile: &str| -> Result<(String, String), String> {
-            let folder = fs::canonicalize(home.join(definition).parent().unwrap()).unwrap();
-            let build = Build { system: System::Linux, folder: folder.to_str().unwrap(), home: home.to_str() };
-            let find = |base: &Path, path: &str| fs::canonicalize(base.join(path)).map_err(|_| "No such file".to_owned());
-            let context = find(&folder, context)?;
-            if !context.is_dir() {
-                return Err("not a folder".into());
-            }
-            let context = build.context(context.to_str().unwrap()).map_err(|refusal| refusal.to_string())?;
-            let dockerfile = find(Path::new(&context), if dockerfile == "-" { DEFAULT_DOCKERFILE } else { dockerfile })?;
-            if !dockerfile.is_file() {
-                return Err("not a file".into());
-            }
-            let dockerfile = build.dockerfile(dockerfile.to_str().unwrap()).map_err(|refusal| refusal.to_string())?;
-            Ok((context, dockerfile))
-        };
-        let mut cases = 0;
-        for line in include_str!("../../../tests/host/service_folders.txt").lines() {
-            let words: Vec<_> = line.split(' ').collect();
-            match words[..] {
-                [""] | ["#", ..] => {}
-                ["folder", path] => fs::create_dir(home.join(path)).unwrap(),
-                ["file", path] => fs::write(home.join(path), "FROM scratch\n").unwrap(),
-                ["link", path, target] => symlink(target, home.join(path)).unwrap(),
-                ["takes", definition, context, dockerfile, stored_context, stored_dockerfile] => {
-                    let stored = |path: &str| home.join(path).to_str().unwrap().to_owned();
-                    let expected = Ok((stored(stored_context), stored(stored_dockerfile)));
-                    assert_eq!(resolve(definition, context, dockerfile), expected, "{line}");
-                    cases += 1;
-                }
-                ["refuses", definition, context, dockerfile, ..] => {
-                    let why = words[4..].join(" ");
-                    let refused = resolve(definition, context, dockerfile).expect_err(line);
-                    assert!(!why.is_empty() && refused.contains(&why), "{line}: {refused}");
-                    cases += 1;
-                }
-                _ => panic!("{line}"),
-            }
-        }
-        assert!(cases > 20, "{cases}");
-    }
 
     #[test]
     fn a_home_that_is_unknown_could_be_anywhere() {

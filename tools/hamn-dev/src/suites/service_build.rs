@@ -34,6 +34,7 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("no_name_of_a_definition_reaches_the_docker_command", no_name_of_a_definition_reaches_the_docker_command),
             case("what_is_missing_is_said_before_anything_runs", what_is_missing_is_said_before_anything_runs),
             case("a_failed_build_shows_its_end_without_secrets", a_failed_build_shows_its_end_without_secrets),
+            case("an_image_of_the_user_without_a_name_is_not_removed", an_image_of_the_user_without_a_name_is_not_removed),
             case("a_failed_build_says_that_the_service_stays", a_failed_build_says_that_the_service_stays),
             case("a_secret_of_several_lines_is_hidden_line_by_line", a_secret_of_several_lines_is_hidden_line_by_line),
             case("a_change_during_the_build_is_refused", a_change_during_the_build_is_refused),
@@ -85,7 +86,9 @@ impl Home {
              'buildx version '*) [ -e \"$D/no-buildx\" ] || exit 0; echo \"docker: 'buildx' is not a docker command.\" >&2; exit 1;;\n\
              *' --call check,format=json '*) [ -e \"$D/check\" ] && . \"$D/check\"; echo '{{\"warnings\":null,\"sources\":[]}}';;\n\
              'buildx build '*) [ -e \"$D/build\" ] && . \"$D/build\"; exit 0;;\n\
+             'image inspect '*RepoTags*) for tag; do :; done; echo \"$tag\"; [ -e \"$D/names\" ] && cat \"$D/names\"; exit 0;;\n\
              'image inspect '*) echo {IMAGE_ID};;\n\
+             'image ls '*) [ -e \"$D/earlier\" ] && cat \"$D/earlier\"; exit 0;;\n\
              'image rm '*) [ -e \"$D/rm\" ] && . \"$D/rm\"; exit 0;;\n\
              *) echo \"unexpected: $*\" >&2; exit 99;;\nesac\n", home.display()));
         // The master is there, the image is described, and its disk is empty.
@@ -259,30 +262,65 @@ fn a_built_image_becomes_the_service() {
     // The arguments of the build come in the order of their names or as they
     // are written; each has its own flag.
     let dockerfile = format!("{context}/Dockerfile");
-    assert_eq!(calls[1][..9], ["buildx", "build", "--builder", "default", "--platform", "linux/arm64", "--progress", "plain", "--file"]);
-    assert_eq!(calls[1][9], dockerfile);
-    let mut flags: Vec<_> = calls[1][10..14].chunks(2).map(|pair| pair.join(" ")).collect();
+    // What was there is not Hamn's to remove, with or without a name: it can
+    // lose its name during the build.
+    assert_eq!(calls[1], ["image", "ls", "--all", "--no-trunc", "--filter", "label=dev.hamn.build=1", "--format", "{{.ID}}"]);
+    assert_eq!(calls[2][..9], ["buildx", "build", "--builder", "default", "--platform", "linux/arm64", "--progress", "plain", "--file"]);
+    assert_eq!(calls[2][9], dockerfile);
+    let mut flags: Vec<_> = calls[2][10..14].chunks(2).map(|pair| pair.join(" ")).collect();
     flags.sort();
     assert_eq!(flags, ["--build-arg EMPTY=".to_owned(), format!("--build-arg NPM_TOKEN={ARGUMENT}")]);
     // The label is always the same, and makes the image another one than the
-    // user's of the same files, which would go with the tag.
-    assert_eq!(calls[1][14..], ["--load", "--provenance=false", "--sbom=false", "--label", "dev.hamn.build=1", "--tag", &tag,
+    // user's of the same files, unless those are built from an image of Hamn's.
+    assert_eq!(calls[2][14..], ["--load", "--provenance=false", "--sbom=false", "--label", "dev.hamn.build=1", "--tag", &tag,
         "--secret", "id=BUILD_KEY,env=HAMN_BUILD_SECRET_0", "--", context]);
-    assert_eq!(calls[2], ["image", "inspect", "--format", "{{.Id}}", &tag]);
-    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls[3], ["image", "inspect", "--format", "{{.Id}}", &tag]);
+    assert_eq!(calls.len(), 5, "{calls:?}");
     // The core worked with that image and stored it.
     assert!(fs::read_to_string(home.path().join("docker/ssh")).unwrap().contains(IMAGE_ID));
     assert!(holds(&home.path().join(".hamn/web/config.yaml"), IMAGE_ID));
     // Building the same again changes nothing, and is built all the same: only
     // Docker knows whether the files of the context changed.
     let again = home.apply("web");
-    assert!(again["data"]["action"] == "none" && home.calls().len() == 8, "{again}");
+    assert!(again["data"]["action"] == "none" && home.calls().len() == 10, "{again}");
     // Which a dry run cannot know, and says so on both of its streams.
     const UNKNOWN: &str = "the definition is unchanged; whether the service is replaced is known only after the build";
     let planned = api_fixtures::run(&mut home.command("web", &format!("build: {{{BUILD}}}"), &["--dry-run"]), None, TIMEOUT);
     assert!(planned.stderr.contains(&format!("service web: {UNKNOWN}\n")) && !planned.stderr.contains(": unchanged"), "{planned:?}");
     let planned = home.checked(planned);
     assert!(planned["data"]["action"] == "unknown" && planned["data"]["warnings"][0] == UNKNOWN, "{planned}");
+}
+
+/// Requirement 12.17. Docker knows an image by its contents, and one that the user
+/// built of the same files from an image of Hamn's has the label too. Without a
+/// name of its own at the end it would go with the tag of the build.
+fn an_image_of_the_user_without_a_name_is_not_removed() {
+    let home = Home::new();
+    let there = home.path().join("docker/earlier");
+    let removed = |home: &Home| home.calls().iter().any(|call| call[1] == "rm");
+    fs::write(&there, format!("sha256:{}\n{IMAGE_ID}\n", "0".repeat(64))).unwrap();
+    let value = home.apply("web");
+    assert_eq!(value["ok"], true, "{value}");
+    let warnings = value["data"]["warnings"].to_string();
+    assert!(warnings.contains("the temporary tag hamn.invalid/build:") && warnings.contains("was there before, has no other name and would go with it"), "{value}");
+    assert!(!removed(&home), "{:?}", home.calls());
+    // Also when the build had an image and failed all the same.
+    home.forget_calls();
+    home.at("build", "echo 'ERROR: late' >&2\nexit 1\n");
+    failed(&home.apply("web"), "operationFailed", "the image was not built: late");
+    assert!(!removed(&home), "{:?}", home.calls());
+    // With another name it stays without the tag.
+    home.forget_calls();
+    home.at("build", "");
+    home.at("names", "mine:1\n");
+    assert!(home.apply("web")["data"].get("warnings").is_none());
+    home.removed_tag();
+    fs::remove_file(home.path().join("docker/names")).unwrap();
+    // Another one is no reason to keep the tag.
+    home.forget_calls();
+    fs::write(there, format!("sha256:{}\n", "0".repeat(64))).unwrap();
+    assert!(home.apply("web")["data"].get("warnings").is_none());
+    home.removed_tag();
 }
 
 /// Whoever reads that a build failed wonders about the version that runs.
@@ -323,7 +361,7 @@ fn the_build_knows_one_docker_and_no_other() {
             assert!(!environment.contains_key(name), "{name}: call {call}");
         }
     }
-    let build = home.environment(1);
+    let build = home.environment(2);
     assert!(build["HAMN_BUILD_SECRET_0"] == SECRETS[0] && build["NPM_TOKEN"] == "of this environment" && !build.contains_key("EMPTY"));
 }
 
@@ -339,11 +377,12 @@ fn no_name_of_a_definition_reaches_the_docker_command() {
             let build = format!("build: {{context: ., args: {{{}: /nowhere, {}: /nowhere}}, secrets: [{secret}]}}", names[0], names[1]);
             let value = home.run(home.command("web", &build, &[extra]).env(secret, SECRETS[0]));
             assert_eq!(value["ok"], true, "{value}");
-            let build = &home.calls()[1];
+            let at = if extra == "--yes" { 2 } else { 1 };
+            let build = &home.calls()[at];
             for name in names {
                 assert!(build.contains(&format!("{name}=/nowhere")), "{name}: {build:?}");
             }
-            let (before, mut during) = (home.environment(0), home.environment(1));
+            let (before, mut during) = (home.environment(0), home.environment(at));
             let given = during.remove("HAMN_BUILD_SECRET_0");
             assert_eq!(given.as_deref(), (extra == "--yes").then_some(SECRETS[0]));
             assert_eq!(during, before, "{names:?} {extra}");
@@ -717,7 +756,7 @@ fn a_folder_of_a_definition_gives_docker_no_program_and_no_file() {
             command.current_dir(&folder).env("PATH", &path).env("DOCKER_CONFIG", "login").env("BUILDX_CONFIG", "../buildx").envs(given.iter().copied());
             let value = home.run(&mut command);
             assert_eq!(value["ok"], true, "{value}");
-            assert_eq!(home.calls().len(), if extra == "--yes" { 4 } else { 2 });
+            assert_eq!(home.calls().len(), if extra == "--yes" { 5 } else { 2 });
             for call in 0..home.calls().len() {
                 assert_eq!(home.working_directory(call), "/private/var/empty", "{extra}: call {call}");
                 let environment = home.environment(call);

@@ -361,7 +361,7 @@ mod tests {
     }
 
     /// `docker rename` takes nothing out of the sum. And the start of web does
-    /// not stop a container that has another name, so it gets no memory of it.
+    /// not stop a container that is not owned, so it gets no memory of it.
     #[test]
     fn a_renamed_container_counts_and_gives_nothing_back() {
         let start = |own: &[Running], computer| measure("web", 1024, &kernel(4096, 1100), Some(own), &[], computer);

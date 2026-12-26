@@ -225,7 +225,13 @@ fn a_refusal_names_the_rule_and_a_failure_its_kind() {
         Err(Error::Invalid(reason)) => reason,
         _ => panic!("not refused"),
     };
-    assert_eq!(refused(Definition::parse(Host::Posix, b"kind: Profile\n")), "kind must be Service");
+    let kind = "kind must be Service";
+    assert_eq!(refused(Definition::parse(Host::Posix, b"kind: profile\n")), kind);
+    for name in ["Profile", "'Profile'"] {
+        let answer = Definition::parse(Host::Posix, format!("kind: {name}\n").as_bytes());
+        assert_eq!(answer.err(), Some(Error::DockerVm(kind.into())), "{name}");
+    }
+    assert!(matches!(Definition::parse_stored(Host::Posix, "web", b"kind: Profile\n"), Err(Error::Invalid(_))));
     assert_eq!(refused(Definition::parse_stored(Host::Posix, "a/b", b"")), "invalid profile name");
     // A name that goes on behind a NUL is no name.
     assert_eq!(refused(Definition::parse_stored(Host::Posix, "a\0b", b"")), "invalid profile name");
@@ -246,7 +252,7 @@ fn a_reason_quotes_names_and_no_value() {
     const VALUE: &str = "hidden-value";
     let reason = |result: Result<Definition, Error>| match result {
         Ok(_) | Err(Error::NoMemory) => String::new(),
-        Err(Error::Invalid(reason) | Error::NotStorable(reason)) => reason,
+        Err(Error::Invalid(reason) | Error::NotStorable(reason) | Error::DockerVm(reason)) => reason,
     };
     let twice = small_text("web", "  connects: [db, db]\n");
     assert_eq!(reason(Definition::parse(Host::Posix, &twice)), "spec.connects: db is there twice");
@@ -551,8 +557,34 @@ const REFERENCE: &str = include_str!("reference.txt");
 /// prints each input of block N on both systems.
 #[test]
 fn the_reference_output_is_the_same() {
-    if let Some(difference) = reference::first_difference(REFERENCE, &reference::output()) {
+    let (expected, output) = (reference::common(REFERENCE), reference::common(&reference::output()));
+    if let Some(difference) = reference::first_difference(&expected, &output) {
         panic!("{difference}");
+    }
+}
+
+/// Only macOS has a VM for each service, and Docker VMs.
+#[test]
+fn the_texts_name_what_this_system_has() {
+    let schema = schema(Host::Posix).unwrap();
+    let schema = std::str::from_utf8(schema.as_bytes()).unwrap();
+    for word in ["Mac", " VM", " disk"] {
+        assert_eq!(schema.contains(word), cfg!(target_os = "macos"), "{word}: {schema}");
+    }
+    let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
+    let example = schema["example"]["definition"].as_str().unwrap();
+    Definition::parse(Host::Posix, example.as_bytes()).unwrap();
+    // Design 17.8: these make a new container.
+    if !cfg!(target_os = "macos") {
+        let text = schema["schema"]["properties"]["spec"]["properties"]["rootGiB"]["description"].as_str().unwrap();
+        for setting in ["image", "rootGiB", "env", "secretEnv", "command", "args", "connects", "data"] {
+            assert!(text.contains(setting), "{setting}: {text}");
+        }
+        let spec = &schema["schema"]["properties"]["spec"]["properties"];
+        let text = spec["image"]["properties"]["reference"]["description"].as_str().unwrap();
+        assert!(text.contains("has already") && !text.contains("pulls"), "{text}");
+        let text = spec["listen"]["description"].as_str().unwrap();
+        assert!(text.contains("on Linux every program of this computer"), "{text}");
     }
 }
 

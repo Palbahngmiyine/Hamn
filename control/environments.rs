@@ -4,7 +4,10 @@ use crate::platform::{CURRENT, Platform};
 
 pub async fn containers(config: Option<&str>) -> Result<Value> {
     let profile_query = Request { words: vec!["vm".into(), "list".into()], timeout: 30, ..Default::default() };
-    let profiles = crate::platform::call(&profile_query);
+    let profiles = async {
+        // On Linux the list has only services, which are no environment.
+        if CURRENT == Platform::LinuxHost { Ok(json!([])) } else { crate::platform::call(&profile_query).await }
+    };
     let mut args = config.map(|path| vec!["--config".into(), path.into()]).unwrap_or_default();
     args.extend(["context".into(), "ls".into()]);
     let context_query = Invocation { workspace: Workspace::Containers, args,

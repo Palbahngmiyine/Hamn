@@ -55,7 +55,7 @@ static int failed(void)
 
 /* What the locks and the probe need of a service, also of one whose
  * definition cannot be read. -1 (logerr) without a directory for the name. */
-static int service_handle(const char *name, struct profile *handle)
+static int service_locate(const char *name, struct profile *handle)
 {
     memset(handle, 0, sizeof(*handle));
     handle->kind = PROFILE_KIND_SERVICE;
@@ -63,6 +63,19 @@ static int service_handle(const char *name, struct profile *handle)
     if (profile_locate(handle) == 0)
         return 0;
     logerr("cannot locate profile %s: %s", name, strerror(errno));
+    return -1;
+}
+
+/* For a name that the user gave: refused also when it is that of another
+ * service in another case, whose users would not be found by it. */
+static int service_handle(const char *name, struct profile *handle)
+{
+    char reason[SERVICE_REASON_CAP];
+    if (service_locate(name, handle) != 0)
+        return -1;
+    if (service_name_spelled(name, handle->dir, reason) == 0)
+        return 0;
+    logerr("%s", reason);
     return -1;
 }
 
@@ -551,6 +564,9 @@ static int replace_root_disk(const struct profile *handle,
     int rc = end_and_lock(handle, &lifecycle, &mutation);
     if (rc != OK)
         return rc;
+    /* A version can have answered while the disk was made, and that is noted
+     * for the config.yaml that is about to be replaced. */
+    (void)service_replacement_settle(handle->name, 1);
     char *name = strdup(disk);
     if (!name) {
         logerr("%s", strerror(ENOMEM));
@@ -728,6 +744,16 @@ int service_control_count(void)
     return count;
 }
 
+/* Whether the folder that name leads to is that of a service in another case,
+ * which has the same lock and comes under its own name. */
+static int is_other_spelling(const char *name)
+{
+    struct profile handle;
+    char reason[SERVICE_REASON_CAP];
+    return service_locate(name, &handle) == 0 &&
+        service_name_spelled(name, handle.dir, reason) != 0 && errno == EEXIST;
+}
+
 int service_control_end_all(struct service_list *ended)
 {
     struct service_registration_lock registration;
@@ -743,12 +769,12 @@ int service_control_end_all(struct service_list *ended)
         const char *name = names.items[i];
         struct profile handle;
         struct vm_lifecycle_lock lock;
-        if (!service_control_applies(name)) {
+        if (!service_control_applies(name) || is_other_spelling(name)) {
             if (unregister_name(name) != 0)
                 rc = failed();
             continue;
         }
-        rc = service_handle(name, &handle) == 0 ? end(&handle, &lock) : FAILED;
+        rc = service_locate(name, &handle) == 0 ? end(&handle, &lock) : FAILED;
         if (rc == OK && list_add(ended, name) != 0)
             rc = FAILED;
     }

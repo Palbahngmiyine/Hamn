@@ -13,6 +13,12 @@
  *   /host/connect-fails           connections for port 1026 fail after they
  *                                 began, as those of vsock do
  *   /host/small-control           the control connection takes some KiB
+ *   /host/failing-probes          init's first connection to the service cannot
+ *                                 be made, and the second one goes on only when
+ *                                 the service has reset it
+ *   /host/full-control            and has none left when init gets it: empty lines
+ *   /host/unwatched-pipes         epoll takes no pipe
+ *   /host/unreadable-files        files of the image give one byte, then EIO
  *
  * Left out, because the machine that runs the test shares them: module
  * loading, the clock, the limit on user namespaces and the power switch.
@@ -21,10 +27,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,8 +50,75 @@ const struct platform_paths platform_paths = {
 };
 const char *const platform_network_device = "eth0";
 
+static int unreadable_files;
+
+ssize_t __real_read(int fd, void *buffer, size_t size);
+ssize_t __wrap_read(int fd, void *buffer, size_t size);
+
+ssize_t __wrap_read(int fd, void *buffer, size_t size)
+{
+    struct stat info;
+    if (!unreadable_files || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+        return __real_read(fd, buffer, size);
+    if (lseek(fd, 0, SEEK_CUR) == 0)
+        return __real_read(fd, buffer, 1);
+    errno = EIO;
+    return -1;
+}
+
+/* glibc's read of a program with _FORTIFY_SOURCE, which Ubuntu's compiler sets
+ * by itself, wherever only the run tells how much room there is. */
+ssize_t __wrap___read_chk(int fd, void *buffer, size_t size, size_t room);
+
+ssize_t __wrap___read_chk(int fd, void *buffer, size_t size, size_t room)
+{
+    if (size > room)
+        abort();
+    return __wrap_read(fd, buffer, size);
+}
+
+int __real_connect(int fd, const struct sockaddr *to, socklen_t size);
+int __wrap_connect(int fd, const struct sockaddr *to, socklen_t size);
+
+int __wrap_connect(int fd, const struct sockaddr *to, socklen_t size)
+{
+    static int count;
+    int type = 0;
+    socklen_t length = sizeof(type);
+    if (to->sa_family != AF_INET ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0 ||
+        type != SOCK_STREAM || access("/host/failing-probes", F_OK) != 0 ||
+        ++count > 2)
+        return __real_connect(fd, to, size);
+    if (count == 1) {
+        errno = ENOBUFS;
+        return -1;
+    }
+    int result = __real_connect(fd, to, size), error = errno;
+    struct pollfd reset = { .fd = fd };
+    (void)poll(&reset, 1, 5000);
+    errno = error;
+    return result;
+}
+
+int __real_epoll_ctl(int epoll, int what, int fd, struct epoll_event *event);
+int __wrap_epoll_ctl(int epoll, int what, int fd, struct epoll_event *event);
+
+int __wrap_epoll_ctl(int epoll, int what, int fd, struct epoll_event *event)
+{
+    struct stat info;
+    if (what == EPOLL_CTL_ADD && fstat(fd, &info) == 0 &&
+        S_ISFIFO(info.st_mode) && access("/host/unwatched-pipes", F_OK) == 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return __real_epoll_ctl(epoll, what, fd, event);
+}
+
 int platform_prepare(void)
 {
+    /* Now, because the service's process does not see /host any more. */
+    unreadable_files = access("/host/unreadable-files", F_OK) == 0;
     int fd = open("/host/kernel", O_WRONLY | O_CREAT | O_APPEND, 0600);
     return fd >= 0 && dup2(fd, 0) >= 0 && dup2(fd, 1) >= 0 && dup2(fd, 2) >= 0
                ? 0 : -1;
@@ -112,7 +189,12 @@ int platform_connect_control(void)
     int least = 1;
     if (access("/host/small-control", F_OK) == 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &least, sizeof(least));
-    return fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 ? fd : -1;
+    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) != 0)
+        return -1;
+    if (access("/host/full-control", F_OK) == 0)
+        while (write(fd, "\n", 1) == 1)
+            ;
+    return fd;
 }
 
 /* A socket that is writable at once and has an error: the port is closed. */

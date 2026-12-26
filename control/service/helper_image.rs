@@ -71,6 +71,13 @@ pub fn embedded(architecture: Architecture) -> Result<HelperImage> {
     from_kit(EMBEDDED.as_ref(), architecture).map_err(|reason| Failure::new("helperUnavailable", reason))
 }
 
+/// The image of a program that no kernel runs, for the tests with a fake
+/// engine in a build without a kit.
+#[cfg(all(test, not(helper_kit)))]
+pub fn fixture(architecture: Architecture) -> HelperImage {
+    HelperImage::new(architecture, &super::helper_kit::fixture::program(architecture))
+}
+
 fn from_kit(kit: Option<&Kit>, architecture: Architecture) -> std::result::Result<HelperImage, String> {
     let kit = kit.ok_or(
         "this hamn was built without the connection helper, so it cannot run services here; use a released Hamn",
@@ -197,7 +204,8 @@ impl HelperImage {
     /// Makes sure that the engine has this image under the name
     /// `repository:tag()` and returns the ID to start containers from. Loads it
     /// only when the engine has it under neither ID; one that is there without
-    /// the name, as after `docker rmi`, gets the name.
+    /// the name, as after `docker rmi` or from another home, gets the name. The
+    /// other home can take its own away before that, and the image with it.
     ///
     /// Two processes that find it missing at the same time both load it: the
     /// ID is right all the same, and the containerd store keeps one nameless
@@ -208,12 +216,15 @@ impl HelperImage {
     /// `outcomeUnknown` when the engine may have the image now.
     pub async fn ensure(&self, docker: &Docker, repository: &str) -> Result<String> {
         if let Some((id, names)) = self.find(docker, before_sending).await? {
-            let name = format!("{repository}:{}", self.tag());
-            if !names.contains(&name) {
-                let options = TagImageOptions { repo: Some(repository.into()), tag: Some(self.tag().into()) };
-                docker.tag_image(&id, Some(options)).await.map_err(sending)?;
+            if names.contains(&format!("{repository}:{}", self.tag())) {
+                return Ok(id);
             }
-            return Ok(id);
+            let options = TagImageOptions { repo: Some(repository.into()), tag: Some(self.tag().into()) };
+            match docker.tag_image(&id, Some(options)).await {
+                Ok(()) => return Ok(id),
+                Err(Error::DockerResponseServerError { status_code: 404, .. }) => {}
+                Err(error) => return Err(sending(error)),
+            }
         }
         docker
             .import_image(ImportImageOptions::default(), body_full(self.tar(repository).into()), None)

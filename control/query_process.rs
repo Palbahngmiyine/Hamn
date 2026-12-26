@@ -136,7 +136,6 @@ impl QueryProcess {
     /// The process group that `spawn` made, for a caller that asks it to stop
     /// before it drops the process. It is this one's only until `wait` has
     /// returned the status.
-    #[cfg(target_os = "macos")]
     pub fn group(&self) -> libc::pid_t {
         self.pid
     }

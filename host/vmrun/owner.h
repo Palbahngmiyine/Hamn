@@ -66,6 +66,7 @@ struct vm_owner {
                                 * handled or the owner released */
 
     struct capped_log *service_log; /* its relay's, once that runs */
+    struct console_filter filter;  /* likewise */
     dispatch_group_t logs;     /* entered for each console not at its end */
 };
 
@@ -93,8 +94,9 @@ int vm_owner_serve_control(struct vm_owner *owner, const char *path,
                            const struct ctlsock_handlers *handlers);
 
 /*
- * Creates or truncates serial_log (mode 0644) and starts the relay
- * (vmrun/console.h) that copies the guest's console into it. Returns the
+ * Begins serial_log anew (mode 0644) and starts the relay (vmrun/console.h)
+ * that copies the guest's console into it. What is there in place of a file of
+ * its own, such as a link, is replaced and not written through. Returns the
  * close-on-exec descriptor for vz_vm_spec.serial_fd, always above 2, which
  * the caller closes once the VM has its duplicate. Returns -1 on failure,
  * with every descriptor closed and *err a malloc'd message (NULL when memory
@@ -112,15 +114,28 @@ int vm_owner_open_console(struct vm_owner *owner, const char *serial_log,
                           const char *panic_record, vm_owner_panic_fn on_panic,
                           void *context, char **err);
 
+/* The same through *filter (NULL for none), which only changes what is written
+ * to serial_log. It is copied and taken over in every case: after an error its
+ * free was called. */
+int vm_owner_open_filtered_console(struct vm_owner *owner,
+                                   const char *serial_log,
+                                   const struct console_filter *filter,
+                                   const char *panic_record,
+                                   vm_owner_panic_fn on_panic, void *context,
+                                   char **err);
+
 /*
  * Opens path (vmrun/capped_log.h: appended to, at most
  * VM_OWNER_SERVICE_LOG_CAP bytes, then renamed to previous) and starts the
- * relay that copies what the service prints into it. Returns the descriptor
- * for vz_vm_spec.output_fd, and errors, as vm_owner_open_console does. The
- * guest's output is read whatever happens to the file.
+ * relay that copies what the service prints into it, through *filter unless that
+ * is NULL. The filter is copied and taken over in every case: after an error its
+ * free was called. Returns the descriptor for vz_vm_spec.output_fd, and errors,
+ * as vm_owner_open_console does. The guest's output is read whatever happens to
+ * the file.
  */
 int vm_owner_open_service_log(struct vm_owner *owner, const char *path,
-                              const char *previous, char **err);
+                              const char *previous,
+                              const struct console_filter *filter, char **err);
 
 /*
  * Calls ended(context) once, on the main queue, when both consoles are at

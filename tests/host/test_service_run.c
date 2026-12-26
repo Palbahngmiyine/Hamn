@@ -84,7 +84,8 @@ enum {
  * To them: m value is the new set of bits, s the VM started, e it did not, o
  * it is off, x off with an error, f the answer to F with off, c a connection
  * to port 1024 and 6 to 1026 (the host's end), d and n the connection that was
- * asked for as value is made or refused, b the kernel panics, w the Mac woke.
+ * asked for as value is made or refused, b the kernel panics, with the secret
+ * in its reason for value 1, and for value 2 it ends within that; w the Mac woke.
  *
  * Who sends a descriptor keeps its own copy until it has arrived: macOS shuts
  * down a Unix socket that is only on its way when another one is closed. */
@@ -143,7 +144,7 @@ struct service_limits test_limits;
 static atomic_int bits;
 
 struct vz_vm {
-    int serial;
+    int serial, output;
     struct {
         vz_connection_fn incoming;
         void *context;
@@ -214,12 +215,15 @@ static void take_command(void *context)
     } else if (message.kind == 'c' || message.kind == '6') {
         int port = message.kind == '6';
         vm->ports[port].incoming(vm->ports[port].context, fd);
+    } else if (message.kind == 'b' && message.value == 2) {
+        assert(dprintf(vm->serial, "Kernel panic - not syncing: lost %.9s",
+                       SECRET) > 0);
     } else if (message.kind == 'b') {
-        static const char text[] =
-            "[    1.0] Kernel panic - not syncing: test panic\n"
-            "[    1.0] ---[ end Kernel panic - not syncing: test panic ]---\n";
-        assert(write(vm->serial, text, sizeof(text) - 1) ==
-               (ssize_t)sizeof(text) - 1);
+        const char *said = message.value ? "lost " SECRET : "test panic";
+        assert(dprintf(vm->serial,
+                       "[    1.0] Kernel panic - not syncing: %s\n"
+                       "[    1.0] ---[ end Kernel panic - not syncing: %s ]---\n",
+                       said, said) > 0);
     } else if (message.kind == 's') {
         vm->events.started(vm->events.context, NULL);
     } else if (message.kind == 'e') {
@@ -249,6 +253,12 @@ vz_vm *fake_vz_vm_create(const vz_vm_spec *spec, vz_state_cb cb, void *ud,
            access(spec->disk_img, R_OK | W_OK) == 0);
     present = calloc(1, sizeof(*present));
     present->serial = fcntl(spec->serial_fd, F_DUPFD_CLOEXEC, 3);
+    present->output = fcntl(spec->output_fd, F_DUPFD_CLOEXEC, 3);
+    /* A service that prints its secret, and the rest of it at its end. */
+    assert(dprintf(present->output, "key=%.9s", SECRET) == 13);
+    /* Root in the guest can print on the console of the kernel too. */
+    assert(dprintf(present->serial, "boot key=%.9s", SECRET) == 18 &&
+           dprintf(present->serial, "%s\n", &SECRET[9]) > 1);
     tell('C', (int)spec->cpus, -1);
     return present;
 }
@@ -304,6 +314,8 @@ void fake_vz_vm_release(vz_vm *vm)
     for (int i = 0; i < dial_count; i++)
         answer_dial(i, 0);
     close(vm->serial);
+    assert(dprintf(vm->output, "%s\n", &SECRET[9]) > 1);
+    close(vm->output);
     free(vm);
     tell('R', 0, -1);
 }
@@ -1015,6 +1027,7 @@ static void expect_clean(void)
     free(state);
     CHECK(exists("mesh.sock"));
     expect_no_secret("logs/service-run.log");
+    expect_no_secret("logs/serial.log");
     expect_no_secret("service-result.json");
 }
 
@@ -1044,16 +1057,43 @@ static void expect_outcome(enum service_result result,
     service_outcome_free(&found);
 }
 
-/* A new process serves a client that waits, whatever the last one left. */
-static void expect_next_wake_serves(int client)
+/* Who connects to web: a client of its address, or the service api, over the
+ * internal socket. define_other has to say that api may. */
+enum caller { A_CLIENT, A_SERVICE };
+
+static int arrive(enum caller caller)
+{
+    if (caller == A_CLIENT)
+        return request();
+    int peer = connect_unix(at("mesh.sock"));
+    say(peer, "{\"from\":\"api\"}\n");
+    return peer;
+}
+
+/* As serve. A service hears first that it is connected. */
+static void serve_caller(int fd, int peer, enum caller caller, const char *text)
+{
+    if (caller == A_SERVICE) {
+        expect_line(peer, "{\"ok\":true}");
+        say(peer, "GET / HTTP/1.1\r\n\r\n");
+    }
+    serve(fd, peer, text);
+}
+
+/* A new process serves whoever waits, whatever the last one left. */
+static void expect_next_wake_serves_caller(int peer, enum caller caller)
 {
     launch(0, DEFAULT_LIMITS);
     int control = boot_ready();
-    serve(take_dial(), client,
-          "HTTP/1.1 200 OK\r\n\r\nfine");
+    serve_caller(take_dial(), peer, caller, "HTTP/1.1 200 OK\r\n\r\nfine");
     power_off(control);
     await_exit(0);
     expect_clean();
+}
+
+static void expect_next_wake_serves(int client)
+{
+    expect_next_wake_serves_caller(client, A_CLIENT);
 }
 
 /* ---- Cases ---- */
@@ -1164,41 +1204,96 @@ static void a_connection_wakes_and_quiet_ends(void)
     await_exit(0);
     expect_clean();
     expect_outcome(SERVICE_RESULT_READY, SERVICE_REASON_NONE, "", 0);
+    char *printed = read_all(at("logs/service.log"));
+    CHECK(strcmp(printed, "key=[redacted]\n") == 0);
+    free(printed);
+    printed = read_all(at("logs/serial.log"));
+    CHECK(strcmp(printed, "boot key=[redacted]\n") == 0);
+    free(printed);
     CHECK(strcmp(process.seen, "PAICSNDR") == 0 ||
           strcmp(process.seen, "PAICSDNR") == 0);
 }
 
-static void a_connection_during_the_sleep_is_not_lost(void)
+/* A new version can print what the one before has left on the data disk. */
+static void the_secrets_of_the_version_before_are_hidden(void)
 {
-    begin("a connection after the guest was told to stop");
+    char reason[SERVICE_REASON_CAP];
+    begin("the replaced version had another secret");
+    char *config = read_all(at("config.yaml"));
+    char *secret = strstr(config, SECRET);
+    CHECK(secret);
+    size_t before = (size_t)(secret - config);
+    char *previous = malloc(strlen(config) + 1);
+    CHECK(previous);
+    sprintf(previous, "%.*skey%s", (int)before, config,
+            secret + strlen(SECRET));
+    write_text(at("config.yaml"), previous);
+    CHECK(service_replacement_begin("web", 1, reason) == 0);
+    write_text(at("config.yaml"), config);
+    free(previous);
+    free(config);
+    int client = request();
+    launch(0, DEFAULT_LIMITS);
+    int control = boot_ready();
+    int refused = guest_connects('6');
+    say(refused, "{\"connect\":\"key\"}\n");
+    expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
+    close(refused);
+    serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nhello");
+    power_off(control);
+    await_exit(0);
+    char *printed = read_all(at("logs/service.log"));
+    CHECK(strcmp(printed, "[redacted]=[redacted]\n") == 0);
+    free(printed);
+    printed = read_all(at("logs/service-run.log"));
+    CHECK(strstr(printed, "a connection to an unnamed service was refused"));
+    free(printed);
+    printed = read_all(at("logs/serial.log"));
+    CHECK(strcmp(printed, "boot [redacted]=[redacted]\n") == 0);
+    free(printed);
+}
+
+static void define_other(const char *name, const char *extra);
+
+static void a_connection_during_the_sleep(enum caller caller)
+{
+    begin(caller == A_CLIENT ? "a connection after the guest was told to stop" :
+          "another service connects after the guest was told to stop");
+    define_other("api", "connects: [web]\n");
     int client = request();
     launch(0, DEFAULT_LIMITS);
     int control = boot_ready();
     serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nfirst");
     expect_line(control, "{\"type\":\"stop\"}");
-    client = request();
+    client = arrive(caller);
     say(control,
         "{\"type\":\"exited\",\"code\":0,\"signal\":15,\"oom\":false}\n");
     command('o', 0, -1);
     close(control);
     await_exit(0);
     CHECK(seen('D') == 1); /* left in the backlog, for the next process */
+    /* It hears nothing until then, neither a refusal nor an end. */
+    struct pollfd waiting = { .fd = client, .events = POLLIN };
+    CHECK(poll(&waiting, 1, 0) == 0);
     expect_clean();
-    expect_next_wake_serves(client);
+    expect_next_wake_serves_caller(client, caller);
 
-    begin("connections around the end of the idle time");
-    client = request();
+    begin(caller == A_CLIENT ? "connections around the end of the idle time" :
+          "another service connects around the end of the idle time");
+    define_other("api", "connects: [web]\n");
+    client = arrive(caller);
     launch(0, DEFAULT_LIMITS);
     control = boot_ready();
     int served = 0;
     for (;; served++) {
-        serve(take_dial(), client, "HTTP/1.1 200 OK\r\n\r\nagain");
+        serve_caller(take_dial(), client, caller,
+                     "HTTP/1.1 200 OK\r\n\r\nagain");
         client = -1;
         if (served == 30)
             break;
         usleep(190000 + random_below(20000)); /* asleep after 200 ms */
         struct pollfd told = { .fd = control, .events = POLLIN };
-        client = request();
+        client = arrive(caller);
         while (poll(&told, 1, 0) == 0 && !process.dial_count) {
             struct pollfd dialled = { .fd = process.channel,
                                       .events = POLLIN };
@@ -1212,7 +1307,19 @@ static void a_connection_during_the_sleep_is_not_lost(void)
     await_exit(0);
     CHECK(seen('D') == served + 1); /* the last round did not count itself */
     if (client >= 0)
-        expect_next_wake_serves(client);
+        expect_next_wake_serves_caller(client, caller);
+}
+
+static void a_connection_during_the_sleep_is_not_lost(void)
+{
+    a_connection_during_the_sleep(A_CLIENT);
+}
+
+/* The internal socket has a backlog of its own. What waits there keeps the
+ * service awake, or is for the next process. */
+static void a_service_that_connects_during_the_sleep_is_not_lost(void)
+{
+    a_connection_during_the_sleep(A_SERVICE);
 }
 
 static void one_that_never_sleeps_wakes_by_itself(void)
@@ -1320,6 +1427,18 @@ static void what_is_wrong_on_disk_is_told(void)
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PREPARE, "root-1.img",
                    1);
 
+    /* The data disk can have secrets that only this record knows. */
+    begin("a replacement record that cannot be read");
+    write_text(at("service-replacement.json"), "{}");
+    CHECK(chmod(at("service-replacement.json"), 0) == 0);
+    client = request();
+    launch(0, DEFAULT_LIMITS);
+    expect_unavailable(client);
+    await_exit(0);
+    CHECK(!strchr(process.seen, 'C'));
+    expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PREPARE,
+                   "service-replacement.json", 1);
+
     begin("damaged admission limits");
     write_text(at("service-admission.json"), "{}");
     client = request();
@@ -1328,6 +1447,45 @@ static void what_is_wrong_on_disk_is_told(void)
     await_exit(0);
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_ADMISSION, "limits",
                    1);
+}
+
+/* launchd opens the log by its name, whatever is there. */
+static void a_log_that_is_another_file_is_left_alone(void)
+{
+    enum { SIZE = 2 << 20 }; /* more than a log may have */
+    for (int symbolic = 0; symbolic < 2; symbolic++) {
+        struct stat status;
+        begin(symbolic ? "a log that is a link" : "a log with two names");
+        write_text(at("config.yaml"), "cpus: 1\n"); /* which it logs */
+        write_text(at("data.img"), "data");
+        CHECK(truncate(at("data.img"), SIZE) == 0);
+        CHECK((symbolic ? symlink("../data.img", at("logs/service-run.log")) :
+               link(at("data.img"), at("logs/service-run.log"))) == 0);
+        launch(0, DEFAULT_LIMITS);
+        await_exit(0);
+        CHECK(stat(at("data.img"), &status) == 0 && status.st_size == SIZE);
+        char *log = read_all(at("logs/service-run.log"));
+        CHECK(strstr(log, "is not one of a service"));
+        free(log);
+    }
+}
+
+/* Behind a link are the files of somebody else, another service perhaps. */
+static void a_link_in_place_of_the_folder_is_not_followed(void)
+{
+    char token[SERVICE_START_TOKEN_CAP], other[PATH_MAX];
+    begin("a link in place of the folder");
+    CHECK(service_start_request_write(at(""), token) == 0);
+    snprintf(other, sizeof(other), "%s/.hamn/other", home);
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof(folder), "%s/.hamn/web", home);
+    CHECK(rename(folder, other) == 0 && symlink("other", folder) == 0);
+    uint64_t start = awake_ms();
+    launch(0, DEFAULT_LIMITS);
+    await_exit(0);
+    CHECK(awake_ms() - start >= 500); /* SERVICE_RUN_LINGER_MS */
+    CHECK(!process.count && exists("service-start.json") &&
+          !exists("service-result.json"));
 }
 
 static void a_disk_in_use_is_waited_for(void)
@@ -1514,6 +1672,11 @@ static void a_start_that_fails(void)
  * line is said first. */
 static void a_guest_is_not_trusted(void)
 {
+#define FAILED(detail)                                                      \
+    "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"" detail "\"}\n"
+#define TEN "0123456789"
+#define FIFTY TEN TEN TEN TEN TEN
+    enum { AFTER_HELLO, INSTEAD_OF_HELLO, WITH_HELLO };
     static const struct {
         int first;
         const char *line, *detail;
@@ -1529,6 +1692,14 @@ static void a_guest_is_not_trusted(void)
         { 0, NULL, "too long" },
         { 0, "{\"type\":\"failed\",\"stage\":\"mount\",\"detail\":\"no vda\"}\n",
           "(mount): no vda" },
+        /* Before it can have read the configuration. */
+        { WITH_HELLO, "{\"type\":\"hello\",\"protocol\":1}\n"
+          "{\"type\":\"ready\"}\n", "ready at a wrong time" },
+        { AFTER_HELLO, FAILED("no file /" SECRET "/x"),
+          "(exec): no file /[redacted]/x" },
+        /* init cuts its text after 200 bytes, here within the secret. */
+        { AFTER_HELLO, FAILED(FIFTY FIFTY FIFTY TEN TEN TEN TEN " s3cret-va"),
+          TEN " [redacted]" },
         { 0, "", "closed its control connection" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1553,7 +1724,7 @@ static void a_guest_is_not_trusted(void)
         }
         if (cases[i].line && !cases[i].line[0])
             shutdown(control, SHUT_WR);
-        if (cases[i].first) {
+        if (cases[i].first == INSTEAD_OF_HELLO) {
             await('F');
             command('f', 0, -1);
         } else {
@@ -1565,7 +1736,13 @@ static void a_guest_is_not_trusted(void)
         expect_clean();
         expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_GUEST,
                        cases[i].detail, 1);
+        char *log = read_all(at("logs/service-run.log"));
+        CHECK(!strstr(log, "s3cret-va"));
+        free(log);
     }
+#undef FIFTY
+#undef TEN
+#undef FAILED
 }
 
 static void a_running_service_ends(void)
@@ -1606,6 +1783,29 @@ static void a_running_service_ends(void)
     expect_clean();
     expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC, "test panic",
                    1);
+
+    for (int cut = 0; cut < 2; cut++) {
+        begin(cut ? "the kernel's last line ends within a secret" :
+              "the kernel panics with a secret in its reason");
+        client = request();
+        launch(0, DEFAULT_LIMITS);
+        control = boot_ready();
+        guest = take_dial();
+        command('b', 1 + cut, -1);
+        await('F');
+        CHECK(strcmp(read_to_end(client), "") == 0);
+        command('f', 0, -1);
+        await('R');
+        close(guest);
+        close(control);
+        await_exit(0);
+        expect_clean();
+        expect_outcome(SERVICE_RESULT_FAILED, SERVICE_REASON_PANIC,
+                       "panicked: lost [redacted]", 1);
+        char *printed = read_all(at("logs/serial.log"));
+        CHECK(strstr(printed, "lost [redacted]") && !strstr(printed, "s3cret"));
+        free(printed);
+    }
 
     begin("the VM process crashes");
     client = request();
@@ -1910,7 +2110,13 @@ static void services_connect_to_each_other(void)
     int control = boot(config, sizeof(config));
     CHECK(strstr(config, "\"connects\":[{\"name\":\"db\",\"port\":5432}]"));
 
+    /* The name can be anything that a process in the guest knows. The first
+     * refusal is the one that is logged. */
     int refused = guest_connects('6');
+    say(refused, "{\"connect\":\"" SECRET "\"}\n");
+    expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
+    close(refused);
+    refused = guest_connects('6');
     say(refused, "{\"connect\":\"mail\"}\n");
     expect_line(refused, "{\"ok\":false,\"reason\":\"notAllowed\"}");
     close(refused);
@@ -2110,6 +2316,7 @@ static void lines_of_the_guest(void)
         "", "{}", "[]", "null", "{\"type\":1}", "{\"type\":\"ready\"} x",
         "{\"type\":\"ready\",\"type\":\"ready\"}",
         "{\"type\":\"ready\",\"x\":1}", "{\"type\":\"config\"}",
+        "{\"type\":\"ready\\u0000x\"}", "{\"type\\u0000x\":\"ready\"}",
         "{\"type\":\"hello\"}", "{\"type\":\"hello\",\"protocol\":\"1\"}",
         "{\"type\":\"failed\",\"stage\":\"other\",\"detail\":\"\"}",
         "{\"type\":\"failed\",\"stage\":\"exec\",\"detail\":\"\\u0007\"}",
@@ -2155,6 +2362,11 @@ static void lines_of_the_guest(void)
             CHECK(service_guest_parse(good[i], cut, &connects, &message,
                                       &reason) == -1);
     }
+    static const char escaped[] = "{\"type\":\"failed\",\"stage\":\"exec\","
+                                  "\"detail\":\"\\\\u0041\"}";
+    CHECK(service_guest_parse(escaped, sizeof(escaped) - 1, &connects,
+                              &message, &reason) == 0 &&
+          strcmp(message.detail, "\\u0041") == 0);
     CHECK(service_guest_parse(good[5], strlen(good[5]), &connects, &message,
                               &reason) == 0);
     CHECK(message.refused_count == 2 && message.refused[0].target == 1 &&
@@ -2287,10 +2499,14 @@ static const struct {
     CASE(configurations),
     CASE(a_process_without_work_ends),
     CASE(a_connection_wakes_and_quiet_ends),
+    CASE(the_secrets_of_the_version_before_are_hidden),
     CASE(a_connection_during_the_sleep_is_not_lost),
+    CASE(a_service_that_connects_during_the_sleep_is_not_lost),
     CASE(one_that_never_sleeps_wakes_by_itself),
     CASE(failures_are_told_and_leave_nothing),
     CASE(what_is_wrong_on_disk_is_told),
+    CASE(a_log_that_is_another_file_is_left_alone),
+    CASE(a_link_in_place_of_the_folder_is_not_followed),
     CASE(a_disk_in_use_is_waited_for),
     CASE(the_lock_is_waited_for),
     CASE(a_new_definition_gets_a_new_process),
@@ -2325,9 +2541,16 @@ int main(int argc, char **argv)
     seed = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10)
                     : (uint32_t)time(NULL);
     fprintf(stderr, "seed %u\n", seed);
+    int ran = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
-        if (argc < 3 || strcmp(argv[2], cases[i].name) == 0)
+        if (argc < 3 || strcmp(argv[2], cases[i].name) == 0) {
             cases[i].run();
+            ran++;
+        }
+    if (ran == 0) {
+        fprintf(stderr, "no case is named %s\n", argv[2]);
+        return 2;
+    }
     printf("PASS: a service wakes, sleeps and ends, whatever fails\n");
     return 0;
 }

@@ -5,6 +5,19 @@
  */
 #include "helpers/service_world.h"
 
+/* The commands of this test look at a disk through this one, linked instead of
+ * the system's: with FAKE/no-look nobody can tell what is at a root disk. */
+int lstat(const char *path, struct stat *status)
+{
+    const char *name = strrchr(path, '/');
+    if (name && strncmp(name, "/root-", 6) == 0 &&
+        access(at("no-look"), F_OK) == 0) {
+        errno = EIO;
+        return -1;
+    }
+    return fstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW);
+}
+
 static int run_uninstall(const char *unused)
 {
     (void)unused;
@@ -325,6 +338,22 @@ static struct vm_lifecycle_lock take_lock(const char *name)
     return lock;
 }
 
+/* A vm start of name that stands still while it waits for the result, until it
+ * gets SIGCONT. */
+static pid_t a_start_that_stands(const char *name)
+{
+    put(at("plan-%s", name), "late");
+    pid_t start = begin(run_start, name);
+    wait_for(at("late-%s", name), 1);
+    /* From then on it waits for the result. */
+    struct vm_lifecycle_lock lock = take_lock(name);
+    REQUIRE(kill(start, SIGSTOP) == 0);
+    int status;
+    REQUIRE(waitpid(start, &status, WUNTRACED) == start && WIFSTOPPED(status));
+    vm_lifecycle_lock_release(&lock);
+    return start;
+}
+
 /* db is stopped and opened again, as a target that sleeps, while its first
  * start stands still. Nothing but the property list tells the two
  * registrations apart: an idle target has neither a request nor a result. */
@@ -332,15 +361,7 @@ static void a_start_does_not_undo_a_later_registration(void)
 {
     apply("db", SLEEPS);
     apply("web", SLEEPS "  connects: [db]\n");
-    put(at("plan-db"), "late");
-    pid_t first = begin(run_start, "db");
-    wait_for(at("late-db"), 1);
-    /* From then on it waits for the result. */
-    struct vm_lifecycle_lock lock = take_lock("db");
-    REQUIRE(kill(first, SIGSTOP) == 0);
-    int status;
-    REQUIRE(waitpid(first, &status, WUNTRACED) == first && WIFSTOPPED(status));
-    vm_lifecycle_lock_release(&lock);
+    pid_t first = a_start_that_stands("db");
     EXPECT(hamn_control_stop, "db", OK, NULL);
     EXPECT(run_start, "web", OK, NULL);
     REQUIRE(strstr(said, "{\"name\":\"db\",\"result\":\"registered\""));
@@ -348,6 +369,21 @@ static void a_start_does_not_undo_a_later_registration(void)
     REQUIRE(finish(first) == FAILED &&
             strstr(why, "was stopped while it started"));
     REQUIRE(registered("db") && listed("db") && there(job("db").plist));
+}
+
+/* web is stopped, changed and started again meanwhile: the answer is that of
+ * a version which the first start did not start. */
+static void an_answer_of_another_version_is_not_that_of_the_start(void)
+{
+    apply("web", SLEEPS);
+    pid_t first = a_start_that_stands("web");
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    apply("web", SLEEPS "  args: [other]\n");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(kill(first, SIGCONT) == 0);
+    REQUIRE(finish(first) == FAILED &&
+            strstr(why, "was stopped while it started"));
+    REQUIRE(registered("web") && listed("web") && there(vm_file("web")));
 }
 
 /* Also for the commands that were begun meanwhile and inherited it. */
@@ -397,6 +433,138 @@ static void targets_are_opened_first_and_stay(void)
     EXPECT(run_whole_start, "web", OK, NULL);
     REQUIRE(strstr(said, "\"kind\":\"Service\"") &&
             strstr(said, "\"startedTargets\":[{"));
+}
+
+/* Regression: web was started, and store was not even registered. */
+static void targets_that_change_meanwhile_are_not_passed_over(void)
+{
+    apply("db", "");
+    apply("store", SLEEPS);
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-db"), "hold");
+    pid_t start = begin(run_start, "web");
+    wait_for(at("holds-db"), 1);
+    apply("web", SLEEPS "  connects: [store]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == FAILED && strstr(why, "run vm start again"));
+    NOT_OPEN("web");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(registered("web") && registered("store"));
+    /* Any other change is just what is started. */
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    EXPECT(hamn_control_stop, "db", OK, NULL);
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-db"), "hold");
+    unlink(at("go"));
+    unlink(at("holds-db"));
+    start = begin(run_start, "web");
+    wait_for(at("holds-db"), 1);
+    apply("web", SLEEPS "  connects: [db]\n  args: [other]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && registered("web"));
+}
+
+/* The same one step further: db was opened without store, and the start said
+ * that everything was. */
+static void targets_of_a_target_that_change_meanwhile_are_told(void)
+{
+    apply("redis", "");
+    apply("store", SLEEPS);
+    apply("db", SLEEPS "  connects: [redis]\n");
+    apply("web", SLEEPS "  connects: [db]\n");
+    put(at("plan-redis"), "hold");
+    pid_t start = begin(run_start, "web");
+    wait_for(at("holds-redis"), 1);
+    apply("db", SLEEPS "  connects: [store]\n");
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && registered("web"));
+    REQUIRE(strstr(said, "{\"name\":\"db\",\"result\":\"failed\",\"message\":"
+                         "\"the services that db connects to were changed"));
+    NOT_OPEN("db");
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(registered("db") && registered("store"));
+}
+
+static pid_t process_of(const char *name)
+{
+    return atoi(text_of(at("pid-%s", job(name).label)));
+}
+
+/* Design 5.6: a target gets its own answer from admission, and one that the Mac
+ * has no room for is told, but the service that was asked for starts. */
+static void a_target_that_is_refused_does_not_stop_the_start(void)
+{
+    apply("db", "");
+    apply("store", "");
+    apply("web", SLEEPS "  connects: [db, store]\n");
+    put(at("plan-db"), "refused");
+    EXPECT(run_whole_start, "web", OK, NULL);
+    REQUIRE(strstr(said, "\"kind\":\"Service\"") &&
+            strstr(said, "\"startedTargets\":[{\"name\":\"db\",\"result\":"
+                         "\"refused\",\"message\":\"service db did not answer: "
+                         "the Mac has no room for it\"},{\"name\":\"store\","
+                         "\"result\":\"ready\",\"message\":null}]"));
+    REQUIRE(there(vm_file("web")) && there(vm_file("store")));
+    /* db waits for room: it is registered, and has neither a VM nor a request
+     * that another process could take for its own. */
+    REQUIRE(registered("db") && listed("db") && !there(vm_file("db")) &&
+            !there(HAMN("db/service-start.json")));
+    put(at("plan-db"), "ready");
+    EXPECT(run_whole_start, "db", OK, NULL);
+    REQUIRE(there(vm_file("db")));
+}
+
+/* Begins vm start of web while its target db holds its own wake up, and returns
+ * once the command has looked for the result of db many times. */
+static pid_t begin_with_a_slow_target(void)
+{
+    unlink(at("go"));
+    unlink(at("holds-db"));
+    put(at("plan-db"), "hold");
+    forget_calls();
+    pid_t start = begin(run_whole_start, "web");
+    wait_for(at("holds-db"), 1);
+    put(at("looks"), "20");
+    for (int i = 0; there(at("looks")); i++) {
+        int status;
+        REQUIRE(i < 3000 && waitpid(start, &status, WNOHANG) == 0);
+        usleep(10 * 1000);
+    }
+    return start;
+}
+
+static void a_start_waits_for_a_target_that_wakes_slowly(void)
+{
+    static const char ready[] = "\"startedTargets\":[{\"name\":\"db\","
+        "\"result\":\"ready\",\"message\":null}]";
+    apply("db", "");
+    apply("web", SLEEPS "  connects: [db]\n");
+    pid_t start = begin_with_a_slow_target();
+    /* One after the other: web is not open yet, and its lock is free. */
+    struct vm_lifecycle_lock lock = take_lock("web");
+    REQUIRE(!registered("web"));
+    vm_lifecycle_lock_release(&lock);
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && strstr(said, ready));
+    REQUIRE(there(vm_file("db")) && there(vm_file("web")));
+
+    /* web runs, and only db has to wake: nobody touches web, and the command
+     * does not end before db is up. */
+    EXPECT(hamn_control_stop, "db", OK, NULL);
+    pid_t earlier = process_of("web");
+    char result[4096];
+    snprintf(result, sizeof(result), "%s",
+             text_of(HAMN("web/service-result.json")));
+    start = begin_with_a_slow_target();
+    REQUIRE(!there(vm_file("db")) && registered("db"));
+    put(at("go"), "");
+    REQUIRE(finish(start) == OK && strstr(said, ready));
+    REQUIRE(there(vm_file("db")) && there(vm_file("web")));
+    REQUIRE(process_of("web") == earlier && kill(earlier, 0) == 0 &&
+            strcmp(text_of(HAMN("web/service-result.json")), result) == 0);
+    /* The one registration and the one launch are those of db. */
+    REQUIRE(calls("bootstrap") == 1 && calls("kickstart") == 1 &&
+            calls("bootout") == 0);
 }
 
 static void memory_that_cannot_be_there_at_once_is_a_warning(void)
@@ -523,6 +691,26 @@ static void a_service_that_others_use_is_not_deleted(void)
     REQUIRE(strstr(text_of(at("log")), "these services connect to it: web"));
     EXPECT(hamn_control_delete, "web", OK, NULL);
     EXPECT(hamn_control_delete, "db", OK, NULL);
+}
+
+/* On a volume that ignores case, DB finds the directory of db, but nothing
+ * that connects to db. */
+static void a_service_is_not_changed_under_another_spelling(void)
+{
+    apply("db", SLEEPS);
+    apply("web", SLEEPS "  connects: [db]\n");
+    EXPECT(run_start, "web", OK, NULL);
+    if (!there(HAMN("DB"))) /* a volume that tells them apart */
+        return;
+    static int (*const commands[])(const char *) = {
+        hamn_control_delete, run_purge, hamn_control_stop, hamn_control_reset,
+        run_start };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        forget_calls();
+        EXPECT(commands[i], "DB", FAILED, "differs only in case");
+        REQUIRE(calls("bootout") == 0 && registered("db") &&
+                there(root_disk("db")) && !there(HAMN("db/deleted")));
+    }
 }
 
 static void a_deleted_service_keeps_its_data_and_comes_back(void)
@@ -753,6 +941,57 @@ static void a_change_copies_the_root_disk_and_a_new_image_does_not(void)
             strstr(text_of(at("swept")), "web b root-"));
 }
 
+/* A new one in its place would lose what the service wrote. */
+static void a_root_disk_that_cannot_be_looked_at_is_not_replaced(void)
+{
+    char before[PATH_MAX], config[8192];
+    apply("web", SLEEPS);
+    put(root_disk("web"), "written by the service");
+    snprintf(before, sizeof(before), "%s", root_disk("web"));
+    snprintf(config, sizeof(config), "%s", text_of(HAMN("web/config.yaml")));
+    write_definition("web", SLEEPS "  env: {A: b}\n");
+    put(at("no-look"), "");
+    EXPECT(run_apply, "web", FAILED, "cannot look at the root disk");
+    unlink(at("no-look"));
+    REQUIRE(strcmp(text_of(HAMN("web/config.yaml")), config) == 0 &&
+            strcmp(text_of(before), "written by the service") == 0 &&
+            root_disks("web") == 1);
+    EXPECT(run_apply, "web", OK, NULL);
+    REQUIRE(strcmp(text_of(root_disk("web")), "written by the service") == 0);
+    /* The disk of the version to go back to, which only the record names. */
+    EXPECT(run_begin_replacement, "web", OK, NULL);
+    apply("web", SLEEPS "  image: {profile: docker, reference: other}\n");
+    put(HAMN("web/service-replacement.json"), "{");
+    write_definition("web", SLEEPS "  env: {A: b}\n");
+    EXPECT(run_apply, "web", FAILED, "replacement record");
+}
+
+/* The property list for the next login is there while launchd has no job: a vm
+ * start was killed between the two, or nobody is logged in. Regression: the
+ * change was made, and the next login opened what the list says. */
+static void a_service_that_the_next_login_opens_is_not_stopped(void)
+{
+    apply("web", SLEEPS "  atLogin: true\n");
+    asleep("web");
+    REQUIRE(unlink(at("job-%s", job("web").label)) == 0);
+    write_definition("web", SLEEPS);
+    EXPECT(run_apply, "web", CONFLICT, "use vm stop --profile web first");
+    REQUIRE(there(job("web").login_plist));
+    struct service_definition web = stored("web");
+    REQUIRE(web.at_login);
+    service_definition_free(&web);
+    /* Whether the list is there cannot be told. */
+    REQUIRE(chmod(in_home("Library/LaunchAgents"), 0) == 0);
+    pid_t blind = begin(run_apply, "web");
+    int rc = finish(blind);
+    REQUIRE(chmod(in_home("Library/LaunchAgents"), 0700) == 0);
+    REQUIRE(rc == FAILED && strstr(why, "cannot tell whether service web is "
+                                        "stopped"));
+    EXPECT(hamn_control_stop, "web", OK, NULL);
+    EXPECT(run_apply, "web", OK, NULL);
+    REQUIRE(!there(job("web").login_plist));
+}
+
 static void a_service_that_ran_during_the_copy_is_not_replaced(void)
 {
     char config[8192];
@@ -905,12 +1144,28 @@ static void all_services_end_before_an_uninstall(void)
     REQUIRE(registered("web"));
     put(at("print-rc"), "1");
     EXPECT(run_end_all, "", FAILED, "cannot tell whether service");
+    EXPECT(run_uninstall, "", FAILED, "cannot safely stop every service; "
+           "nothing was removed: launchctl cannot tell whether service");
     unlink(at("print-rc"));
     REQUIRE(registered("web") && registered("db"));
     EXPECT(run_end_all, "", OK, NULL);
     REQUIRE(!registered("web") && !registered("db") &&
             !there(job("web").login_plist) && there(other) &&
             !there(vm_file("web")));
+}
+
+/* Its folder was removed by hand, and a service of another case came after it:
+ * on a volume that ignores case both names have one lock. */
+static void a_registration_in_another_case_does_not_stop_an_uninstall(void)
+{
+    char reason[SERVICE_REASON_CAP];
+    apply("web", SLEEPS);
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(service_registered_add("Web", reason) == 0);
+    put(at("job-%s", job("Web").label), "");
+    EXPECT(run_end_all, "", OK, NULL);
+    REQUIRE(!registered("web") && !there(at("job-%s", job("Web").label)) &&
+            !listed("web") && !listed("Web"));
 }
 
 /* It is written atomically, so only something else can have damaged it. Then it
@@ -1060,9 +1315,59 @@ static void the_registered_program_is_the_link_that_an_upgrade_changes(void)
     program_is(two, link, expected);
     snprintf(expected, sizeof(expected), "1 %s", one);
     program_is(one, one, expected);
+    /* launchd takes no path that depends on a folder. */
+    REQUIRE(chdir(root) == 0 && setenv("PATH", "bin", 1) == 0);
+    snprintf(expected, sizeof(expected), "0 %s", link);
+    program_is(one, "hamn", expected);
+    REQUIRE(setenv("PATH", at("path"), 1) == 0);
+    snprintf(expected, sizeof(expected), "1 %s", one);
     /* A link that leads elsewhere is not the installation's. */
     REQUIRE(unlink(link) == 0 && symlink(program, link) == 0);
     program_is(one, link, expected);
+}
+
+/* ---- vm diagnostics ---- */
+
+static int run_diagnostics(const char *archive)
+{
+    /* One that waits for a writer would wait for ever. */
+    alarm(20);
+    return hamn_control_diagnostics("web", archive, &command_output);
+}
+
+/* A log that is another name of config.yaml would bring its secrets along, also
+ * once a vm apply has put a new config.yaml in place, and a pipe is no log. */
+static void only_a_file_of_its_own_is_a_log(void)
+{
+    static char bytes[256 * 1024];
+    REQUIRE(setenv("PIN", "violet42", 1) == 0);
+    apply("web", SLEEPS "  secretEnv: [PIN]\n");
+    unsetenv("PIN");
+    REQUIRE(fs_mkdirs(HAMN("web/logs"), 0700) == 0);
+    REQUIRE(link(HAMN("web/config.yaml"), HAMN("web/logs/service-run.log")) ==
+            0);
+    for (int pipe = 0; pipe < 2; pipe++) {
+        char archive[PATH_MAX];
+        snprintf(archive, sizeof(archive), "%s", at("%d.tar", pipe));
+        if (pipe)
+            REQUIRE(mkfifo(HAMN("web/logs/serial.log"), 0600) == 0);
+        EXPECT(run_diagnostics, archive, OK, NULL);
+        int fd = open(archive, O_RDONLY);
+        ssize_t length = read(fd, bytes, sizeof(bytes));
+        close(fd);
+        REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
+        REQUIRE(memmem(bytes, (size_t)length, "(log unavailable)", 17));
+    }
+    char archive[PATH_MAX];
+    snprintf(archive, sizeof(archive), "%s", at("replaced.tar"));
+    apply("web", SLEEPS "  env: {A: b}\n");
+    REQUIRE(strstr(text_of(HAMN("web/logs/service-run.log")), "violet42"));
+    EXPECT(run_diagnostics, archive, OK, NULL);
+    int fd = open(archive, O_RDONLY);
+    ssize_t length = read(fd, bytes, sizeof(bytes));
+    close(fd);
+    REQUIRE(length > 0 && !memmem(bytes, (size_t)length, "violet42", 8));
+    REQUIRE(memmem(bytes, (size_t)length, "kind: Service", 13));
 }
 
 static const struct world_case cases[] = {
@@ -1077,13 +1382,19 @@ static const struct world_case cases[] = {
     CASE(a_second_start_shares_the_result_of_the_first),
     CASE(a_start_that_was_taken_over_does_not_undo_the_other),
     CASE(a_start_does_not_undo_a_later_registration),
+    CASE(an_answer_of_another_version_is_not_that_of_the_start),
     CASE(targets_are_opened_first_and_stay),
+    CASE(targets_that_change_meanwhile_are_not_passed_over),
+    CASE(targets_of_a_target_that_change_meanwhile_are_told),
+    CASE(a_target_that_is_refused_does_not_stop_the_start),
+    CASE(a_start_waits_for_a_target_that_wakes_slowly),
     CASE(memory_that_cannot_be_there_at_once_is_a_warning),
     CASE(an_interrupted_replacement_ends_when_the_service_answers),
     CASE(a_stop_ends_a_wake),
     CASE(a_stop_ends_a_registration_that_came_after_its_first_look),
     CASE(what_is_not_known_to_be_stopped_is_not_touched),
     CASE(a_service_that_others_use_is_not_deleted),
+    CASE(a_service_is_not_changed_under_another_spelling),
     CASE(a_deleted_service_keeps_its_data_and_comes_back),
     CASE(a_service_that_cannot_be_read_can_be_stopped_and_purged),
     CASE(a_service_is_known_without_its_kind),
@@ -1093,18 +1404,22 @@ static const struct world_case cases[] = {
     CASE(a_purge_waits_for_no_other_change),
     CASE(a_reset_changes_only_the_root_disk),
     CASE(a_change_copies_the_root_disk_and_a_new_image_does_not),
+    CASE(a_root_disk_that_cannot_be_looked_at_is_not_replaced),
+    CASE(a_service_that_the_next_login_opens_is_not_stopped),
     CASE(a_service_that_ran_during_the_copy_is_not_replaced),
     CASE(images_that_cannot_be_used_change_nothing),
     CASE(folders_that_would_be_lost_are_a_warning),
     CASE(two_changes_cannot_make_a_cycle_together),
     CASE(registrations_without_a_service_end_with_the_next_list),
     CASE(all_services_end_before_an_uninstall),
+    CASE(a_registration_in_another_case_does_not_stop_an_uninstall),
     CASE(a_damaged_list_is_named_and_can_be_removed),
     CASE(nothing_is_opened_again_during_an_uninstall),
     CASE(two_homes_do_not_touch_each_other),
     CASE(docker_profiles_never_ask_launchd),
     CASE(a_size_for_a_service_is_refused),
     CASE(the_registered_program_is_the_link_that_an_upgrade_changes),
+    CASE(only_a_file_of_its_own_is_a_log),
 #undef CASE
 };
 

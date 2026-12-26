@@ -74,33 +74,38 @@ jobs:
       - name: Build and link Hamn
         run: nix develop .#ci --command cargo build --locked -p hamn
       # A test filter that matches nothing still exits 0, and one filter can
-      # hide the loss of the other, so require that a test of each ran. That of
-      # the policy compares its answers with those of macOS.
-      - name: Run the platform layer and service policy tests
+      # hide the loss of another, so require that a test of each ran. That of
+      # the policy compares its answers with those of macOS; that of the modes
+      # belongs to the services that only the other systems have.
+      - name: Run the platform layer, service and private file tests
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/platform-tests.log"
           nix develop .#ci --command cargo test --locked -p hamn -- \
-            platform:: service::policy:: 2>&1 | tee "$log"
+            platform:: service:: private_files:: 2>&1 | tee "$log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
           grep -Fxq 'test platform::policy::tests::capabilities_reports_current_platform ... ok' "$log"
           grep -Fxq 'test service::policy::tests::the_reference_output_is_the_same ... ok' "$log"
+          grep -Fxq 'test service::modes::tests::each_system_has_its_modes_with_their_arguments ... ok' "$log"
+          grep -Fxq 'test private_files::tests::a_lock_excludes_another_process_until_that_ends ... ok' "$log"
       # The release workflow publishes on ubuntu-24.04, where tar is GNU tar
       # and the darwin-arm64 candidate client cannot run: publication must
       # then require the candidate job's record of the client's acceptance.
-      - name: Run the release publisher tests
+      # The proxy of the service suite is tested here since that suite needs Linux.
+      - name: Run the release publisher tests and those of the engine proxy
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/release-publisher-tests.log"
           nix develop .#ci --command cargo test --locked -p hamn-dev -- \
-            release::publish:: release::hosted:: release::files:: 2>&1 | tee "$log"
+            release::publish:: release::hosted:: release::files:: suites::service_linux::proxy:: 2>&1 | tee "$log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
           grep -Fxq 'test release::publish::tests::only_macos_runs_the_candidate_client ... ok' "$log"
           grep -Fxq 'test release::publish::tests::without_the_client_the_accepted_record_is_required_byte_for_byte ... ok' "$log"
           grep -Fxq 'test release::publish::tests::the_candidate_client_runs_and_a_present_record_must_match_too ... ok' "$log"
           grep -Fxq 'test release::publish::tests::a_child_forked_as_the_client_is_created_cannot_make_it_busy ... ok' "$log"
+          grep -Fxq 'test suites::service_linux::proxy::tests::exactly_the_wanted_request_waits_on_the_wanted_side_of_the_engine ... ok' "$log"
       # On publication's runner, outside Nix as publication runs: its tooling
       # through the runner's rustup (rust-toolchain.toml), then the guest
       # image tool that checks the size evidence, with the runner's compiler.
@@ -133,6 +138,20 @@ jobs:
           set -euo pipefail
           make -s --no-print-directory -C guest helper test-helper
           file guest/build/hamn-helper | grep -F "statically linked"
+      # Both ends of the helper's protocol together, with the helper of the step
+      # before as a process: 200 connections, some of which stand still. Its
+      # measurement of the speed says nothing on a shared runner. One after the
+      # other, because each counts on the descriptors of the process.
+      - name: Test the relay of services with the connection helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/relay-helper-tests.log"
+          HAMN_HELPER_TEST_PROGRAM="$PWD/guest/build/hamn-helper" \
+            nix develop .#ci --command cargo test --locked -p hamn -- \
+            --ignored --test-threads=1 --skip throughput \
+            service::relay::tests::real_helper:: 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
 
   # Windows has no Nix, so the runner's preinstalled rustup installs the
   # toolchain rust-toolchain.toml pins (rustup checks its digests). build.rs
@@ -185,17 +204,20 @@ jobs:
         run: cargo build --locked -p hamn
       # The Windows-only test matches the first two filters. Require one test
       # unique to each filter too, so none can hide the loss of another. That
-      # of the policy compares its answers with those of macOS.
-      - name: Run the platform layer, service policy and Windows tests
+      # of the policy compares its answers with those of macOS. No service runs
+      # on Windows yet, so of the others only that of the modes counts.
+      - name: Run the platform layer, service policy, private file and Windows tests
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/platform-tests.log"
-          cargo test --locked -p hamn -- platform:: windows_ service::policy:: 2>&1 | tr -d '\r' | tee "$log"
+          cargo test --locked -p hamn -- platform:: windows_ service::policy:: service::modes:: private_files:: 2>&1 | tr -d '\r' | tee "$log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
           grep -Fxq 'test platform::windows::tests::windows_ci_runs_windows_tests ... ok' "$log"
           grep -Fxq 'test platform::policy::tests::capabilities_reports_current_platform ... ok' "$log"
           grep -Fxq 'test service::policy::tests::the_reference_output_is_the_same ... ok' "$log"
+          grep -Fxq 'test service::modes::tests::each_system_has_its_modes_with_their_arguments ... ok' "$log"
+          grep -Fxq 'test private_files::tests::a_lock_excludes_another_process_until_that_ends ... ok' "$log"
           grep -Fxq 'test native::tests::windows_rust_spawn_adds_exe_only_to_a_name_without_an_extension ... ok' "$log"
 
   # Every local macOS gate runs exactly once across these shards (see

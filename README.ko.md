@@ -52,7 +52,9 @@ docker compose up -d
 `hamn`(Windows에서는 `hamn.exe`)을 실행합니다. 위 설치기는 macOS 전용입니다.
 TUI에서 사용할 화면에 따라 Docker CLI나 kubectl을 설치합니다.
 
-- Linux에서는 호스트 커널을 사용합니다. `hamn --headless vm list`는 빈 목록을 반환합니다.
+- Linux에서는 호스트 커널을 사용하며 Hamn VM이 없습니다. 이미지를 컨테이너
+  [서비스](#linux에서-이미지-하나를-서비스로-실행하기)로 실행할 수 있고,
+  `hamn --headless vm list`는 서비스를 나열합니다.
 - Windows에서는 설치된 WSL 배포판을 나열합니다. `vm status`, `vm start`,
   `vm stop`에 `--profile <배포판 이름>`을 지정합니다. 시작과 중지에는 WSL 2와
   `--yes`가 필요합니다. 시작할 때마다 배포판에 `sleep` 프로세스가 하나씩 남습니다.
@@ -148,9 +150,10 @@ hamn --headless vm apply --profile web --file web.yaml --start --yes
   디스크 준비가 끝나면 실행 중인 버전을 멈추며, 그때 열려 있던 연결은 끊깁니다. 새 루트
   디스크는 그다음에 만듭니다. 이 단계가 실패하거나 새 버전이 응답하지 않으면 이전 설정과
   루트 디스크로 돌아갑니다(`rolledBack`이 `true`). 돌아가기까지 최대 220초가 걸릴 수 있고,
-  그동안 서비스는 응답하지 않습니다. 데이터 디스크는 되돌리지 않으므로 새
-  버전이 쓴 내용이 남습니다. 교체하기 전에 실패했으면 `rolledBack`이 `null`이고, 되돌리지
-  못했으면 `false`입니다. `false`이면 `vm status`를 확인하세요.
+  그동안 서비스는 응답하지 않습니다. 이 서비스가 연결하는 다른 서비스도 시작해야 하면 더
+  걸릴 수 있습니다. 데이터 디스크는 되돌리지 않으므로 새 버전이 쓴 내용이 남습니다.
+  교체하기 전에 실패했으면 `rolledBack`이 `null`이고, 되돌리지 못했으면 `false`입니다.
+  `false`이면 `vm status`를 확인하세요.
 - `--timeout`(기본 600초)은 빌드와 시작을 합한 시간입니다. 이전 버전으로 돌아가는 데는
   더 걸릴 수 있습니다.
 - `--start`가 없으면 `vm apply`는 멈춘 서비스만 바꾸고, 시작은 `vm start`로 합니다.
@@ -166,10 +169,14 @@ hamn --headless vm apply --profile web --file web.yaml --start --yes
   Mac의 다른 사용자가 프로세스 목록에서 볼 수 있으며, `vm apply`가 출력하고 실패했을 때
   돌려주는 빌드 출력에도 값이 나옵니다. 비밀값은 환경변수 이름을 `build.secrets`에
   적고 `RUN --mount=type=secret`으로 읽습니다.
-- `build.secrets`와 `secretEnv`의 값은 `vm apply`의 환경변수에서 가져옵니다. `output`을
-  포함해 어떤 결과에도 그 값이 나오지 않습니다. 다만 값이 여러 줄이면 괄호와 쉼표로만 된
-  줄은 보일 수 있습니다. `vm logs`는 서비스가 직접 출력한 내용을 그대로 보여 주고,
-  `vm diagnostics`는 그 내용을 넣지 않습니다.
+- `build.secrets`와 `secretEnv`의 값은 `vm apply`의 환경변수에서 가져옵니다. `secretEnv`의
+  값은 저장되므로 `vm start`에는 환경변수가 필요 없고, 나중에 `vm apply`를 실행할 때
+  환경변수가 없는 이름은 저장된 값을 그대로 씁니다. `output`을 포함해 어떤 결과에도 이
+  값들이 나오지 않습니다. 다만 값이 여러 줄이면 괄호와 쉼표로만 된 줄은 보일 수 있습니다. 서비스가 직접 출력한 `secretEnv`의 값은 로그에도 적지 않습니다.
+  이전 버전의 Hamn은 적었으므로 `vm logs`가 지금 설정된 값을 가리며, 정의를 읽을 수
+  없으면 아무것도 보여 주지 않고 로그 폴더를 알려 줍니다. 다른 값으로 바꾼 뒤에는 이전 값을
+  알 수 없습니다. 서비스가 이전 값을 데이터에 저장해 두었다가 나중에 출력하면 로그와
+  `vm logs`에 그대로 나옵니다. `vm diagnostics`는 서비스가 출력한 내용을 넣지 않습니다.
 - `vm list`와 `vm status`는 상태(`asleep`은 연결이 오면 깨어난다는 뜻), 마지막
   시작이 실패한 이유, 열린 연결 수, 지금 깨울 여유가 있는지를 알려 줍니다. 어느
   서비스가 연결했는지는 `vm status`가 알려 줍니다. 두 명령과 `vm logs`는 서비스를
@@ -182,6 +189,89 @@ hamn --headless vm apply --profile web --file web.yaml --start --yes
 
 VM 패널(**v**)에서 **s**는 서비스를 시작하고, **t**는 멈추고, **l**은 로그를
 보여 줍니다.
+
+## Linux에서 이미지 하나를 서비스로 실행하기
+
+정의 파일과 명령은 [macOS](#macos에서-이미지-하나를-서비스로-실행하기)와 같습니다.
+서비스는 VM이 아니라 이 컴퓨터에 이미 있는 Docker Engine의 컨테이너입니다.
+Docker 25 이상과 그 엔진을 쓸 권한이 필요합니다. Hamn 자체에는 root 권한이
+필요하지 않습니다.
+
+실행 파일에는 연결 도우미가 들어 있어야 합니다. Hamn이 별도의 컨테이너에서 실행하는
+작은 Linux 프로그램입니다. `cargo build`만 실행하면 들어가지 않으며, 그때 `vm apply`는
+`helperUnavailable`로 실패합니다. 넣으려면 정적 C 라이브러리가 있는 `amd64`와 `arm64`
+Linux 컴퓨터에서 각각 `make -C guest helper`로 도우미를 빌드하고,
+`make helper-kit AMD64=<파일> ARM64=<파일> OUT=<폴더>`로 묶은 다음, 그 폴더의 절대 경로를
+`HAMN_HELPER_KIT_DIR`에 넣고 `cargo build`를 실행하세요.
+
+```sh
+hamn --headless vm schema
+hamn --headless vm apply --profile web --file web.yaml --dry-run
+hamn --headless vm apply --profile web --file web.yaml --start --yes
+hamn --headless vm status --profile web
+```
+
+macOS와 다른 점:
+
+- `image.profile`에 어떤 이름을 적어도 같은 엔진을 씁니다. `DOCKER_HOST`의 엔진이며,
+  없으면 `/var/run/docker.sock`입니다. 다른 컴퓨터의 엔진(`tcp://`, `ssh://`)은
+  거부합니다. 서비스는 등록할 때의 엔진을 계속 씁니다. 엔진을 바꾸려면 `vm delete` 뒤에
+  `vm apply`를 실행하세요. 데이터 볼륨은 옮겨지지 않습니다.
+- Hamn은 이미지를 내려받지 않습니다. `reference`의 이미지는 엔진에 이미 있어야 하며,
+  `docker pull`로 받을 수 있습니다. `build`에서만 Dockerfile에 적은 이미지를 내려받을 수
+  있습니다. `build`에는 이 컴퓨터의 Docker CLI와 buildx 플러그인이 필요하며, 이미지는
+  엔진의 아키텍처로 만듭니다.
+- `vm apply`는 꺼진 엔진을 켜지 않습니다. 첫 연결 때 systemd가 켜 주는 엔진도
+  마찬가지입니다. 이때는 `--dry-run`도 실패합니다.
+- 서비스는 다른 컨테이너와 커널을 공유합니다. macOS에서는 서비스마다 커널이
+  따로 있습니다. 컨테이너는 Docker의 기본 권한에서 `CAP_NET_RAW`를 뺀 권한과 전용
+  네트워크를 받고, 공개하는 포트는 없습니다. Hamn은 다른 컨테이너가 서비스에 연결할 수
+  없는지 확인합니다. 서비스를 등록할 때와, 엔진이나 엔진의 기본 네트워크가 바뀌거나
+  재부팅한 뒤에 확인하며, 약 5초가 걸립니다. 확인에 실패하면 서비스를 등록하지 않거나
+  시작하지 않습니다. 이 컴퓨터의 프로그램은 `listen`이 없어도 컨테이너의 IP 주소로 연결할 수
+  있습니다. rootless 엔진의 컨테이너가 이 컴퓨터의 `127.0.0.1`에 연결할 수 있으면, 서비스는
+  `connects`에 없는 다른 서비스의 `listen` 주소에도 연결할 수 있습니다. 이때는
+  `vm apply`가 경고합니다.
+- 데이터 볼륨 밖의 파일은 컨테이너에 있습니다. 이미지, `rootGiB`, `env`, `secretEnv`,
+  `command`, `args`, `connects`, `data`의 위치가 바뀌면 사라집니다. `vm reset`,
+  `vm delete`, `docker container prune`, `docker system prune`을 실행해도 사라집니다.
+- `env`와 `secretEnv`의 값은 엔진을 쓸 수 있는 사람이면 누구나 `docker inspect`로 볼 수
+  있습니다. 서비스가 직접 출력한 `secretEnv`의 값은 로그에 적지 않으며, `vm logs`는
+  지금 설정된 값을 가립니다. 다른 값으로 바꾼 뒤에는 이전 값을 알 수 없습니다. 서비스가 이전
+  값을 데이터에 저장해 두었다가 나중에 출력하면 로그와 `vm logs`에
+  그대로 나옵니다.
+- `rootGiB`와 `data.sizeGiB`는 적용되지 않습니다. Docker가 그 크기를 제한하지 않습니다.
+  `cpus`는 엔진의 CPU 수를 넘을 수 없습니다. 적용되지 않는 설정은 `vm status`의
+  `notApplied`에 나옵니다. `left`에는 서비스가 꺼졌는데도 실행 중인 컨테이너의 이름이
+  나오며, 엔진이 알려 주지 않으면 확인하지 못했다고 나옵니다.
+- `memoryMiB`만큼의 메모리가 비어 있지 않으면 서비스를 시작하지 않습니다. 켜진 서비스의
+  연결 도우미도 메모리를 조금 쓰지만, 이 판정에는 넣지 않습니다.
+- `vm delete`는 데이터 볼륨을 남기고, `vm delete --purge`는 지웁니다.
+  `docker volume prune --all` 등으로 볼륨이 없어지면 빈 볼륨으로 시작하지 않고
+  실패합니다.
+- `vm stop`, `vm reset`, `vm delete`는 엔진이 있어야 하며, 엔진이 답하지 않으면 아무것도
+  지우지 않습니다. 엔진이 완전히 없어졌으면 `vm delete --forget`이 엔진에 묻지 않고 주소를
+  닫고 서비스의 설정과 기록을 지웁니다. 남아 있을 수 있는 컨테이너, 네트워크, 볼륨, 이미지 태그의
+  이름은 결과에 나옵니다. 그 뒤의 `vm delete --purge`는 이것들을 지우지 않습니다. 지금
+  `DOCKER_HOST`가 가리키는 엔진에 남아 있는 동안에는 실패하며, 지우는 명령을 알려 줍니다.
+  다른 엔진은 확인하지 않습니다.
+
+잠든 서비스의 주소를 열어 두는 방법은 두 가지이며, `vm status`의 `openedBy`로 알 수
+있습니다.
+
+- `systemd`: systemd 사용자 관리자의 소켓이 엽니다. 서비스가 잠든 동안 실행 중인 Hamn
+  프로세스가 없습니다. 마지막으로 로그아웃하고 몇 초 뒤에 사용자 관리자가 끝나며, 주소도
+  함께 닫힙니다. 계속 열어 두려면 `loginctl enable-linger`를 실행하세요. 관리자 권한이
+  필요할 수 있으며, Hamn은 이 설정을 바꾸지 않습니다.
+- `resident`: systemd 사용자 관리자가 없으면 `hamn service-host` 프로세스 하나가 모든
+  서비스의 주소를 엽니다. 이 프로세스가 끝나면 다음 `vm start`까지 어떤 서비스도 깨어나지
+  않습니다. 이 경우 `atLogin: true`는 거부합니다.
+
+상태 `closed`는 주소가 닫혔다는 뜻입니다. `reason`이 이유를 알려 주고, `vm start`로
+다시 엽니다.
+
+Containers 화면에서 **v**를 누르면 서비스 목록이 나옵니다. **s**는 선택한 서비스를
+시작하고, **t**는 멈추고, **l**은 로그를, **Enter**는 자세한 상태를 보여 줍니다.
 
 ## 개발
 

@@ -124,7 +124,6 @@ fn build() -> Result<(), String> {
         .map_err(|error| format!("cannot create candidate workspace: {error}"))?;
 
     let plain_version = &version[1..];
-    let binary = build_host(&checkout.root, plain_version, &kit)?;
     let host_name = format!("hamn-{version}-darwin-arm64");
     // The archive holds exactly one generation payload: the executable
     // and its update manifest pointer. The executable installs itself.
@@ -132,7 +131,7 @@ fn build() -> Result<(), String> {
     for directory in ["", "bin", "share", "share/hamn"] {
         make_directory(&artifact_root.join(directory))?;
     }
-    copy_new(&binary, &artifact_root.join("bin/hamn"), 0o755)?;
+    build_host(&checkout.root, plain_version, &kit, &artifact_root.join("bin/hamn"))?;
     let url_file = artifact_root.join("share/hamn/update-manifest-url");
     write_new(&url_file, format!("{manifest_url}\n").as_bytes())?;
     set_mode(&url_file, 0o644)?;
@@ -229,10 +228,10 @@ impl BootKit {
     }
 }
 
-/// `make host VERSION=VERSION` in the checkout with the boot kit, then the
-/// version the built executable reports and the kit it embeds; returns
-/// build/hamn.
-fn build_host(root: &Path, version: &str, kit: &BootKit) -> Result<std::path::PathBuf, String> {
+/// `make host VERSION=VERSION` in the checkout with the boot kit and a copy of
+/// build/hamn as the new file BINARY, then the version that this copy reports
+/// and the kit it embeds: another build can replace build/hamn at any time.
+fn build_host(root: &Path, version: &str, kit: &BootKit, binary: &Path) -> Result<(), String> {
     let environment = environment(&[])?;
     let spec = Spec { environment: Some(&environment), ..Spec::default() };
     let assignment = format!("VERSION={version}");
@@ -242,15 +241,14 @@ fn build_host(root: &Path, version: &str, kit: &BootKit) -> Result<std::path::Pa
         ["-C".as_ref(), root.as_os_str(), "host".as_ref(), assignment.as_ref(), kit_assignment.as_ref()];
     // The build's progress and warnings stay visible; its stdout is not.
     process::run_passing_stderr(OsStr::new("make"), &args, &spec, BUILD_TIMEOUT)?;
-    let binary = root.join("build/hamn");
+    copy_new(&root.join("build/hamn"), binary, 0o755)?;
     let mismatch = |detail: String| format!("candidate binary version does not match tag: {detail}");
     let reported =
         process::run(binary.as_os_str(), &["--version"], &spec, Duration::from_secs(120)).map_err(mismatch)?;
     if !reported.lines().any(|line| line == format!("hamn {version}")) {
         return Err(mismatch(reported.trim_end().to_owned()));
     }
-    embedded_kit::verify(&binary, &kit.manifest, &kit.bytes)?;
-    Ok(binary)
+    embedded_kit::verify(binary, &kit.manifest, &kit.bytes)
 }
 
 fn archive_fits(size: u64) -> Result<(), String> {
@@ -378,6 +376,25 @@ mod tests {
         // What the updaters of the released versions accept.
         assert!(archive_fits(134_217_728).is_ok());
         assert!(archive_fits(134_217_729).unwrap_err().contains("installed clients refuse"));
+    }
+
+    #[test]
+    fn what_was_checked_is_what_is_archived_whoever_builds_next() {
+        let directory = TempDir::new("hamn-candidate-");
+        let path = |name: &str| directory.path().join(name);
+        fixture(&path("kit"));
+        let (manifest, bytes) = boot_kit::validate(&path("kit"), &sha256_file).unwrap();
+        let kit = BootKit { directory: path("kit").display().to_string(), manifest, bytes };
+        // While it is asked for its version, another build replaces build/hamn.
+        let built = format!("#!/bin/sh\necho 'hamn 0.0.1'\necho another >'{}'\n", path("build/hamn").display());
+        fs::write(path("built"), &built).unwrap();
+        set_mode(&path("built"), 0o755).unwrap();
+        fs::write(path("Makefile"), "host:\n\tmkdir -p build\n\tcp built build/hamn\n").unwrap();
+        let error = build_host(directory.path(), "0.0.1", &kit, &path("binary")).unwrap_err();
+        assert_eq!(fs::read_to_string(path("build/hamn")).unwrap(), "another\n", "{error}");
+        assert_eq!(fs::read_to_string(path("binary")).unwrap(), built, "{error}");
+        // The check of the kit is about the copy too.
+        assert!(error.starts_with(&path("binary").display().to_string()), "{error}");
     }
 
     #[test]

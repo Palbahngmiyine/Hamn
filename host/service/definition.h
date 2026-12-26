@@ -167,7 +167,8 @@ void service_text_version(const char *text, size_t length,
 void service_definition_free(struct service_definition *definition);
 
 /* Reads a definition file's text of length bytes, at most
- * PROFILE_DEFINITION_CAP. The paths of build are left as written. */
+ * PROFILE_DEFINITION_CAP. The paths of build are left as written. ENOTSUP: it
+ * has kind: Profile. */
 int service_definition_parse(const char *text, size_t length,
                              struct service_definition *definition,
                              char reason[SERVICE_REASON_CAP]);
@@ -185,7 +186,8 @@ int service_definition_resolve(struct service_definition *definition,
 
 /* Reads the stored definition of service name; creates nothing. ENOENT: the
  * profile has no config.yaml; EINVAL also for a Docker profile. A deleted
- * service is read like any other. version, unless NULL, receives the version
+ * service is read like any other. EEXIST: service_name_spelled refuses the
+ * name. version, unless NULL, receives the version
  * of the very bytes that were read, "" on failure. */
 int service_definition_read(const char *name,
                             struct service_definition *definition,
@@ -279,6 +281,14 @@ struct service_set {
     struct service_entry *entries; /* owned */
     size_t count;
 };
+
+/* 0 when dir, where profile_locate finds profile name, has that very name or
+ * does not exist. On a volume that ignores case `Web` finds the directory of
+ * `web`, and the two would be one VM with two names, of which the connects of
+ * other services and the locks know one: -1 with EEXIST. -1 also when it
+ * cannot be told. */
+int service_name_spelled(const char *name, const char *dir,
+                         char reason[SERVICE_REASON_CAP]);
 
 /* Whether file, the name of something in a profile's directory, is one that
  * Hamn makes for a service and never for a Docker VM: a disk of a service, or

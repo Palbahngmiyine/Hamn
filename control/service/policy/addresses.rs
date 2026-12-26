@@ -43,6 +43,12 @@ impl Subnet {
         Self::new(address.parse().ok()?, prefix.parse().ok()?)
     }
 
+    /// Where RootlessKit and its drivers stand in the network that they give to an
+    /// engine: its second address. `None` for a range too small or too wide to be one.
+    pub fn second(self) -> Option<Ipv4Addr> {
+        (LEAST_PREFIX..=30).contains(&self.prefix).then(|| Ipv4Addr::from_bits(self.base + 2))
+    }
+
     fn start(self) -> u64 {
         self.base.into()
     }

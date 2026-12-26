@@ -773,6 +773,19 @@ static void the_file_of_the_dry_run_is_applied(void)
     result_is("configure",
               "[{\"key\":\"memoryMiB\",\"from\":710,\"to\":720}]");
     definition_version = NULL;
+    /* Also when the file is of another kind by the time the image is built. */
+    for (int start = 0; start < 2; start++) {
+        char *text;
+        write_path(definition_path, "apiVersion: hamn/v1\nkind: Profile\n"
+                   "metadata: {name: fresh}\nspec: {}\n");
+        REQUIRE(hamn_control_apply(&(struct hamn_control_apply_request){
+                    .profile = "fresh", .path = definition_path,
+                    .start = start, .image_id = NEW_IMAGE,
+                    .expected_version = "", .definition_version = version },
+                &text) == CONFLICT && !text);
+        REQUIRE(strstr(log_last_error(), "definition file was changed") &&
+                !exists(in_hamn("fresh")));
+    }
 }
 
 static void a_failure_leaves_the_definition(void)

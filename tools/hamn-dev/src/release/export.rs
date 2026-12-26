@@ -7,7 +7,8 @@
 //! changes a remote, renames a repository or deletes private history; those
 //! externally visible steps need an operator's decision after inspecting
 //! the export. OUTPUT_DIRECTORY must be absolute and must not exist; a
-//! failure after it was created leaves it for inspection.
+//! failure after it was created leaves it for inspection. Nothing of the
+//! export runs in it any more when the command has ended.
 use super::checkout::{Checkout, git_in, git_text};
 use super::files::{Workspace, set_mode};
 use super::process::{self, Spec};
@@ -73,7 +74,10 @@ fn export(output: &Path) -> Result<(), String> {
     let git = |args: &[&str]| git_text(output, args, TREE_TIMEOUT);
     git(&["init", "-q", "--initial-branch", "main"])?;
     git(&["add", "-A"])?;
-    let committed = git_in(output, &["commit", "-qm", "Initial Hamn 0.0.1 source"], &IDENTITY, TREE_TIMEOUT)?;
+    // A commit starts `git maintenance` detached, which would still repack
+    // while the checks below and then the caller use the repository.
+    let commit_args = ["-c", "maintenance.auto=false", "commit", "-qm", "Initial Hamn 0.0.1 source"];
+    let committed = git_in(output, &commit_args, &IDENTITY, TREE_TIMEOUT)?;
     if !committed.status.success() {
         return Err(format!("cannot commit the public export: {}", committed.stderr_lossy().trim()));
     }

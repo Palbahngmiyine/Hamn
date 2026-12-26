@@ -180,6 +180,10 @@ static const char *in_home(const char *file)
 /* For a test that lets something go wrong at every step of a command: called
  * with the name of each one in the images below, 1 to let it fail. */
 static int (*world_step)(const char *what);
+/* These two are not in the images: the wait for the end of a VM, and the
+ * cleaning of what no service uses. */
+#define WORLD_VM_GONE "the end of the VM"
+#define WORLD_SWEEP "the sweep"
 static int step_fails(const char *what)
 {
     return world_step && world_step(what);
@@ -238,6 +242,10 @@ const char *fake_vm_live_state(const struct profile *profile, char *buf,
 int fake_vm_process_wait_gone(const struct profile *profile,
                               const struct vm_wait *wait)
 {
+    if (step_fails(WORLD_VM_GONE)) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
     for (int waited = 0;; waited += 10) {
         if (fake_vm_process_probe(profile, NULL) == VM_PROCESS_STALE)
             return 0;
@@ -252,9 +260,19 @@ int fake_vm_process_wait_gone(const struct profile *profile,
 /* ---- launchd ---- */
 
 /* FAKE/foreign is for how many more looks a process that launchd has just
- * started belongs to root, as it does for some ms on a real Mac. */
+ * started belongs to root, as it does for some ms on a real Mac. FAKE/looks goes
+ * after that many looks at a process, whatever they find: a command that waits
+ * for the result of one looks again and again. */
 int fake_proc_start_identity(pid_t pid, uint64_t *sec, uint64_t *usec)
 {
+    int looks = atoi(text_of(at("looks")));
+    if (looks > 1) {
+        char count[16];
+        snprintf(count, sizeof(count), "%d", looks - 1);
+        put(at("looks"), count);
+    } else if (looks == 1) {
+        (void)unlink(at("looks"));
+    }
     int left = atoi(text_of(at("foreign")));
     if (left <= 0)
         return proc_start_identity(pid, sec, usec);
@@ -305,7 +323,8 @@ static void leave_traces(const struct service_definition *definition,
  *   refused  refuses, and stays as after a refusal
  *   failed   fails, and ends
  *   silent   ends without a result
- *   late     waits for FAKE/go before it asks for the lifecycle lock
+ *   late     waits for FAKE/go before it asks for the lifecycle lock; "late
+ *            refused" and so on: does the other thing then
  *   hold     waits for FAKE/go with the lock, then answers
  *   asked    ends without a result when it was asked, and else is ready
  *   killed   ends at once by signal 9, without memory
@@ -328,11 +347,13 @@ static int play_service(const char *name)
     put(at("began-%s", name), asked ? "asked" : "not asked");
     if (!asked && !getenv("FAKE_ALWAYS"))
         return 0;
-    if (strcmp(plan, "late") == 0) {
+    if (strncmp(plan, "late", 4) == 0) {
         /* The next one is an ordinary one. */
         put(at("plan-%s", name), "ready");
         put(at("late-%s", name), "");
         wait_for(at("go"), 1);
+        if (plan[4])
+            memmove(plan, plan + 5, strlen(plan + 5) + 1);
     }
     REQUIRE(vm_lifecycle_lock_acquire(name, &lock) == 0);
     REQUIRE(service_start_request_take(definition.dir, token) >= 0);
@@ -707,7 +728,9 @@ enum service_image_status service_image_sweep(
     char *error, size_t cap)
 {
     char text[4096] = "";
-    (void)deadline_ms, (void)error, (void)cap;
+    (void)deadline_ms;
+    if (step_fails(WORLD_SWEEP))
+        return injected(error, cap);
     for (size_t i = 0; i < count; i++) {
         char line[256];
         snprintf(line, sizeof(line), "%s %c %s\n", used[i].service,
@@ -1024,10 +1047,16 @@ static int world_main(int argc, char **argv, const struct world_case *cases,
         if (argc == 3 && strcmp(argv[1], "service-run") == 0)
             return play_service(argv[2]);
     }
-    int failed = 0;
+    int failed = 0, ran = 0;
     for (size_t i = 0; i < count; i++)
-        if (argc < 2 || strstr(cases[i].name, argv[1]))
+        if (argc < 2 || strstr(cases[i].name, argv[1])) {
             failed += run_case(&cases[i]);
+            ran++;
+        }
+    if (ran == 0) {
+        fprintf(stderr, "%s: no case has %s in its name\n", title, argv[1]);
+        return 2;
+    }
     if (!failed)
         printf("%s: all cases passed\n", title);
     return failed != 0;

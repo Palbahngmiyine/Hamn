@@ -3,9 +3,9 @@
 //!
 //! Several users, homes and systems can share one engine. Everything carries
 //! the hash of its home, and Hamn only finds, stops or removes what has its
-//! own: [`Home::owned`] asks the name and the labels. Only the sum of memory
-//! goes by the labels alone, see [`Home::counted`], since a container that the
-//! user renamed still has its memory.
+//! own: [`Home::owned`] asks the labels, and the name or the recorded ID. Only
+//! the sum of memory goes by the labels alone, see [`Home::counted`], since a
+//! copy that the user runs has its memory too.
 //!
 //! The parts of a name are joined with `.`, which no service name holds:
 //! with `-`, a helper of `web` could be named like a container of `web-inner`.
@@ -13,7 +13,8 @@
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt};
 
-const LABEL_HOME: &str = "dev.hamn.home";
+/// On every object of every home.
+pub const LABEL_HOME: &str = "dev.hamn.home";
 const LABEL_SERVICE: &str = "dev.hamn.service";
 const LABEL_ROLE: &str = "dev.hamn.role";
 const LABEL_NUMBER: &str = "dev.hamn.number";
@@ -29,7 +30,7 @@ fn made_of(text: &str, max: usize, also: &str) -> bool {
         && text.chars().all(|character| character.is_ascii_alphanumeric() || also.contains(character))
 }
 
-/// The hash of a user and a home: 16 hex digits. It decides what is removed,
+/// The hash of a user, a home and a computer: 16 hex digits. It decides what is removed,
 /// so it is twice as long as the one in the launchd names of macOS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Home(String);
@@ -37,10 +38,16 @@ pub struct Home(String);
 impl Home {
     /// `user` is the number of the user or, on Windows, the SID. `home` is the
     /// path of Hamn's home as the system resolves it, links followed: two
-    /// spellings would be two homes. Neither holds a NUL.
-    pub fn new(user: &str, home: &[u8]) -> Self {
-        let digest = Sha256::new().chain_update(user).chain_update([0]).chain_update(home).finalize();
-        Self(digest[..8].iter().map(|byte| format!("{byte:02x}")).collect())
+    /// spellings would be two homes. `machine_id` is the text of
+    /// /etc/machine-id without its line end, `None` where there is none: two
+    /// WSL distributions on one Docker Desktop can have the same user number
+    /// and the same home. None of the three holds a NUL.
+    pub fn new(user: &str, home: &[u8], machine_id: Option<&str>) -> Self {
+        let mut hash = Sha256::new().chain_update(user).chain_update([0]).chain_update(home);
+        if let Some(id) = machine_id {
+            hash = hash.chain_update([0]).chain_update(id);
+        }
+        Self(hash.finalize()[..8].iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     /// The names of one service. `None` for a name that no definition can
@@ -49,18 +56,34 @@ impl Home {
         made_of(name, SERVICE_MAX, "-_").then_some(Names { home: self, service: name })
     }
 
-    /// What `name` and `labels` say of something in the engine. `None` when it
-    /// is not ours, and then it must not be touched.
+    /// `name=value` of the label that everything of this home has: the filter
+    /// for a list, whose entries [`Home::owned`] still has to know.
+    pub fn label(&self) -> String {
+        format!("{LABEL_HOME}={self}")
+    }
+
+    /// Where the helper image has its tag of this home, `hamn-helper/<home>`. An
+    /// engine removes an image with its last tag: with one of its own no home can
+    /// take the image away from another.
+    pub fn helper_repository(&self) -> String {
+        format!("hamn-helper/{self}")
+    }
+
+    /// What something in the engine is. `None` when it is not ours, and then it
+    /// must not be touched. `recorded`: its ID is the one that Hamn wrote down
+    /// when it made this container; always false for what is no container.
     ///
-    /// Both must agree. `docker commit` copies the labels of a container into
-    /// an image, and whatever the user runs from that image has them too, but
-    /// never the name. More labels than ours are fine: a container also has
-    /// those of its image. The engine writes a `/` before a container's name.
-    pub fn owned(&self, name: &str, labels: &BTreeMap<String, String>) -> Option<(String, Object)> {
+    /// The labels alone do not prove it. `docker commit` copies the labels of a
+    /// container into an image, and whatever the user runs from that image has
+    /// them too, but neither the name nor the ID. A service container that the
+    /// user renamed still has its ID. Helpers have no record and go by the
+    /// name. More labels than ours are fine: a container also has those of its
+    /// image. The engine writes a `/` before a container's name.
+    pub fn owned(&self, name: &str, labels: &BTreeMap<String, String>, recorded: bool) -> Option<(String, Object)> {
         let (service, object) = self.labelled(labels)?;
         // The hash in the name is compared here as well.
-        let ours = self.service(&service)?.name(&object) == name.strip_prefix('/').unwrap_or(name);
-        ours.then_some((service, object))
+        let named = self.service(&service)?.name(&object) == name.strip_prefix('/').unwrap_or(name);
+        (named || recorded && matches!(object, Object::Service(_))).then_some((service, object))
     }
 
     /// The service container that a running container is for the sum of memory
@@ -70,10 +93,10 @@ impl Home {
     ///
     /// Whatever the user runs from an image that `docker commit` made of a
     /// service has its labels too and counts as well. That can refuse a start
-    /// and never lets one through.
-    pub fn counted(&self, name: &str, labels: &BTreeMap<String, String>) -> Option<Counted> {
+    /// and never lets one through. `recorded` as for [`Home::owned`].
+    pub fn counted(&self, name: &str, labels: &BTreeMap<String, String>, recorded: bool) -> Option<Counted> {
         let (service, object) = self.labelled(labels)?;
-        matches!(object, Object::Service(_)).then(|| Counted { owned: self.owned(name, labels).is_some(), service })
+        matches!(object, Object::Service(_)).then(|| Counted { owned: self.owned(name, labels, recorded).is_some(), service })
     }
 
     /// What the labels say, which is not enough to touch it.
@@ -99,8 +122,9 @@ impl fmt::Display for Home {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counted {
     pub service: String,
-    /// [`Home::owned`] knows it too. Without that it counts and is neither
-    /// stopped nor removed, not even by a start of its service.
+    /// [`Home::owned`] knows it too, by its name or its recorded ID. Without
+    /// that it counts and is neither stopped nor removed, not even by a start of
+    /// its service.
     pub owned: bool,
 }
 
@@ -232,7 +256,17 @@ impl Names<'_> {
         let digits = image_id.strip_prefix("sha256:")?;
         let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
         (digits.len() == 64 && digits.bytes().all(hex))
-            .then(|| format!("hamn-service/{}:{}-{}", self.home, &digits[..12], self.service))
+            .then(|| format!("{}:{}-{}", self.image_repository(), &digits[..12], self.service))
+    }
+    /// Of the tags of every service of this home.
+    pub fn image_repository(&self) -> String {
+        format!("hamn-service/{}", self.home)
+    }
+    /// Whether `image_tag` makes this tag of some image.
+    pub fn owns_image_tag(&self, tag: &str) -> bool {
+        let rest = tag.strip_prefix(&self.image_repository()).and_then(|rest| rest.strip_prefix(':'));
+        let service = rest.and_then(|rest| rest.split_at_checked(12)).and_then(|(_, rest)| rest.strip_prefix('-'));
+        service == Some(self.service)
     }
 }
 
@@ -241,7 +275,7 @@ mod tests {
     use super::{super::random::Random, *};
 
     fn home() -> Home {
-        Home::new("1000", b"/home/me/.hamn")
+        Home::new("1000", b"/home/me/.hamn", None)
     }
 
     fn all_objects() -> Vec<Object> {
@@ -255,17 +289,33 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_depends_on_the_user_and_the_home() {
+    fn the_hash_depends_on_the_user_the_home_and_the_computer() {
         // printf '1000\0/home/me/.hamn' | shasum -a 256
         assert_eq!(home().to_string(), "70511332319cd4ca");
+        // The same with '\0' and the ID of the computer after it.
+        let id = "8c1f0f4a1b2c3d4e5f60718293a4b5c6";
+        assert_eq!(Home::new("1000", b"/home/me/.hamn", Some(id)).to_string(), "62644d58b7b14677");
         let others = [
-            Home::new("1001", b"/home/me/.hamn"),
-            Home::new("1000", b"/home/you/.hamn"),
-            Home::new("100", b"0/home/me/.hamn"),
-            Home::new("S-1-5-21-1-2-3-1001", br"\\?\C:\Users\me\.hamn"),
-            Home::new("1000", b"/home/me/\xff"),
+            Home::new("1001", b"/home/me/.hamn", None),
+            Home::new("1000", b"/home/you/.hamn", None),
+            Home::new("100", b"0/home/me/.hamn", None),
+            Home::new("S-1-5-21-1-2-3-1001", br"\\?\C:\Users\me\.hamn", None),
+            Home::new("1000", b"/home/me/\xff", None),
+            Home::new("1000", b"/home/me/.hamn", Some(id)),
+            Home::new("1000", b"/home/me/.hamn", Some(&id.replace('8', "9"))),
+            Home::new("1000", format!("/home/me/.hamn{id}").as_bytes(), None),
         ];
         assert!(others.iter().all(|other| *other != home() && other.to_string().len() == 16));
+    }
+
+    #[test]
+    fn the_filter_of_a_list_finds_every_object() {
+        let home = home();
+        let label = home.label();
+        let (name, value) = label.split_once('=').unwrap();
+        for object in all_objects() {
+            assert_eq!(home.service("web").unwrap().labels(&object)[name], value, "{object:?}");
+        }
     }
 
     #[test]
@@ -350,65 +400,73 @@ mod tests {
                 labels.insert("maintainer".into(), "the image".into());
                 labels.insert(LABEL_VOLUME.into(), "a random value".into());
                 let expected = Some((service.to_owned(), object));
-                assert_eq!(home.owned(&name, &labels), expected);
-                assert_eq!(home.owned(&format!("/{name}"), &labels), expected);
+                assert_eq!(home.owned(&name, &labels, false), expected);
+                assert_eq!(home.owned(&format!("/{name}"), &labels, false), expected);
             }
         }
     }
 
     #[test]
     fn what_is_not_ours_is_never_owned() {
-        let (home, other) = (home(), Home::new("1000", b"/home/you/.hamn"));
+        let (home, other) = (home(), Home::new("1000", b"/home/you/.hamn", None));
         let names = home.service("web").unwrap();
         for object in all_objects() {
             let (name, labels) = (names.name(&object), owned_labels(&names, &object));
-            // Another home, by both and by one alone.
-            assert_eq!(other.owned(&name, &labels), None);
+            // Another home, by both and by one alone. A record does not make
+            // up for the labels.
             let theirs = other.service("web").unwrap();
-            assert_eq!(home.owned(&theirs.name(&object), &labels), None);
-            assert_eq!(home.owned(&name, &owned_labels(&theirs, &object)), None);
+            for recorded in [false, true] {
+                assert_eq!(other.owned(&name, &labels, recorded), None);
+                assert_eq!(home.owned(&name, &owned_labels(&theirs, &object), recorded), None);
+            }
+            assert_eq!(home.owned(&theirs.name(&object), &labels, false), None);
             // A container from a committed image has the labels, not the name.
             for copy in ["/quirky_name", "", "/", "hamn", &format!("{name}.x.y"), &format!("//{name}"), &format!("{name}.")] {
-                assert_eq!(home.owned(copy, &labels), None, "{copy}");
+                assert_eq!(home.owned(copy, &labels, false), None, "{copy}");
             }
             // Someone's container with our name but without one of the labels.
             for key in labels.keys() {
                 let mut fewer = labels.clone();
                 fewer.remove(key);
-                assert_eq!(home.owned(&name, &fewer), None, "{key}");
+                assert_eq!(home.owned(&name, &fewer, false), None, "{key}");
+                assert_eq!(home.owned(&name, &fewer, true), None, "{key}");
                 fewer.insert(key.clone(), "x".into());
-                assert_eq!(home.owned(&name, &fewer), None, "{key}");
+                assert_eq!(home.owned(&name, &fewer, false), None, "{key}");
             }
         }
         // The name of one role with the labels of another.
         let labels = owned_labels(&names, &Object::InnerHelper);
-        assert_eq!(home.owned(&names.name(&Object::OuterHelper), &labels), None);
+        assert_eq!(home.owned(&names.name(&Object::OuterHelper), &labels, false), None);
     }
 
     #[test]
-    fn a_renamed_service_container_counts_and_is_not_ours_to_touch() {
-        let (home, other) = (home(), Home::new("1000", b"/home/you/.hamn"));
+    fn a_container_with_another_name_counts_and_is_ours_only_by_its_recorded_id() {
+        let (home, other) = (home(), Home::new("1000", b"/home/you/.hamn", None));
         let names = home.service("web").unwrap();
         for object in all_objects() {
             let (name, mut labels) = (names.name(&object), owned_labels(&names, &object));
             labels.insert("maintainer".into(), "the image".into());
             let is_service = matches!(object, Object::Service(_));
             let counted = |owned| is_service.then(|| Counted { service: "web".into(), owned });
-            assert_eq!(home.counted(&format!("/{name}"), &labels), counted(true));
-            // `docker rename`, or a container from a committed image.
+            assert_eq!(home.counted(&format!("/{name}"), &labels, false), counted(true));
+            // A container from a committed image, or `docker rename`, where
+            // the ID says that it is still the one that Hamn made.
             for renamed in ["/my-web", "/quirky_name", "", &format!("/{name}.old"), &other.service("web").unwrap().name(&object)] {
-                assert_eq!(home.counted(renamed, &labels), counted(false), "{renamed}");
-                assert_eq!(home.owned(renamed, &labels), None, "{renamed}");
+                assert_eq!(home.counted(renamed, &labels, false), counted(false), "{renamed}");
+                assert_eq!(home.owned(renamed, &labels, false), None, "{renamed}");
+                assert_eq!(home.counted(renamed, &labels, true), counted(true), "{renamed}");
+                let ours = is_service.then(|| ("web".to_owned(), object.clone()));
+                assert_eq!(home.owned(renamed, &labels, true), ours, "{renamed}");
             }
             // Our name gives nobody a place in the sum.
-            assert_eq!(home.counted(&name, &BTreeMap::new()), None);
-            assert_eq!(other.counted(&name, &labels), None);
+            assert_eq!(home.counted(&name, &BTreeMap::new(), false), None);
+            assert_eq!(other.counted(&name, &labels, false), None);
             for key in names.labels(&object).into_keys() {
                 let mut fewer = labels.clone();
                 fewer.remove(key);
-                assert_eq!(home.counted(&name, &fewer), None, "{key}");
+                assert_eq!(home.counted(&name, &fewer, false), None, "{key}");
                 fewer.insert(key.into(), "x.x".into());
-                assert_eq!(home.counted(&name, &fewer), None, "{key}");
+                assert_eq!(home.counted(&name, &fewer, false), None, "{key}");
             }
         }
     }
@@ -430,7 +488,7 @@ mod tests {
                 let value = labels.values_mut().next().unwrap();
                 *value = String::from_utf8_lossy(&random.mutate(value.as_bytes())).into_owned();
             }
-            if let Some((service, object)) = home.owned(&name, &labels) {
+            if let Some((service, object)) = home.owned(&name, &labels, false) {
                 found += 1;
                 let names = home.service(&service).unwrap();
                 assert_eq!(name.strip_prefix('/').unwrap_or(&name), names.name(&object));

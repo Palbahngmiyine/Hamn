@@ -24,14 +24,16 @@ use macos as backend;
 #[cfg(windows)]
 use windows as backend;
 
-pub use policy::{CURRENT, Platform, Support, support};
+pub use policy::{CURRENT, Platform, Support, support, unsupported};
 
 use crate::model::{Request, Result};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-/// Process modes that run the C core instead of the CLI (Requirement 3.4).
-const INTERNAL_MODES: [&str; 8] = [
+/// Process modes that are no operation of the CLI. On macOS all but the last
+/// two run the C core (Requirement 3.4); `service::modes` has the last three on
+/// the other systems.
+const INTERNAL_MODES: [&str; 10] = [
     "__core-worker",
     "vmrun",
     "port-observer",
@@ -40,6 +42,8 @@ const INTERNAL_MODES: [&str; 8] = [
     "qcow2-extract",
     "workspace-reclaim",
     "service-run",
+    "service-clean",
+    "service-host",
 ];
 
 /// `Err(unsupportedOnPlatform)` when this platform does not run the request.
@@ -77,8 +81,14 @@ pub async fn docker_endpoint(request: &Request) -> Result<String> {
     backend::docker_endpoint(request).await
 }
 
-/// Whether `profile` is a service (kind Service) of this user, as far as its
-/// configuration can be read. Only macOS has services.
+/// Whether `vm` operations of this system can be about a service.
+pub fn offers_services() -> bool {
+    support(CURRENT, "vm apply") == Support::Supported
+}
+
+/// Whether `profile` is a service (kind Service) of this user among the
+/// profiles of macOS, as far as its configuration can be read. Elsewhere no
+/// profile is a Docker VM, so nothing has to be told apart: `false`.
 pub fn is_service_profile(profile: &str) -> bool {
     #[cfg(target_os = "macos")]
     return macos::is_service_profile(profile);
@@ -132,18 +142,29 @@ pub fn version() -> &'static str {
     backend::version()
 }
 
-/// The exit code of a C internal mode named by the first argument, or `None`
-/// for any other argument. Outside macOS every such mode is refused (exit 2).
+/// The exit code of an internal mode named by the first argument, or `None`
+/// for any other argument. One that this system does not have is refused
+/// (exit 2).
 pub fn internal_mode(mode: &str) -> Option<i32> {
     if !INTERNAL_MODES.contains(&mode) {
         return None;
     }
     #[cfg(target_os = "macos")]
-    return Some(macos::internal_mode(mode));
+    let done = match mode {
+        "service-clean" | "service-host" => {
+            Err(unsupported(CURRENT, mode, "launchd opens the addresses of services there"))
+        }
+        _ => Ok(macos::internal_mode(mode)),
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let failure = policy::unsupported(CURRENT, mode, "the C virtualization core runs only on macOS");
+    let done = {
+        use crate::service::modes;
+        // The name of a service is ASCII, so nothing is lost of one.
+        let arguments: Vec<_> = std::env::args_os().skip(2).map(|text| text.to_string_lossy().into_owned()).collect();
+        modes::parse(CURRENT, mode, &arguments).map(modes::run)
+    };
+    Some(done.unwrap_or_else(|failure| {
         eprintln!("hamn: {}: {}", failure.code, failure.message);
-        Some(2)
-    }
+        2
+    }))
 }

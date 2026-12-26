@@ -578,8 +578,24 @@ int hamn_control_logs(const char *profile, unsigned lines, char **result)
     }
     memset(&located, 0, sizeof(located));
     snprintf(located.name, sizeof(located.name), "%s", profile);
-    cJSON *value = profile_locate(&located) == 0 ?
-        service_log_tail(located.dir, lines) : NULL;
+    cJSON *value = NULL;
+    if (profile_locate(&located) == 0) {
+        struct service_definition definition;
+        char why[SERVICE_REASON_CAP];
+        int readable =
+            service_definition_read(profile, &definition, NULL, why) == 0;
+        if (readable)
+            value = service_log_tail(located.dir, lines, &definition.secrets);
+        int error = errno;
+        service_definition_free(&definition);
+        if (!readable) {
+            log_set_error("cannot tell what is a secret in %s/"
+                          SERVICE_LOG_DIRECTORY ", which is therefore not "
+                          "shown: %s", located.dir, why);
+            return 1;
+        }
+        errno = error;
+    }
     if (value && cJSON_AddStringToObject(value, "profile", profile))
         *result = cJSON_PrintUnformatted(value);
     int error = value && !*result ? ENOMEM : errno;

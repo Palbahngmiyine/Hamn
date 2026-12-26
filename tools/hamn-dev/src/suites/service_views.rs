@@ -7,7 +7,9 @@ use crate::runner::{self, case};
 use crate::support::api_fixtures;
 use crate::support::services::{self, CANARIES, Owner, make_service, private_directory, private_file, record_result};
 use crate::support::{hamn, tmp::TempDir};
+use crate::suites::workspace_live::processes::{System, Table};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
@@ -23,6 +25,7 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("a_running_service_is_no_docker_vm_in_vm_access", a_running_service_is_no_docker_vm_in_vm_access),
             case("docker_profiles_look_the_same_beside_services", docker_profiles_look_the_same_beside_services),
             case("each_state_of_a_service_is_told", each_state_of_a_service_is_told),
+            case("the_members_are_those_of_the_reference_file", the_members_are_those_of_the_reference_file),
             case("a_failed_service_says_what_was_wrong", a_failed_service_says_what_was_wrong),
             case("a_service_that_cannot_be_read_is_still_a_service", a_service_that_cannot_be_read_is_still_a_service),
             case("a_stop_that_worked_is_no_failure", a_stop_that_worked_is_no_failure),
@@ -176,6 +179,62 @@ fn each_state_of_a_service_is_told() {
         "totalConnections": 5, "failedConnections": 1, "lastActivityMs": null, "lastFailure": "refused"}]), "{status}");
     assert_eq!(status["from"], json!([{"name": "db", "openConnections": 1}]), "{status}");
     assert_eq!(home.succeeds(&["vm", "status", "--profile", "db"])["usedBy"], json!(["web"]));
+}
+
+/// The path of every member in `value`, with `[]` for the entries of an array.
+fn members(value: &Value, path: &str, found: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(object) => {
+            for (name, value) in object {
+                let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
+                members(value, &path, found);
+                found.insert(path);
+            }
+        }
+        Value::Array(entries) => entries.iter().for_each(|entry| members(entry, &format!("{path}[]"), found)),
+        _ => {}
+    }
+}
+
+/// The other half of the comparison is `view::tests::same_members_as_macos` in
+/// control/service, which gives the same services to the code of Linux.
+fn the_members_are_those_of_the_reference_file() {
+    let home = Home::new();
+    let db = make_service(home.path(), "db", "");
+    let web = make_service(home.path(), "web", "listen: \"127.0.0.1:20001\"\nprotocol: http\nidleSeconds: 60\n\
+        connects:\n  - \"db\"\ndata:\n  mountPoint: \"/data\"\n  sizeGiB: 1\n");
+    let config = web.join("config.yaml");
+    let old = fs::read_to_string(&config).unwrap();
+    let now = old.replace("  reference: \"nginx:1.27\"\n", "  build:\n    context: \"/srv\"\n    dockerfile: \"/srv/D\"\n    \
+        args:\n      \"MODE\": \"canary-of-a-build-argument\"\n");
+    assert_ne!(old, now);
+    private_file(&config, &now);
+    let owner = System.identity(std::process::id() as i32).unwrap();
+    private_file(&web.join("service-replacement.json"), &json!({"schemaVersion": 1, "previousConfig": old,
+        "wasStopped": false, "pid": owner.pid, "startSec": owner.start_sec, "startUsec": owner.start_usec}).to_string());
+    record_result(&web, &json!({"reason": "admission", "result": "refused", "refusal": {"admission": "refused"}}));
+    record_result(&db, &json!({}));
+    // A real one, which leaves its record.
+    home.register("web");
+    home.succeeds(&["vm", "stop", "--profile", "web", "--yes"]);
+    let _owner = Owner::start(&web, "running", json!({"state": "running", "openConnections": 1,
+        "lastActivityMs": 1797900000123u64, "readySinceMs": 1797900000001u64, "from": [{"name": "db", "open": 1}],
+        "connects": [{"name": "db", "open": 1, "total": 5, "failed": 1, "lastActivityMs": 5, "lastFailure": "refused"}]}));
+    let mut told = String::new();
+    for (command, words) in [("vm list", &["vm", "list"][..]), ("vm status", &["vm", "status", "--profile"])] {
+        let mut found = BTreeSet::new();
+        for name in ["db", "web"] {
+            let row = if command == "vm list" { home.row(name) } else { home.succeeds(&[words, &[name]].concat()) };
+            members(&row, "", &mut found);
+        }
+        told += &format!("[{command}]\n");
+        for path in found {
+            told += &format!("{path}\n");
+        }
+    }
+    let reference = include_str!("../../../../tests/host/service_view_members.txt");
+    let reference: String = reference.lines().filter(|line| !line.starts_with('#')).map(|line| format!("{line}\n")).collect();
+    assert_eq!(told, reference, "tests/host/service_view_members.txt is not what macOS says");
 }
 
 fn a_failed_service_says_what_was_wrong() {

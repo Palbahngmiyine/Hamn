@@ -1,32 +1,41 @@
 //! Linux backend: containers on the host kernel, no Hamn VM (Requirement 4).
 //!
-//! Hamn owns no state here: Docker Engine and kubeconfig belong to the user.
-//! The policy table admits only `vm list` among `vm …`/`system …`
-//! operations, so `call` answers that one and `call_control` is never
-//! reached; both still refuse anything else rather than trusting the caller.
+//! Docker Engine and kubeconfig belong to the user. The `vm` operations of the
+//! policy table are those of a service, which is a container here, and go to
+//! `service::commands`, which refuses any other.
 
-use super::{CURRENT, policy};
-use crate::model::{Failure, Request, Result};
-use serde_json::{Value, json};
-use std::ffi::OsStr;
+use super::CURRENT;
+use crate::{
+    model::{Request, Result},
+    service::{address::Openers, commands::dispatch, engine::Engines},
+    stream::Events,
+};
+use serde_json::Value;
+use std::{ffi::OsStr, io, path::Path};
 use tokio_util::sync::CancellationToken;
 
-/// The `vm list` answer: Hamn manages no environments on Linux. The host
-/// Docker Engine appears in the TUI through its existing Docker context row.
+/// A question. The caller drops it at the end of its time.
 pub(super) async fn call(request: &Request) -> Result<Value> {
-    let operation = request.operation();
-    match operation.as_str() {
-        "vm list" => Ok(json!([])),
-        _ => Err(not_on_linux(&operation)),
-    }
+    call_control(request, &CancellationToken::new(), None).await
 }
 
 pub(super) async fn call_control(
     request: &Request,
-    _cancel: &CancellationToken,
-    _events: Option<&crate::stream::Events>,
+    cancel: &CancellationToken,
+    events: Option<&Events>,
 ) -> Result<Value> {
-    Err(not_on_linux(&request.operation()))
+    if request.operation() == "vm list" && !has_home(std::env::var_os("HOME").as_deref()) {
+        return Ok(Value::Array(Vec::new()));
+    }
+    dispatch(&Engines::default(), &Openers::default(), request, cancel, events.cloned()).await
+}
+
+/// Without a home folder, as in some containers, there can be no service, and
+/// a list of them is empty rather than a failure.
+fn has_home(home: Option<&OsStr>) -> bool {
+    home.map(Path::new).is_some_and(|home| {
+        home.is_absolute() && !matches!(home.metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// `DOCKER_HOST` when set and non-empty, else the default socket.
@@ -39,10 +48,6 @@ pub(super) async fn docker_endpoint(_request: &Request) -> Result<String> {
 /// with `invalidRequest` rather than silently replaced by the default.
 fn endpoint(docker_host: Option<&OsStr>) -> Result<String> {
     super::host_endpoint(CURRENT, docker_host)
-}
-
-fn not_on_linux(operation: &str) -> Failure {
-    policy::unsupported(CURRENT, operation, "Hamn manages no VM on the Linux host")
 }
 
 pub(super) fn version() -> &'static str {
@@ -73,8 +78,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn linux_without_a_home_folder_has_no_services() {
+        for home in [None, Some(""), Some("home"), Some("/nonexistent/home")] {
+            assert!(!has_home(home.map(OsStr::new)), "{home:?}");
+        }
+        assert!(has_home(Some(OsStr::new("/"))));
+        // There may be services that this user cannot see: no empty list.
+        assert!(has_home(Some(OsStr::new("/dev/null/home"))));
+    }
+
+    /// In a process with a home of its own: that of whoever runs the tests can
+    /// have services.
+    #[test]
+    fn linux_vm_list_is_empty() {
+        let home = std::env::temp_dir().join(format!("h-list-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "platform::linux::tests::child", "--ignored"]).env("HOME", &home).env(IS_CHILD, "1");
+        let output = child.output();
+        std::fs::remove_dir_all(&home).unwrap();
+        let output = output.unwrap();
+        let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+    }
+    const IS_CHILD: &str = "HAMN_LIST_TEST_IS_CHILD";
+    /// Only as the child of the test above.
     #[tokio::test]
-    async fn linux_vm_list_is_empty() {
+    #[ignore = "a part of linux_vm_list_is_empty"]
+    async fn child() {
+        if std::env::var_os(IS_CHILD).is_none() {
+            return;
+        }
         let request = Request {
             words: vec!["vm".into(), "list".into()],
             ..Default::default()

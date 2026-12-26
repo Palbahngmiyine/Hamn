@@ -113,7 +113,8 @@ static int is_deleted(const struct service_definition *definition)
     return lstat(path, &status) == 0;
 }
 
-/* Whether the root disk of version is there and is one for desired. */
+/* Whether the root disk of version is there and is one for desired: 1, 0, or
+ * -1 with errno when that cannot be told. */
 static int root_disk_fits(const struct service_definition *desired,
                           const struct service_definition *version)
 {
@@ -124,31 +125,44 @@ static int root_disk_fits(const struct service_definition *desired,
         version->root_gib != desired->root_gib)
         return 0;
     snprintf(path, sizeof(path), "%s/%s", desired->dir, version->root_disk);
-    return lstat(path, &status) == 0;
+    if (lstat(path, &status) == 0)
+        return 1;
+    return errno == ENOENT ? 0 : -1;
 }
 
 /* The root disk that desired goes on with: that of the present version, or
  * else, while a replacement is not finished, that of the last version that
  * answered. A deleted service begins with a new one even when its old disk was
- * not removed yet. 1 with its name, or 0. */
+ * not removed yet. 1 with its name, 0, or -1 with a reason when there may be
+ * one: what the service wrote would be lost with a new one. */
 static int root_disk_kept(const struct service_definition *desired,
                           const struct service_definition *current,
-                          char name[128])
+                          char name[128], char reason[SERVICE_REASON_CAP])
 {
     struct service_replacement record;
-    char reason[SERVICE_REASON_CAP];
-    const struct service_definition *kept = NULL;
+    char damage[SERVICE_REASON_CAP];
+    const struct service_definition *kept = current;
     if (!current || is_deleted(desired))
         return 0;
-    int recorded = service_replacement_read(desired->name, &record, reason) == 1;
-    if (root_disk_fits(desired, current))
-        kept = current;
-    else if (recorded && root_disk_fits(desired, &record.previous))
+    int recorded = service_replacement_read(desired->name, &record, damage);
+    int fits = root_disk_fits(desired, current);
+    if (fits == 0 && recorded == 1) {
         kept = &record.previous;
-    if (kept)
+        fits = root_disk_fits(desired, kept);
+    }
+    if (fits == 1) {
         snprintf(name, 128, "%s", kept->root_disk);
+    } else if (fits < 0) {
+        snprintf(reason, SERVICE_REASON_CAP, "cannot look at the root disk of "
+                 "service %s: %s", desired->name, strerror(errno));
+    } else if (recorded < 0) {
+        fits = -1;
+        snprintf(reason, SERVICE_REASON_CAP, "cannot read the replacement "
+                 "record of service %s: %.*s", desired->name,
+                 SERVICE_REASON_CAP - 128, damage);
+    }
     service_replacement_free(&record);
-    return kept != NULL;
+    return fits;
 }
 
 /* The converted image and the data disk, once for each call. */
@@ -190,11 +204,16 @@ static int prepare(void *context, const struct service_definition *desired,
                    char root_disk[128])
 {
     char error[1024], name[SERVICE_IMAGE_ROOT_NAME_CAP], kept[128];
+    char reason[SERVICE_REASON_CAP];
     if (convert(context, desired, current) != OK)
         return -1;
+    int keeps = root_disk_kept(desired, current, kept, reason);
+    if (keeps < 0) {
+        logerr("%s", reason);
+        return -1;
+    }
     uint64_t deadline = service_image_deadline(CONVERT_SEC);
-    enum service_image_status status =
-        root_disk_kept(desired, current, kept) ?
+    enum service_image_status status = keeps ?
         service_image_root_copy(desired->dir, kept, deadline, name, error,
                                 sizeof(error)) :
         service_image_root_disk(desired->image_id, desired->root_gib,
@@ -285,11 +304,12 @@ static int describe(void *context, const struct service_definition *desired,
                     const struct service_definition *current, cJSON *result)
 {
     struct preparation *preparation = context;
-    char kept[128];
+    char kept[128], reason[SERVICE_REASON_CAP];
+    int keeps = desired->image_id ?
+        root_disk_kept(desired, current, kept, reason) :
+        current && current->root_gib != desired->root_gib ? 0 : -1;
     const char *disk = !current || is_deleted(desired) ? "created" :
-        desired->image_id ?
-            root_disk_kept(desired, current, kept) ? "kept" : "replaced" :
-        current->root_gib != desired->root_gib ? "replaced" : "unknown";
+        keeps < 0 ? "unknown" : keeps ? "kept" : "replaced";
     cJSON *image = cJSON_AddObjectToObject(result, "image");
     return image &&
         (desired->image_id ?
