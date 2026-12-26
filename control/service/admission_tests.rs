@@ -601,14 +601,21 @@ async fn an_outlook_changes_nothing() {
     assert_eq!((files(&bench), bench.engine.snapshot().containers), (before, containers));
     let requests = bench.engine.requests().split_off(asked);
     assert!(requests.iter().all(|one| one.starts_with("GET ")), "{requests:?}");
-    assert_eq!(requests.iter().filter(|one| one.starts_with("GET /containers/json")).count(), 1, "{requests:?}");
+    // On Windows a question could start an engine or keep it on, so none is asked.
+    let asks = usize::from(!cfg!(windows));
+    assert_eq!(requests.iter().filter(|one| one.starts_with("GET /containers/json")).count(), asks, "{requests:?}");
+    assert!(asks > 0 || requests.is_empty(), "{requests:?}");
     // Found with the same look, and also where the memory cannot be judged.
     let web = bench.store.service("web").unwrap();
     let runs = web.names().name(&Object::Service(web.spec().unwrap().unwrap().number));
     let nothing = |name: &str| (name.to_owned(), Vec::new());
     assert_eq!(running, BTreeMap::from([nothing("db"), nothing("far"), nothing("other")]));
-    let of_web = outlook(&engines, &bench.store, &["web".into()]).await.running.remove("web").unwrap();
-    assert!(of_web.contains(&runs), "{runs} is not in {of_web:?}");
+    let of_web = outlook(&engines, &bench.store, &["web".into()]).await.running.remove("web");
+    if cfg!(windows) {
+        assert_eq!(of_web, None, "it is on by its record, and nobody was asked what runs");
+    } else {
+        assert!(of_web.as_ref().is_some_and(|names| names.contains(&runs)), "{runs} is not in {of_web:?}");
+    }
     assert_eq!(seen.keys().collect::<Vec<_>>(), ["db", "far", "other"]);
     if !is_linux {
         assert!(seen.values().all(|told| told.as_ref().is_err_and(|why| why.contains("another kernel"))), "{seen:?}");

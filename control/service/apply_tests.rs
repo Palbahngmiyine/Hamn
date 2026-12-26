@@ -135,6 +135,8 @@ async fn socket_path() {
     };
     let long = 107 - context.service().dir().join("mesh.sock").as_os_str().len() + 1;
     for (name, fits) in [("w".repeat(long), true), ("w".repeat(long + 1), false)] {
+        // On Windows a service has pipes, whose names have no folder in them.
+        let fits = fits || cfg!(windows);
         assert_eq!(fits_sockets(context.store.service(&name).unwrap()).is_ok(), fits, "{long}");
         context.name = name;
     }
@@ -153,6 +155,12 @@ async fn at_login_needs_a_manager() {
     let openers = Openers { instead: Some(process) };
     let login = file("  atLogin: true\n");
     let answer = apply(&bench.context("web"), &openers, request(&login), &CancellationToken::new(), None).await;
+    // Windows itself starts that process at the login (requirement 15.5).
+    if cfg!(windows) {
+        assert_eq!(answer.unwrap()["action"], "create");
+        assert!(bench.store.service("web").unwrap().spec().unwrap().unwrap().at_login);
+        return;
+    }
     let failure = answer.unwrap_err();
     assert_eq!(failure.code, "unsupportedOnPlatform", "{}", failure.message);
     says(&failure.message, &["systemd user manager"]);
@@ -411,6 +419,7 @@ async fn a_dry_run_makes_and_writes_nothing() {
 
 /// Requirement 12.4: also a mere question would start an engine whose socket
 /// systemd holds.
+#[cfg_attr(windows, ignore = "no pipe starts its engine; a distribution does: a_service_is_registered_in_the_engine_of_a_distribution")]
 #[tokio::test]
 async fn an_engine_that_is_off_is_not_started() {
     let bench = Bench::new("a-asleep").await;
