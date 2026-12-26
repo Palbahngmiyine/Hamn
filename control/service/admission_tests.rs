@@ -589,8 +589,10 @@ async fn an_outlook_changes_nothing() {
     let engines = bench.context("db").engines;
     let (before, containers) = (files(&bench), bench.engine.snapshot().containers);
     let asked = bench.engine.requests().len();
-    let _starts = bench.store.try_lock(LockName::Admission).unwrap().unwrap();
+    let starts = bench.store.try_lock(LockName::Admission).unwrap().unwrap();
     let Outlook { wakes: seen, running } = outlook(&engines, &bench.store, &names).await;
+    // Windows lets nobody read a file that is locked.
+    drop(starts);
     assert_eq!((files(&bench), bench.engine.snapshot().containers), (before, containers));
     let requests = bench.engine.requests().split_off(asked);
     assert!(requests.iter().all(|one| one.starts_with("GET ")), "{requests:?}");
