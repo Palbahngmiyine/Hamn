@@ -1164,9 +1164,10 @@ int main(void)
         platform_power_off(-1);
     }
     app.control_watch.fd = app.control.fd;
-    send_line(line, message_hello(line, sizeof(line)));
+    /* Watched first: what does not fit now goes out when there is room. */
     if (watch_set(&app.control_watch, EPOLLIN) != 0)
         platform_power_off(app.control.fd);
+    send_line(line, message_hello(line, sizeof(line)));
     start_network();
     loop();
 }

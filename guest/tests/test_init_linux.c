@@ -357,8 +357,10 @@ static void guest_go(struct guest *guest)
         return;
     }
     guest->control = accept4(guest->control_listener, NULL, NULL, SOCK_CLOEXEC);
-    CHECK(strcmp(next_line(guest, WAIT_MS),
-                 "{\"type\":\"hello\",\"protocol\":1}") == 0);
+    const char *line;
+    while (!*(line = next_line(guest, WAIT_MS)))
+        ; /* what filled the connection before */
+    CHECK(strcmp(line, "{\"type\":\"hello\",\"protocol\":1}") == 0);
 }
 
 /* Adds one "refused" line up. Returns 0 for any other line. */
@@ -812,6 +814,15 @@ static void test_stop(void)
 
     guest_run(&g, "the host goes away", "[\"/svc\",\"echo\",\"8080\"]");
     EXPECT(&g, READY);
+    guest_end(&g);
+
+    guest_prepare(&g, "no room for the first message");
+    make_file(&g, "small-control");
+    make_file(&g, "full-control");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
+    stop(&g, ENDED);
     guest_end(&g);
 
     guest_prepare(&g, "stop before the configuration");

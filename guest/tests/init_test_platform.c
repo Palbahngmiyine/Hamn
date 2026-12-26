@@ -16,6 +16,7 @@
  *   /host/failing-probes          init's first connection to the service cannot
  *                                 be made, and the second one goes on only when
  *                                 the service has reset it
+ *   /host/full-control            and has none left when init gets it: empty lines
  *   /host/unwatched-pipes         epoll takes no pipe
  *   /host/unreadable-files        files of the image give one byte, then EIO
  *
@@ -176,7 +177,12 @@ int platform_connect_control(void)
     int least = 1;
     if (access("/host/small-control", F_OK) == 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &least, sizeof(least));
-    return fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 ? fd : -1;
+    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) != 0)
+        return -1;
+    if (access("/host/full-control", F_OK) == 0)
+        while (write(fd, "\n", 1) == 1)
+            ;
+    return fd;
 }
 
 /* A socket that is writable at once and has an error: the port is closed. */
