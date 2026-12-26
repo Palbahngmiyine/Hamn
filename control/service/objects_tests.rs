@@ -434,6 +434,20 @@ async fn anonymous_volumes() {
     assert!(web.bench.engine.snapshot().volumes.is_empty() && web.holdings().volume.is_none());
 }
 
+/// The record is a file, and only the engine's own names are of volumes without one.
+#[tokio::test]
+async fn a_recorded_name_is_no_reason_to_remove_a_volume_that_has_one() {
+    let web = Web::new("ob-named", DATA).await;
+    web.engine().create_volume("theirs", HashMap::new()).await.unwrap();
+    let names = [web.volume(), "theirs".into()];
+    web.service()
+        .update_holdings(|holdings| holdings.containers.get_mut("7").unwrap().anonymous_volumes.extend(names))
+        .unwrap();
+    remove_all(web.engine(), web.service(), false, &mut Vec::new()).await.unwrap();
+    let volumes: Vec<_> = web.bench.engine.snapshot().volumes.into_keys().collect();
+    assert_eq!(volumes, [web.volume(), "theirs".into()]);
+}
+
 /// Requirement 12.17: a tag that looks like one of Hamn's, and one of Hamn's that
 /// the user gave to another image.
 #[tokio::test]

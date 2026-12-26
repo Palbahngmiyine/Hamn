@@ -794,7 +794,9 @@ async fn drop_tag(engine: &Engine, tag: &str, built: &BTreeSet<String>, left: &m
 async fn forget(engine: &Engine, service: Service<'_>, number: &str, left: &mut Vec<String>) -> Result<()> {
     let made = service.holdings()?.and_then(|mut holdings| holdings.containers.remove(number));
     let Some(made) = made else { return Ok(()) };
-    for volume in &made.anonymous_volumes {
+    // The engine's own names; the data volume and those of the user have others.
+    let is_nameless = |name: &&String| name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+    for volume in made.anonymous_volumes.iter().filter(is_nameless) {
         match engine.remove_volume(volume).await {
             Ok(()) | Err(Fault::Missing(_)) => {}
             Err(Fault::Refused { status: 409, .. }) => left.push(format!(
