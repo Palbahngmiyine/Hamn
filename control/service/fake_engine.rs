@@ -223,7 +223,12 @@ impl FakeEngine {
     /// As a rootless one: its computer is in the network 10.0.2.0/24, whose
     /// gateway is the loopback of the real computer when `reached`.
     pub fn rootless(&self, reached: bool) {
-        self.core.state().rootless = Some(reached);
+        self.rootless_in(Ipv4Addr::new(10, 0, 2, 0), reached);
+    }
+    /// The same in another network of 256 addresses, as with `--cidr` of
+    /// RootlessKit.
+    pub fn rootless_in(&self, network: Ipv4Addr, reached: bool) {
+        self.core.state().rootless = Some((network, reached));
     }
     /// A member of `/info`. `NCPU` and `MemoryLimit` also change what the engine
     /// takes.
@@ -472,7 +477,7 @@ struct State {
     ends: BTreeMap<String, (usize, i64)>,
     says: BTreeMap<String, (String, Option<i64>)>,
     apart: bool,
-    rootless: Option<bool>,
+    rootless: Option<(Ipv4Addr, bool)>,
     faults: Vec<Fault>,
     requests: Vec<String>,
     create_bodies: Vec<Value>,
@@ -995,7 +1000,9 @@ impl Core {
                 }
                 ["send", target, wait] if wait.parse().is_ok_and(|wait: u32| (4000..=60_000).contains(&wait)) => {
                     self.write(id, 1, format!("ready {}:40000\n", endpoint.address).as_bytes()).await;
-                    let gateway = target.strip_prefix("10.0.2.2:").filter(|_| self.state().rootless == Some(true));
+                    let gateway = self.state().rootless.filter(|(_, reached)| *reached).and_then(|(network, _)| {
+                        target.strip_prefix(&format!("{}:", Ipv4Addr::from_bits(network.to_bits() + 2)))
+                    });
                     let result = match gateway {
                         Some(port) => match TcpStream::connect(format!("127.0.0.1:{port}")).await {
                             Ok(_) => "connected",
@@ -1800,8 +1807,12 @@ impl State {
     fn routes(&self, here: bool) -> String {
         let mut routes = vec!["127.0.0.0/8".to_owned(), "127.0.0.1/32".into()];
         if here {
-            routes.extend(["0.0.0.0/0".to_owned(), "192.168.64.0/24".into(), "192.168.64.9/32".into()]);
-            routes.extend(self.rootless.map(|_| "10.0.2.0/24".to_owned()));
+            let (network, own) = match self.rootless {
+                Some((network, _)) => (network, 100),
+                None => (Ipv4Addr::new(192, 168, 64, 0), 9),
+            };
+            let own = Ipv4Addr::from_bits(network.to_bits() + own);
+            routes.extend(["0.0.0.0/0".to_owned(), format!("{network}/24"), format!("{own}/32")]);
             for network in self.networks.iter().filter(|one| !one.subnet.is_empty()) {
                 let first = range(&network.subnet).unwrap().0 as u32;
                 routes.extend([network.subnet.clone(), format!("{}/32", Ipv4Addr::from_bits(first + 1))]);

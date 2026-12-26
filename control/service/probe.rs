@@ -12,6 +12,7 @@ use super::{
 };
 use crate::model::{Failure, Result};
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
+use futures_util::future::join_all;
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4},
@@ -62,32 +63,70 @@ pub async fn routes(engine: &Engine, service: Service<'_>, helper: &str) -> Resu
 }
 /// Whether a container reaches a program on 127.0.0.1 of this computer, as with
 /// some rootless engines; for the answer of a registration only. `false` also
-/// where no address is known that could lead there, as with Docker Desktop. Up
-/// to 25 s, and what the engine takes to make and to remove the helpers.
-pub async fn reaches_loopback(engine: &Engine, service: Service<'_>, helper: &str) -> Result<bool> {
+/// where no address is known that could lead there, as with Docker Desktop. An
+/// error when nothing came and there were more addresses than are tried. Up to
+/// 25 s, and what the engine takes to make and to remove the helpers.
+pub async fn reaches_loopback(site: &Site, service: Service<'_>) -> Result<bool> {
     let doing = "find out whether containers reach 127.0.0.1 of this computer";
-    let (network, gateway) = ROOTLESS;
-    if !routes(engine, service, helper).await?.iter().any(|route| route.to_string() == network) {
+    let engine = &site.engine;
+    let routes = routes(engine, service, &site.helper).await?;
+    let networks = if site.described.info.rootless {
+        Some(engine.networks(None).await.map_err(|fault| fault.failure(doing))?)
+    } else {
+        None
+    };
+    let ranges = |networks: Vec<Network>| -> Vec<_> {
+        networks.iter().flat_map(|network| &network.subnets).filter_map(|subnet| Subnet::parse(subnet)).collect()
+    };
+    let gateways = gateways(&routes, networks.map(ranges).as_deref());
+    if gateways.is_empty() {
         return Ok(false);
     }
     let failed = |error| Failure::new("operationFailed", format!("cannot {doing}: {error}"));
     let here = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(failed)?;
     let port = here.local_addr().map_err(failed)?.port();
-    let sender =
-        Helper::new(service, helper, &Object::ProbeSender, DEFAULT_BRIDGE).send(SocketAddrV4::new(gateway, port));
-    let said =
-        carried(engine, |engine, unwanted| async move { run(&engine, &sender, SEND + WITHIN, &unwanted).await }).await;
-    let said = said.map_err(|fault| fault.failure(doing))?;
+    // At once, so each has a name of its own. Nothing else has these now.
+    let names = [Object::ProbeSender, Object::ProbeReceiver, Object::ProbeReader];
+    let senders: Vec<_> = gateways
+        .iter()
+        .zip(&names)
+        .map(|(gateway, name)| {
+            Helper::new(service, &site.helper, name, DEFAULT_BRIDGE).send(SocketAddrV4::new(*gateway, port))
+        })
+        .collect();
+    let said = carried(engine, |engine, unwanted| async move {
+        Ok(join_all(senders.iter().map(|sender| run(&engine, sender, SEND + WITHIN, &unwanted))).await)
+    });
+    let said = said.await.map_err(|fault| fault.failure(doing))?;
     // Something else can listen at that address: only a connection that came
     // here is one.
-    let is_connected = said.is_some_and(|said| said.code == 0 && reached_in(&said.output) == Some(true));
-    if !is_connected {
-        return Ok(false);
+    let connected = |said: &Said| said.code == 0 && reached_in(&said.output) == Some(true);
+    if said.iter().any(|said| matches!(said, Ok(Some(said)) if connected(said)))
+        && let Ok(accepted) = tokio::time::timeout(Duration::from_secs(1), here.accept()).await
+    {
+        return accepted.map(|_| true).map_err(failed);
     }
-    match tokio::time::timeout(Duration::from_secs(1), here.accept()).await {
-        Ok(accepted) => accepted.map(|_| true).map_err(failed),
-        Err(_) => Ok(false),
+    said.into_iter().collect::<Answer<Vec<_>>>().map_err(|fault| fault.failure(doing))?;
+    if gateways.len() > names.len() {
+        let reason = format!("its engine is in {} networks, and only {} were tried", gateways.len(), names.len());
+        return Err(Failure::new("operationFailed", format!("cannot {doing}: {reason}")));
     }
+    Ok(false)
+}
+/// Where the loopback of this computer can be for a container, the most likely
+/// first. `networks`: those of an engine that says that it is rootless. It is in
+/// a network of RootlessKit then, which is whatever its user chose (`--cidr`):
+/// one of the routes that is no network of the engine itself.
+fn gateways(routes: &[Subnet], networks: Option<&[Subnet]>) -> Vec<Ipv4Addr> {
+    let usual = routes.iter().filter(|route| route.to_string() == ROOTLESS);
+    let others = networks.into_iter().flat_map(|networks| routes.iter().filter(|route| !networks.contains(route)));
+    let mut gateways = Vec::new();
+    for gateway in usual.chain(others).filter_map(|route| route.second()) {
+        if !gateway.is_loopback() && !gateways.contains(&gateway) {
+            gateways.push(gateway);
+        }
+    }
+    gateways
 }
 pub struct Machine {
     pub boot_id: String,
@@ -225,10 +264,11 @@ const RECEIVER_PORT: u16 = 9000;
 /// How long the sender waits. A next hop that does not answer is told after
 /// about 3 s, and is no block.
 const SEND: Duration = Duration::from_millis(4500);
-/// The network of the computer that RootlessKit gives to a rootless engine, and
-/// the gateway in it, which can stand for the loopback of the real one.
+/// The network of the computer that RootlessKit gives to a rootless engine unless
+/// it is told another one. The gateway in it, `Subnet::second`, can stand for the
+/// loopback of the real one.
 /// https://github.com/rootless-containers/rootlesskit/blob/master/pkg/network/pasta/pasta.go
-const ROOTLESS: (&str, Ipv4Addr) = ("10.0.2.0/24", Ipv4Addr::new(10, 0, 2, 2));
+const ROOTLESS: &str = "10.0.2.0/24";
 
 /// Runs a role in a network and gives what `parse` finds in its whole answer.
 /// `within` begins with the container.

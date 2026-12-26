@@ -1234,11 +1234,21 @@ async fn says_what_inspect_shows() {
 /// Requirement 16.5.
 #[tokio::test]
 async fn reachable_loopback() {
-    for reached in [true, false] {
-        let bench = Bench::new(if reached { "a-loop" } else { "a-noloop" }).await;
-        bench.engine.rootless(reached);
-        let answer = applied(&bench, &file("")).await.unwrap();
-        assert_eq!(warnings(&answer).contains("reach programs that listen on 127.0.0.1"), reached, "{answer}");
+    for (label, third, says_rootless, reached) in [
+        ("a-loop", 2, false, true),
+        ("a-noloop", 2, false, false),
+        // RootlessKit was given another network.
+        ("a-loop-cidr", 3, true, true),
+        ("a-noloop-cidr", 3, true, false),
+    ] {
+        let bench = Bench::new(label).await;
+        bench.engine.rootless_in(std::net::Ipv4Addr::new(10, 0, third, 0), reached);
+        if says_rootless {
+            bench.engine.info("SecurityOptions", json!(["name=rootless"]));
+        }
+        let told = warnings(&applied(&bench, &file("")).await.unwrap());
+        assert_eq!(told.contains("reach programs that listen on 127.0.0.1"), reached, "{label}: {told}");
+        assert_eq!(told.contains("connects in its definition does not prevent that"), reached, "{label}: {told}");
         assert_eq!(bench.busy(), Vec::<String>::new());
     }
 }
