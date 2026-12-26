@@ -645,3 +645,63 @@ async fn a_forget_says_that_the_end_of_the_last_name_is_that_of_the_image() {
     let told = answer["warnings"].to_string();
     assert!(told.contains("docker image rm hamn-service/") && told.contains("removes the image as well"), "{told}");
 }
+
+/// Requirement 12.13. A `vm delete` marks the service first, and what fails after
+/// that is told with the same care.
+#[tokio::test]
+async fn a_delete_that_fails_does_not_show_a_secret() {
+    let life = Life::new("l-gone", false).await;
+    let config = life.service().config().unwrap().unwrap();
+    let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]").replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk");
+    life.service().set_config(&config).unwrap();
+    life.bench.engine.fail("DELETE /networks/", 1, When::Before, How::Status(500, "no such KEY=hunter2 here"));
+    let answer = life.run("delete").await;
+    assert!(life.service().is_deleted().unwrap() && answer.is_err());
+    let record = std::fs::read_to_string(life.service().dir().join("operation.json")).unwrap();
+    for told in [text(&answer), record] {
+        assert!(told.contains("no such KEY=[redacted] here"), "{told}");
+    }
+}
+
+/// A home that comes from a Mac has a folder with the disks for each Docker VM.
+#[tokio::test]
+async fn a_folder_of_something_else_is_left_alone() {
+    let life = unregistered("l-foreign").await;
+    let folder = life.service().dir();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("config.yaml"), "kind: Profile\ncpus: 2\n").unwrap();
+    std::fs::write(folder.join("disk.img"), "the user's").unwrap();
+    for operation in ["delete", "purge", "forget"] {
+        let failure = life.run(operation).await.unwrap_err();
+        assert_eq!(failure.code, "conflict", "{operation}: {}", failure.message);
+        assert!(failure.message.contains(folder.to_str().unwrap()), "{operation}: {}", failure.message);
+        let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["config.yaml", "disk.img"], "{operation}");
+    }
+}
+
+/// The open of a FIFO waits for one who writes, and no time limit would end that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_is_no_regular_one_is_refused_at_once() {
+    use std::os::unix::ffi::OsStrExt;
+    let life = unregistered("l-fifo").await;
+    let request = life.request("replace");
+    let path = request.file.clone().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(std::ffi::OsStr::new(&path).as_bytes()).unwrap();
+    // SAFETY: a string that ends with a zero, which the call only reads.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (tell, told) = std::sync::mpsc::channel();
+    let handle = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _ = tell.send(registration(&request, handle.block_on(async { Instant::now() })).err());
+    });
+    let failure = told.recv_timeout(Duration::from_secs(20));
+    // Lets the open go on that waits.
+    drop(std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap());
+    let failure = failure.expect("it waits for a writer").unwrap();
+    assert_eq!(failure.code, "invalidRequest");
+    assert!(failure.message.contains("is not a regular file"), "{}", failure.message);
+}

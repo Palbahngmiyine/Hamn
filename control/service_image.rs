@@ -55,6 +55,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
+    process::ExitStatus,
     time::Duration,
 };
 use tokio::time::Instant;
@@ -115,7 +116,7 @@ pub async fn apply(
         Err(failure) => return Err(not_built(failure, &log.tail)),
     };
     let tag = temporary_tag().map_err(|e| not_built(Failure::new("operationFailed", e), &log.tail))?;
-    let nameless = build.nameless(&limit).await.map_err(|failure| not_built(failure, &log.tail))?;
+    let earlier = build.earlier(&limit).await.map_err(|failure| not_built(failure, &log.tail))?;
     let mut progress = Log { shown: Some((request.headless, events.cloned())), ..log };
     let built = build.run(&tag, &limit, &mut progress).await;
     let result = match built.and_then(|image_id| Ok((image_id, limit.remaining()?))) {
@@ -130,7 +131,7 @@ pub async fn apply(
         }
         Err(failure) => Err(not_built(failure, &progress.tail)),
     };
-    let Err(reason) = build.untag(&tag, &nameless).await else { return result };
+    let Err(reason) = build.untag(&tag, &earlier).await else { return result };
     let left = format!("the temporary tag {tag} stays in the Docker VM {}: {reason}", build.profile);
     // Also where a failure has no place for it.
     progress.show(&left).await;
@@ -294,6 +295,8 @@ fn names(list: &Value) -> impl Iterator<Item = &str> {
 struct Build {
     profile: String,
     docker: docker_build::Build,
+    /// What no message of Docker may show.
+    hidden: Vec<Vec<u8>>,
 }
 
 impl Build {
@@ -322,15 +325,16 @@ impl Build {
             secrets,
         };
         docker.cli.has_buildx(log, limit).await?;
-        Ok(Self { profile, docker })
+        Ok(Self { profile, docker, hidden: log.secrets.clone() })
     }
 
-    /// The IDs of the images without a name that have the label of a build. Such a
-    /// one is the user's, and a build can come to the same image (`docker_build`).
-    async fn nameless(&self, limit: &Limit<'_>) -> Result<Vec<String>> {
+    /// The IDs of the images that have the label of a build. Such a one is the
+    /// user's, and a build can come to the same image (`docker_build`). Also those
+    /// with a name, which another program can take away while this one builds.
+    async fn earlier(&self, limit: &Limit<'_>) -> Result<Vec<String>> {
         let label = format!("label={}={}", docker_build::LABEL, docker_build::BUILT);
-        let list = ["image", "ls", "--all", "--no-trunc", "--filter", "dangling=true", "--filter", &label, "--format", "{{.ID}}"];
-        let mut said = Log::new(Vec::new());
+        let list = ["image", "ls", "--all", "--no-trunc", "--filter", &label, "--format", "{{.ID}}"];
+        let mut said = Log::new(self.hidden.clone());
         let (status, answer) = run(self.docker.cli.command(&list), &mut said, limit).await?;
         if !status.success() {
             return Err(Failure::new("operationFailed", format!("the Docker VM {} does not list its images: {}", self.profile, said.reason(status))));
@@ -350,26 +354,37 @@ impl Build {
     /// store takes for the ID of an image differs (the digest of its configuration
     /// or of its manifest), so the daemon is asked.
     async fn id(&self, tag: &str, limit: &Limit<'_>) -> Result<std::result::Result<String, String>> {
-        let mut said = Log::new(Vec::new());
-        let (status, answer) = run(self.docker.cli.command(&["image", "inspect", "--format", "{{.Id}}", tag]), &mut said, limit).await?;
-        let id = String::from_utf8_lossy(&answer).trim().to_owned();
+        let (status, answer, said) = self.inspect("{{.Id}}", tag, limit).await?;
+        let id = answer.trim().to_owned();
         let digits = id.strip_prefix("sha256:").unwrap_or_default();
         let is_id = digits.len() == 64 && digits.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
         Ok(if status.success() && is_id { Ok(id) } else { Err(said.reason(status)) })
     }
 
+    async fn inspect(&self, format: &str, tag: &str, limit: &Limit<'_>) -> Result<(ExitStatus, String, Log)> {
+        let mut said = Log::new(self.hidden.clone());
+        let (status, answer) = run(self.docker.cli.command(&["image", "inspect", "--format", format, tag]), &mut said, limit).await?;
+        Ok((status, String::from_utf8_lossy(&answer).into_owned(), said))
+    }
+
     /// Removes the tag, and with it the image if nothing else names it. Then it has
-    /// to be Hamn's: the tag stays on one that was there without a name before. A
-    /// build that did not get to its tag has none.
-    async fn untag(&self, tag: &str, nameless: &[String]) -> std::result::Result<(), String> {
+    /// to be Hamn's: the tag stays on one that was there before and has no other
+    /// name now. A build that did not get to its tag has none.
+    async fn untag(&self, tag: &str, earlier: &[String]) -> std::result::Result<(), String> {
         let never = CancellationToken::new();
         let limit = Limit { cancel: &never, end: Instant::now() + UNTAG, seconds: UNTAG.as_secs(), grace: GRACE };
-        let mut log = Log::new(Vec::new());
+        let mut log = Log::new(self.hidden.clone());
         let removed = async {
-            if !nameless.is_empty() {
+            if !earlier.is_empty() {
                 match self.id(tag, &limit).await? {
-                    Ok(id) if nameless.contains(&id) => {
-                        return Ok(Err("the same image was there before without a name and would go with it".to_owned()));
+                    Ok(id) if earlier.contains(&id) => {
+                        let (status, names, said) = self.inspect("{{range .RepoTags}}{{println .}}{{end}}", tag, &limit).await?;
+                        if !status.success() {
+                            return Ok(Err(said.reason(status)));
+                        }
+                        if names.lines().all(|name| name.is_empty() || name == tag) {
+                            return Ok(Err("the same image was there before, has no other name and would go with it".to_owned()));
+                        }
                     }
                     Ok(_) => {}
                     Err(reason) => return Ok(Err(reason)),
@@ -413,6 +428,54 @@ fn temporary_tag() -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A build whose `docker` is this shell script, and its folder.
+    fn with_docker(label: &str, script: &str) -> (Build, std::path::PathBuf) {
+        let folder = std::env::temp_dir().join(format!("hamn-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("docker");
+        std::fs::write(&program, format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$*\" >>asked\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = Cli { program: program.to_str().unwrap().into(), endpoint: "unix:///none".into(), folder: "/".into() };
+        let docker = docker_build::Build {
+            cli, platform: None, context: String::new(), dockerfile: String::new(), args: Vec::new(), secrets: Vec::new(),
+        };
+        (Build { profile: "default".into(), docker, hidden: patterns(vec![b"canary-1".to_vec()]) }, folder)
+    }
+
+    /// The user's image has its name when the build begins and loses it meanwhile.
+    #[tokio::test]
+    async fn the_last_name_of_an_image_that_was_there_before_stays() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        for (label, names, is_removed) in [("last", "hamn-tag", false), ("other", "hamn-tag\nmine:1", true)] {
+            let script = format!(
+                "case \"$*\" in *' ls '*dangling*) ;; *' ls '*) echo {id};; *RepoTags*) printf '{names}\\n';; *inspect*) echo {id};; esac"
+            );
+            let (build, folder) = with_docker(label, &script);
+            let never = CancellationToken::new();
+            let limit = Limit::new(&never, 60);
+            let earlier = build.earlier(&limit).await.unwrap();
+            let untagged = build.untag("hamn-tag", &earlier).await;
+            let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
+            std::fs::remove_dir_all(&folder).unwrap();
+            assert_eq!((untagged.is_ok(), asked.contains("image rm hamn-tag")), (is_removed, is_removed), "{untagged:?}\n{asked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_docker_says_beside_the_build_shows_no_secret() {
+        let (build, folder) = with_docker("secret", "echo 'ERROR: no canary-1 here' >&2; exit 1");
+        let never = CancellationToken::new();
+            let limit = Limit::new(&never, 60);
+        let told = [
+            build.earlier(&limit).await.unwrap_err().message,
+            build.id("hamn-tag", &limit).await.unwrap().unwrap_err(),
+            build.untag("hamn-tag", &[]).await.unwrap_err(),
+        ];
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(told.iter().all(|text| text.contains("no [redacted] here")), "{told:?}");
+    }
 
     #[test]
     fn a_failure_keeps_its_code_and_names_its_stage() {
