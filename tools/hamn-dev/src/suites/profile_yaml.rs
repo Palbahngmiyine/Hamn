@@ -19,10 +19,13 @@ pub fn main(filters: &[String]) -> ExitCode {
     runner::run(
         "profile-yaml",
         "strict profiles, advanced settings preservation and soft deletion",
-        vec![case(
-            "strict_profiles_advanced_settings_preservation_and_soft_deletion",
-            strict_profiles_advanced_settings_preservation_and_soft_deletion,
-        )],
+        vec![
+            case(
+                "strict_profiles_advanced_settings_preservation_and_soft_deletion",
+                strict_profiles_advanced_settings_preservation_and_soft_deletion,
+            ),
+            case("a_service_is_not_changed_as_a_docker_vm", a_service_is_not_changed_as_a_docker_vm),
+        ],
         filters,
     )
 }
@@ -273,4 +276,33 @@ fn strict_profiles_advanced_settings_preservation_and_soft_deletion() {
     let rows = profiles.run(&["vm", "list"]);
     let rows = rows["data"].as_array().unwrap_or_else(|| panic!("vm list rows: {rows}"));
     assert!(rows.iter().all(|row| *row.get("name").expect("row name") != "deleted"), "{rows:?}");
+}
+
+/// What sizes or creates a Docker VM never touches the configuration of a
+/// service, not even one that is damaged behind its first line.
+fn a_service_is_not_changed_as_a_docker_vm() {
+    let directory = MkdTemp::new_in(Path::new("/tmp"), "hamn-yaml-");
+    let profiles = Profiles { binary: hamn(), root: directory.path().to_path_buf() };
+    for (name, text) in [
+        ("web", "kind: Service\nimage:\n  profile: \"default\"\n  reference: \"nginx\"\nport: 80\ncpus: 1\nmemoryMiB: 128\nrootGiB: 1\n"),
+        ("damaged", "kind: Service\ncpus: 1\nmemoryMiB: 128\nport: [\n"),
+    ] {
+        let path = profiles.write(name, text);
+        for arguments in [
+            &["vm", "configure", "--profile", name, "--cpu", "4", "--yes"][..],
+            &["vm", "start", "--profile", name, "--disk", "1", "--yes"],
+            &["vm", "create", "--profile", name, "--cpu", "4", "--yes"],
+        ] {
+            let (code, message) = profiles.refusal(arguments);
+            // An existing profile is a conflict for vm create, whatever it is.
+            let expected = if arguments[1] == "create" { "conflict" } else { "operationFailed" };
+            assert_eq!(code, expected, "{arguments:?} {message}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{arguments:?}");
+            if name == "web" && arguments[1] != "create" {
+                assert_eq!(message, "profile web is a service, not a Docker VM; its settings are in its definition and change with vm apply");
+            }
+        }
+        let entries: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(entries, ["config.yaml"], "{name}");
+    }
 }

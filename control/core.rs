@@ -1,4 +1,4 @@
-use crate::model::{Failure, Request, Result};
+use crate::model::{Failure, Request, Result, is_service, no_docker};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString},
@@ -6,6 +6,19 @@ use std::{
     process::Stdio,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// `struct hamn_control_apply_request` of core/control.h.
+#[repr(C)]
+struct ApplyRequest {
+    profile: *const libc::c_char,
+    path: *const libc::c_char,
+    dry_run: i32,
+    start: i32,
+    image_id: *const libc::c_char,
+    expected_version: *const libc::c_char,
+    definition_version: *const libc::c_char,
+    remaining_seconds: libc::c_uint,
+}
 
 unsafe extern "C" {
     fn proc_cancel_install() -> i32;
@@ -17,7 +30,8 @@ unsafe extern "C" {
     ) -> i32;
     fn hamn_control_free(result: *mut libc::c_char);
     // C borrows profile for this call and writes refusal on every return: owned
-    // UTF-8 JSON on 7 (release only with hamn_control_free), null otherwise.
+    // UTF-8 JSON on 7 (release only with hamn_control_free) and, for a
+    // service, the status on 0; null otherwise.
     fn hamn_control_start(
         profile: *const libc::c_char,
         cpu: u32,
@@ -34,15 +48,10 @@ unsafe extern "C" {
         create: i32,
         rosetta: i32,
     ) -> i32;
-    // C borrows profile and path for this call. On 0 it returns owned UTF-8
-    // JSON through result; release only with hamn_control_free. On any other
-    // value result stays null and the value alone classifies the failure.
-    fn hamn_control_apply(
-        profile: *const libc::c_char,
-        path: *const libc::c_char,
-        dry_run: i32,
-        result: *mut *mut libc::c_char,
-    ) -> i32;
+    // C borrows the request and its strings for this call and can write result
+    // on every return: owned UTF-8 JSON (release only with hamn_control_free),
+    // which beside a failure holds its details.
+    fn hamn_control_apply(request: *const ApplyRequest, result: *mut *mut libc::c_char) -> i32;
     fn hamn_control_stop(profile: *const libc::c_char) -> i32;
     fn hamn_control_delete(profile: *const libc::c_char) -> i32;
     // C borrows profile for this call and writes absent on every return: 1 when
@@ -66,6 +75,16 @@ unsafe extern "C" {
         absent: *mut i32,
         result: *mut *mut libc::c_char,
     ) -> i32;
+    fn hamn_control_is_service(profile: *const libc::c_char) -> i32;
+    // The last lines that a service printed, as owned UTF-8 JSON on 0
+    // (release only with hamn_control_free). Reads files only.
+    fn hamn_control_logs(
+        profile: *const libc::c_char,
+        lines: u32,
+        result: *mut *mut libc::c_char,
+    ) -> i32;
+    // The schema of a service definition, owned as above. Reads nothing.
+    fn hamn_control_schema(result: *mut *mut libc::c_char) -> i32;
     // Stops the VM, then deletes its disk; core/control.h describes what stays.
     fn hamn_control_reset(profile: *const libc::c_char) -> i32;
     fn hamn_control_diagnostics(
@@ -98,6 +117,15 @@ pub fn version() -> &'static str {
         .expect("the compiled Hamn version is ASCII");
     assert!(!version.is_empty(), "the compiled Hamn version is empty");
     version
+}
+
+/// Whether `profile` is a service, by its configuration, or by its files when
+/// that lost its kind. Only reads; the TUI asks before it says what a change
+/// does.
+pub fn is_service_profile(profile: &str) -> bool {
+    // SAFETY: the name is NUL-terminated and outlives the call, which keeps
+    // no state and may run in any thread (core/control.h).
+    CString::new(profile).is_ok_and(|name| unsafe { hamn_control_is_service(name.as_ptr()) } == 1)
 }
 
 /// The reason the C core recorded for its latest failure in this worker,
@@ -149,24 +177,36 @@ fn query_result(rc: i32, output: *mut libc::c_char) -> Result<Value> {
 }
 
 /// `vm apply`: the C core reads the definition file, compares it with the
-/// stored configuration and writes. Its return value alone classifies a
-/// failure. The profile's last operation record is not consulted: it belongs
-/// to starts and stops and says nothing about a configuration write.
+/// stored configuration and writes, and with `start` replaces the service. Its
+/// return value alone classifies a failure. The profile's last operation
+/// record is not consulted: it belongs to other starts and stops. The plan of
+/// a dry run still has the values of build arguments, which the frontend
+/// needs for the build and takes out (service_image.rs).
 fn apply(request: &Request, profile: *const libc::c_char) -> Result<Value> {
-    let file = CString::new(request.file.as_deref().unwrap_or_default())
-        .map_err(|e| Failure::new("invalidRequest", e))?;
+    let text = |value: &str| CString::new(value).map_err(|e| Failure::new("invalidRequest", e));
+    let file = text(request.file.as_deref().unwrap_or_default())?;
+    let built = request.built.as_ref()
+        .map(|built| Ok([text(&built.image_id)?, text(&built.expected_version)?, text(&built.definition_version)?]))
+        .transpose()?;
+    let [image_id, expected_version, definition_version] = built.as_ref()
+        .map_or([std::ptr::null(); 3], |built| built.each_ref().map(|value| value.as_ptr()));
+    let arguments = ApplyRequest {
+        profile,
+        path: file.as_ptr(),
+        dry_run: i32::from(request.dry_run),
+        start: i32::from(request.start),
+        image_id,
+        expected_version,
+        definition_version,
+        // The frontend sends SIGTERM this long after it started this worker,
+        // which has only just begun.
+        remaining_seconds: u32::try_from(request.timeout).unwrap_or(u32::MAX),
+    };
     let mut output = std::ptr::null_mut();
     // SAFETY: profile is null or a NUL-terminated string that outlives the
-    // call, file is NUL-terminated, and output is a valid place for the
-    // result pointer.
-    let rc = unsafe {
-        hamn_control_apply(
-            profile,
-            file.as_ptr(),
-            i32::from(request.dry_run),
-            &mut output,
-        )
-    };
+    // call, as do file and built, which the other pointers borrow, and output
+    // is a valid place for the result pointer.
+    let rc = unsafe { hamn_control_apply(&arguments, &mut output) };
     let result = if output.is_null() {
         None
     } else {
@@ -182,14 +222,16 @@ fn apply(request: &Request, profile: *const libc::c_char) -> Result<Value> {
             .map_err(|e| Failure::new("coreProtocol", e));
     }
     let message = recorded_error();
-    Err(Failure::new(
+    let mut failure = Failure::new(
         apply_failure_code(rc),
         if message.is_empty() {
             "C core operation failed"
         } else {
             &message
         },
-    ))
+    );
+    failure.details = result.and_then(std::result::Result::ok);
+    Err(failure)
 }
 
 /// `vm up` and `vm down`: the C core finds the workspace's profile and
@@ -277,8 +319,10 @@ fn apply_failure_code(rc: i32) -> &'static str {
     match rc {
         2 => "invalidRequest",
         4 => "conflict",
-        // The call cannot say what config.yaml holds; the caller must look.
+        // The call cannot say what config.yaml holds, or whether the previous
+        // version is back; the caller must look.
         5 => "outcomeUnknown",
+        7 => "admissionRefused",
         130 => "cancelled",
         _ => "operationFailed",
     }
@@ -367,8 +411,23 @@ fn execute(request: &Request) -> Result<Value> {
     if operation == "vm status" {
         return query(profile.as_ref());
     }
+    if matches!(operation.as_str(), "vm logs" | "vm schema") {
+        // SAFETY: pointer is the validated profile, which outlives the call,
+        // and output is a valid place for the result pointer.
+        let rc = unsafe {
+            if operation == "vm logs" {
+                hamn_control_logs(pointer, request.tail, &mut output)
+            } else {
+                hamn_control_schema(&mut output)
+            }
+        };
+        return query_result(rc, output);
+    }
     if operation == "vm env" {
         let status = query(profile.as_ref())?;
+        if is_service(&status) {
+            return Err(no_docker(request.profile.as_deref().unwrap_or_default()));
+        }
         return Ok(
             json!({"DOCKER_HOST":format!("unix://{}", status["dockerSocket"].as_str().unwrap_or_default())}),
         );
@@ -404,6 +463,7 @@ fn execute(request: &Request) -> Result<Value> {
         }
     };
     // A refused start's output is the refusal, the details of its failure.
+    // After the start of a service it can be the status with more members.
     let mut details = None;
     if !output.is_null() {
         let value = serde_json::from_slice(unsafe { CStr::from_ptr(output) }.to_bytes());
@@ -428,7 +488,7 @@ fn execute(request: &Request) -> Result<Value> {
                 &message
             },
         );
-        if failure.code == "admissionRefused" {
+        if operation == "vm start" {
             failure.details = details;
         }
         return Err(failure);
@@ -439,6 +499,12 @@ fn execute(request: &Request) -> Result<Value> {
         Ok(json!({"deleted":true,"purged":true,"alreadyAbsent":absent != 0}))
     } else if operation == "vm delete" {
         Ok(json!({"deleted":true}))
+    } else if operation == "vm stop" {
+        // It stops also what has a configuration that cannot be read, and the
+        // caller must not take a stop that worked for one that failed.
+        query(profile.as_ref()).or_else(|error| {
+            Ok(json!({"name":request.profile, "state":"stopped", "statusError":error.message}))
+        })
     } else {
         query(profile.as_ref())
     }
@@ -544,6 +610,14 @@ pub async fn call(request: &Request) -> Result<Value> {
         return call_executable(request, &invocation, None, None).await;
     }
     result
+}
+
+/// As [`call`], but what the worker says comes as `log` events and not on
+/// stderr. The receiver has to be read until it ends.
+pub async fn call_with_events(request: &Request, events: &crate::stream::Events) -> Result<Value> {
+    let executable = std::env::current_exe().map_err(|e| Failure::new("coreUnavailable", e))?;
+    let quiet = Request { headless: false, ..request.clone() };
+    call_executable(&quiet, executable.as_os_str(), None, Some(events)).await
 }
 
 pub async fn call_control(
@@ -754,6 +828,7 @@ mod tests {
             (2, "invalidRequest"),
             (4, "conflict"),
             (5, "outcomeUnknown"),
+            (7, "admissionRefused"),
             (130, "cancelled"),
             (1, "operationFailed"),
             (3, "operationFailed"),

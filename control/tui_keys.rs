@@ -10,6 +10,7 @@
 //! Row keys follow k9s: `d` describe, `y` YAML, `s` shell, `F` port-forward,
 //! `l` logs and `Ctrl+D` delete. `t` starts or stops a container by its state.
 
+use crate::model::is_service;
 use crate::native_actions;
 use crate::platform::{CURRENT, Platform};
 use crate::preferences::Workspace;
@@ -99,7 +100,19 @@ fn vm_start(state: &State) -> bool {
         .as_ref()
         .is_some_and(|i| i.hamn_profile.is_some())
         && state.runtime["dockerStatus"] != "ready"
+        && !is_service(&state.runtime)
 }
+
+/// The keys that act on a service, a VM without Docker. Its settings are in
+/// its definition file, which vm apply reads.
+const SERVICE_KEYS: [Hint; 6] = [
+    ("s", "start"),
+    ("t", "stop"),
+    ("l", "logs"),
+    ("x", "new root disk"),
+    ("Ctrl+D", "delete"),
+    ("X", "purge"),
+];
 
 /// `t` starts a created or exited container and stops any other.
 fn start_or_stop(state: &State) -> &'static str {
@@ -136,6 +149,7 @@ pub fn hints(state: &State) -> Vec<Hint> {
     } else {
         "start/repair"
     };
+    let service = state.vm_panel() && state.selected().is_some_and(|row| is_service(&row));
     if state.help {
         return vec![("Esc", "close help"), ("j/k", "scroll"), ("q", "quit")];
     }
@@ -157,6 +171,12 @@ pub fn hints(state: &State) -> Vec<Hint> {
             keys.extend([("Enter", "detail"), ("/", "filter")]);
         }
         keys.extend([(":", "command"), ("?", "help"), ("q", "quit")]);
+        return keys;
+    }
+    if state.detail.is_some() && service {
+        let mut keys = vec![("Esc", "back")];
+        keys.extend(SERVICE_KEYS);
+        keys.extend([("j/k", "scroll"), ("?", "help"), ("q", "quit")]);
         return keys;
     }
     // A profile's detail keeps the keys that act on it.
@@ -211,6 +231,12 @@ pub fn hints(state: &State) -> Vec<Hint> {
             ("?", "help"),
             ("q", "quit"),
         ];
+    }
+    if service {
+        let mut keys = vec![("Enter", "detail"), ("A", "VM access")];
+        keys.extend(SERVICE_KEYS);
+        keys.extend([("Esc", "containers"), ("/", "filter"), (":", "command"), ("?", "help"), ("q", "quit")]);
+        return keys;
     }
     if state.vm_panel() {
         return vec![
@@ -334,7 +360,7 @@ const SECTIONS: &[Section] = &[
             ("n", "Kubernetes namespace"),
             (
                 "v",
-                "Hamn VM controls; c settings; x resets the disk; X purges the profile",
+                "Hamn VMs: c settings; x resets the disk; X purges; l logs of a service",
             ),
             ("b/B", "recent targets / favorite targets"),
             ("f", "toggle favorite target"),
@@ -502,6 +528,35 @@ mod tests {
         panel.view("vm").unwrap();
         views.push(("VM panel", panel));
         views
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_service_offers_only_the_keys_that_work_for_it() {
+        let mut panel = State::new(Request::default());
+        panel.view("vm").unwrap();
+        panel.data = serde_json::json!([{"kind": "Service", "name": "web", "state": "asleep"},
+            {"name": "work", "state": "stopped", "dockerStatus": "unavailable"}]);
+        panel.selected = Some(0);
+        for detail in [None, Some("Service: web".to_owned())] {
+            panel.detail = detail;
+            let shown = keys(&panel);
+            for (key, action) in [("s", "start"), ("t", "stop"), ("l", "logs")] {
+                assert!(shown.contains(&key), "{key}: {shown:?}");
+                let code = KeyCode::Char(key.chars().next().unwrap());
+                assert_eq!(row_key(&panel, code, KeyModifiers::NONE), Some(RowKey::Hamn(action)));
+            }
+            assert!(shown.contains(&"x") && shown.contains(&"X") && shown.contains(&"Ctrl+D"), "{shown:?}");
+            assert!(lacks(&shown, &["c", "r", "g"]), "{shown:?}");
+        }
+        panel.detail = None;
+        panel.selected = Some(1);
+        assert!(keys(&panel).contains(&"c") && lacks(&keys(&panel), &["l"]));
+        // In a Docker view of a service, s does not start a VM for Docker.
+        let mut containers = State::new(Request::default());
+        containers.runtime = serde_json::json!({"kind": "Service", "state": "asleep"});
+        containers.native = Some(crate::native::parse("ps", &containers).unwrap());
+        assert_ne!(row_key(&containers, KeyCode::Char('s'), KeyModifiers::NONE), Some(RowKey::StartVm));
     }
 
     #[test]

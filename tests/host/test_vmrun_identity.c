@@ -26,6 +26,14 @@
 #include "core/profile.h"
 #include "util/proc.h"
 
+/* vm apply without --start. */
+static int apply_file(const char *profile, const char *path, int dry_run,
+                      char **result)
+{
+    return hamn_control_apply(&(struct hamn_control_apply_request){
+        .profile = profile, .path = path, .dry_run = dry_run }, result);
+}
+
 enum reply {
     REPLY_START_IDENTITY,  /* what every vmrun since v0.0.1 reports */
     REPLY_NO_START,        /* pre-release vmrun: pid only */
@@ -563,7 +571,7 @@ static int apply(const char *root, const char *spec, int dry_run,
                         "  name: applied\nspec:%s", spec) > 0 &&
            fclose(f) == 0);
     char *json = NULL;
-    int rc = hamn_control_apply("applied", path, dry_run, &json);
+    int rc = apply_file("applied", path, dry_run, &json);
     assert((rc == 0) == (json != NULL));
     *action = !json ? "" :
         strstr(json, "\"action\":\"none\"") ? "none" :

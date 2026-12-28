@@ -6,14 +6,16 @@
 #include <stdio.h>
 
 #define PROFILE_NAME_CAP 64
+/* Capacity of a path that Hamn stores, with the terminating NUL. The same on
+ * every system, unlike PATH_MAX: it decides which definition is valid. */
 #define PROFILE_PATH_CAP 1024
 #define PROFILE_MAX_MOUNTS 16
 #define PROFILE_MAX_HOOKS 16
 #define PROFILE_HOOK_COMMAND_CAP 1024
 
 struct profile_mount {
-    char location[PATH_MAX];
-    char mount_point[PATH_MAX];
+    char location[PROFILE_PATH_CAP];
+    char mount_point[PROFILE_PATH_CAP];
     int writable;
 };
 
@@ -24,10 +26,20 @@ struct profile_hook {
     int warn;
 };
 
-/* A profile owns one VM and its Docker socket at ~/.hamn/<name>. */
+/* What the one VM of a profile runs. */
+enum profile_kind {
+    PROFILE_KIND_DOCKER = 0, /* kind: Profile; its config.yaml has no kind */
+    PROFILE_KIND_SERVICE,    /* kind: Service (service/definition.h) */
+};
+
+/* A profile owns one VM at ~/.hamn/<name>, and a Docker one its Docker
+ * socket there. For a service this holds name, dir, kind, cpus and mem_mib,
+ * which locks, the VM probe and admission need, and the settings of a Docker
+ * VM are 0: struct service_definition holds the rest. */
 struct profile {
     char name[PROFILE_NAME_CAP];
     char dir[PROFILE_PATH_CAP];
+    enum profile_kind kind; /* no setting: profile_diff ignores it */
     unsigned cpus;
     unsigned mem_mib;
     unsigned disk_gib;
@@ -88,13 +100,17 @@ int profile_docker_daemon_json_valid(const char *text);
 
 /* Whether canonical absolute path is base itself or below it. */
 int profile_path_within(const char *base, const char *path);
+/* Whether path is absolute, without empty, "." or ".." parts or a line
+ * break. "/" itself counts only with allow_root. Looks at no file. */
+int profile_path_normalized(const char *path, int allow_root);
 /* The host directories vm start can share. Read only. Return 0 with the
  * resolved source, -1 for an inaccessible directory or one this user does
  * not own. Custom mounts must already be canonical, and writable ones
  * must lie within home_real, the canonical absolute HOME. */
-int profile_home_source(const char *home, char source[PATH_MAX]);
+int profile_home_source(const char *home, char source[PROFILE_PATH_CAP]);
 int profile_mount_source(const struct profile_mount *mount,
-                         const char *home_real, char source[PATH_MAX]);
+                         const char *home_real,
+                         char source[PROFILE_PATH_CAP]);
 
 /* ~/.hamn path. Successful calls return buf. */
 const char *hamn_home(char *buf, size_t cap);
@@ -103,6 +119,27 @@ const char *hamn_home(char *buf, size_t cap);
  * descriptor that the caller closes, with the path in root, or -1 with
  * errno (ENOENT when ~/.hamn does not exist). */
 int hamn_home_open(char root[PROFILE_PATH_CAP]);
+
+/* The kind of profile name from its config.yaml, and nothing else of it: the
+ * only place that reads it. For a damaged file that has lost its kind the
+ * other files of the profile tell (service_kind_lost in service/definition.h).
+ * Creates nothing and takes no lock, so a caller that acts on the answer asks
+ * again under the profile's lifecycle lock.
+ *   0   *kind is set. A file whose later part is damaged still has its kind,
+ *       since a service writes it first; a file without one is a Docker
+ *       profile's, whether or not its settings are valid.
+ *   -1  errno and reason as for profile_read_existing_reason (ENOENT: the
+ *       profile has no config.yaml). EINVAL also stands for a file that
+ *       profile_yaml_scan refuses before it meets a kind; every reader
+ *       refuses such a file. */
+int profile_kind_read(const char *name, enum profile_kind *kind,
+                      char reason[PROFILE_REASON_CAP]);
+
+/* profile_read_existing and profile_read_existing_reason accept both kinds:
+ * test profile->kind before using a Docker setting. Of a service they check
+ * only what struct profile holds. profile_load and the two _explained
+ * readers serve operations on a Docker VM, and refuse a service with EINVAL
+ * and the reason "it is a service, not a Docker VM". */
 
 /* Create the profile directory (0700), then load config.yaml or defaults. */
 int profile_load(struct profile *profile, const char *name);
@@ -123,6 +160,12 @@ int profile_read_existing_reason(struct profile *profile, const char *name,
 #define PROFILE_UNREADABLE_FORMAT \
     "cannot read the configuration of profile %s: %s"
 
+/* What a command for Docker VMs says about a service: a printf format that
+ * takes the profile name. */
+#define PROFILE_IS_SERVICE_FORMAT \
+    "profile %s is a service, not a Docker VM; its settings are in its " \
+    "definition and change with vm apply"
+
 /* Capacity, with the terminating NUL, of the sentence below: its longest
  * text, the longest name and the longest reason. */
 #define PROFILE_FAILURE_CAP (PROFILE_NAME_CAP + PROFILE_REASON_CAP + 64)
@@ -132,6 +175,7 @@ int profile_read_existing_reason(struct profile *profile, const char *name,
  * report, NUL-terminated printable ASCII:
  *   "invalid profile name" for a name that names no profile;
  *   "profile <name> does not exist" when it has no config.yaml (ENOENT);
+ *   PROFILE_IS_SERVICE_FORMAT for a service;
  *   PROFILE_UNREADABLE_FORMAT, with the reason of
  *   profile_read_existing_reason, for every other failure.
  * On 0 failure is empty. */
@@ -145,6 +189,31 @@ int profile_read_existing_explained(struct profile *profile, const char *name,
  * configuration to read. */
 int profile_load_explained(struct profile *profile, const char *name,
                            char failure[PROFILE_FAILURE_CAP]);
+
+/* The bytes of config.yaml of profile, whose dir is set: *text owns length
+ * bytes, at most PROFILE_DEFINITION_CAP, and a terminating NUL. Returns 0, or
+ * -1 with *text NULL, errno (ENOENT: there is none) and, when errno does not
+ * say it, the reason, which is left alone otherwise. */
+int profile_config_read(const struct profile *profile, char **text,
+                        size_t *length, char reason[PROFILE_REASON_CAP]);
+
+/* What a walk over a YAML document finds in its root mapping. */
+struct profile_yaml_root {
+    enum profile_kind kind; /* SERVICE for a plain or quoted `Service` */
+    int has_kind;           /* a kind key was met, whatever its value */
+    unsigned cpus;          /* 0 when absent or not a positive integer */
+    unsigned mem_mib;       /* memoryMiB, likewise */
+};
+
+/* Checks what every YAML text of Hamn must be: exactly one document, no
+ * anchor, alias, tag or tag directive, nested at most PROFILE_YAML_DEPTH
+ * deep. Returns 0, or -1 with errno (EINVAL or ENOMEM) and the reason. *root
+ * is filled on every return, after a failure from what came before it. Keys
+ * may come in any order. */
+#define PROFILE_YAML_DEPTH 16
+int profile_yaml_scan(const char *text, size_t length,
+                      struct profile_yaml_root *root,
+                      char reason[PROFILE_REASON_CAP]);
 
 /* Parse a profile definition: the document that `vm apply` reads. It is one
  * YAML mapping with exactly these keys, all required:
@@ -179,9 +248,9 @@ int profile_directory_private(const struct profile *profile);
  * fit. */
 int profile_locate(struct profile *profile);
 
-/* Whether profile_save would accept these settings. On 0 errno is the one
- * profile_save would refuse them with: EINVAL, EOVERFLOW or EILSEQ. Reads
- * and writes no file. */
+/* Whether profile_save would accept these settings, which it never does for a
+ * service. On 0 errno is the one profile_save would refuse them with: EINVAL,
+ * EOVERFLOW or EILSEQ. Reads and writes no file. */
 int profile_storable(const struct profile *profile);
 
 /* The config.yaml key of a setting, such as "memoryMiB" or

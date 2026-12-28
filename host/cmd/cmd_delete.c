@@ -10,6 +10,7 @@
 #include "core/mutation_lock.h"
 #include "core/profile.h"
 #include "core/purge.h"
+#include "service/control.h"
 #include "util/fs.h"
 
 /* Soft deletion: stop the VM and mark the profile deleted. Its disk and
@@ -51,6 +52,8 @@ int hamn_control_delete(const char *profile_name)
 {
     if (!profile_name_valid(profile_name))
         return 2;
+    if (service_control_applies(profile_name))
+        return service_control_delete(profile_name);
     struct vm_lifecycle_lock lock;
     if (vm_lifecycle_lock_acquire(profile_name, &lock) != 0)
         return 1;
@@ -123,6 +126,8 @@ int hamn_control_purge(const char *profile_name, int *absent)
     int rc = present < 0 ? 1 : 0;
     if (present == 0) {
         *absent = 1;
+    } else if (present > 0 && service_control_applies(profile_name)) {
+        rc = service_control_purge(profile_name, absent);
     } else if (present > 0) {
         struct vm_lifecycle_lock lock;
         if (vm_lifecycle_lock_acquire(profile_name, &lock) != 0) {

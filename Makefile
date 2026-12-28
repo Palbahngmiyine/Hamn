@@ -30,7 +30,7 @@ OBJCFLAGS  := $(filter-out -std=c11,$(CFLAGS)) -fobjc-arc
 
 HOST_C_SRCS := $(wildcard host/*.c host/cmd/*.c host/core/*.c host/image/*.c \
                           host/seed/*.c host/sshmgr/*.c host/fwd/*.c \
-                          host/vmrun/*.c host/util/*.c) \
+                          host/vmrun/*.c host/service/*.c host/util/*.c) \
                vendor/cjson/cJSON.c $(wildcard vendor/libyaml/src/*.c)
 HOST_M_SRCS := $(wildcard host/vz/*.m)
 HOST_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(HOST_C_SRCS)) \
@@ -47,6 +47,28 @@ LIFECYCLE_LOCK_TEST := $(BUILD)/tests/test_lifecycle_lock
 VMRUN_IDENTITY_TEST := $(BUILD)/tests/test_vmrun_identity
 CTLSOCK_TEST := $(BUILD)/tests/test_ctlsock
 CONSOLE_TEST := $(BUILD)/tests/test_console
+VM_OWNER_TEST := $(BUILD)/tests/test_vm_owner
+CAPPED_LOG_TEST := $(BUILD)/tests/test_capped_log
+SERVICE_LIFECYCLE_TEST := $(BUILD)/tests/test_service_lifecycle
+SERVICE_LAUNCHD_TEST := $(BUILD)/tests/test_service_launchd
+SERVICE_MACHINE_TEST := $(BUILD)/tests/test_service_machine
+SERVICE_RELAY_TEST := $(BUILD)/tests/test_service_relay
+SERVICE_MESH_TEST := $(BUILD)/tests/test_service_mesh
+# A name that core/lifecycle.c takes for a hamn process.
+SERVICE_RUN_TEST := $(BUILD)/tests/test_service_run/hamn
+SERVICE_BOOTKIT_TEST := $(BUILD)/tests/test_service_bootkit
+SERVICE_IMAGE_TEST := $(BUILD)/tests/test_service_image
+SERVICE_DEFINITION_TEST := $(BUILD)/tests/test_service_definition
+SERVICE_RECORD_TEST := $(BUILD)/tests/test_service_record
+SERVICE_POLICY_TEST := $(BUILD)/tests/test_service_policy
+SERVICE_PATTERNS_TEST := $(BUILD)/tests/test_service_patterns
+SERVICE_DEFINITION_FAULTS_TEST := $(BUILD)/tests/test_service_definition_faults
+SERVICE_APPLY_TEST := $(BUILD)/tests/test_service_apply
+SERVICE_CONTROL_TEST := $(BUILD)/tests/test_service_control
+SERVICE_REPLACE_TEST := $(BUILD)/tests/test_service_replace
+# What vm list, vm status, vm logs and vm schema tell about services.
+SERVICE_VIEW_TESTS := $(BUILD)/tests/test_service_observe \
+	$(BUILD)/tests/test_service_log_tail $(BUILD)/tests/test_service_schema
 FS_TEST := $(BUILD)/tests/test_fs
 SEED_MOUNTS_TEST := $(BUILD)/tests/test_cloudinit_mounts
 PROVISION_TEST := $(BUILD)/tests/test_provision
@@ -58,6 +80,7 @@ VZ_DISK_CONFIG_TEST := $(BUILD)/tests/test_vz_disk_config
 MANAGED_GUEST_IMAGE_TEST := $(BUILD)/tests/test_managed_guest_image
 SSH_OPTIONS_TEST := $(BUILD)/tests/test_ssh_options
 PROFILE_READ_TEST := $(BUILD)/tests/test_profile_read
+SERVICE_FOLDERS_TEST := $(BUILD)/tests/test_service_folders
 PROFILE_APPLY_TEST := $(BUILD)/tests/test_profile_apply
 PROFILE_APPLY_FAULTS_TEST := $(BUILD)/tests/test_profile_apply_faults
 PROFILE_PURGE_TEST := $(BUILD)/tests/test_profile_purge
@@ -68,15 +91,17 @@ PROFILE_YAML_FAULTS_TEST := $(BUILD)/tests/test_profile_yaml_faults
 START_DOCKER_CONTEXT_RETRY_TEST := $(BUILD)/tests/test_start_docker_context_retry
 GUEST_WAIT_DEADLINES_TEST := $(BUILD)/tests/test_guest_wait_deadlines
 RAW_CACHE_TEST := $(BUILD)/tests/test_raw_cache
-# HAMN_TEST_SANITIZERS=1 builds the raw cache test with ASan and UBSan.
+# HAMN_TEST_SANITIZERS=1 builds the raw cache test and the service tests
+# with ASan and UBSan.
 SANITIZER_CFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
 RAW_CACHE_TEST_CFLAGS := -std=c11 -Wall -Wextra -Werror=implicit-function-declaration \
 	-Wno-deprecated-declarations -DHAMN_TEST -Ihost \
 	$(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLAGS))
+SERVICE_TEST_CFLAGS := $(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLAGS))
 
 -include $(HOST_DEPS)
 
-.PHONY: FORCE host hamn-dev install clean test-portable test-qcow2 test-control \
+.PHONY: FORCE host hamn-dev helper-kit install clean test-portable test-qcow2 test-control \
 	test-profile-state test-guest-deployment test-diagnostics test-install \
 	test-uninstall test-update test-release-artifacts test-hosted-validation \
 	test-release-gate test-release-publish \
@@ -116,6 +141,14 @@ $(BUILD)/libhamn_core.a: $(HOST_OBJS)
 hamn-dev:
 	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) cargo build --locked --profile $(CARGO_PROFILE) -p hamn-dev
 
+# make helper-kit AMD64=FILE ARM64=FILE OUT=DIR writes the helper kit that
+# HAMN_HELPER_KIT_DIR gives to a Linux or Windows build. The files are what
+# make -C guest helper gives for each architecture.
+helper-kit: hamn-dev
+	@test -n "$(AMD64)" && test -n "$(ARM64)" && test -n "$(OUT)" || { \
+		echo "helper-kit: set AMD64, ARM64 and OUT" >&2; exit 2; }
+	$(HAMN_DEV) release helper-kit "$(AMD64)" "$(ARM64)" "$(OUT)"
+
 $(HOST_BIN): FORCE host/entitlements.plist hamn-dev
 	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) $(HAMN_DEV) build-host $@ $(VERSION) $(CARGO_PROFILE)
 
@@ -144,10 +177,218 @@ $(CTLSOCK_TEST): tests/host/test_ctlsock.c host/vmrun/ctlsock.c \
 		host/vmrun/ctlsock.c -framework Foundation -o $@
 
 $(CONSOLE_TEST): tests/host/test_console.c host/vmrun/console.c \
-                host/vmrun/console.h host/core/log.c host/core/log.h
+                host/vmrun/console.h host/vmrun/pipe_relay.c \
+                host/vmrun/pipe_relay.h host/core/log.c host/core/log.h
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $< host/vmrun/console.c \
-		host/core/log.c vendor/cjson/cJSON.c -o $@
+		host/vmrun/pipe_relay.c host/core/log.c vendor/cjson/cJSON.c -o $@
+
+$(VM_OWNER_TEST): tests/host/test_vm_owner.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< $(HOST_TEST_OBJS) \
+		$(LDFLAGS) -o $@
+
+$(CAPPED_LOG_TEST): tests/host/test_capped_log.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< $(HOST_TEST_OBJS) \
+		$(LDFLAGS) -o $@
+
+# The test includes lifecycle.c, to stop it between two steps.
+$(SERVICE_LIFECYCLE_TEST): tests/host/test_service_lifecycle.c \
+		host/core/lifecycle.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< \
+		$(filter-out $(BUILD)/host/core/lifecycle.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The test includes launchd.c, with deadlines and a launchd of its own.
+$(SERVICE_LAUNCHD_TEST): tests/host/test_service_launchd.c \
+		host/service/launchd.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $< \
+		$(filter-out $(BUILD)/host/service/launchd.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+$(SERVICE_MACHINE_TEST): tests/host/test_service_machine.c host/service/machine.c \
+		host/service/machine.h
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		host/service/machine.c -o $@
+
+# The test includes relay.c, to make its system calls fail, and joins it with
+# the relay of hamn-init, the other end of the same frames.
+SERVICE_RELAY_TEST_SRCS := host/service/frame.c guest/init/relay.c \
+		guest/init/frame.c
+$(SERVICE_RELAY_TEST): tests/host/test_service_relay.c host/service/relay.c \
+		host/service/relay.h host/service/machine.h host/service/frame.h \
+		guest/init/relay.h guest/init/frame.h \
+		guest/tests/init_frame_golden.h $(SERVICE_RELAY_TEST_SRCS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) -Iguest \
+		$< $(SERVICE_RELAY_TEST_SRCS) -o $@
+
+# The test includes mesh.c, so that its system calls can be made to fail.
+$(SERVICE_MESH_TEST): tests/host/test_service_mesh.c host/service/mesh.c \
+		host/service/mesh.h $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(filter-out $(BUILD)/host/service/mesh.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The test includes image.c, so that its system calls can be made to fail.
+$(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
+		host/service/image.h $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(filter-out $(BUILD)/host/service/image.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The sources that parse are compiled into these tests a second time, for the
+# sanitizers.
+SERVICE_SETTINGS_SRCS := host/service/definition.c \
+	host/service/definition_parse.c host/service/record.c \
+	host/core/profile.c host/core/yaml_scan.c
+$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
+		$(SERVICE_PATTERNS_TEST): $(BUILD)/tests/%: \
+		tests/host/%.c $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(SERVICE_SETTINGS_SRCS) \
+		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# Everything behind the interface for Rust, compiled again for the sanitizers.
+SERVICE_POLICY_SRCS := host/service/policy.c host/service/machine.c \
+	host/service/schema.c host/core/admission_decide.c \
+	$(SERVICE_SETTINGS_SRCS)
+$(SERVICE_POLICY_TEST): tests/host/test_service_policy.c host/service/policy.h \
+		$(SERVICE_POLICY_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(SERVICE_POLICY_SRCS) \
+		$(filter-out $(SERVICE_POLICY_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# Whatever allocates in the policy code is compiled into this test again, with
+# the allocator renamed to functions of the test that fail on request.
+SERVICE_FAULTS_SRCS := host/service/policy.c host/service/definition_parse.c \
+	vendor/libyaml/src/api.c
+$(SERVICE_DEFINITION_FAULTS_TEST): tests/host/test_service_definition_faults.c \
+		host/service/policy.h $(SERVICE_FAULTS_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		$(foreach name,malloc calloc realloc strdup free,-D$(name)=fault_$(name)) \
+		$< $(SERVICE_FAULTS_SRCS) \
+		$(filter-out $(SERVICE_FAULTS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# Its cases are those of control/service/policy/folders.rs.
+$(SERVICE_FOLDERS_TEST): tests/host/test_service_folders.c \
+		tests/host/service_folders.txt $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(SERVICE_SETTINGS_SRCS) \
+		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The process of a service is compiled for this test a second time, with the
+# VM, launchd, the boot kit, admission and the writes that shall fail renamed
+# to functions of the test, and with shorter times.
+SERVICE_RUN_FAKES := vz_vm_create vz_vm_listen vz_vm_start_async \
+	vz_vm_force_stop_async vz_vm_connect vz_vm_release vz_runloop \
+	service_sockets_take service_job_unregister service_bootkit_prepare \
+	service_image_load admission_admit vm_owner_write_identity \
+	vm_owner_serve_control service_outcome_write IORegisterForSystemPower \
+	IONotificationPortSetDispatchQueue
+SERVICE_RUN_SRCS := host/cmd/cmd_service_run.c host/service/run.c \
+	host/service/run_forward.c host/service/run_guest.c \
+	host/service/run_steps.c
+$(SERVICE_RUN_TEST): tests/host/test_service_run.c $(SERVICE_RUN_SRCS) \
+		$(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	set -e; for source in $(SERVICE_RUN_SRCS); do \
+		clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+			-DSERVICE_RUN_LIMITS=test_limits -DSERVICE_IDLE_UNIT_MS=20 \
+			-DSERVICE_FORWARD_OPEN_MS=3000 -DSERVICE_LEFTOVER_MS=3000 \
+			-DSERVICE_RUN_LINGER_MS=500 \
+			$(foreach name,$(SERVICE_RUN_FAKES),-D$(name)=fake_$(name)) \
+			-c $$source -o $@.$$(basename $$source .c).o; \
+	done
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		tests/host/test_service_run.c \
+		$(foreach source,$(SERVICE_RUN_SRCS),$@.$(basename $(notdir $(source))).o) \
+		$(filter-out $(SERVICE_RUN_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The log reader is compiled with its HAMN_TEST hook, the others for the
+# sanitizers.
+SERVICE_VIEW_SRCS := host/service/observe.c host/service/log_tail.c \
+	host/service/schema.c host/core/control.c
+$(SERVICE_VIEW_TESTS): $(BUILD)/tests/%: tests/host/%.c \
+		$(SERVICE_VIEW_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang -DHAMN_TEST $(filter-out -MMD -MP,$(CFLAGS)) $(VERSION_CFLAGS) \
+		$(SERVICE_TEST_CFLAGS) \
+		$< $(SERVICE_VIEW_SRCS) \
+		$(filter-out $(SERVICE_VIEW_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# The tests are image.c, bootkit.c and launchctl themselves, and the sources
+# that ask for a VM get their answer. Their deadlines are shorter. In the test
+# of replacements every step that can fail goes through the test as well.
+SERVICE_CONTROL_SRCS := host/service/start.c host/service/control.c \
+	host/service/prepare.c host/service/replace.c host/service/record.c \
+	host/service/failure.c host/core/apply.c
+$(SERVICE_REPLACE_TEST): SERVICE_STEPS := $(foreach step,fs_write_file_atomic \
+	operation_begin service_definition_save \
+	service_registration_lock_acquire vm_lifecycle_lock_acquire_within \
+	profile_mutation_lock service_job_register service_job_unregister \
+	service_job_registered service_job_start,-D$(step)=step_$(step))
+$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST): $(BUILD)/tests/%: \
+		tests/host/%.c tests/host/helpers/service_world.h \
+		$(SERVICE_CONTROL_SRCS) $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		-Dvm_process_probe=fake_vm_process_probe \
+		-Dvm_live_state=fake_vm_live_state \
+		-Dvm_process_wait_gone=fake_vm_process_wait_gone \
+		-Dproc_start_identity=fake_proc_start_identity $(SERVICE_STEPS) \
+		-DSTART_SERVICE_MS=20000 -DSTART_MARGIN_MS=20000 \
+		-DSTOPPING_MS=3000 -DCONNECT_MS=1000 -DUNDO_LOCK_MS=10000 \
+		-DIDENTIFY_MS=500 \
+		-DLOCK_LOOK_MS=50 -DEND_MS=30000 -DVM_END_MS=200 \
+		$< $(SERVICE_CONTROL_SRCS) \
+		$(filter-out $(SERVICE_CONTROL_SRCS:%.c=$(BUILD)/%.o) \
+			$(BUILD)/host/service/image.o \
+			$(BUILD)/host/service/bootkit.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+
+# apply.c is compiled into this test a second time: the save and the VM probe
+# are functions of the test.
+$(SERVICE_APPLY_TEST): tests/host/test_service_apply.c host/core/apply.c $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		-Dservice_definition_save=fault_service_definition_save \
+		-Dvm_process_probe=fault_vm_process_probe \
+		tests/host/test_service_apply.c host/core/apply.c \
+		$(filter-out $(BUILD)/host/core/apply.o,$(HOST_TEST_OBJS)) $(LDFLAGS) -o $@
+
+# The seam program also writes the fixture kit, which the second program embeds
+# as build.rs embeds a real one.
+$(SERVICE_BOOTKIT_TEST): tests/host/test_service_bootkit.c \
+		host/service/bootkit.c host/service/bootkit.h $(HOST_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	clang -DHAMN_TEST $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) \
+		$< host/service/bootkit.c \
+		$(filter-out $(BUILD)/host/service/bootkit.o,$(HOST_TEST_OBJS)) \
+		$(LDFLAGS) -o $@
+	rm -rf $@-kit
+	$@ --write $@-kit
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
+		$(HOST_TEST_OBJS) $(LDFLAGS) -o $@-embedded \
+		-sectcreate __HAMN_KIT __manifest $@-kit/manifest \
+		-sectcreate __HAMN_KIT __kernel $@-kit/kernel.gz \
+		-sectcreate __HAMN_KIT __initrd $@-kit/initrd
 
 $(FS_TEST): tests/host/test_fs.c host/util/fs.c host/util/fs.h
 	@mkdir -p $(dir $@)
@@ -255,8 +496,9 @@ $(WORKSPACE_TEST): tests/host/test_workspace.c $(HOST_TEST_OBJS)
 # cmd_vmrun.c is compiled for this test a second time, checking its workspace
 # every 50 ms, with the VM, the detached spawn and workspace_presence renamed
 # to functions of the test.
-VMRUN_WORKSPACE_FAKES := vz_vm_create vz_vm_start vz_vm_request_stop \
-	vz_vm_force_stop vz_runloop proc_spawn_daemon workspace_presence
+VMRUN_WORKSPACE_FAKES := vz_vm_create vz_vm_start vz_vm_state \
+	vz_vm_request_stop vz_vm_force_stop vz_runloop proc_spawn_daemon \
+	workspace_presence
 $(VMRUN_WORKSPACE_TEST): tests/host/test_vmrun_workspace.c host/cmd/cmd_vmrun.c $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) -DWORKSPACE_CHECK_MS=50 \
@@ -330,7 +572,7 @@ test-control-rust: host
 	@test "$$(cargo tree --locked --prefix none --format '{p}' | sed -n '/^crossterm v/p' | cut -d ' ' -f 1,2 | sort -u | wc -l | tr -d ' ')" = 1
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui
 
-test-control-native: host $(PROFILE_READ_TEST) $(BUILD)/tests/test_docker_readiness $(BUILD)/tests/test_proc_deadline $(BUILD)/tests/test_ssh_deadline
+test-control-native: host $(PROFILE_READ_TEST) $(SERVICE_VIEW_TESTS) $(BUILD)/tests/test_docker_readiness $(BUILD)/tests/test_proc_deadline $(BUILD)/tests/test_ssh_deadline
 	$(HAMN_DEV) test control-signed-bootstrap
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-create-plugins
 	clang $(filter-out -MMD -MP,$(CFLAGS)) tests/host/test_operation.c host/core/operation.c host/core/log.c host/util/fs.c vendor/cjson/cJSON.c -o $(BUILD)/tests/test_operation
@@ -353,6 +595,9 @@ test-control-native: host $(PROFILE_READ_TEST) $(BUILD)/tests/test_docker_readin
 	SSH_DEADLINE_TEST=$(BUILD)/tests/test_ssh_deadline $(HAMN_DEV) test ssh-deadline
 	$(HAMN_DEV) test docker-readiness
 	$(PROFILE_READ_TEST)
+	set -e; for test in $(SERVICE_VIEW_TESTS); do $$test; done
+	HAMN=$(HOST_BIN) $(HAMN_DEV) test service-build
+	HAMN=$(HOST_BIN) $(HAMN_DEV) test service-views
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test core-worker
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test docker-api
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test docker-context
@@ -363,6 +608,7 @@ test-control-native: host $(PROFILE_READ_TEST) $(BUILD)/tests/test_docker_readin
 test-control-tui: host
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-navigation
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-review-improvements
+	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-services
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-session-management
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-workspaces
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test tui-outcomes
@@ -527,19 +773,48 @@ test-qcow2: host
 	}
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test qcow2 $(HAMN_QCOW2_IMAGE)
 
-test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(FS_TEST) \
+test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) $(VM_OWNER_TEST) \
+		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
+		$(SERVICE_LAUNCHD_TEST) $(FS_TEST) \
+		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
+		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
+		$(SERVICE_IMAGE_TEST) \
+		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \
+		$(SERVICE_POLICY_TEST) $(SERVICE_PATTERNS_TEST) \
+		$(SERVICE_DEFINITION_FAULTS_TEST) \
+		$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST) \
 		$(SEED_MOUNTS_TEST) $(PROVISION_TEST) $(DEPLOYMENT_FINGERPRINT_TEST) \
 		$(MANAGED_GUEST_IMAGE_TEST) $(SSH_OPTIONS_TEST) \
 		$(GUEST_FILESYSTEM_TEST) $(GUEST_PANIC_TEST) $(VZ_DISK_CONFIG_TEST) \
 		$(START_DOCKER_CONTEXT_RETRY_TEST) $(RAW_CACHE_TEST) $(VMRUN_IDENTITY_TEST) \
 		$(PROFILE_APPLY_TEST) $(PROFILE_APPLY_FAULTS_TEST) \
 		$(PROFILE_PURGE_TEST) $(ADMISSION_TEST) $(WORKSPACE_TEST) $(VMRUN_WORKSPACE_TEST) \
-		$(PROFILE_YAML_FAULTS_TEST) $(GUEST_WAIT_DEADLINES_TEST)
+		$(PROFILE_YAML_FAULTS_TEST) $(GUEST_WAIT_DEADLINES_TEST) \
+		$(SERVICE_FOLDERS_TEST)
 	rm -rf $(BUILD)/tests/raw-cache-data && mkdir -p $(BUILD)/tests/raw-cache-data
 	$(RAW_CACHE_TEST) $(BUILD)/tests/raw-cache-data
 	rm -rf $(BUILD)/tests/raw-cache-data
 	$(CTLSOCK_TEST)
 	$(CONSOLE_TEST)
+	$(VM_OWNER_TEST)
+	$(CAPPED_LOG_TEST)
+	$(SERVICE_LIFECYCLE_TEST)
+	$(SERVICE_LAUNCHD_TEST)
+	$(SERVICE_MACHINE_TEST)
+	$(SERVICE_RELAY_TEST)
+	$(SERVICE_MESH_TEST)
+	$(SERVICE_RUN_TEST)
+	$(SERVICE_BOOTKIT_TEST)
+	$(SERVICE_BOOTKIT_TEST)-embedded --embedded
+	$(SERVICE_IMAGE_TEST)
+	$(SERVICE_DEFINITION_TEST)
+	$(SERVICE_RECORD_TEST)
+	$(SERVICE_POLICY_TEST)
+	$(SERVICE_PATTERNS_TEST)
+	$(SERVICE_DEFINITION_FAULTS_TEST)
+	$(SERVICE_APPLY_TEST)
+	$(SERVICE_CONTROL_TEST)
+	$(SERVICE_REPLACE_TEST)
 	$(FS_TEST)
 	$(SEED_MOUNTS_TEST)
 	$(PROVISION_TEST)
@@ -552,6 +827,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 	$(START_DOCKER_CONTEXT_RETRY_TEST)
 	$(GUEST_WAIT_DEADLINES_TEST)
 	$(LIFECYCLE_LOCK_TEST)
+	$(SERVICE_FOLDERS_TEST)
 	$(VMRUN_IDENTITY_TEST)
 	$(PROFILE_APPLY_TEST)
 	$(PROFILE_APPLY_FAULTS_TEST)
@@ -576,7 +852,7 @@ test-guest-deployment: host $(DEPLOYMENT_RECOVERY_TEST)
 	bash guest/tests/test_configure_docker.sh
 	bash guest/tests/test_verify_image_contract.sh
 	bash guest/tests/test_guest_image_builder.sh
-	$(MAKE) -C guest test-strict-json test-image-tools
+	$(MAKE) -C guest test-strict-json test-image-tools test-init test-helper
 
 test-diagnostics: host
 	HAMN=$(HOST_BIN) $(HAMN_DEV) test diagnostics

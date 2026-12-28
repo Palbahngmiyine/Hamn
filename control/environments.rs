@@ -1,4 +1,4 @@
-use crate::{model::{Failure, Request, Result}, native::{self, Invocation}, preferences::Workspace};
+use crate::{model::{Failure, Request, Result, is_service}, native::{self, Invocation}, preferences::Workspace};
 use serde_json::{Value, json};
 use crate::platform::{CURRENT, Platform};
 
@@ -14,7 +14,7 @@ pub async fn containers(config: Option<&str>) -> Result<Value> {
     match profiles {
         // Preserve WSL row identities when opening the distribution list.
         Ok(Value::Array(distros)) if CURRENT == Platform::Wsl => rows.extend(distros),
-        Ok(Value::Array(profiles)) => for mut profile in profiles { profile["environmentKind"] = "hamn".into(); rows.push(profile); },
+        Ok(Value::Array(profiles)) => for mut profile in profiles.into_iter().filter(|row| !is_service(row)) { profile["environmentKind"] = "hamn".into(); rows.push(profile); },
         Err(error) if CURRENT == Platform::Wsl => rows.push(json!({"name":"WSL distributions unavailable", "reason":error.message, "disabled":true})),
         Err(error) => rows.push(json!({"name":"Hamn profiles unavailable", "reason":error.message, "disabled":true})),
         _ => {},

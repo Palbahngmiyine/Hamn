@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,8 +16,6 @@
 #include <unistd.h>
 
 #include <dispatch/dispatch.h>
-
-#include "vz/vz_shim.h"
 
 #ifdef HAMN_TEST
 static int test_nonblocking_error;
@@ -46,28 +45,18 @@ struct ctl_conn {
     char request[CTL_REQUEST_CAP];
 };
 
-/* One served socket. Only the dispatch main queue reads or writes it. */
+/* One served socket. Only the dispatch main queue reads or writes it, except
+ * `closed`, which ctlsock_close sets from any thread and every handler reads
+ * first. The listener's cancel handler frees it, on the main queue too. */
 struct ctl_server {
-    vz_vm *vm;
+    atomic_int closed;
+    dispatch_source_t listener;
+    struct ctlsock_handlers handlers;
     uint64_t start_sec;
     uint64_t start_usec;
-    ctl_stop_fn on_stop;
     uint64_t accepted;
     struct ctl_conn waiting[CTLSOCK_WAITING_MAX];
 };
-
-static const char *state_name(enum vz_state st)
-{
-    switch (st) {
-    case VZ_ST_STOPPED:  return "stopped";
-    case VZ_ST_RUNNING:  return "running";
-    case VZ_ST_PAUSED:   return "paused";
-    case VZ_ST_ERROR:    return "error";
-    case VZ_ST_STARTING: return "starting";
-    case VZ_ST_STOPPING: return "stopping";
-    default:             return "unknown";
-    }
-}
 
 /* Ends a waiting connection and frees its slot. The descriptor stays open
  * until the cancel handler runs, so its number cannot name a newer connection
@@ -81,12 +70,38 @@ static void conn_end(struct ctl_conn *conn)
     conn->fd = -1;
 }
 
+/* Answers with an observation, which can be larger than what an unread socket
+ * takes at once: the send buffer is made large enough first, so that the main
+ * queue never waits for a slow peer and has nothing to remember. A reply that
+ * the kernel still cuts has no newline, which its reader takes as no reply. */
+static void reply_observation(const struct ctl_server *server, int fd)
+{
+    char *text = server->handlers.observe(server->handlers.context);
+    size_t length = text ? strlen(text) : 0;
+    char *line = length > 0 && length < CTLSOCK_OBSERVATION_CAP &&
+                 !memchr(text, '\n', length) ? malloc(length + 1) : NULL;
+    if (line) {
+        memcpy(line, text, length);
+        line[length++] = '\n';
+        int size = (int)length;
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+        (void)write(fd, line, length);
+    } else {
+        static const char none[] = "{\"error\":\"no observation\"}\n";
+        (void)write(fd, none, sizeof(none) - 1);
+    }
+    free(line);
+    free(text);
+}
+
 /* Reads what has arrived on a waiting connection and answers it once its
  * request is complete. An accepted connection carries no request yet when
  * its peer is still between connect() and write(), so the read source, not
  * the accept, decides when to read. */
 static void conn_readable(struct ctl_server *server, struct ctl_conn *conn)
 {
+    if (atomic_load(&server->closed))
+        return;
     ssize_t n = read(conn->fd, conn->request + conn->length,
                      sizeof(conn->request) - 1 - conn->length);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
@@ -103,28 +118,33 @@ static void conn_readable(struct ctl_server *server, struct ctl_conn *conn)
         !memchr(conn->request, '\n', conn->length))
         return;
 
-    char resp[256];
+    const struct ctlsock_handlers *handlers = &server->handlers;
+    char resp[256] = "";
     int do_stop = 0;
     if (strstr(conn->request, "\"status\"")) {
         snprintf(resp, sizeof(resp),
                  "{\"state\":\"%s\",\"pid\":%d,"
                  "\"start_sec\":%" PRIu64 ",\"start_usec\":%" PRIu64
                  "}\n",
-                 state_name(vz_vm_state(server->vm)), getpid(),
+                 handlers->state(handlers->context), getpid(),
                  server->start_sec, server->start_usec);
     } else if (strstr(conn->request, "\"stop\"")) {
         snprintf(resp, sizeof(resp), "{\"ok\":true}\n");
         do_stop = 1;
+    } else if (handlers->observe && strstr(conn->request, "\"service\"")) {
+        if (!conn->peer_gone)
+            reply_observation(server, conn->fd);
     } else {
         snprintf(resp, sizeof(resp), "{\"error\":\"unknown command\"}\n");
     }
     /* A peer that goes away now gets no reply; nobody is left to tell. */
-    if (!conn->peer_gone)
+    if (!conn->peer_gone && resp[0])
         write(conn->fd, resp, strlen(resp));
     conn_end(conn);
 
-    if (do_stop && server->on_stop)
-        server->on_stop();
+    /* The handler may close the server, which is then freed later. */
+    if (do_stop && handlers->stop)
+        handlers->stop(handlers->context);
 }
 
 /* Starts waiting for the request of a newly accepted connection. */
@@ -207,14 +227,23 @@ int ctlsock_unlink_owned(const char *path, dev_t dev, ino_t ino)
     return unlink(path);
 }
 
-int ctlsock_serve(const char *path, vz_vm *vm, uint64_t start_sec,
-                  uint64_t start_usec, ctl_stop_fn on_stop,
-                  dev_t *dev_out, ino_t *ino_out)
+void ctlsock_close(struct ctlsock *control)
 {
-    if (dev_out)
-        *dev_out = 0;
-    if (ino_out)
-        *ino_out = 0;
+    struct ctl_server *server = control->server;
+    if (!server)
+        return;
+    control->server = NULL;
+    atomic_store(&server->closed, 1);
+    /* Not freed here: a handler may be running on the main queue. */
+    dispatch_source_cancel(server->listener);
+}
+
+int ctlsock_serve(const char *path, const struct ctlsock_handlers *handlers,
+                  uint64_t start_sec, uint64_t start_usec,
+                  struct ctlsock *control)
+{
+    assert(handlers->state);
+    *control = (struct ctlsock){ 0 };
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
@@ -284,14 +313,14 @@ int ctlsock_serve(const char *path, vz_vm *vm, uint64_t start_sec,
         errno = saved;
         return -1;
     }
-    server->vm = vm;
+    server->listener = src;
+    server->handlers = *handlers;
     server->start_sec = start_sec;
     server->start_usec = start_usec;
-    server->on_stop = on_stop;
     for (size_t i = 0; i < CTLSOCK_WAITING_MAX; i++)
         server->waiting[i].fd = -1;
     dispatch_source_set_event_handler(src, ^{
-        for (;;) {
+        while (!atomic_load(&server->closed)) {
             int cfd = accept(fd, NULL, NULL);
             if (cfd < 0) {
                 if (errno == EWOULDBLOCK || errno == EAGAIN)
@@ -303,12 +332,17 @@ int ctlsock_serve(const char *path, vz_vm *vm, uint64_t start_sec,
             conn_admit(server, cfd);
         }
     });
+    dispatch_source_set_cancel_handler(src, ^{
+        close(fd);
+        for (size_t i = 0; i < CTLSOCK_WAITING_MAX; i++)
+            if (server->waiting[i].fd >= 0)
+                conn_end(&server->waiting[i]);
+        dispatch_release(server->listener);
+        free(server);
+    });
     dispatch_resume(src);
-    if (dev_out)
-        *dev_out = path_dev;
-    if (ino_out)
-        *ino_out = path_ino;
-    /* 소켓, source, server는 vmrun 수명 동안 유지 (의도적 누수) */
+    *control = (struct ctlsock){ .server = server, .dev = path_dev,
+                                 .ino = path_ino };
     return 0;
 }
 
@@ -355,12 +389,14 @@ static int set_wait_limit(int fd, int option, int ms)
     return setsockopt(fd, SOL_SOCKET, option, &tv, sizeof(tv));
 }
 
-static enum status_attempt status_attempt(const char *path, char *resp,
-                                          size_t cap, int timeout_ms,
-                                          long long deadline_ms)
+/* Connects to path and sends request, one line. ATTEMPT_REPLIED sets *fd_out
+ * to the connection, whose receive limit is set, and the caller closes it;
+ * any other result leaves nothing open. */
+static enum status_attempt send_request(const char *path, const char *request,
+                                        int timeout_ms, long long deadline_ms,
+                                        int *fd_out)
 {
-    static const char request[] = "{\"cmd\":\"status\"}\n";
-    const ssize_t len = (ssize_t)sizeof(request) - 1;
+    const ssize_t len = (ssize_t)strlen(request);
 
     /* No connection is opened once the query's time is spent. */
     int ms = wait_limit_ms(timeout_ms, deadline_ms);
@@ -423,6 +459,19 @@ static enum status_attempt status_attempt(const char *path, char *resp,
         }
         (void)set_wait_limit(fd, SO_RCVTIMEO, ms);
     }
+    *fd_out = fd;
+    return ATTEMPT_REPLIED;
+}
+
+static enum status_attempt status_attempt(const char *path, char *resp,
+                                          size_t cap, int timeout_ms,
+                                          long long deadline_ms)
+{
+    int fd;
+    enum status_attempt sent = send_request(path, "{\"cmd\":\"status\"}\n",
+                                            timeout_ms, deadline_ms, &fd);
+    if (sent != ATTEMPT_REPLIED)
+        return sent;
     ssize_t n = read(fd, resp, cap - 1);
     close(fd);
     if (n == 0)
@@ -467,4 +516,47 @@ int ctlsock_query_status_within(const char *path, char *resp, size_t cap,
     if (now < 0)
         return CTLSOCK_QUERY_UNCERTAIN;
     return query_status(path, resp, cap, budget_ms, now + budget_ms);
+}
+
+int ctlsock_query_service(const char *path, char *resp, size_t cap,
+                          int budget_ms)
+{
+    assert(budget_ms >= 1);
+    long long now = monotonic_ms();
+    if (now < 0)
+        return CTLSOCK_QUERY_UNCERTAIN;
+    long long deadline_ms = now + budget_ms;
+    int fd;
+    switch (send_request(path, "{\"cmd\":\"service\"}\n", budget_ms,
+                         deadline_ms, &fd)) {
+    case ATTEMPT_REPLIED:
+        break;
+    case ATTEMPT_UNAVAILABLE:
+        return CTLSOCK_QUERY_UNAVAILABLE;
+    default:
+        return CTLSOCK_QUERY_UNCERTAIN;
+    }
+    size_t length = 0;
+    int complete = 0;
+    while (!complete && length < cap) {
+        int ms = wait_limit_ms(budget_ms, deadline_ms);
+        if (ms < 1)
+            break;
+        /* Fails when the server has closed after its reply; the read then
+         * returns at once. */
+        (void)set_wait_limit(fd, SO_RCVTIMEO, ms);
+        ssize_t n = read(fd, resp + length, cap - length);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        char *newline = memchr(resp + length, '\n', (size_t)n);
+        length += (size_t)n;
+        if (newline) {
+            *newline = '\0';
+            complete = 1;
+        }
+    }
+    close(fd);
+    return complete ? CTLSOCK_QUERY_OK : CTLSOCK_QUERY_UNCERTAIN;
 }

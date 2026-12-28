@@ -19,6 +19,7 @@
 use crate::release::files::{canonical_json, sha256_file};
 use crate::release::publish::ACCEPTED_MANIFEST;
 use crate::runner::{self, case};
+use crate::support::boot_kit;
 use crate::support::exec::output_within;
 use crate::support::release_driver::{
     Outcome, Repo, RestoreHost, bind_candidate, candidate_artifacts, candidate_directory, git, hamn_dev,
@@ -262,13 +263,16 @@ impl Published {
         let tree = git(Path::new("."), &["rev-parse", "HEAD^{tree}"]);
         let guest = inputs.path("guest.img");
         fs::write(&guest, "immutable guest image fixture\n").unwrap();
-        let (candidate, guest) = (text(&inputs.candidate()), text(&guest));
+        let kit = inputs.path("boot-kit");
+        boot_kit::fixture(&kit);
+        let (candidate, guest, kit) = (text(&inputs.candidate()), text(&guest), text(&kit));
         let mut build = driver(&[
             ("GITHUB_REPOSITORY", REPOSITORY),
             ("RELEASE_REF", &release_ref),
             ("RELEASE_TAG", RC),
             ("OUTPUT_DIR", &candidate),
             ("HAMN_GUEST_IMAGE", &guest),
+            ("HAMN_BOOT_KIT_DIR", &kit),
             ("HAMN_RELEASE_ALLOW_DIRTY", "1"),
         ]);
         build.args(["release", "build-candidate"]);

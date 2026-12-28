@@ -21,6 +21,7 @@
 #include "core/control.h"
 #include "core/log.h"
 #include "core/profile.h"
+#include "service/definition.h"
 #include "util/fs.h"
 
 static long allocations;        /* calls of the allocator since the reset */
@@ -59,6 +60,10 @@ static void fail_allocation(long index)
     "  - location: /data\n    mountPoint: /workspace\n"
 #define DEFINITION "apiVersion: hamn/v1\nkind: Profile\nmetadata:\n" \
     "  name: valid\nspec:\n  cpus: 2\n"
+#define SERVICE "kind: Service\nimage: {profile: default, reference: nginx}\n" \
+    "port: 80\ncpus: 1\nmemoryMiB: 128\nrootGiB: 1\nstored:\n" \
+    "  imageId: sha256:00112233445566778899aabbccddeeff" \
+    "00112233445566778899aabbccddeeff\n  rootDisk: root-1.img\n"
 #define EXHAUSTED "cannot read the configuration of profile valid: " \
     "Cannot allocate memory"
 
@@ -128,6 +133,40 @@ int main(void)
     assert(hamn_control_query(NULL, &json) == 0 && strstr(json, "\"cpus\":2"));
     assert(!strstr(json, "configurationError"));
     hamn_control_free(json);
+
+    /* A service: its definition, its kind, and the set of all services, in
+     * which such a profile must not count as one that cannot be read. */
+    assert(fs_write_file_atomic(path, SERVICE, strlen(SERVICE), 0600) == 0);
+    struct service_definition service;
+    struct service_set set;
+    enum profile_kind kind;
+    char why[SERVICE_REASON_CAP];
+    fail_allocation(-1);
+    assert(service_definition_read("valid", &service, NULL, why) == 0);
+    service_definition_free(&service);
+    long service_reads = allocations;
+    for (long index = 0; index < service_reads; index++) {
+        fail_allocation(index);
+        errno = 0;
+        assert(service_definition_read("valid", &service, NULL, why) == -1);
+        assert(errno == ENOMEM && strcmp(why, strerror(ENOMEM)) == 0);
+    }
+    fail_allocation(-1);
+    assert(service_set_read(&set, why) == 0 && set.count == 1 &&
+           set.entries[0].state == SERVICE_ENTRY_SERVICE);
+    service_set_free(&set);
+    long set_reads = allocations;
+    assert(set_reads > service_reads); /* the kind is read first */
+    for (long index = 0; index < set_reads; index++) {
+        fail_allocation(index);
+        errno = 0;
+        assert(service_set_read(&set, why) == -1 && errno == ENOMEM &&
+               !set.entries && set.count == 0);
+    }
+    fail_allocation(0);
+    assert(profile_kind_read("valid", &kind, reason) == -1 &&
+           errno == ENOMEM);
+    fail_allocation(-1);
 
     assert(unlink(path) == 0 && rmdir(directory) == 0 && rmdir(root) == 0);
     assert(rmdir(home) == 0);

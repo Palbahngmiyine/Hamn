@@ -99,29 +99,52 @@ cJSON *operation_snapshot(const struct profile *profile)
     return value;
 }
 
+/* The failure of a begin, which leaves no operation. Keeps errno. */
+static int not_begun(const char *what)
+{
+    int error = errno;
+    cJSON_Delete(record);
+    record = NULL;
+    logerr("%s: %s", what, strerror(error));
+    errno = error;
+    return -1;
+}
+
 int operation_begin(const struct profile *profile, const char *name)
 {
-    if (record) { errno = EBUSY; return -1; }
+    if (record) {
+        logerr("an operation of this process has not ended");
+        errno = EBUSY;
+        return -1;
+    }
     cJSON *previous = operation_snapshot(profile);
     if (!previous) { logerr("cannot validate previous operation record"); return -1; }
     cJSON *status = cJSON_GetObjectItemCaseSensitive(previous, "status");
     int active = cJSON_IsString(status) && !strcmp(status->valuestring, "running");
-    previous_unknown = (cJSON_IsString(status) && !strcmp(status->valuestring, "outcomeUnknown")) ||
+    /* Without a record in memory this process works on nothing: it has ended
+     * that operation, and only the write that says so failed. */
+    const cJSON *pid = cJSON_GetObjectItemCaseSensitive(previous, "pid");
+    int own = active && pid->valueint == getpid();
+    previous_unknown = own || (cJSON_IsString(status) && !strcmp(status->valuestring, "outcomeUnknown")) ||
         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(previous, "recoveryRequired"));
     cJSON_Delete(previous);
-    if (active) { errno = EBUSY; return -1; }
+    if (active && !own) {
+        errno = EBUSY;
+        return not_begun("another command works on this profile");
+    }
     uint64_t sec, usec;
     unsigned char uuid[16], random[16];
     char hex[33], id[33];
     if (proc_start_identity(getpid(), &sec, &usec) != 0 ||
-        proc_executable_identity(getpid(), uuid) != 0) return -1;
+        proc_executable_identity(getpid(), uuid) != 0)
+        return not_begun("cannot identify this process");
     proc_executable_uuid_format(uuid, hex);
     arc4random_buf(random, sizeof(random));
     for (int i = 0; i < 16; i++) snprintf(id + 2 * i, 3, "%02x", random[i]);
     owner = *profile;
     persistence_failed = 0;
     record = cJSON_CreateObject();
-    if (!record) return -1;
+    if (!record) { errno = ENOMEM; return not_begun("cannot make the operation record"); }
     field("operationId", id);
     field("operation", name);
     field("status", "running");
@@ -132,7 +155,7 @@ int operation_begin(const struct profile *profile, const char *name)
         !cJSON_AddNumberToObject(record, "startSec", (double)sec) ||
         !cJSON_AddNumberToObject(record, "startUsec", (double)usec) ||
         !cJSON_AddBoolToObject(record, "startedVm", 0)) abort();
-    return save_record();
+    return save_record() == 0 ? 0 : not_begun("cannot write the operation record");
 }
 
 int operation_phase(const char *phase)
@@ -141,6 +164,11 @@ int operation_phase(const char *phase)
     field("phase", phase);
     logmsg("operation %s: %s", cJSON_GetObjectItem(record, "operationId")->valuestring, phase);
     return save_record();
+}
+
+void operation_reached(const char *phase)
+{
+    if (record) field("phase", phase);
 }
 
 void operation_started_vm(void)

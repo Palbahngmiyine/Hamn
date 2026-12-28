@@ -567,6 +567,94 @@ fn attestation_check(path: &str) -> String {
     .join("\n")
 }
 
+/// The boot kit reaches the candidate from the released image's own kernel:
+/// built after the image, attested and uploaded with it, and verified before
+/// the candidate embeds it. Only the candidate build is given the kit, so the
+/// local gates still cover a build without one. It is never a release asset.
+pub fn release_candidates_embed_the_attested_boot_kit() {
+    let workflow: Value = serde_yaml::from_str(&read(RELEASE)).unwrap_or_else(|error| panic!("{RELEASE}: {error}"));
+    const FILES: [&str; 3] = ["hamn-boot-kit/kernel", "hamn-boot-kit/initrd", "hamn-boot-kit/manifest"];
+    let image = &workflow["jobs"]["guest-image"];
+    let (completed, _) = named_step(image, "Build completed Ubuntu arm64 guest image");
+    let (built, kit) = named_step(image, "Build the service boot kit from the completed guest image");
+    let kit_script = lines(script(kit));
+    for requirement in [
+        "set -euo pipefail",
+        r#"image="$RUNNER_TEMP/hamn-guest.img""#,
+        r#"if [[ ! "$kernels" =~ ^/boot/vmlinuz-([A-Za-z0-9._+~-]+)$ ]]; then"#,
+        r"make --no-print-directory -C guest boot-kit \",
+        r#"  KERNEL="$inputs/vmlinuz-$release" \"#,
+        r#"  MODULES="$inputs/$release" \"#,
+        r#"  OUT="$RUNNER_TEMP/hamn-boot-kit""#,
+        r#"grep -Fxq "release $release" "$RUNNER_TEMP/hamn-boot-kit/manifest""#,
+    ] {
+        assert!(kit_script.contains(&requirement), "the boot kit is not built from the released image: {requirement}");
+    }
+    let (attested, attestation) = named_step(image, "Attest completed guest image");
+    let (uploaded, upload) = named_step(image, "Upload completed guest image");
+    assert!(completed < built && built < attested && attested < uploaded, "the boot kit must be attested and uploaded");
+    let listed = |step: &Value, key: &str| {
+        let paths: Vec<String> =
+            step["with"][key].as_str().map(lines).unwrap_or_default().into_iter().map(str::to_owned).collect();
+        FILES.iter().all(|file| paths.contains(&format!("${{{{ runner.temp }}}}/{file}")))
+    };
+    assert!(listed(attestation, "subject-path"), "every boot kit file must be attested");
+    assert!(listed(upload, "path"), "every boot kit file must be uploaded");
+
+    let candidate = &workflow["jobs"]["candidate"];
+    let (verified, verification) = named_step(candidate, "Verify keyless guest-image provenance");
+    let verification_script = script(verification);
+    let check = attestation_check("$RUNNER_TEMP/hamn-guest/$file");
+    let check: String = check.lines().map(|line| format!("  {line}\n")).collect();
+    assert!(
+        FILES.iter().all(|file| verification_script.contains(file)) && verification_script.contains(&check),
+        "every boot kit file must come from this workflow at the release commit"
+    );
+    let (validated, validation) = named_step(candidate, "Test source, build candidate, and record hosted validation");
+    let text = script(validation);
+    let given = r#"  HAMN_BOOT_KIT_DIR="$RUNNER_TEMP/hamn-guest/hamn-boot-kit""#;
+    let (gates, build) = text.split_once("make release-candidate").expect("the candidate build");
+    let build = build.split("nix develop").next().unwrap();
+    assert!(
+        verified < validated
+            && lines(build).contains(&given)
+            && text.matches("HAMN_BOOT_KIT_DIR").count() == 1
+            && gates.contains("make -j1 test-local-macos")
+            && read(RELEASE).matches("HAMN_BOOT_KIT_DIR").count() == 1,
+        "exactly the candidate build must be given the verified boot kit"
+    );
+    let publish = section(&read(RELEASE), "  publish:", None).join("\n");
+    assert!(!publish.contains("boot-kit"), "the boot kit must not become a release asset");
+}
+
+/// The service VM init needs Linux, so only the arm64 Linux job can test it.
+pub fn ci_tests_the_service_init_on_arm64_linux() {
+    let workflow: Value = serde_yaml::from_str(&read(CI)).unwrap_or_else(|error| panic!("{CI}: {error}"));
+    let steps = workflow["jobs"]["linux"]["steps"].as_sequence().expect("linux steps");
+    let step = steps.iter().find(|step| step["name"] == "Test the service VM init on Linux").expect("the init step");
+    assert_eq!(step["if"], "matrix.runner == 'ubuntu-24.04-arm'");
+    let run = step["run"].as_str().expect("the init step runs a script");
+    assert!(lines(run).contains(&"sudo make -s --no-print-directory -C guest test-init-linux"), "{run}");
+    let arm64 = workflow["jobs"]["linux"]["strategy"]["matrix"]["include"].as_sequence().expect("linux matrix");
+    assert!(arm64.iter().any(|entry| entry["runner"] == "ubuntu-24.04-arm" && entry["arch"] == "ARM64"));
+}
+
+/// The connection helper is in the kit for both architectures, and no gate on
+/// a Mac can build or run the static program of either.
+pub fn ci_tests_the_connection_helper_on_both_linux_architectures() {
+    let workflow: Value = serde_yaml::from_str(&read(CI)).unwrap_or_else(|error| panic!("{CI}: {error}"));
+    let linux = &workflow["jobs"]["linux"];
+    let steps = linux["steps"].as_sequence().expect("linux steps");
+    let step = steps.iter().find(|step| step["name"] == "Test the connection helper on Linux").expect("the helper step");
+    assert!(step["if"].is_null(), "the step must run on every runner of the job");
+    let run = step["run"].as_str().expect("the helper step runs a script");
+    assert!(lines(run).contains(&"make -s --no-print-directory -C guest helper test-helper"), "{run}");
+    let matrix = linux["strategy"]["matrix"]["include"].as_sequence().expect("linux matrix");
+    for arch in ["X64", "ARM64"] {
+        assert!(matrix.iter().any(|entry| entry["arch"] == arch), "no {arch} runner");
+    }
+}
+
 /// Publication runs on GitHub-hosted Linux, where the darwin-arm64
 /// candidate client cannot run. The candidate job therefore records the
 /// client's acceptance of the exact manifest publication generates, with

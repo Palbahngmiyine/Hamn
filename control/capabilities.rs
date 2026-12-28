@@ -15,9 +15,10 @@ pub fn describe() -> Value {
     json!({"operations": OPERATIONS.iter().map(|(name, mutation)| operation(name, *mutation)).collect::<Vec<_>>(),
         "platform": CURRENT.name(), "supportedOperations": supported,
         "formats": ["json", "ndjson"], "schemaVersion": 1,
-        "invocation": "hamn --headless <operation> [name] [arguments]",
+        "invocation": "hamn --headless <operation> [--<argument> <value>]; vm operations name their VM with --profile <name>, vm up and vm down their directory with --workspace <path>",
+        "runAsService": "To run an image, or an app with a Dockerfile, as a service on macOS: vm schema shows the definition file to write, with an example; vm apply --profile <name> --file <file> --dry-run checks it, and vm apply --profile <name> --file <file> --start --yes builds the image and starts the service. It sleeps when unused if idleSeconds is set, and vm status tells how it is.",
         "confirmation": "Mutations require explicit targets and --yes. TUI always confirms the target and impact.",
-        "cancellation": "Timeout and cancellation do not undo accepted mutations; uncertain mutation results use outcomeUnknown."})
+        "cancellation": "Timeout and cancellation do not undo accepted mutations, except that vm apply --start goes back to the previous version; uncertain mutation results use outcomeUnknown."})
 }
 
 fn operation(name: &str, mutation: bool) -> Value {
@@ -32,6 +33,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     let upgrade = matches!(name, "system upgrade");
     let apply = name == "vm apply";
     let access = name == "vm access";
+    let vm_logs = name == "vm logs";
     let workspace = matches!(name, "vm up" | "vm down");
     let namespaced = domain == "k8s" && !matches!(resource, "contexts" | "namespaces" | "nodes");
     let mut properties = serde_json::Map::new();
@@ -50,7 +52,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if mutation {
         add(
             "yes",
-            json!({"type":"boolean", "const":true}),
+            json!({"type":"boolean", "const":true, "description":"Confirms the operation, which its impact describes"}),
             !upgrade && !apply,
         );
     }
@@ -61,13 +63,13 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
             json!({"type":"boolean","const":true,"description":"Use DOCKER_HOST or the host default. Reads use this engine unless a context is selected."}),
             false,
         );
-    } else if matches!(domain, "vm" | "docker") && name != "vm list" && !workspace {
+    } else if matches!(domain, "vm" | "docker") && !matches!(name, "vm list" | "vm schema") && !workspace {
         add(
             "profile",
             if platform == Platform::Wsl {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}})
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":["cache",".",".."]}, "description":"Name of the WSL distribution, as vm list shows it"})
             } else {
-                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}})
+                json!({"type":"string", "minLength":1, "maxLength":63, "pattern":"^[A-Za-z0-9_-]+$", "not":{"const":"cache"}, "description":"Name of the VM, a Docker VM or a service, as vm list shows it"})
             },
             domain == "vm" && !access,
         );
@@ -146,12 +148,17 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if apply {
         add(
             "file",
-            json!({"type":"string", "minLength":1, "description":"Profile definition file: one YAML document with apiVersion hamn/v1, kind Profile, metadata.name equal to profile, and spec holding the config.yaml settings (omitted keys take their defaults); a regular file of at most 65536 bytes, standard input is not read"}),
+            json!({"type":"string", "minLength":1, "description":"Definition file: one YAML document with apiVersion hamn/v1, metadata.name equal to profile, and kind Profile (a Docker VM: spec holds the config.yaml settings, and omitted keys take their defaults) or Service (a VM that runs one image and sleeps when unused: vm schema shows its spec and an example); a regular file of at most 65536 bytes, standard input is not read"}),
             true,
         );
         add(
             "dry-run",
-            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing; no --yes required; the VM is not looked at"}),
+            json!({"type":"boolean", "default":false, "description":"Report the action and the changes without writing or starting anything; no --yes required. action is create, configure, none, or for a service unknown: the definition is unchanged, and only the build tells whether the image is. For a service it asks the Docker VM, if that runs, for the image and for Docker's check of image.build (buildCheck); rootDisk and warnings say what the change would lose, interrupt or be refused for. For a service, version is the stored definition, the same value as definitionVersion of vm status; definitionVersion here is the hash of the file, and differs from it also when nothing changed"}),
+            false,
+        );
+        add(
+            "start",
+            json!({"type":"boolean", "default":false, "description":"For kind Service: start it with this definition and wait until it answers. A running version is stopped only once the new image is converted and the data disk is ready, and comes back if the new root disk cannot be made or the new version does not answer; the data disk is not rolled back. error.details tells the failed stage, rolledBack and the last output. timeout covers the build and the start; going back can take longer"}),
             false,
         );
     }
@@ -186,7 +193,7 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if name == "vm delete" {
         add(
             "purge",
-            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with its disk, settings and Docker data instead of hiding it; a profile that does not exist is reported as alreadyAbsent"}),
+            json!({"type":"boolean", "default":false, "description":"Permanently delete the profile with every disk, its settings and everything in the VM instead of hiding it; the build cache of a service's image stays in the Docker VM that built it; a profile that does not exist is reported as alreadyAbsent"}),
             false,
         );
     }
@@ -220,10 +227,12 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     if action == "logs" {
         add(
             "tail",
-            json!({"type":"integer", "minimum":0, "maximum":10000, "default":200}),
+            json!({"type":"integer", "minimum": i32::from(vm_logs), "maximum":10000, "default":200, "description":"How many of the last lines to show"}),
             false,
         );
-        add("follow", json!({"type":"boolean", "default":false}), false);
+        if !vm_logs {
+            add("follow", json!({"type":"boolean", "default":false}), false);
+        }
         if domain == "k8s" {
             add(
                 "container",
@@ -270,11 +279,18 @@ fn operation_for(name: &str, mutation: bool, platform: Platform) -> Value {
     }
     if apply {
         arguments["if"] = json!({"required":["dry-run"],"properties":{"dry-run":{"const":true}}});
+        arguments["then"] = json!({"properties":{"start":{"const":false}}});
         arguments["else"] = json!({"required":["yes"]});
     }
-    json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
+    let mut operation = json!({"name":name, "mutates":mutation, "impact":request.impact_for(platform),
         "arguments":arguments,
-        "output": if action == "logs" {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}})
+        "output": if request.streams_logs() {"ndjson log events followed by a result"} else {"json result; ndjson snapshots with --watch"}});
+    if platform == Platform::MacVm && let Some(impact) = request.service_impact() {
+        operation["serviceImpact"] = impact.into();
+        // A caller that reads only the first one would take it for a service.
+        operation["impact"] = format!("For a Docker VM: {} For a service see serviceImpact.", request.impact_for(platform)).into();
+    }
+    operation
 }
 
 #[cfg(test)]
@@ -327,6 +343,35 @@ mod tests {
         );
     }
     #[test]
+    fn service_operations_describe_what_they_accept() {
+        let logs = operation_for("vm logs", false, Platform::MacVm);
+        let arguments = &logs["arguments"]["properties"];
+        assert!(arguments["follow"].is_null() && arguments["tail"]["minimum"] == 1, "{logs}");
+        assert_eq!(logs["arguments"]["required"], json!(["profile"]));
+        assert_eq!(logs["output"], "json result; ndjson snapshots with --watch");
+        let schema = operation_for("vm schema", false, Platform::MacVm);
+        assert!(schema["arguments"]["required"] == json!([]) && schema["arguments"]["properties"]["profile"].is_null(), "{schema}");
+        let stop = operation_for("vm stop", true, Platform::MacVm);
+        assert!(stop["impact"].as_str().unwrap().contains("containers"));
+        assert!(stop["serviceImpact"].as_str().unwrap().contains("connections end"));
+        for (name, kept) in [("vm stop", "until the next vm start new ones are refused"), ("vm delete", "data disk and settings are kept"),
+            ("vm reset", "data disk and settings are kept"), ("vm start", "a connection wakes it"),
+            ("vm status", "asleep (the next connection wakes it)")] {
+            let operation = operation_for(name, true, Platform::MacVm);
+            assert!(operation["serviceImpact"].as_str().unwrap().contains(kept), "{operation}");
+            let impact = operation["impact"].as_str().unwrap();
+            assert!(impact.starts_with("For a Docker VM: ") && impact.ends_with("For a service see serviceImpact."), "{impact}");
+            assert!(!operation_for(name, true, Platform::Wsl)["impact"].as_str().unwrap().contains("service"));
+        }
+        for (name, mutation) in OPERATIONS.iter().filter(|(name, _)| name.starts_with("vm ")) {
+            let operation = operation_for(name, *mutation, Platform::MacVm);
+            for (option, schema) in operation["arguments"]["properties"].as_object().unwrap() {
+                assert!(schema["description"].is_string(), "{name}: {option} has no description");
+            }
+        }
+        assert!(operation_for("vm stop", true, Platform::Wsl)["serviceImpact"].is_null());
+    }
+    #[test]
     fn schema_names_and_mandatory_arguments_match_the_registry() {
         let value = describe();
         let operations = value["operations"].as_array().unwrap();
@@ -350,10 +395,11 @@ mod tests {
             if apply {
                 assert_eq!(op["arguments"]["else"]["required"], json!(["yes"]));
                 assert_eq!(op["arguments"]["if"]["properties"]["dry-run"]["const"], true);
+                assert_eq!(op["arguments"]["then"]["properties"]["start"]["const"], false);
                 assert_eq!(required, &[json!("profile"), json!("file")]);
             }
-            // The definition file and the dry run belong to vm apply alone.
-            for flag in ["file", "dry-run"] {
+            // These belong to vm apply alone.
+            for flag in ["file", "dry-run", "start"] {
                 assert_eq!(
                     !op["arguments"]["properties"][flag].is_null(),
                     apply,

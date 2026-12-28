@@ -1,12 +1,13 @@
 //! `release build-candidate` checks every input before it builds or writes
 //! anything: the candidate tag, an arm64 builder, the clean checked-out
-//! release commit, one owned guest image, the release repository and its
+//! release commit, one owned guest image, its boot kit, the release repository and its
 //! canonical manifest URL, and an empty, unlinked output directory. The
 //! driver runs in a disposable checkout with a PATH of git and a `uname`
 //! fixture only; with every input valid it stops at the missing `make`,
 //! and its private workspace is removed. The full build is covered by the
 //! hosted-validation and release-artifacts gates.
 use crate::runner::{self, case};
+use crate::support::boot_kit;
 use crate::support::release_driver::{Outcome, Repo, hamn_dev, is_empty_directory, pairs, private_bin, text, with};
 use std::fs;
 use std::process::ExitCode;
@@ -20,6 +21,7 @@ pub fn main(filters: &[String]) -> ExitCode {
             case("only_an_arm64_builder_is_accepted", only_an_arm64_builder_is_accepted),
             case("release_ref_must_be_the_clean_checkout", release_ref_must_be_the_clean_checkout),
             case("guest_image_must_be_one_owned_regular_file", guest_image_must_be_one_owned_regular_file),
+            case("boot_kit_must_be_present_and_well_formed", boot_kit_must_be_present_and_well_formed),
             case("repository_and_manifest_url_are_canonical", repository_and_manifest_url_are_canonical),
             case("output_directory_must_be_empty_and_unlinked", output_directory_must_be_empty_and_unlinked),
             case("valid_inputs_reach_the_build_and_clean_up", valid_inputs_reach_the_build_and_clean_up),
@@ -43,6 +45,8 @@ impl Candidate {
         let commit = repo.commit_all("second");
         let guest = repo.scratch("guest.img");
         fs::write(&guest, "guest image fixture\n").unwrap();
+        let kit = repo.scratch("boot-kit");
+        boot_kit::fixture(&kit);
         let bin = private_bin(&repo.scratch(""), &["git"], &["uname"]);
         let environment = vec![
             ("PATH".into(), text(&bin)),
@@ -51,6 +55,7 @@ impl Candidate {
             ("RELEASE_TAG".into(), "v0.0.1-rc.1".into()),
             ("OUTPUT_DIR".into(), text(&repo.scratch("output/candidate"))),
             ("HAMN_GUEST_IMAGE".into(), text(&guest)),
+            ("HAMN_BOOT_KIT_DIR".into(), text(&kit)),
             ("GITHUB_REPOSITORY".into(), "example/hamn".into()),
         ];
         Self { repo, parent, environment }
@@ -115,6 +120,27 @@ fn guest_image_must_be_one_owned_regular_file() {
     // A second name could change the bytes behind the builder's back.
     fs::hard_link(&guest, candidate.repo.scratch("second-name.img")).unwrap();
     candidate.rejected(&candidate.environment, message);
+}
+
+/// A candidate without a kit would install and then not start service VMs.
+fn boot_kit_must_be_present_and_well_formed() {
+    let candidate = Candidate::new();
+    let kit = candidate.repo.scratch("boot-kit");
+    let missing = "HAMN_BOOT_KIT_DIR must name the boot kit made from the guest image";
+    for value in [None, Some("")] {
+        candidate.rejected(&candidate.changed("HAMN_BOOT_KIT_DIR", value), missing);
+    }
+    let nowhere = candidate.changed("HAMN_BOOT_KIT_DIR", Some(&text(&candidate.repo.scratch("missing"))));
+    candidate.rejected(&nowhere, "HAMN_BOOT_KIT_DIR: ");
+    for name in ["kernel", "initrd", "manifest"] {
+        fs::remove_file(kit.join(name)).unwrap();
+        candidate.rejected(&candidate.environment, "HAMN_BOOT_KIT_DIR: boot kit has no regular file");
+        boot_kit::fixture(&kit);
+    }
+    let mut kernel = fs::read(kit.join("kernel")).unwrap();
+    kernel[100] ^= 1;
+    fs::write(kit.join("kernel"), kernel).unwrap();
+    candidate.rejected(&candidate.environment, "HAMN_BOOT_KIT_DIR: boot kit kernel does not match its manifest");
 }
 
 fn repository_and_manifest_url_are_canonical() {

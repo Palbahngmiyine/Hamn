@@ -34,7 +34,11 @@ enum purge_result purge_retire(const struct profile *profile);
  * lock otherwise, so two sweeps can remove one tree together. Does nothing
  * when ~/.hamn is missing or not a directory that only this user can write.
  * Never fails its caller and never records an error: a tree it cannot
- * remove stays, and it says so with logmsg. */
+ * remove stays, and it says so with logmsg.
+ *
+ * Then does the same for what services left outside of their directory
+ * (service_control_sweep in service/control.h). Without any service that
+ * reads two folders and changes nothing. */
 void purge_sweep(void);
 
 #ifdef HAMN_TEST

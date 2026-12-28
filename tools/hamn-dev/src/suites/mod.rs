@@ -45,6 +45,10 @@ mod released_migration;
 mod remote_cancel_boundaries;
 mod repository;
 mod rust_sdk;
+#[cfg(target_os = "macos")]
+mod service_build;
+#[cfg(target_os = "macos")]
+mod service_views;
 mod single_binary;
 mod ssh_deadline;
 mod start_preflight;
@@ -68,6 +72,8 @@ mod tui_quoting;
 mod tui_refresh;
 mod tui_reload;
 mod tui_review_improvements;
+#[cfg(target_os = "macos")]
+mod tui_services;
 mod tui_session_management;
 mod tui_ssh_timeout;
 mod tui_tls_target;
@@ -87,7 +93,7 @@ mod vm_purge;
 mod vm_reset;
 mod vm_up;
 #[cfg(target_os = "macos")]
-mod workspace_live;
+pub(crate) mod workspace_live;
 
 type Suite = (&'static str, fn(&[String]) -> ExitCode);
 type Fixture = fn(&str, &[String]) -> ExitCode;
@@ -105,6 +111,10 @@ const SUITES: &[Suite] = &[
     ("release-physical", release_physical::main),
     ("release-publisher-consumer", release_consumer::main),
     ("release-publish", release_publish::main),
+    #[cfg(target_os = "macos")]
+    ("service-build", service_build::main),
+    #[cfg(target_os = "macos")]
+    ("service-views", service_views::main),
     ("single-binary", single_binary::main),
     ("ssh-deadline", ssh_deadline::main),
     ("control-signed-bootstrap", control_signed_bootstrap::main),
@@ -124,6 +134,8 @@ const SUITES: &[Suite] = &[
     ("tui-command-completion", tui_command_completion::main),
     ("udp-proxy", udp_proxy::main),
     ("tui-review-improvements", tui_review_improvements::main),
+    #[cfg(target_os = "macos")]
+    ("tui-services", tui_services::main),
     ("tui-session-management", tui_session_management::main),
     ("tui-outcomes", tui_outcomes::main),
     ("tui-quoting", tui_quoting::main),

@@ -9,15 +9,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "cli.h"
 #include "core/control.h"
+#include "core/installation.h"
 #include "core/lifecycle.h"
 #include "core/log.h"
 #include "core/mutation_lock.h"
 #include "core/profile.h"
+#include "service/control.h"
 #include "util/proc.h"
 
 struct uninstall_plan {
+    int services; /* that launchd may know */
     char runtime_root[PATH_MAX];
     int runtime_exists;
     char install_root[PATH_MAX];
@@ -123,72 +125,6 @@ static int data_marker_valid(const char *install_root)
     return strcmp(content, "version=1\n") == 0;
 }
 
-static int generation_name_valid(const char *name)
-{
-    if (!name || strlen(name) != 71 || name[64] != '-')
-        return 0;
-    for (size_t index = 0; index < 64; index++) {
-        char character = name[index];
-        if (!((character >= '0' && character <= '9') ||
-              (character >= 'a' && character <= 'f')))
-            return 0;
-    }
-    for (size_t index = 65; index < 71; index++) {
-        char character = name[index];
-        if (!((character >= '0' && character <= '9') ||
-              (character >= 'a' && character <= 'z') ||
-              (character >= 'A' && character <= 'Z')))
-            return 0;
-    }
-    return 1;
-}
-
-static int resolve_invocation(char output[PATH_MAX])
-{
-    const char *input = cli_invocation_path();
-    if (!input || !input[0])
-        return -1;
-    if (strchr(input, '/')) {
-        if (input[0] == '/') {
-            if (snprintf(output, PATH_MAX, "%s", input) >= PATH_MAX)
-                return -1;
-        } else {
-            char current[PATH_MAX];
-            if (!getcwd(current, sizeof(current)) ||
-                path_join(output, PATH_MAX, current, input) != 0)
-                return -1;
-        }
-    } else {
-        const char *path = getenv("PATH");
-        if (!path)
-            return -1;
-        const char *cursor = path;
-        while (1) {
-            const char *separator = strchr(cursor, ':');
-            size_t length = separator ? (size_t)(separator - cursor) :
-                strlen(cursor);
-            char directory[PATH_MAX];
-            if (length == 0) {
-                if (!getcwd(directory, sizeof(directory)))
-                    return -1;
-            } else if (length < sizeof(directory)) {
-                memcpy(directory, cursor, length);
-                directory[length] = '\0';
-            } else {
-                return -1;
-            }
-            if (path_join(output, PATH_MAX, directory, input) == 0 &&
-                access(output, X_OK) == 0)
-                break;
-            if (!separator)
-                return -1;
-            cursor = separator + 1;
-        }
-    }
-    struct stat status;
-    return lstat(output, &status) == 0 ? 0 : -1;
-}
-
 static int discover_installation(struct uninstall_plan *plan)
 {
     char executable[PATH_MAX];
@@ -209,7 +145,7 @@ static int discover_installation(struct uninstall_plan *plan)
     }
     memcpy(generation_name, name, name_length);
     generation_name[name_length] = '\0';
-    if (!generation_name_valid(generation_name)) {
+    if (!installation_generation_name_valid(generation_name)) {
         logerr("refusing untrusted Hamn installation path: %s", executable);
         return -1;
     }
@@ -241,7 +177,7 @@ static int discover_installation(struct uninstall_plan *plan)
 
     char invocation[PATH_MAX], resolved[PATH_MAX];
     struct stat invocation_status;
-    if (resolve_invocation(invocation) == 0 &&
+    if (installation_invocation(invocation) == 0 &&
         lstat(invocation, &invocation_status) == 0 &&
         S_ISLNK(invocation_status.st_mode) && realpath(invocation, resolved) &&
         strcmp(resolved, executable) == 0) {
@@ -345,7 +281,9 @@ static void print_runtime_contents(const char *root)
         if (strcmp(entry->d_name, "cache") == 0)
             printf("    image cache: %s", path);
         else if (profile_name_valid(entry->d_name))
-            printf("    profile %s (VM, Docker, and Kubernetes data): %s",
+            printf(service_control_applies(entry->d_name) ?
+                       "    service %s (definition and disks): %s" :
+                       "    profile %s (VM, Docker, and Kubernetes data): %s",
                    entry->d_name, path);
         else
             printf("    Hamn state: %s", path);
@@ -379,6 +317,9 @@ static void print_plan(const struct uninstall_plan *plan)
     } else {
         printf("  Hamn runtime root: %s (absent)\n", plan->runtime_root);
     }
+    if (plan->services > 0)
+        printf("  registrations of services with launchd, and their files in "
+               "~/Library/LaunchAgents: %d\n", plan->services);
 }
 
 static int confirm_uninstall(void)
@@ -423,7 +364,8 @@ static int stop_profile_for_uninstall(const char *root, const char *name)
     return rc;
 }
 
-static int stop_all_profiles(const char *root)
+/* All but those in ended, whose locks this process holds. */
+static int stop_all_profiles(const char *root, const struct service_list *ended)
 {
     DIR *directory = opendir(root);
     if (!directory)
@@ -431,7 +373,10 @@ static int stop_all_profiles(const char *root)
     int rc = 0;
     struct dirent *entry;
     while ((entry = readdir(directory))) {
-        if (!profile_name_valid(entry->d_name))
+        int done = !profile_name_valid(entry->d_name);
+        for (size_t i = 0; !done && i < ended->count; i++)
+            done = strcmp(ended->items[i], entry->d_name) == 0;
+        if (done)
             continue;
         if (stop_profile_for_uninstall(root, entry->d_name) != 0) {
             rc = -1;
@@ -447,6 +392,23 @@ static int remove_directory(const char *path)
 {
     const char *command[] = { "rm", "-rf", "--", path, NULL };
     return proc_run(command) == 0 ? 0 : -1;
+}
+
+/* The services in ended go before the rest. Their locks count only as long as
+ * the lock files are at their names: after that a vm start makes new ones, and
+ * must not find a service any more. */
+static int remove_runtime(const char *root, const struct service_list *ended)
+{
+    char path[PATH_MAX];
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < ended->count; i++)
+        rc = path_join(path, sizeof(path), root, ended->items[i]) != 0 ? -1 :
+            remove_directory(path);
+    if (rc == 0)
+        rc = remove_directory(root);
+    if (rc != 0)
+        logerr("cannot remove Hamn runtime root: %s", root);
+    return rc;
 }
 
 static int remove_invocation_link(const struct uninstall_plan *plan)
@@ -492,19 +454,29 @@ int hamn_control_uninstall(int confirmed)
             return 1;
         }
     }
-    if (!plan.runtime_exists && !plan.install_exists) {
+    plan.services = service_control_count();
+    if (plan.services < 0)
+        return 1;
+    if (!plan.runtime_exists && !plan.install_exists && !plan.services) {
         puts("nothing to uninstall");
         return 0;
     }
     print_plan(&plan);
     if (!confirmed && !confirm_uninstall())
         return 1;
-    if (plan.runtime_exists && stop_all_profiles(plan.runtime_root) != 0)
-        return 1;
-    if (plan.runtime_exists && remove_directory(plan.runtime_root) != 0) {
-        logerr("cannot remove Hamn runtime root: %s", plan.runtime_root);
-        return 1;
-    }
+    /* First: a service whose files are gone would be woken all the same. */
+    struct service_list ended;
+    int rc = service_control_end_all(&ended);
+    if (rc != 0)
+        logerr("cannot safely stop every service; nothing was removed: %s",
+               log_last_error());
+    else if (plan.runtime_exists &&
+             (stop_all_profiles(plan.runtime_root, &ended) != 0 ||
+              remove_runtime(plan.runtime_root, &ended) != 0))
+        rc = 1;
+    service_list_free(&ended);
+    if (rc != 0)
+        return rc;
     if (remove_invocation_link(&plan) != 0)
         return 1;
     if (plan.install_exists && remove_directory(plan.install_root) != 0) {

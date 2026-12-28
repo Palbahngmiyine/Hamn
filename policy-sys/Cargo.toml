@@ -1,0 +1,16 @@
+[package]
+name = "hamn-policy-sys"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The C policy code of Hamn's services, for the systems that build no C core."
+links = "hamn_policy"
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+# Not in the build script of the product: that one has no dependencies, and
+# `hamn-dev test rust-sdk` compiles it with rustc alone.
+[build-dependencies]
+cc = "1"

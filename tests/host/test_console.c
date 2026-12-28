@@ -9,7 +9,6 @@
  * failure. No test orders events by sleeping. */
 #include <errno.h>
 #include <fcntl.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,6 +268,7 @@ static void test_nul_bytes_are_plain_bytes(void)
 /* Written on the relay queue, read by the test after the relay closed. */
 struct observed {
     dispatch_semaphore_t ended;
+    dispatch_semaphore_t closed; /* NULL: on_closed must not be called */
     enum console_panic_stage stages[4];
     char reasons[4][CONSOLE_PANIC_REASON_CAP];
     atomic_int count;
@@ -287,6 +287,14 @@ static void on_panic(enum console_panic_stage stage, const char *reason,
     atomic_fetch_add(&observed->count, 1);
     if (stage == CONSOLE_PANIC_ENDED)
         dispatch_semaphore_signal(observed->ended);
+}
+
+static void on_closed(void *context)
+{
+    struct observed *observed = context;
+    if (!observed->closed)
+        abort();
+    dispatch_semaphore_signal(observed->closed);
 }
 
 struct fd_identity {
@@ -310,20 +318,6 @@ static int fd_still_open(struct fd_identity id)
     struct stat sb;
     return fstat(id.fd, &sb) == 0 && sb.st_dev == id.dev &&
            sb.st_ino == id.ino;
-}
-
-/* Waits until the relay has closed both descriptors (its end of input). */
-static void wait_relay_closed(struct fd_identity read_end,
-                              struct fd_identity log_end)
-{
-    struct timespec started, now;
-    clock_gettime(CLOCK_MONOTONIC, &started);
-    while (fd_still_open(read_end) || fd_still_open(log_end)) {
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        require(now.tv_sec - started.tv_sec < FAILURE_DEADLINE_SEC,
-                "the relay must close its descriptors at end of input");
-        sched_yield();
-    }
 }
 
 static void write_all(int fd, const void *bytes, size_t length)
@@ -376,16 +370,23 @@ static struct observed relay_stream(const char *log_path, int log_flags,
         fail("open log for the relay");
     struct fd_identity read_end = fd_identity(pipe_fds[0]);
     struct fd_identity log_end = fd_identity(log_fd);
-    struct observed observed = { .ended = dispatch_semaphore_create(0) };
-    require(console_relay_start(pipe_fds[0], log_fd, on_panic, &observed) ==
-                0,
+    struct observed observed = { .ended = dispatch_semaphore_create(0),
+                                 .closed = dispatch_semaphore_create(0) };
+    require(console_relay_start(pipe_fds[0], log_fd, "test", on_panic,
+                                on_closed, &observed) == 0,
             "the relay must start");
     for (size_t offset = 0; offset < length; offset += piece) {
         size_t n = length - offset < piece ? length - offset : piece;
         write_all(pipe_fds[1], stream + offset, n);
     }
     close(pipe_fds[1]);
-    wait_relay_closed(read_end, log_end);
+    require(dispatch_semaphore_wait(
+                observed.closed,
+                dispatch_time(DISPATCH_TIME_NOW, FAILURE_DEADLINE_SEC * NSEC_PER_SEC)) == 0,
+            "the relay must report its end");
+    require(!fd_still_open(read_end) && !fd_still_open(log_end),
+            "a relay that reported its end has closed both descriptors");
+    dispatch_release(observed.closed);
     dispatch_release(observed.ended);
     return observed;
 }
@@ -476,7 +477,8 @@ static void test_relay_start_failure_closes_both(const char *dir)
         fail("open log");
     struct fd_identity log_end = fd_identity(log_fd);
     struct observed observed = { 0 };
-    require(console_relay_start(-1, log_fd, on_panic, &observed) == -1,
+    require(console_relay_start(-1, log_fd, "test", on_panic, on_closed,
+                                &observed) == -1,
             "an invalid console descriptor must fail");
     require(!fd_still_open(log_end), "a failed start must close the serial log");
     require(unlink(log_path) == 0, "remove log");

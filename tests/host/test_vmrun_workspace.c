@@ -65,6 +65,12 @@ int fake_vz_vm_start(vz_vm *vm, char **err)
     return 0;
 }
 
+enum vz_state fake_vz_vm_state(vz_vm *vm)
+{
+    (void)vm;
+    return VZ_ST_RUNNING;
+}
+
 int fake_vz_vm_request_stop(vz_vm *vm, char **err)
 {
     (void)vm;

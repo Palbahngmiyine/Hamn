@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 /// `engineError` is a 5xx answer: the daemon was reached and failed, for
 /// example on a storage error. `dockerUnavailable` is everything that is not
 /// a classified Engine answer, in particular a daemon that cannot be reached.
-fn failure(error: bollard::errors::Error) -> Failure {
+pub(crate) fn failure(error: bollard::errors::Error) -> Failure {
     let code = match &error {
         bollard::errors::Error::DockerResponseServerError {
             status_code: 401, ..
@@ -30,7 +30,7 @@ fn failure(error: bollard::errors::Error) -> Failure {
     Failure::new(code, error)
 }
 
-fn mutation_failure(error: bollard::errors::Error) -> Failure {
+pub(crate) fn mutation_failure(error: bollard::errors::Error) -> Failure {
     if matches!(
         &error,
         bollard::errors::Error::DockerResponseServerError {
@@ -44,7 +44,7 @@ fn mutation_failure(error: bollard::errors::Error) -> Failure {
     }
 }
 
-fn confirmation_failure(error: bollard::errors::Error) -> Failure {
+pub(crate) fn confirmation_failure(error: bollard::errors::Error) -> Failure {
     Failure::new(
         "outcomeUnknown",
         format!("mutation accepted; final state could not be read: {error}"),
@@ -92,7 +92,7 @@ async fn confirmed(docker: &Docker, id: &str) -> Result<Value> {
 /// Windows, `tcp://`), or an absolute Unix socket path, which means
 /// `unix://` (`docker_context` passes its private socket that way). Every
 /// request has a 30-second deadline.
-fn connect(endpoint: &str) -> std::result::Result<Docker, bollard::errors::Error> {
+pub(crate) fn connect(endpoint: &str) -> std::result::Result<Docker, bollard::errors::Error> {
     let host = if endpoint.starts_with('/') {
         format!("unix://{endpoint}")
     } else {
@@ -124,22 +124,24 @@ fn classify(
     error: bollard::errors::Error,
     otherwise: fn(bollard::errors::Error) -> Failure,
 ) -> Failure {
-    let unreached = match &error {
+    match unreached(&error) {
+        Some(cause) if name_unreachable_endpoint => Failure::new(
+            "dockerUnreachable",
+            format!("cannot reach the Docker Engine at {endpoint}: {cause}"),
+        ),
+        _ => otherwise(error),
+    }
+}
+
+/// Why the Engine was not reached, so that the request was never sent; `None`
+/// for every other error (see `classify`).
+pub(crate) fn unreached(error: &bollard::errors::Error) -> Option<String> {
+    let unreached = match error {
         bollard::errors::Error::SocketNotFoundError(_) => true,
-        bollard::errors::Error::HyperLegacyError { err } => err.is_connect() && !timed_out(&error),
+        bollard::errors::Error::HyperLegacyError { err } => err.is_connect() && !timed_out(error),
         _ => false,
     };
-    if name_unreachable_endpoint && unreached {
-        Failure::new(
-            "dockerUnreachable",
-            format!(
-                "cannot reach the Docker Engine at {endpoint}: {}",
-                root_cause(&error)
-            ),
-        )
-    } else {
-        otherwise(error)
-    }
+    unreached.then(|| root_cause(error))
 }
 
 /// A client for `endpoint` (as `connect`) that has negotiated the API version

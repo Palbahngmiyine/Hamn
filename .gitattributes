@@ -1,3 +1,6 @@
 # Preserve upstream libyaml source verbatim; its historical whitespace is not
 # a Hamn formatting violation.
 vendor/libyaml/** -whitespace
+# Written by a test and compared byte for byte, also in a Windows checkout; a
+# line of it can end with a blank.
+control/service/policy/reference.txt -text -whitespace

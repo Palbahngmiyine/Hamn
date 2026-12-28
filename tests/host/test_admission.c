@@ -509,6 +509,15 @@ static struct admission_snapshot measured(const char *starting)
     return snapshot;
 }
 
+/* As vm start does it: under the limits of the environment. */
+static int admit(const char *profile, const struct admission_request *request,
+                 struct admission_lock *lock, char **refusal)
+{
+    struct admission_limits limits;
+    assert(admission_limits_read(&limits) == 0);
+    return admission_admit(profile, request, &limits, lock, refusal);
+}
+
 /* Which items a host change leaves unread. Under the default limits only
  * an always needed item refuses; under every limit, any item does. */
 static void unread_after(const char *name, void (*change)(void),
@@ -642,7 +651,7 @@ static void each_measurement_that_cannot_be_read_refuses(void)
     struct admission_request request = { .cpus = 1, .memory_mib = 1024 };
     struct admission_lock lock;
     char *refusal = NULL;
-    assert(admission_admit("work", &request, &lock, &refusal) ==
+    assert(admit("work", &request, &lock, &refusal) ==
            ADMISSION_REFUSED && refusal && lock.fd == -1);
     assert(strstr(log_last_error(),
                   "cannot measure the host's memory pressure"));
@@ -669,12 +678,12 @@ static void an_unread_item_no_enabled_limit_uses_is_reported_but_admitted(void)
     struct admission_request request = { .cpus = 1, .memory_mib = 1024 };
     struct admission_lock lock;
     char *refusal = NULL;
-    assert(admission_admit("work", &request, &lock, &refusal) == 0 &&
+    assert(admit("work", &request, &lock, &refusal) == 0 &&
            !refusal && lock.fd >= 0);
     admission_lock_release(&lock);
 
     assert(setenv("HAMN_ADMISSION_MEMORY_RESERVE_MIB", "4294967295", 1) == 0);
-    assert(admission_admit("work", &request, &lock, &refusal) ==
+    assert(admit("work", &request, &lock, &refusal) ==
            ADMISSION_REFUSED && refusal && lock.fd == -1);
     assert(!strstr(log_last_error(), "cannot measure"));
     cJSON *value = cJSON_Parse(refusal);
@@ -691,7 +700,7 @@ static void an_unread_item_no_enabled_limit_uses_is_reported_but_admitted(void)
 
     clear_limits();
     assert(setenv("HAMN_ADMISSION_MAX_LOAD_PER_CPU", "1", 1) == 0);
-    assert(admission_admit("work", &request, &lock, &refusal) ==
+    assert(admit("work", &request, &lock, &refusal) ==
            ADMISSION_REFUSED && refusal && lock.fd == -1);
     assert(strstr(log_last_error(),
                   "cannot measure the host's load average. "));
@@ -705,7 +714,7 @@ static void an_unread_item_no_enabled_limit_uses_is_reported_but_admitted(void)
 
     /* The sentence names only what refuses; the details list both. */
     host.pressure_fails = 1;
-    assert(admission_admit("work", &request, &lock, &refusal) ==
+    assert(admit("work", &request, &lock, &refusal) ==
            ADMISSION_REFUSED && refusal && lock.fd == -1);
     assert(strstr(log_last_error(),
                   "cannot measure the host's memory pressure. "));
@@ -798,7 +807,7 @@ static void a_running_profile_whose_configuration_cannot_be_read_refuses(void)
     struct admission_request request = { .cpus = 1, .memory_mib = 1024 };
     struct admission_lock lock;
     char *refusal = NULL;
-    assert(admission_admit("work", &request, &lock, &refusal) ==
+    assert(admit("work", &request, &lock, &refusal) ==
            ADMISSION_REFUSED);
     assert(strstr(log_last_error(), "running VMs' memory (cannot read the "
                                     "configuration of profile broken: ") &&
@@ -812,9 +821,42 @@ static void a_running_profile_whose_configuration_cannot_be_read_refuses(void)
 
     /* A stopped profile with a broken configuration is no VM to count. */
     vmrun_kill(&broken);
-    assert(admission_admit("work", &request, &lock, &refusal) == 0 &&
+    assert(admit("work", &request, &lock, &refusal) == 0 &&
            !refusal && lock.fd >= 0);
     admission_lock_release(&lock);
+}
+
+/* What a service's process does: the texts that vm start stored decide, not
+ * the environment, and a wrong one is refused as from the environment. */
+static void limits_come_from_stored_texts(void)
+{
+    begin("stored");
+    create("work", 1);
+    setenv("HAMN_ADMISSION_MEMORY_RESERVE_MIB", "wrong", 1);
+    setenv("HAMN_ADMISSION_MIN_BATTERY_PERCENT", "7", 1);
+    struct admission_settings settings = { .memory_pressure = "warn",
+                                           .max_load_per_cpu = "",
+                                           .min_battery_percent = "30" };
+    struct admission_limits limits;
+    assert(admission_limits_parse(&settings, &limits) == 0 &&
+           limits.memory_reserve_mib == 0 &&
+           limits.refused_pressure == ADMISSION_PRESSURE_WARN &&
+           isinf(limits.max_load_per_cpu) && limits.min_battery_percent == 30);
+    settings.max_load_per_cpu = "-1";
+    log_clear_error();
+    assert(admission_limits_parse(&settings, &limits) == -1 &&
+           strstr(log_last_error(), "HAMN_ADMISSION_MAX_LOAD_PER_CPU"));
+
+    settings = (struct admission_settings){ .memory_reserve_mib =
+                                                "4294967295" };
+    assert(admission_limits_parse(&settings, &limits) == 0);
+    struct admission_request request = { .cpus = 1, .memory_mib = 1024 };
+    struct admission_lock lock;
+    char *refusal = NULL;
+    assert(admission_admit("work", &request, &limits, &lock, &refusal) ==
+               ADMISSION_REFUSED && lock.fd == -1 &&
+           strstr(refusal, "\"memoryReserveMiB\":4294967295"));
+    cJSON_free(refusal);
 }
 
 static void limits_come_from_the_environment(void)
@@ -926,7 +968,7 @@ static struct contender contend(const char *profile, int go)
         struct admission_request request = { .cpus = 2, .memory_mib = 4096 };
         struct admission_lock lock;
         char *refusal = NULL;
-        int rc = admission_admit(profile, &request, &lock, &refusal);
+        int rc = admit(profile, &request, &lock, &refusal);
         dprintf(result[1], "%d\n%s", rc, refusal ? refusal : "");
         close(result[1]);
         if (rc == 0 && go >= 0) {
@@ -1083,6 +1125,7 @@ int main(void)
     a_vm_that_cannot_be_verified_counts_as_running();
     a_running_profile_whose_configuration_cannot_be_read_refuses();
     limits_come_from_the_environment();
+    limits_come_from_stored_texts();
     two_concurrent_starts_cannot_pass_on_the_same_headroom();
     a_cancelled_wait_ends();
     the_admission_lock_is_no_profile_lifecycle_lock();

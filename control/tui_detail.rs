@@ -111,7 +111,7 @@ fn value_style(value: &str) -> Style {
         Some(level) => theme::level(level),
         None if matches!(
             word,
-            "stopped" | "exited" | "not created" | "Succeeded" | "Completed"
+            "stopped" | "asleep" | "exited" | "not created" | "Succeeded" | "Completed"
         ) =>
         {
             theme::tone(Tone::Done)

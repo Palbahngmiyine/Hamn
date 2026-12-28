@@ -1,0 +1,1039 @@
+# Written by a test: see control/service/policy/tests/reference.rs.
+
+[cases]
+full => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "default"\x0a  build:\x0a    context: "/srv/web"\x0a    dockerfile: "/srv/web/Dockerfile"\x0a    args:\x0a      "MODE": "fast"\x0a    secrets:\x0a      - "npm_auth"\x0acommand:\x0a  - "node"\x0a  - "server.js"\x0aargs:\x0a  - "--flag"\x0a  - ""\x0aport: 8080\x0alisten: "127.0.0.1:18080"\x0aprotocol: http\x0aidleSeconds: 300\x0acpus: 2\x0amemoryMiB: 512\x0arootGiB: 4\x0adata:\x0a  mountPoint: "/data"\x0a  sizeGiB: 10\x0aconnects:\x0a  - "db"\x0a  - "queue"\x0aenv:\x0a  "EMPTY": ""\x0a  "LEVEL": "info"\x0a  "PORT": "80"\x0asecretEnv:\x0a  - "DB_PASSWORD"\x0a  - "API_KEY"\x0aatLogin: true\x0astored:\x0a  imageId: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"\x0a  rootDisk: "root-7.img"\x0a  secrets:\x0a    "API_KEY": "s\xc3\xa9 \\u0007\\""\x0a    "DB_PASSWORD": "s\xc3\xa9 \\u0007\\""\x0a
+    json: {"name":"web","image":{"profile":"default","build":{"context":"/srv/web","dockerfile":"/srv/web/Dockerfile","args":{"MODE":"fast"},"secrets":["npm_auth"]}},"port":8080,"listen":"127.0.0.1:18080","protocol":"http","idleSeconds":300,"cpus":2,"memoryMiB":512,"rootGiB":4,"data":{"mountPoint":"/data","sizeGiB":10},"connects":["db","queue"],"env":["EMPTY","LEVEL","PORT"],"secretEnv":["DB_PASSWORD","API_KEY"],"atLogin":true}
+small => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "default"\x0a  reference: "postgres:17"\x0aport: 5432\x0alisten: "[::1]:65535"\x0aprotocol: tcp\x0acpus: 1\x0amemoryMiB: 512\x0arootGiB: 2\x0aatLogin: false\x0astored:\x0a  imageId: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"\x0a  rootDisk: "root-7.img"\x0a
+    json: {"name":"db","image":{"profile":"default","reference":"postgres:17"},"port":5432,"listen":"[::1]:65535","protocol":"tcp","cpus":1,"memoryMiB":512,"rootGiB":2,"atLogin":false}
+stored => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "default"\x0a  build:\x0a    context: "/srv/web"\x0a    dockerfile: "/srv/web/Dockerfile"\x0a    args:\x0a      "MODE": "fast"\x0acommand:\x0a  - "node"\x0aport: 8080\x0alisten: "127.0.0.1:18080"\x0aprotocol: http\x0acpus: 2\x0amemoryMiB: 512\x0arootGiB: 4\x0adata:\x0a  mountPoint: "/data"\x0a  sizeGiB: 10\x0aconnects:\x0a  - "db"\x0aenv:\x0a  "LEVEL": "info"\x0asecretEnv:\x0a  - "API_KEY"\x0aatLogin: false\x0astored:\x0a  imageId: "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"\x0a  rootDisk: "root-0a.img"\x0a  secrets:\x0a    "API_KEY": "v\\u0007"\x0a
+    json: {"name":"web","image":{"profile":"default","build":{"context":"/srv/web","dockerfile":"/srv/web/Dockerfile","args":{"MODE":"fast"}}},"port":8080,"listen":"127.0.0.1:18080","protocol":"http","cpus":2,"memoryMiB":512,"rootGiB":4,"data":{"mountPoint":"/data","sizeGiB":10},"connects":["db"],"env":["LEVEL"],"secretEnv":["API_KEY"],"atLogin":false}
+without image => invalid: spec.image is required
+without command => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 680 bytes, sha256 b547e580b2cdbb99
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+without args => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 690 bytes, sha256 cf0603c66f98fb50
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+without port => invalid: spec.port is required
+without listen => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 690 bytes, sha256 56184291a92fd9c4
+    json: {"name":"web","image":{"profile":"defaul... 394 bytes, sha256 fa5d05744f9cd5ab
+without protocol => invalid: spec.protocol is required with listen: http or tcp
+without idleSeconds => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 699 bytes, sha256 7e8e1a54c5761257
+    json: {"name":"web","image":{"profile":"defaul... 403 bytes, sha256 e12768a654402122
+without cpus => invalid: spec.cpus is required
+without memoryMiB => invalid: spec.memoryMiB is required
+without rootGiB => invalid: spec.rootGiB is required
+without data => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 674 bytes, sha256 75080ed18b1cdbab
+    json: {"name":"web","image":{"profile":"defaul... 378 bytes, sha256 3b8a72d6bc58da3a
+without connects => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 aff8ffc937c1b2d4
+    json: {"name":"web","image":{"profile":"defaul... 395 bytes, sha256 50f97b3316ddc424
+without env => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 664 bytes, sha256 7bdc88ee0aa57cc5
+    json: {"name":"web","image":{"profile":"defaul... 390 bytes, sha256 1f995ca3759ec69c
+without secretEnv => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 598 bytes, sha256 d44324a48edc5289
+    json: {"name":"web","image":{"profile":"defaul... 383 bytes, sha256 98eebc6f0697842e
+without atLogin => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 717 bytes, sha256 3c31c47973de2dda
+    json: {"name":"web","image":{"profile":"defaul... 422 bytes, sha256 869b795f28046407
+without listen and protocol => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 675 bytes, sha256 ccd91838589a210a
+    json: {"name":"web","image":{"profile":"defaul... 376 bytes, sha256 0c4620e54a9fa4f8
+image: {reference: nginx} => invalid: spec.image.profile is required
+image: {profile: default, build: {dockerfile: x}} => invalid: spec.image.build.context is required
+image: {profile: default} => invalid: spec.image must have exactly one of build and reference
+image: {profile: default, reference: x, build: {context: a}} => invalid: spec.image must have exactly one of build and reference
+data: {sizeGiB: 1} => invalid: spec.data.mountPoint is required
+data: {mountPoint: /data} => invalid: spec.data.sizeGiB is required
+image: word => invalid: spec.image must be a mapping (line 6)
+image: 20 => invalid: spec.image must be a mapping (line 6)
+image: true => invalid: spec.image must be a mapping (line 6)
+image: [word] => invalid: spec.image must be a mapping (line 6)
+image: {word: x} => invalid: unknown key spec.image.word (line 6)
+image: => invalid: spec.image must be a mapping (line 6)
+command: word => invalid: spec.command must be a list (line 13)
+command: 20 => invalid: spec.command must be a list (line 13)
+command: true => invalid: spec.command must be a list (line 13)
+command: [word] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 700 bytes, sha256 41e9c4ce8edf2132
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+command: {word: x} => invalid: spec.command must be a list (line 13)
+command: => invalid: spec.command must be a list (line 13)
+args: word => invalid: spec.args must be a list (line 14)
+args: 20 => invalid: spec.args must be a list (line 14)
+args: true => invalid: spec.args must be a list (line 14)
+args: [word] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 707 bytes, sha256 acf93885a0091769
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+args: {word: x} => invalid: spec.args must be a list (line 14)
+args: => invalid: spec.args must be a list (line 14)
+port: word => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+port: 20 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 714 bytes, sha256 4d11a7125e2844dc
+    json: {"name":"web","image":{"profile":"defaul... 419 bytes, sha256 182a53271f195f52
+port: true => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+port: [word] => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+port: {word: x} => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+port: => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+listen: word => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 20 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: true => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: [word] => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: {word: x} => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+protocol: word => invalid: spec.protocol must be http or tcp (line 17)
+protocol: 20 => invalid: spec.protocol must be http or tcp (line 17)
+protocol: true => invalid: spec.protocol must be http or tcp (line 17)
+protocol: [word] => invalid: spec.protocol must be http or tcp (line 17)
+protocol: {word: x} => invalid: spec.protocol must be http or tcp (line 17)
+protocol: => invalid: spec.protocol must be http or tcp (line 17)
+idleSeconds: word => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+idleSeconds: 20 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 715 bytes, sha256 113faba1741d7e9e
+    json: {"name":"web","image":{"profile":"defaul... 420 bytes, sha256 fb5fe96321ece051
+idleSeconds: true => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+idleSeconds: [word] => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+idleSeconds: {word: x} => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+idleSeconds: => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+cpus: word => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 20 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 717 bytes, sha256 f9736d18c899cd29
+    json: {"name":"web","image":{"profile":"defaul... 422 bytes, sha256 a65d9fe0f760a613
+cpus: true => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: [word] => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: {word: x} => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+memoryMiB: word => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: 20 => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: true => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: [word] => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: {word: x} => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+rootGiB: word => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+rootGiB: 20 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 717 bytes, sha256 835a8ec69ad01dd0
+    json: {"name":"web","image":{"profile":"defaul... 422 bytes, sha256 4d42b2ccfa73fba1
+rootGiB: true => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+rootGiB: [word] => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+rootGiB: {word: x} => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+rootGiB: => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+data: word => invalid: spec.data must be a mapping (line 22)
+data: 20 => invalid: spec.data must be a mapping (line 22)
+data: true => invalid: spec.data must be a mapping (line 22)
+data: [word] => invalid: spec.data must be a mapping (line 22)
+data: {word: x} => invalid: unknown key spec.data.word (line 22)
+data: => invalid: spec.data must be a mapping (line 22)
+connects: word => invalid: spec.connects must be a list (line 23)
+connects: 20 => invalid: spec.connects must be a list (line 23)
+connects: true => invalid: spec.connects must be a list (line 23)
+connects: [word] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 706 bytes, sha256 1e99996e44b32b14
+    json: {"name":"web","image":{"profile":"defaul... 415 bytes, sha256 2b44fbf6ee95f3a1
+connects: {word: x} => invalid: spec.connects must be a list (line 23)
+connects: => invalid: spec.connects must be a list (line 23)
+env: word => invalid: spec.env must be a mapping of names to values (line 24)
+env: 20 => invalid: spec.env must be a mapping of names to values (line 24)
+env: true => invalid: spec.env must be a mapping of names to values (line 24)
+env: [word] => invalid: spec.env must be a mapping of names to values (line 24)
+env: {word: x} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 683 bytes, sha256 a4ef1e325c0278a2
+    json: {"name":"web","image":{"profile":"defaul... 405 bytes, sha256 c8cec4777bdbf925
+env: => invalid: spec.env must be a mapping of names to values (line 24)
+secretEnv: word => invalid: spec.secretEnv must be a list (line 25)
+secretEnv: 20 => invalid: spec.secretEnv must be a list (line 25)
+secretEnv: true => invalid: spec.secretEnv must be a list (line 25)
+secretEnv: [word] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 658 bytes, sha256 952b7f7bf66f3f94
+    json: {"name":"web","image":{"profile":"defaul... 404 bytes, sha256 4314fbc6379d87fc
+secretEnv: {word: x} => invalid: spec.secretEnv must be a list (line 25)
+secretEnv: => invalid: spec.secretEnv must be a list (line 25)
+atLogin: word => invalid: spec.atLogin must be true or false (line 26)
+atLogin: 20 => invalid: spec.atLogin must be true or false (line 26)
+atLogin: true => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+atLogin: [word] => invalid: spec.atLogin must be true or false (line 26)
+atLogin: {word: x} => invalid: spec.atLogin must be true or false (line 26)
+atLogin: => invalid: spec.atLogin must be true or false (line 26)
+image: {profile: [a], reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: default, reference: [x]} => invalid: spec.image.reference is not a valid value (line 6)
+image: {profile: default, build: web} => invalid: spec.image.build must be a mapping (line 6)
+image: {profile: default, build: {context: [a]}} => invalid: spec.image.build.context is not a valid value (line 6)
+image: {profile: default, build: {context: a, dockerfile: {}}} => invalid: spec.image.build.dockerfile is not a valid value (line 6)
+image: {profile: default, build: {context: a, args: [A]}} => invalid: spec.image.build.args must be a mapping of names to values (line 6)
+image: {profile: default, build: {context: a, args: {A: [b]}}} => invalid: spec.image.build.args.A must be text of at most 4096 bytes (line 6)
+image: {profile: default, build: {context: a, secrets: A}} => invalid: spec.image.build.secrets must be a list (line 6)
+data: {mountPoint: [/data], sizeGiB: 1} => invalid: spec.data.mountPoint is not a valid value (line 22)
+data: {mountPoint: /data, sizeGiB: x} => invalid: spec.data.sizeGiB must be a whole number from 1 to 1024 (line 22)
+command: [[a]] => invalid: spec.command[0] must be text of at most 16384 bytes (line 13)
+args: [a, {b: c}] => invalid: spec.args[1] must be text of at most 16384 bytes (line 14)
+env: {A: {b: c}} => invalid: spec.env.A must be text of at most 16384 bytes (line 24)
+env: {[a]: b} => invalid: spec.env has an entry whose name is not a valid one (line 24)
+connects: [db, [a]] => invalid: spec.connects[1] must be a name of at most 63 bytes (line 23)
+secretEnv: [{a: b}] => invalid: spec.secretEnv[0] must be a name of at most 128 bytes (line 25)
+port: "8080" => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+atLogin: "true" => invalid: spec.atLogin must be true or false (line 26)
+atLogin: yes => invalid: spec.atLogin must be true or false (line 26)
+atLogin: false => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 717 bytes, sha256 3c31c47973de2dda
+    json: {"name":"web","image":{"profile":"defaul... 422 bytes, sha256 869b795f28046407
+cpus: 2.0 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: +2 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 02 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 0x2 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: -2 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 18446744073709551618 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 4294967297 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 9999999999 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 10000000000 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+protocol: HTTP => invalid: spec.protocol must be http or tcp (line 17)
+protocol: udp => invalid: spec.protocol must be http or tcp (line 17)
+protocol: tcp => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 715 bytes, sha256 e14278efa83c81c9
+    json: {"name":"web","image":{"profile":"defaul... 420 bytes, sha256 c0c85933e4601056
+port: 0 => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+port: 1 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 713 bytes, sha256 c5f4e21ce539cb21
+    json: {"name":"web","image":{"profile":"defaul... 418 bytes, sha256 01e0851f80445e76
+port: 65535 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 717 bytes, sha256 b35dcd5190f9ae90
+    json: {"name":"web","image":{"profile":"defaul... 422 bytes, sha256 0f483f89b0e540e7
+port: 65536 => invalid: spec.port must be a whole number from 1 to 65535 (line 15)
+idleSeconds: 0 => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+idleSeconds: 9 => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+idleSeconds: 10 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 715 bytes, sha256 18cdb15727b525e5
+    json: {"name":"web","image":{"profile":"defaul... 420 bytes, sha256 8aa67a734ffc0487
+idleSeconds: 31536000 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 721 bytes, sha256 32f5445d9dded12b
+    json: {"name":"web","image":{"profile":"defaul... 426 bytes, sha256 4476865d1d1e7f51
+idleSeconds: 31536001 => invalid: spec.idleSeconds must be a whole number from 10 to 31536000 (line 18)
+cpus: 0 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+cpus: 1 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 68cc0d4ff2c685b7
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 190c353dc9519f95
+cpus: 256 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 718 bytes, sha256 a952801b5195202f
+    json: {"name":"web","image":{"profile":"defaul... 423 bytes, sha256 9a7d8d7c54dc3422
+cpus: 257 => invalid: spec.cpus must be a whole number from 1 to 256 (line 19)
+memoryMiB: 0 => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: 127 => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+memoryMiB: 128 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 4515e812035f206f
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 997066c0f2a952f4
+memoryMiB: 1048576 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 720 bytes, sha256 ab0555ec1f5dceaa
+    json: {"name":"web","image":{"profile":"defaul... 425 bytes, sha256 e97625e507e22904
+memoryMiB: 1048577 => invalid: spec.memoryMiB must be a whole number from 128 to 1048576 (line 20)
+rootGiB: 0 => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+rootGiB: 1 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 61dcc826328d0480
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 45b058e2570e9203
+rootGiB: 1024 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 719 bytes, sha256 1a1bf50c2bcd3376
+    json: {"name":"web","image":{"profile":"defaul... 424 bytes, sha256 535290f304fcbd2f
+rootGiB: 1025 => invalid: spec.rootGiB must be a whole number from 1 to 1024 (line 21)
+data: {mountPoint: /data, sizeGiB: 0} => invalid: spec.data.sizeGiB must be a whole number from 1 to 1024 (line 22)
+data: {mountPoint: /data, sizeGiB: 1} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 715 bytes, sha256 630f73fd2cd4d2e8
+    json: {"name":"web","image":{"profile":"defaul... 420 bytes, sha256 ebc826a547950576
+data: {mountPoint: /data, sizeGiB: 1024} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 718 bytes, sha256 926bb844ed37245f
+    json: {"name":"web","image":{"profile":"defaul... 423 bytes, sha256 3dd2f4e28daeee61
+data: {mountPoint: /data, sizeGiB: 1025} => invalid: spec.data.sizeGiB must be a whole number from 1 to 1024 (line 22)
+command: 256 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 3395 bytes, sha256 65d8d23ff8c384d4
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+command: 257 entries => invalid: spec.command holds at most 256 entries (line 14)
+args: 256 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 3402 bytes, sha256 e1fc23b49cf85473
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+args: 257 entries => invalid: spec.args holds at most 256 entries (line 15)
+connects: 32 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 1005 bytes, sha256 762e6019e35e1e4d
+    json: {"name":"web","image":{"profile":"defaul... 590 bytes, sha256 49df3f8590f0f102
+connects: 33 entries => invalid: spec.connects holds at most 32 entries (line 24)
+secretEnv: 64 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 2904 bytes, sha256 323634347499d34c
+    json: {"name":"web","image":{"profile":"defaul... 771 bytes, sha256 03c785846ed84126
+secretEnv: 65 entries => invalid: spec.secretEnv holds at most 64 entries (line 26)
+env: 256 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 4143 bytes, sha256 a081dfcb61d40ef5
+    json: {"name":"web","image":{"profile":"defaul... 2080 bytes, sha256 4825232db7657df4
+env: 257 entries => invalid: spec.env holds at most 256 entries (line 25)
+image.build.args: 64 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 1741 bytes, sha256 e225cfa83e5f76a2
+    json: {"name":"web","image":{"profile":"defaul... 1014 bytes, sha256 b05dc49af16423cf
+image.build.secrets: 64 entries => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 1552 bytes, sha256 bb27eb38b1f21902
+    json: {"name":"web","image":{"profile":"defaul... 761 bytes, sha256 ca5c3a28aff849e0
+image.build.args: 65 entries => invalid: spec.image.build.args holds at most 64 entries (line 6)
+image.build.secrets: 65 entries => invalid: spec.image.build.secrets holds at most 64 entries (line 6)
+command[0]: 0 letters => invalid: spec.command[0] must not be empty
+command[0]: 16384 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 17080 bytes, sha256 3092e855b0ccee31
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+command[0]: 16385 letters => invalid: spec.command[0] must be text of at most 16384 bytes (line 13)
+args[0]: 0 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 703 bytes, sha256 fdd27953bc158096
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+args[0]: 16384 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 17087 bytes, sha256 3b65bc45c97e4c62
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+args[0]: 16385 letters => invalid: spec.args[0] must be text of at most 16384 bytes (line 14)
+env.A: 0 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 679 bytes, sha256 1c0cef47dd326eee
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 60ec3f96a304c0db
+env.A: 16384 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 17063 bytes, sha256 bba4e4c83b94b90c
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 60ec3f96a304c0db
+env.A: 16385 letters => invalid: spec.env.A must be text of at most 16384 bytes (line 24)
+a name in env: 0 letters => invalid: did not find expected node content at line 24
+a name in env: 128 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 807 bytes, sha256 056e300a10c51ac1
+    json: {"name":"web","image":{"profile":"defaul... 529 bytes, sha256 6ca54199b99f665b
+a name in env: 129 letters => invalid: spec.env has an entry whose name is not a valid one (line 24)
+secretEnv[0]: 0 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 598 bytes, sha256 d44324a48edc5289
+    json: {"name":"web","image":{"profile":"defaul... 383 bytes, sha256 98eebc6f0697842e
+secretEnv[0]: 128 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 906 bytes, sha256 9667d3ea94b172e8
+    json: {"name":"web","image":{"profile":"defaul... 528 bytes, sha256 aec33b93a632e516
+secretEnv[0]: 129 letters => invalid: spec.secretEnv[0] must be a name of at most 128 bytes (line 25)
+connects[0]: 0 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 aff8ffc937c1b2d4
+    json: {"name":"web","image":{"profile":"defaul... 395 bytes, sha256 50f97b3316ddc424
+connects[0]: 63 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 765 bytes, sha256 d57c13a3b139af75
+    json: {"name":"web","image":{"profile":"defaul... 474 bytes, sha256 4ae5181fd81a3616
+connects[0]: 64 letters => invalid: spec.connects[0] must be a name of at most 63 bytes (line 23)
+image.reference: 0 letters => invalid: spec.image.reference is not a valid value (line 6)
+image.reference: 512 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 1110 bytes, sha256 738c7fa66a54f0a2
+    json: {"name":"web","image":{"profile":"defaul... 836 bytes, sha256 f7558d83dee4eb0a
+image.reference: 513 letters => invalid: spec.image.reference is not a valid value (line 6)
+image.profile: 0 letters => invalid: spec.image.profile is not a valid value (line 6)
+image.profile: 63 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "a... 655 bytes, sha256 714073ece2aa1c15
+    json: {"name":"web","image":{"profile":"aaaaaa... 381 bytes, sha256 0a981b3bc38f6808
+image.profile: 64 letters => invalid: spec.image.profile is not a valid value (line 6)
+image.build.context: 0 letters => invalid: spec.image.build.context is not a valid value (line 6)
+image.build.context: 1023 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 653 bytes, sha256 b75b0d81a3ddc577
+    json: {"name":"web","image":{"profile":"defaul... 375 bytes, sha256 a1cae96c37de2f27
+image.build.context: 1024 letters => invalid: spec.image.build.context is not a valid value (line 6)
+image.build.dockerfile: 0 letters => invalid: spec.image.build.dockerfile is not a valid value (line 6)
+image.build.dockerfile: 1023 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 653 bytes, sha256 b75b0d81a3ddc577
+    json: {"name":"web","image":{"profile":"defaul... 375 bytes, sha256 a1cae96c37de2f27
+image.build.dockerfile: 1024 letters => invalid: spec.image.build.dockerfile is not a valid value (line 6)
+data.mountPoint behind a slash: 0 letters => invalid: spec.data.mountPoint is not a valid value (line 22)
+data.mountPoint behind a slash: 1022 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 1733 bytes, sha256 b09bb327dce8dc6b
+    json: {"name":"web","image":{"profile":"defaul... 1438 bytes, sha256 da573c155a8d0684
+data.mountPoint behind a slash: 1023 letters => invalid: spec.data.mountPoint is not a valid value (line 22)
+a file of 65536 bytes => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+a file of 65537 bytes => invalid: a definition holds at most 65536 bytes
+listen: 127.0.0.1:1 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 712 bytes, sha256 fc42037f020ad0c1
+    json: {"name":"web","image":{"profile":"defaul... 417 bytes, sha256 51da417edebf8832
+listen: 127.0.0.1:65535 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 903c8b50f36dedd0
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 46b20c92229fcda5
+listen: "[::1]:8080" => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 711 bytes, sha256 670d34d02e20a3d4
+    json: {"name":"web","image":{"profile":"defaul... 416 bytes, sha256 db142098ff88be22
+listen: 0.0.0.0:80 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "[::]:80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "*:80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: localhost:80 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: ":80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 192.168.0.2:80 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 127.0.0.2:80 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 127.1:80 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 127.0.0.1 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 8080 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 127.0.0.1:0 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 127.0.0.1:65536 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>, with a port from 1 to 65535
+listen: 127.0.0.1:080 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: 127.0.0.1:99999 => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>, with a port from 1 to 65535
+listen: "127.0.0.1: 80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "127.0.0.1:80 " => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "127.0.0.1:80\\n" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "::1:80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "[::1%lo0]:80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "[0:0:0:0:0:0:0:1]:80" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+listen: "127.0.0.1:80\\0" => invalid: spec.listen must be 127.0.0.1:<port> or [::1]:<port>: only programs on this Mac may connect (line 16)
+connects: [localhost] => invalid: spec.connects: localhost always means the VM itself
+connects: [LocalHost] => invalid: spec.connects: LocalHost always means the VM itself
+connects: [ip6-localhost] => invalid: spec.connects: ip6-localhost always means the VM itself
+connects: [IP6-Loopback] => invalid: spec.connects: IP6-Loopback always means the VM itself
+connects: ["1"] => invalid: spec.connects: 1 reads as a network address
+connects: ["0123"] => invalid: spec.connects: 0123 reads as a network address
+connects: ["0x7f"] => invalid: spec.connects: 0x7f reads as a network address
+connects: ["0X"] => invalid: spec.connects: 0X reads as a network address
+connects: [web] => invalid: spec.connects: web is the service itself
+connects: [WEB] => invalid: spec.connects: WEB is the service itself
+connects: [db, queue, db] => invalid: spec.connects: db is there twice
+connects: [db, DB] => invalid: spec.connects: DB is there twice
+connects: ["a.b"] => invalid: spec.connects[0] must be a name of at most 63 bytes (line 23)
+connects: ["a b"] => invalid: spec.connects[0] must be a name of at most 63 bytes (line 23)
+connects: [""] => invalid: spec.connects[0] must be a name of at most 63 bytes (line 23)
+connects: ["../x"] => invalid: spec.connects[0] must be a name of at most 63 bytes (line 23)
+connects: ["db\\n"] => invalid: spec.connects[0] must be a name of at most 63 bytes (line 23)
+connects: [cache] => invalid: spec.connects: cache is not a valid service name
+connects: [Cache] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 707 bytes, sha256 84af2a49de2d2f7f
+    json: {"name":"web","image":{"profile":"defaul... 416 bytes, sha256 7b3f7661e2f69fae
+connects: [0xdb-1, 1a, a1, 0xg, _] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 744 bytes, sha256 1e4b4a34941a28ac
+    json: {"name":"web","image":{"profile":"defaul... 437 bytes, sha256 608a02ee123d8f64
+connects: [] => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 aff8ffc937c1b2d4
+    json: {"name":"web","image":{"profile":"defaul... 395 bytes, sha256 50f97b3316ddc424
+secretEnv: [DB=x] => invalid: spec.secretEnv[0] must be a name of at most 128 bytes (line 25)
+secretEnv: [OK, secret-value] => invalid: spec.secretEnv[1] must be a name of at most 128 bytes (line 25)
+secretEnv: [1A] => invalid: spec.secretEnv[0] must be a name of at most 128 bytes (line 25)
+secretEnv: [A.B] => invalid: spec.secretEnv[0] must be a name of at most 128 bytes (line 25)
+secretEnv: [A, B, A] => invalid: spec.secretEnv: A is there twice
+env: {"A=b": x} => invalid: spec.env has an entry whose name is not a valid one (line 24)
+env: {"": x} => invalid: spec.env has an entry whose name is not a valid one (line 24)
+env: {A: x, B: y, A: z} => invalid: spec.env.A is there twice (line 24)
+env: {A: "x\\0y"} => invalid: spec.env.A must be text of at most 16384 bytes (line 24)
+env: {discovery.type: single-node, _a-b: x} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 717 bytes, sha256 777bd4c3a37840bc
+    json: {"name":"web","image":{"profile":"defaul... 422 bytes, sha256 7054d54d55be8328
+env: {API_KEY: x} => invalid: spec.API_KEY is in both env and secretEnv
+command: ["", a] => invalid: spec.command[0] must not be empty
+image: {profile: default, build: {context: a, secrets: [tok=x]}} => invalid: spec.image.build.secrets[0] must be a name of at most 128 bytes (line 6)
+image: {profile: default, build: {context: a, secrets: [a, a]}} => invalid: spec.image.build.secrets: a is there twice
+image: {profile: default, build: {context: a, args: {A-B: x}}} => invalid: spec.image.build.args has an entry whose name is not a valid one (line 6)
+image: {profile: default, build: {context: ""}} => invalid: spec.image.build.context is not a valid value (line 6)
+image: {profile: a/b, reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: cache, reference: x} => invalid: spec.image.profile is not a valid profile name
+image: {profile: Ubuntu-24.04, reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: ".", reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: .., reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: ..., reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: "a\\n", reference: x} => invalid: spec.image.profile is not a valid value (line 6)
+image: {profile: default, reference: "localhost:5000/a/b:1.2@sha256:00"} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 630 bytes, sha256 95f4d8e26ae1a8a0
+    json: {"name":"web","image":{"profile":"defaul... 356 bytes, sha256 75c7917a1e26326b
+image: {profile: default, reference: --privileged} => invalid: spec.image.reference is not a valid value (line 6)
+image: {profile: default, reference: "a b"} => invalid: spec.image.reference is not a valid value (line 6)
+data: {mountPoint: /, sizeGiB: 1} => invalid: spec.data.mountPoint is not a valid value (line 22)
+data: {mountPoint: data, sizeGiB: 1} => invalid: spec.data.mountPoint is not a valid value (line 22)
+data: {mountPoint: /data/, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /a//b, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /a/../b, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /a/., sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /dev, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /dev/shm, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /proc, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /sys/fs, sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: "/a\\nb", sizeGiB: 1} => invalid: spec.data.mountPoint must be a normalized absolute path other than /, and not in /dev, /proc or /sys
+data: {mountPoint: /devices, sizeGiB: 1} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 718 bytes, sha256 2c0388f723199ec8
+    json: {"name":"web","image":{"profile":"defaul... 423 bytes, sha256 2e10411466fb8fd1
+data: {mountPoint: 'C:\\data', sizeGiB: 1} => invalid: spec.data.mountPoint is not a valid value (line 22)
+docker: true => invalid: spec.docker is a setting of a Docker VM and cannot be used in a service (line 27)
+mounts: true => invalid: spec.mounts is a setting of a Docker VM and cannot be used in a service (line 27)
+mountHome: true => invalid: spec.mountHome is a setting of a Docker VM and cannot be used in a service (line 27)
+homeReadOnly: true => invalid: spec.homeReadOnly is a setting of a Docker VM and cannot be used in a service (line 27)
+mountInotify: true => invalid: spec.mountInotify is a setting of a Docker VM and cannot be used in a service (line 27)
+sshAgent: true => invalid: spec.sshAgent is a setting of a Docker VM and cannot be used in a service (line 27)
+provision: true => invalid: spec.provision is a setting of a Docker VM and cannot be used in a service (line 27)
+diskGiB: true => invalid: spec.diskGiB is a setting of a Docker VM and cannot be used in a service (line 27)
+rosetta: true => invalid: spec.rosetta is a setting of a Docker VM and cannot be used in a service (line 27)
+nestedVirtualization: true => invalid: spec.nestedVirtualization is a setting of a Docker VM and cannot be used in a service (line 27)
+stored: {imageId: x} => invalid: unknown key spec.stored (line 27)
+Port: 1 => invalid: unknown key spec.Port (line 27)
+image.profile: a => invalid: unknown key spec.image.profile (line 27)
+? [a]\x0a  : a => invalid: spec has a key that is not a short text (line 27)
+TOKEN=x: x => invalid: spec has a key that is not a valid name (line 27)
+TOKEN x: x => invalid: spec has a key that is not a valid name (line 27)
+image: {profile: default, TOKEN=x} => invalid: spec.image has a key that is not a valid name (line 6)
+image: {profile: default, build: {context: a, TOKEN=x}} => invalid: spec.image.build has a key that is not a valid name (line 6)
+data: {TOKEN=x} => invalid: spec.data has a key that is not a valid name (line 22)
+data: {"": 1} => invalid: spec.data has a key that is not a valid name (line 22)
+image: {profile: default, reference: x, tag: y} => invalid: unknown key spec.image.tag (line 6)
+data: {mountPoint: /d, sizeGiB: 1, port: 1} => invalid: unknown key spec.data.port (line 22)
+data: {mountPoint: /d, sizeGiB: 1, sizeGiB: 2} => invalid: spec.data.sizeGiB is there twice (line 22)
+image twice => invalid: spec.image is there twice (line 27)
+command twice => invalid: spec.command is there twice (line 27)
+args twice => invalid: spec.args is there twice (line 27)
+port twice => invalid: spec.port is there twice (line 27)
+listen twice => invalid: spec.listen is there twice (line 27)
+protocol twice => invalid: spec.protocol is there twice (line 27)
+idleSeconds twice => invalid: spec.idleSeconds is there twice (line 27)
+cpus twice => invalid: spec.cpus is there twice (line 27)
+memoryMiB twice => invalid: spec.memoryMiB is there twice (line 27)
+rootGiB twice => invalid: spec.rootGiB is there twice (line 27)
+data twice => invalid: spec.data is there twice (line 27)
+connects twice => invalid: spec.connects is there twice (line 27)
+env twice => invalid: spec.env is there twice (line 27)
+secretEnv twice => invalid: spec.secretEnv is there twice (line 27)
+atLogin twice => invalid: spec.atLogin is there twice (line 27)
+short form => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "a... 228 bytes, sha256 a1cc3369057c2c66
+    json: {"name":"web","image":{"profile":"a","reference":"b"},"port":1,"cpus":1,"memoryMiB":128,"rootGiB":1,"atLogin":false}
+the keys in another order => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "a... 228 bytes, sha256 a1cc3369057c2c66
+    json: {"name":"web","image":{"profile":"a","reference":"b"},"port":1,"cpus":1,"memoryMiB":128,"rootGiB":1,"atLogin":false}
+without spec => invalid: spec is required
+without apiVersion => invalid: apiVersion must be hamn/v1
+without kind => invalid: kind must be Service
+without metadata => invalid: metadata.name is required
+apiVersion hamn/v2 => invalid: apiVersion must be hamn/v1
+kind Profile => invalid: kind must be Service
+metadata {} => invalid: metadata.name is required
+metadata web => invalid: metadata must be a mapping (line 3)
+metadata {name: a/b} => invalid: metadata.name is not a valid profile name (line 3)
+metadata {name: a.b} => invalid: metadata.name is not a valid profile name (line 3)
+metadata {name: cache} => invalid: metadata.name is not a valid profile name (line 3)
+metadata {name: [a]} => invalid: metadata.name is not a valid profile name (line 3)
+metadata {name: a, name: b} => invalid: metadata holds name and nothing else (line 3)
+metadata {name: a, labels: {}} => invalid: metadata holds name and nothing else (line 3)
+a name of 63 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "a... 228 bytes, sha256 a1cc3369057c2c66
+    json: {"name":"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... 176 bytes, sha256 5390a472124a802b
+a name of 64 letters => invalid: metadata.name is not a valid profile name (line 3)
+kind twice => invalid: kind is there twice (line 5)
+spec twice => invalid: spec is there twice (line 5)
+a fifth key => invalid: a service definition holds apiVersion, kind, metadata and spec, and nothing else (line 5)
+spec is a list => invalid: spec must be a mapping (line 4)
+two documents => invalid: expected exactly one YAML configuration document
+nothing => invalid: expected exactly one YAML configuration document
+a list => invalid: kind must be Service
+an anchor => invalid: YAML anchors and tags are not supported
+an alias => invalid: YAML aliases are not supported
+a tag => invalid: YAML anchors and tags are not supported
+a tag directive => invalid: YAML tag directives are not supported
+20 lists in each other => invalid: the YAML is nested too deeply at line 2
+an open mapping => invalid: did not find expected ',' or '}' at line 3
+a NUL behind the document => invalid: control characters are not allowed at line 1
+stored, root-0a.img -> root-a/../../x.img => invalid: stored.rootDisk is not a valid value (line 29)
+stored, root-0a.img -> root-.img => invalid: stored.rootDisk is not a valid value (line 29)
+stored, root-0a.img -> data.img => invalid: stored.rootDisk is not a valid value (line 29)
+stored, root-0a.img -> root-a.img.x => invalid: stored.rootDisk is not a valid value (line 29)
+stored, root-0a.img -> root-a.img\\n => invalid: stored.rootDisk is not a valid value (line 29)
+stored, "root-0a.img" -> "" => invalid: stored.rootDisk is not a valid value (line 29)
+stored,   rootDisk: "root-0a.img"\x0a ->  => invalid: stored.rootDisk is required
+stored, aabbccddeeff" -> aabbccddeefF" => invalid: stored.imageId is not a valid value (line 28)
+stored, aabbccddeeff" -> aabbccddeef" => invalid: stored.imageId is not a valid value (line 28)
+stored, aabbccddeeff" -> aabbccddeeff0" => invalid: stored.imageId is not a valid value (line 28)
+stored, "API_KEY":  -> "OTHER":  => invalid: stored.secrets has no value for API_KEY
+stored,     "API_KEY":  ->     "OTHER": x\x0a    "API_KEY":  => invalid: stored.secrets holds a name that is not in secretEnv
+stored,   secrets:\x0a    "API_KEY": "v\\u0007"\x0a ->  => invalid: stored.secrets has no value for API_KEY
+stored, secretEnv:\x0a  - "API_KEY"\x0a ->  => invalid: stored.secrets holds a name that is not in secretEnv
+stored, "/srv/web" -> srv => invalid: image.build must hold two absolute paths
+stored, "/srv/web/Dockerfile" -> Dockerfile => invalid: image.build must hold two absolute paths
+stored,     dockerfile: "/srv/web/Dockerfile"\x0a ->  => invalid: image.build must hold two absolute paths
+stored, "/srv/web" -> 'C:\\srv\\web' => invalid: image.build must hold two absolute paths
+stored, "/srv/web/Dockerfile" -> 'C:\\srv\\web\\Dockerfile' => invalid: image.build must hold two absolute paths
+stored, "/srv/web" -> '\\\\server\\share\\web' => invalid: image.build must hold two absolute paths
+stored, profile: "default" -> profile: "Ubuntu-24.04" => invalid: image.profile is not a valid value (line 3)
+stored, kind: Service\x0a ->  => invalid: without kind: Service it is that of a Docker VM
+stored, kind: Service\x0a -> kind: Service\x0akind: Service\x0a => invalid: kind is there twice (line 2)
+stored, kind: Service\x0a -> kind: Service\x0aapiVersion: hamn/v1\x0a => invalid: unknown key apiVersion (line 2)
+stored, kind: Service\x0a -> kind: Service\x0aTOKEN=x: y\x0a => invalid: config.yaml has a key that is not a valid name (line 2)
+stored, kind: Service\x0a -> kind: Service\x0adocker: {}\x0a => invalid: docker is a setting of a Docker VM and cannot be used in a service (line 2)
+stored, stored:\x0a -> stored:\x0a  TOKEN=x: y\x0a => invalid: stored has a key that is not a valid name (line 28)
+stored, port: 8080\x0a ->  => invalid: port is required
+stored, port: 8080\x0a -> port: 65536\x0a => invalid: port must be a whole number from 1 to 65535 (line 11)
+stored, without stored => invalid: stored is required
+stored, both paths of Windows => invalid: image.build must hold two absolute paths
+stored, a root disk of 1 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 528 bytes, sha256 3c1a86a401e11935
+    json: {"name":"web","image":{"profile":"defaul... 344 bytes, sha256 92d729caf21263cb
+stored, a root disk of 64 letters => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 591 bytes, sha256 981ceae8a8f20066
+    json: {"name":"web","image":{"profile":"defaul... 344 bytes, sha256 92d729caf21263cb
+stored, a root disk of 65 letters => invalid: stored.rootDisk is not a valid value (line 29)
+a value a: b => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 683 bytes, sha256 b09a066e9e0d5b88
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value #x => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 e603bce60ff8c5e7
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value ' => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 680 bytes, sha256 a5ec5ce0a5b7966f
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\" => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 e3cf960960d87c4a
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\\\ => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 0158a8959b1d8d58
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value  lead and trail  => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 695 bytes, sha256 47d251dea80edacb
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\n => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 956fc4cf70eb5d33
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\r\\n => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 691 bytes, sha256 359f4b5bcf9020cb
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\t => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 3607fccea47cc065
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value - a => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 682 bytes, sha256 c05729efdde2c0d6
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value {} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 a76e5b20389bc682
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value ~ => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 680 bytes, sha256 aba1e31c5ef9e967
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value null => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 683 bytes, sha256 142b6acda924f2c8
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value %x => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 5f358ba37377626f
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\x01\\x1f\\x7f => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 697 bytes, sha256 3afad9411d352eea
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\x85 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 cd94bdf02dfe3652
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\xa0 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 8b23f64745c70fdd
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\u2028\\u2029 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 691 bytes, sha256 1d0820769d4549a2
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\ufeff => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 1fac06a0820626b3
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\ufffe => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 3dc17517d766d098
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\ufffd => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 682 bytes, sha256 068c7254487eefb9
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\u{d55c}\\u{ae00} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 685 bytes, sha256 d308def70759552c
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\u{1f680} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 683 bytes, sha256 c4df3631366cf462
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\U0010ffff => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 683 bytes, sha256 3aa84438a22625d6
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value \\ud800 => invalid: found invalid Unicode character escape code at line 24
+a value \\U00110000 => invalid: found invalid Unicode character escape code at line 24
+a value $(x) => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 683 bytes, sha256 591fa9850fde4b34
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value *a => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 cf0724572aa64346
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value &a => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 681 bytes, sha256 c6909907a45eb4cb
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+a value !!int 3 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 686 bytes, sha256 8eaf22eaded305f6
+    json: {"name":"web","image":{"profile":"defaul... 402 bytes, sha256 bf03b328f3c454ed
+the raw bytes \\xff => invalid: invalid leading UTF-8 octet at line 1
+the raw bytes a\\xe2\\x80 => invalid: invalid trailing UTF-8 octet at line 1
+the raw bytes \\xc0\\xaf => invalid: invalid length of a UTF-8 sequence at line 1
+the raw bytes \\xed\\xa0\\x80 => invalid: invalid Unicode character at line 1
+the raw bytes \\xf4\\x90\\x80\\x80 => invalid: invalid Unicode character at line 1
+the raw bytes \\x80 => invalid: invalid leading UTF-8 octet at line 1
+the raw bytes \\x7f => invalid: control characters are not allowed at line 1
+the raw bytes \\x01 => invalid: control characters are not allowed at line 1
+the raw bytes \\x85 => invalid: invalid leading UTF-8 octet at line 1
+the raw bytes \\xc2\\x85 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 712 bytes, sha256 55f80f9b412def45
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+the raw bytes \\xc3\\xa9 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 714 bytes, sha256 4da5805e433bb37e
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+the raw bytes \\xe2\\x80\\xa8 => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 712 bytes, sha256 55f80f9b412def45
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+the raw bytes \\xef\\xbb\\xbf => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 718 bytes, sha256 4eb6fc0cf28310a1
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+the raw bytes \\xef\\xbf\\xbe => invalid: control characters are not allowed at line 1
+line ends of Windows => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+line ends of an old Mac => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+stored, line ends of Windows => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 529 bytes, sha256 341e6e333fcfa8f6
+    json: {"name":"web","image":{"profile":"defaul... 344 bytes, sha256 92d729caf21263cb
+a byte order mark => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+UTF-16, little end first => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+UTF-16, big end first => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 716 bytes, sha256 37df785a73b0bf42
+    json: {"name":"web","image":{"profile":"defaul... 421 bytes, sha256 5cb8e7ffa713e456
+tabs => invalid: found character that cannot start any token at line 4
+
+[mutations]
+mutations 0: 237 accepted, sha256 939bb0718db39528ce30e4ff5d347a6e4a1bdd230a5765bcd776234e5a540519
+mutations 1: 275 accepted, sha256 8f23b1ad5d9d51e52a1ddbef7e08671ec3c8423533494f73730f61fcf9c0e3b8
+mutations 2: 223 accepted, sha256 eff2a3144c96cc067b71e4c507ff372074f50241bc126e5ff9aec62510d9c805
+mutations 3: 251 accepted, sha256 306db5d8968a25fcfbb6dd040f33042dfbb8bb87ed334c263804d1802d5ae87f
+mutations 4: 252 accepted, sha256 36948d80b0607155090043631478a49fd1bd8b2263e733affe597fe498ae483a
+mutations 5: 247 accepted, sha256 73a1f271951fd97064faec5751bbbb9689e6363330f68e818452591de49d6a21
+mutations 6: 243 accepted, sha256 c55a37f1db381cf57b8026d5dc8b597e12baaca52cdc42610db2cb0b5c6cc11b
+mutations 7: 280 accepted, sha256 c38fc198a14efc5b5ded6333efb475d73ea5ea94f0b88b59a74a0b53992cb34f
+mutations 8: 255 accepted, sha256 c1f59a5be90ed5a4bf86b6587f6e6b69900ac4a796d8ce5e498ccff8d1b6e0ae
+mutations 9: 243 accepted, sha256 87641311862ca38b62bbac07f3b9c496fec60d65c2644729a55f2221a9443481
+mutations 10: 259 accepted, sha256 07a2885b6106639c63bf27f730b96b9e35249562abb659e87cd77efb9a149382
+mutations 11: 262 accepted, sha256 396702cbfb07ce187811c9ffd0eeb81fe5ba93558b47d047a7ecee0849b36fac
+mutations 12: 255 accepted, sha256 727643fd82eea3a1f2b6387226a786f603c1f0ec0bd59d07bd1b8603c95e0441
+mutations 13: 277 accepted, sha256 a2ace233472dccbaeebf6aa7f4c0e49bee27a59aa38a6f41b38396d456aaccd2
+mutations 14: 252 accepted, sha256 c79942c478177a241363d27378372f84d8d1833cee1e027b5275ce6b4a12494c
+mutations 15: 246 accepted, sha256 3c4e58dd84dc6e8a3d73c6990163f0559febf779dfee442b982d72979ad6e376
+mutations 16: 260 accepted, sha256 8f0a3d6f44bd9b14eea4f32ebcc80a76f5e3448c87d5c48dda73f13a4838fa48
+mutations 17: 257 accepted, sha256 c6241b323f173f660fabbb28da513badede40618bd2c4009bf645a83a803cda7
+mutations 18: 262 accepted, sha256 58539860aaa2c3b92001cfecfccbd403a2ae323e086bda22a2e5db467c09c2e8
+mutations 19: 277 accepted, sha256 3f459f943ac2435c8efce307daa935c12a3b2c5b16c3f687cd68062efb6c778b
+mutations 20: 265 accepted, sha256 f5a9ef7fc50bf1a2947f7c0491503e387bd901c6d6d0e46dd5e813ecf7e2e8bd
+mutations 21: 255 accepted, sha256 f2ab831f35989916fde82be3c1f9e332e155e8b7ab677d38fb5782d3cbc27c99
+mutations 22: 267 accepted, sha256 1d2a64a3882283d90de99bed3a626b0b04fd59dd7757eb0d488daf478550c0f6
+mutations 23: 254 accepted, sha256 eacd8b532fc9668d18ccc16c52c94bc1a084da4251125f076fec620644de4921
+mutations 24: 250 accepted, sha256 da539ed8d716d44547bc8ebd309824c353cf09697d582e46961309a018bc8042
+mutations 25: 256 accepted, sha256 2371644b134ac635fd44fa2583f39afc5075dc0090e50af8f5928079a7014c86
+mutations 26: 237 accepted, sha256 ce3d5f2ccb6189bfdd712a2697a3eb0e6d5499617ae3921518355354d05a9a09
+mutations 27: 253 accepted, sha256 7bf408b0a7a98bdfc07408d9e8260e0b05cba73c9fc031d651ecec34736a42ed
+mutations 28: 250 accepted, sha256 4a4db3a65d266b2cf48191b3aebafd0ad1aaf2b26f274097790777e9b51572bf
+mutations 29: 253 accepted, sha256 d5499f24891fa3196ff4a0d99e1aab8ebba63fa040fdfafe13c858fc77f971de
+mutations 30: 263 accepted, sha256 eb5cc67cab67d459945dc09f7203f495cf3674019120dbeacde361358a09b01b
+mutations 31: 250 accepted, sha256 e667a86fee9a0af12dfc8224ddfa45a38adb2611921aedbd04923e2716f30e4e
+mutations 32: 244 accepted, sha256 32054dea36e5a6f0bb88c53db69c7d109ea062785c86d7e62529f7ea2253501d
+mutations 33: 258 accepted, sha256 d60445f184f4eb2adc8719f1a809065f4c6060b4106762a15ec861690c21617b
+mutations 34: 258 accepted, sha256 2c5c6ba78c347d8b5407b926967dd7e2448aba51d3943f4af48518be87f7a1b9
+mutations 35: 249 accepted, sha256 11ef816caec098c2a7fa6767c50f3f7dc09938bbceb312e570b1ecd2c81c6a9b
+mutations 36: 251 accepted, sha256 9a945a096cc896218c80879360c6c0a4c86f949c366428bcb91153d20f4a06af
+mutations 37: 269 accepted, sha256 3e455c87b0543a37f7009f04ebf81ea75c12943d42a9d40e39965384b76f0aae
+mutations 38: 230 accepted, sha256 d0260fba782ea1d775f5f82e08b159c711eed114e2db7cda7de7e0560b6c8485
+mutations 39: 251 accepted, sha256 cd629eb782ef85a1341dabf555ad70d8272c8b55bc8b6ed58075846dc6091db8
+mutations 40: 253 accepted, sha256 0a862efae2055b143713c9144b376296a3dc99a3acb633672aa1a805555cff5d
+mutations 41: 279 accepted, sha256 50ae18df9fee7dcbbf43ae9176c6c48616cfd6bfdd1062b9c09e81c1872b6948
+mutations 42: 250 accepted, sha256 cadf8c38cfea2dc07d637735f55a775bc4a0d9c9ed80eaf63ad89f1d7b53a2f5
+mutations 43: 266 accepted, sha256 3d5594ef6f47103b14c8529a0434561d7da337e8e254433346466a50104b34ce
+mutations 44: 235 accepted, sha256 353980c30c95dbcac92857de96e9c03b981dd5ab17a7c257fa84f57a2959239d
+mutations 45: 281 accepted, sha256 26dba8e5f00f20804b4e77844848cb1a308df3cc0ee629b65eda0164fd23db48
+mutations 46: 251 accepted, sha256 7fdbdaf6b06e59d5f52a82f5772dd3eb9a40bf746152507b6bb363641584a652
+mutations 47: 239 accepted, sha256 3deb9f6ed48d8293c4661ee75d6364fa8ed94114505aa40ebaf3460e7fe050dd
+mutations 48: 254 accepted, sha256 5d1a7447587ec18bd6a7ce599baffdaa42a6a26662127a4364cbe4b08629fbc7
+mutations 49: 250 accepted, sha256 77c37ac2271a65d189f6e8f411355b85443d2b30db3469bc4805b2b1c46c1e1f
+mutations 50: 251 accepted, sha256 8b357076d9f4d379138d241ce6c94a9141d9742459a16a5170589e4b482c42c6
+mutations 51: 256 accepted, sha256 8e87bd75a6aedc2f2e36b51efba415d4364f4d31f31969b524436f25bcfb54a0
+mutations 52: 256 accepted, sha256 26261d1f16711e0df7fea553b5b1779b9816532cd604043d29e188704eb7b7ae
+mutations 53: 257 accepted, sha256 10fb1de19ae6738ab020c79f803ab15eb692b93709a23784d40b1babb67799aa
+mutations 54: 270 accepted, sha256 9391e44f3e57009eed3a774d8ba56688b09f1fb726457969a94dc1190bddce6a
+mutations 55: 239 accepted, sha256 388146d66af63bd167eb2d412cb16d5b6af871cccc8c26cc7acdeb713c9f7bef
+mutations 56: 258 accepted, sha256 cb58a6e92164d2dcaa63b1e0f491d252d2d34042e6791c609c97fb1361985d3f
+mutations 57: 269 accepted, sha256 48c7a44e93ab78ff5f8fae044af52651f769547563019ba3dd541734d9e4506b
+mutations 58: 255 accepted, sha256 0da85547e22a59e363ee100699fd34c391539307824f10bb7b5369ed61b9739c
+mutations 59: 241 accepted, sha256 a4a218e60c0d522025d477a1678fcacd64ce4b62bf493aab3e021b694fdc28ec
+mutations 60: 240 accepted, sha256 c5f8becc4a58184405e45f1bbcba6a5db67b879253db4455d2ad75b35f312b9c
+mutations 61: 264 accepted, sha256 4a0fb311b311fb9bfb547089922d37cf84feb2eda8ddaaeea4f6b58dac249eba
+mutations 62: 270 accepted, sha256 93e108986648960ad7470ad558eea93abb0498c58b7bc3624c434007045834cc
+mutations 63: 277 accepted, sha256 1e6587bc7cbf3baf8f6f62913c05df7d0ba543943b9f6b23f49d2001898d533e
+mutations 64: 262 accepted, sha256 c04a6bf4025db0183cbd5abfb53066213effe61fbcda109bcd826ede6a3db885
+mutations 65: 243 accepted, sha256 9067d11920b515a17d3184ad3612db1a3277f248274f3ed5d1005943d9f1c4e4
+mutations 66: 241 accepted, sha256 99bdecb0177a350a0a896bb30bac7c068297cafe07a2f9e701720ca47e9cc380
+mutations 67: 255 accepted, sha256 cbcad9a5b1219345e9e51c69300ff56534a31a3297fa82fe0567aa9d07eec58e
+mutations 68: 275 accepted, sha256 8b1ab9322f902af7b5c4d0cfdcc73b70f1c6c0cb162f65a93734d62535aa218e
+mutations 69: 257 accepted, sha256 2a301cc4f6d8ff0dd3593f7b3471bdbd8805dc3c5beb6967f30facd6a80b4695
+mutations 70: 250 accepted, sha256 ac40623c89ce2b1bb08c302d9dfd18c255d317dc043d95cac629b7c071e373c4
+mutations 71: 222 accepted, sha256 e4b6d4cb38e907901a114e44b3723f79fcd58e2fe67980860da1ae205bb0b64d
+mutations 72: 285 accepted, sha256 d8772c9b29d9b9ace4fcf02da587e4af9227888ef2e01bedad417c4a6c4b9d8e
+mutations 73: 261 accepted, sha256 2e630190c4f684cf2213eceb7c653439346105879893783de39e625b9bd3f2c5
+mutations 74: 255 accepted, sha256 9b7bf4ceb6c6c92503dca4a7cf1bfd706b5ad523b2df8049c7dbda08e60f5136
+mutations 75: 285 accepted, sha256 f258207ccad26695a0bf8b12a2154c8d773ca5a00b2e854d4bcaf472ac447ab7
+mutations 76: 253 accepted, sha256 3dcb6e126544e15c75e57afa1a679f79daac3b1ff1bbf7cdc63ad05146ae3db3
+mutations 77: 259 accepted, sha256 07939539e6c93a729d2fb76f08345cc60095b0273528f160d60844af64b4f88e
+mutations 78: 241 accepted, sha256 feac53e82fa7b1409fd8797b5ef15067760e171df06c1b4a13c1ebfbcb8a25c1
+mutations 79: 246 accepted, sha256 5b6e688dcddc6b33bcc06439d7f5938c43256e78801a8385c4304e50ab096cda
+mutations 80: 241 accepted, sha256 3e27a3d578f9f46a4757e80dcf816a8711bd2c15225619a0fa62b4afdb349d22
+mutations 81: 249 accepted, sha256 e14926dd891c3fab0c5801a90efe61e66bcaa535ec6d28c9ec4907209f3d9d47
+mutations 82: 245 accepted, sha256 528fbfb878bef89219aaceddd6f7faa470125c641eb8c4ace7d5168d0e1bfcf8
+mutations 83: 228 accepted, sha256 0694a6fa9cf7b4e88a078c001e3ef94d9e5a56f855473e9d9a63dbc6761c6e06
+mutations 84: 241 accepted, sha256 9278702300c58a21de318ad718d168d2984feb5ac2b702b5bf68210232d5dd77
+mutations 85: 245 accepted, sha256 2116b2c11b115848e670574482f905d247616ea57aaf456f607f3a18499696a1
+mutations 86: 274 accepted, sha256 6d40cda54385122d5d584eaa5708cfe43966f83f120c34a8912dbe208494a39b
+mutations 87: 239 accepted, sha256 c5aa9cd0f4a77b1663b90c79a6c1660d27451c1caba015a7ca80c3b54ff8cee5
+mutations 88: 253 accepted, sha256 a3250e22330495b72e0278d63f94dbf990ed991a12ae62112ea4bf45eda4ee90
+mutations 89: 240 accepted, sha256 85fb9ccada06acbfde71189572baf9496b1f0e6a664e93a979a8953415d185d9
+mutations 90: 247 accepted, sha256 45b702ad29a67c806f86674dbe01f84f89eef95ef985f0dd2186d3c34402b0cf
+mutations 91: 286 accepted, sha256 8a8185e778516e12ee77b0ccd7653f48fc8deb18539c53075fcfdba06c5da557
+mutations 92: 274 accepted, sha256 ae102b7cf9c435aaf6d0e38edadda547949596a867ce1752922c90a7ba7b2685
+mutations 93: 230 accepted, sha256 73cb4618765a03e85092668828c87768b1a2af2664e67274ac58f0aa97fa5223
+mutations 94: 269 accepted, sha256 c3295fe63c2b4017d489ff32987d5a8f12de1cc411984753db88c6274ae99325
+mutations 95: 261 accepted, sha256 47b95d083ffdb1bc69c1f00ed251652c2facd2345994d16619bcd4d5973a5fdd
+mutations 96: 256 accepted, sha256 29ac34ef861d5ffe23ad7c0b2330d632cc6d300fc48d41afb9d34fcd31ba1d20
+mutations 97: 269 accepted, sha256 7dc6c4ad886b47f4d268b5031fc42fdef1cc02050ba76c37b52783e7dc47201c
+mutations 98: 246 accepted, sha256 205bd143ce21c8fb02792ac770c01ae24cb6ce97428d37414cf3a02d01237fed
+mutations 99: 263 accepted, sha256 01d817d8560878ed1266e2a2b7d353b3a71c2057f4ee8591d39a34659b23e28e
+mutations 100: 252 accepted, sha256 c3a810bfdf359b29baa64fda6a393f33fc2ecb1d742fceb12d6164090f8081ce
+mutations 101: 247 accepted, sha256 7141d4f9d53044e7a50647672dfbad2f0391b0dcc8db03f94f5f5bc49a989f4f
+mutations 102: 251 accepted, sha256 09041b96fb31a432767b0411be4bc931d352a4c4d51126bf3ab2c6e95c839068
+mutations 103: 251 accepted, sha256 6dba908361ced44ae9ed004390118d77186cc95e15ae769f1891606802e59262
+mutations 104: 256 accepted, sha256 0bb2f115753066818e5ace48021611587f79ad456a9f224f714f55022214af60
+mutations 105: 270 accepted, sha256 f13e35198555163aa4ed179f1edf8600fcde3feae210a375f8ea64cab69369b3
+mutations 106: 274 accepted, sha256 5cffd1e4d17360f17cce26d53b640e5b166e322c7a930051b806ce64620b20d2
+mutations 107: 262 accepted, sha256 125ed6acd3218e1518f9db5847d49a413686910fd3b9da0201c7ab027b5f3973
+mutations 108: 245 accepted, sha256 6991b6ff13ce1eee1f57e4579b0dada372bcf207636c93b684a3cee553a29a32
+mutations 109: 245 accepted, sha256 ea8728e7c29b65fbd8782e4378bb29ed5f4c304781cafe7762427564a0258798
+mutations 110: 253 accepted, sha256 a8a22e06c40d6d64cd2871877cc2222f1e515284a137dd4e89ce78dbfcd7214c
+mutations 111: 274 accepted, sha256 e05df068c61dda8c34bfe93c7aa32f11f80c7f79405dfa02d1d93ee3beee5287
+mutations 112: 264 accepted, sha256 5143c5beaacc3985b8bb01071425ca4464f42bd3c930c9191b102778bd8971e7
+mutations 113: 263 accepted, sha256 77b6c7a2c628ed5d7d8ae32373e72f7a0c036c08b3fed18641190897ef8dc4ff
+mutations 114: 237 accepted, sha256 5515d61754f491f08ed617e7bf382a108a8358acb542f6bd3f90c3eec63fd6f2
+mutations 115: 278 accepted, sha256 16a400dbd56b18c76c944fd4f4265800f675947b5d8ed0eb3d03d62408998119
+mutations 116: 260 accepted, sha256 2cf3a72eab1730366b9ced6b4805b663fe875a68bbc6ed7deb7e366bc643afd9
+mutations 117: 262 accepted, sha256 cea423fd453801c9997ffefbf8bf504be6dc301ff339f15f2df445c04917eb9b
+mutations 118: 264 accepted, sha256 a6093780136aff41f0720a67275891d758e8c7b9f573cf43ae301e5fbffc3810
+mutations 119: 215 accepted, sha256 9158bef044dc57197766b6d177efce71418bcd56335a361f599e07cc3b3e6791
+mutations 120: 227 accepted, sha256 3dbc81a0675a9a48c3c68dca9387f6c729c498207f1e480b49c809adce024533
+mutations 121: 252 accepted, sha256 15624a8553f3e2f25b38d9be7bf021ada1cfe8cef516bdcf4e2ea08e608d9dc8
+mutations 122: 260 accepted, sha256 64d49c6abd25f4931ea95be18d6a66e9565b206488c046891dbd5fa47f107b94
+mutations 123: 286 accepted, sha256 6c37aa40dc6dfcbdcf7811ea8f3723238a38d2d84f27f17ed7430dfa0ecfa5fc
+mutations 124: 240 accepted, sha256 61898deff42c4e7879598bac6ea0cc406f9a142ff7b8752d42d7f992b649dd05
+mutations 125: 250 accepted, sha256 367b253245b3fb3b93ed44e287f62aac9d2a38d7b44766a354bc4d0f5f75c177
+mutations 126: 254 accepted, sha256 b3aedc52c98bdb1433227de4af41d396855c8a98e14f910b98c91ea8838e6ab4
+mutations 127: 266 accepted, sha256 9be86db0ff525df5865e77de922eac21085ce0d793ad241fad591961cfe38bcd
+mutations 128: 245 accepted, sha256 83f55f34f03c8bd9dd6c0f9d292e33fe93c47786f5c1cd7a2fb6380732c14dd1
+mutations 129: 252 accepted, sha256 1857b78e8b7d2addd681afcea8a3752b108b54595210e42e60fee6ee09dd1c2f
+mutations 130: 257 accepted, sha256 0c41202691339e1336da946a32ffa053c89f91d431b1cad12e152ac5e197ab44
+mutations 131: 257 accepted, sha256 51fce13a7b970c0ef808c36b532e149b64e7693831137e30c2cea0fc3dd12acf
+mutations 132: 291 accepted, sha256 587d2f753b5b0f6fd347e1f37d69821922d0089246522466fcda470d9aac6466
+mutations 133: 258 accepted, sha256 894a9e0108150dabedd7a6afe2a9ba4de7417f0033382e4fef8ef9345ad7393c
+mutations 134: 260 accepted, sha256 f515731ad1626c2507ce9fc61555a292ce0e8745e2cf041c1752fdf4a3f48ab5
+mutations 135: 257 accepted, sha256 1d8f8c49189fa66b13ef30844c61f474a20c5f6771b513a36678ed06420f1501
+mutations 136: 268 accepted, sha256 4c36c0050382eecc3746f2da3a1fe918e876006603188fcad614db1e92dd3926
+mutations 137: 250 accepted, sha256 bb2537f36d0185f8c73931505f7f4ef4f45a123acef2f7ab45b7a2a054e2f2e0
+mutations 138: 248 accepted, sha256 8348961106b0e2cf932e9616c2fab8e2286bcab90f0eee1b422917736993a29b
+mutations 139: 234 accepted, sha256 a311b0e42ec1df3fef976f17601f4e8de676c16acceba13899503f71beab0c42
+mutations 140: 249 accepted, sha256 9eae4e39af49566560d962388160c105d0fbd05c02def8d5aa45cc810709085f
+mutations 141: 252 accepted, sha256 ca1f1d9f013f824e232cab3217552d6f4bcd8de1742d2876ca9c92a79d10f5ca
+mutations 142: 296 accepted, sha256 a26177fe25643ab11a01d308e92a911f53c9c2d71c37fba38a4a5a7bf73a78af
+mutations 143: 237 accepted, sha256 17105cc10f231abdc584f8e3bd1b26448f004dfd452bda75a92bfa3e5eca3220
+mutations 144: 258 accepted, sha256 2afb618900eaba8926a39df1c1f9e839ee5da79fe8a700c7c10eec497dd424de
+mutations 145: 259 accepted, sha256 e31378e26461c6a19c53976d087981a8481d62b948b97073b0998fa840255d6c
+mutations 146: 248 accepted, sha256 fb9ed7f469a0ac392dbc938ebf63e5d4a77c36e483554947efbd742bff77bb17
+mutations 147: 225 accepted, sha256 5893ae5f47b003cf60e4de0af1fd20dbf4ea0a16311674a0d368da6de4f56894
+mutations 148: 257 accepted, sha256 1cf7b7f9b704563c00a322880e4367168aba4f6abffb7f844f5df160d26c19ff
+mutations 149: 262 accepted, sha256 4fc5f5c6675495d85caddb6eb57044cd27f72a77e43543820c0c2b3fea370496
+mutations 150: 255 accepted, sha256 fa76bbc8418949f865446f1286f352dfcf7196e45175e77ee8accebecb2042cb
+mutations 151: 259 accepted, sha256 54b261d1adae27a9434a999c0aefdfa5d85df3db1c5bbd248afa005b29e21d47
+mutations 152: 260 accepted, sha256 b7313de1811a5a603db1f8f96a51d2b0e5c3251b2edea303d57a302edd979b9b
+mutations 153: 259 accepted, sha256 499abad81d583f3bd2b8e4a12fcd3a74a862176b5b3b968944e451a31eaa0616
+mutations 154: 256 accepted, sha256 6d6f2549ad52f4194a14cfe59b8fa75902d28b761f40b0c17bac4602cd2ae8ba
+mutations 155: 258 accepted, sha256 69d4a90b44bda030f600a6af102111f5672843e8c0ef9a20f2c3a91642f6dda9
+mutations 156: 250 accepted, sha256 9c5265d6f3fabf8b14b0bb2075a184440f1987c0f221f96e81e97d60d180f6bc
+mutations 157: 265 accepted, sha256 7c6dfdb6860cab39e89975e46a096dd98399bfb4ded1f19b859f3d4a378cce01
+mutations 158: 236 accepted, sha256 b59dea1767835f8151e3f18832803267686b0fad62ca6428c499111c917debfa
+mutations 159: 276 accepted, sha256 54f00219c055085f9601b9292d0d9d6a517f921173a520ff5f8d5023daaa6964
+mutations 160: 250 accepted, sha256 4732d7f153fe745e3a6dde6a25164cb1682cc9576c8af5b595de40eadec22a5e
+mutations 161: 249 accepted, sha256 60d0fc2c9b3c26c8849f84faefc0f342e5dea668ceb6237978ac6c43506168a1
+mutations 162: 291 accepted, sha256 da65d81d842bbbefc591fc99f4ba230a4ba366d171bf98952661cb862807d2b3
+mutations 163: 227 accepted, sha256 500361a3be9372dda95ba11360cb02926900ba91451abd4fa926ea96148a8026
+mutations 164: 247 accepted, sha256 cc23d848de3ebb2984c772ec60fcbaa0a47b739fbef6e993fae89fd1304188f0
+mutations 165: 270 accepted, sha256 996ea7fb32492cd540b1349ae7212f0e3d15deaac33ad7212c80e028f3812f61
+mutations 166: 258 accepted, sha256 25f7d77a51dad05835f39c80ec013873c0abee9b2ff8ca3d4439b2b09d7ca635
+mutations 167: 260 accepted, sha256 edcb2ed740e0d9ce62db95c2cb26e75a67cc8ffa5015fe137f6d35b16490fb8b
+mutations 168: 257 accepted, sha256 32d17ae0e5534446d66ff6ec44f684413071ada8b0daa17abfde49c131b3f746
+mutations 169: 270 accepted, sha256 6701fc831b21cc76ffa8faee40448e89e9bfb1f6eda2e13998909b171a0d75fe
+mutations 170: 242 accepted, sha256 3d1a99f7572dbb6f68b498d36b8ec07beadd0c72c85fa47b9b94bf367c083278
+mutations 171: 251 accepted, sha256 9967c1dfd8aafaf26b3c13e6fe2d985de117b04b0af4751aa2958641897ce143
+mutations 172: 261 accepted, sha256 ad1703e504a30708599260ccf7892e19459aa6f16afb742187a31157ad66cc05
+mutations 173: 250 accepted, sha256 98c58c60027fabf610cabb3995d3f274545631f57d6a789593269fdf2c8225ab
+mutations 174: 267 accepted, sha256 600328766383cb1b709c3ced1a8140396f9ab435e0edf299883e36e24cb449ea
+mutations 175: 249 accepted, sha256 56afda59ddc2c0d36b59511dd20641cc48d66ca8ead50d418a2be805e21c4f4b
+mutations 176: 272 accepted, sha256 ba954e80910734c8edaeb1a9eae006dc1aaafde41d07da7f8bbcecb32756613c
+mutations 177: 261 accepted, sha256 9db84974300c4a18b8ba44cb7bec4fb215f9d5aff7c79cb9cf39c89213507e88
+mutations 178: 247 accepted, sha256 b080b7dab90a39ee17ade0e1a4c8a49212b1679d91e0ef523e636269c94461e6
+mutations 179: 263 accepted, sha256 3317b06463366ad56aa018bc56ac42a9a8e7b6a8095f3a8574fab8d3995e2c09
+mutations 180: 282 accepted, sha256 c039ff88930cb22a80f104bdfea026f19d4ad347078e46d22f727fe4c749511a
+mutations 181: 248 accepted, sha256 84260f6970fa381cf661d2b4993c5a36edd30b167d7a458cf75c21e66463858c
+mutations 182: 256 accepted, sha256 30ab8ac8ffbc010cf279305193ba250b17bcb807871bf605a836262c62ee29ba
+mutations 183: 252 accepted, sha256 c12ec8f57a6860629501472fad4979eb8d7a35be4300cd4600a643fed148ad38
+mutations 184: 269 accepted, sha256 356ef2c26c8c54ca371ec779740828dde2c31d12b297b00913f52ad9d0ac470b
+mutations 185: 256 accepted, sha256 ce7c121484c916475af84bfabf7e70fad1e9e521037ad94fd709c29ceb7aeee4
+mutations 186: 213 accepted, sha256 df67dfdf56db294825d1257a78cd76fdae51870e389974f14589d9e857d2ddd6
+mutations 187: 276 accepted, sha256 cc9c34abf7b817710060efda3cb5ba1acdfcbf8b02a34cdf5250690294348989
+mutations 188: 266 accepted, sha256 a8fbf8571ee02ffb7e487b00baf1e35d20b25b046bbf64857b3920c5133aff7f
+mutations 189: 249 accepted, sha256 2e5dafbb462419be08f34389b7707d900e2fbad0781059ab0c79057b6a59e973
+mutations 190: 257 accepted, sha256 182b6ac6cfc0c012e8a833cbb103164819a1a2083928bc1568382d2acc126440
+mutations 191: 250 accepted, sha256 73cf75f50d4928bb939ef8ec217775599d460ad1bfea96241b59bf4d99a2fe31
+mutations 192: 245 accepted, sha256 70900191b6253c690531e3974e9d0358631309c1b460fe4b7902ca572b024aa7
+mutations 193: 254 accepted, sha256 fdf17e3c96588ce5469bb302692fa756073b92d1fabdf0bbfa1fdad8fbd173c6
+mutations 194: 257 accepted, sha256 fbd88033b53154ab7c652747b0225b105a34a1b5ba74044070bc19969b6159ef
+mutations 195: 273 accepted, sha256 7929714cfe014635c7cd91187e6df3429c787f9455974d10149dcaff5c050e2e
+mutations 196: 246 accepted, sha256 9c437830b9b8f9a5becd244f7127c9dd99263030558d5099a86ded728fbf0a61
+mutations 197: 243 accepted, sha256 19e38948e5c050654183cf9e314bd621b58cd397e8e4b298d1277d6f8f427f88
+mutations 198: 263 accepted, sha256 46932010d52d793056635e8651cdbf8163469131432d62109c45cbb3266abe41
+mutations 199: 236 accepted, sha256 a28f2036f95762f7052ca6cc37a9309f471a93efe5de49e5b997803d6a01b832
+
+[sets]
+a->h,x-1 b-> c-> d->f e->g + b->a => invalid: h is not a registered service
+    targets of b: ok | 
+    users of b: ok | 
+a-> b->x-1 c unreadable d unreadable e->f,x-1 f unreadable g->x-1 h->x-1 + f->b => invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn
+    targets of f: invalid: f is not a registered service | 
+    users of f: invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn | 
+a-> b-> + e->b,x-1 => invalid: spec.connects: there is no service x-1; register it first
+    targets of e: invalid: e is not a registered service | 
+    users of e: ok | 
+a->f b->e,g c unreadable d->a e->x-1 f->h,x-1 g-> h->e,Web + a->f => invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn
+    targets of a: invalid: x-1 is not a registered service | 
+    users of a: invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn | 
+ + h->c => invalid: spec.connects: there is no service c; register it first
+    targets of h: invalid: h is not a registered service | 
+    users of h: ok | 
+a->c,g b->x-1 c->x-1 d->f,h + d->c => invalid: x-1 is not a registered service
+    targets of d: invalid: f is not a registered service | 
+    users of d: ok | 
+a->e,g,h b-> c unreadable d->c + f->a,c => invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn
+    targets of f: invalid: f is not a registered service | 
+    users of f: invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn | 
+a->x-1 b->h c->a d->g,h e deleted f->b g->b,Web h->c + b->c,d,Web => invalid: spec.connects: there is no service Web; register it first
+    targets of b: invalid: x-1 is not a registered service | 
+    users of b: ok | f g
+a deleted b->c,g c->g,x-1 d->b,f e->b,c,d,f,h f->h,Web,x-1 g->h h-> + e->Web => invalid: spec.connects: there is no service Web; register it first
+    targets of e: invalid: x-1 is not a registered service | 
+    users of e: ok | 
+a->b,x-1 b->e c->a,b + c-> => ok
+    targets of c: invalid: e is not a registered service | 
+    users of c: ok | 
+a->f b-> c->b,Web d->c,x-1 + g->c => invalid: Web is not a registered service
+    targets of g: invalid: g is not a registered service | 
+    users of g: ok | 
+a->d b unreadable c->g d->a,f,Web e-> f-> g->x-1 + e->x-1 => invalid: profile b may be a service, and its connections and address are unknown because its configuration cannot be read: torn
+    targets of e: ok | 
+    users of e: invalid: profile b may be a service, and its connections and address are unknown because its configuration cannot be read: torn | 
+ + a->g => invalid: spec.connects: there is no service g; register it first
+    targets of a: invalid: a is not a registered service | 
+    users of a: ok | 
+a-> b->d,x-1 c->e,h,Web d->h e->b,g f->a,b g->b,e h->b + d-> => ok
+    targets of d: invalid: connects makes a cycle: d -> h -> b -> d | 
+    users of d: ok | b
+a->Web b-> c->g + d->h => invalid: spec.connects: there is no service h; register it first
+    targets of d: invalid: d is not a registered service | 
+    users of d: ok | 
+ + c-> => ok
+    targets of c: invalid: c is not a registered service | 
+    users of c: ok | 
+a->b b->h,x-1 c->g d-> e->f,Web f->a,x-1 g->d,f + c->d => invalid: spec.atLogin: c connects to d, which does not have atLogin: true
+    targets of c: invalid: h is not a registered service | 
+    users of c: ok | 
+a->b,c,g,x-1 b->a c->a d->g e deleted + g->h,Web => invalid: spec.connects: there is no service h; register it first
+    targets of g: invalid: g is not a registered service | 
+    users of g: ok | a d
+a->g b->d,f,h c unreadable d->b e-> + a->c => invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn
+    targets of a: invalid: g is not a registered service | 
+    users of a: invalid: profile c may be a service, and its connections and address are unknown because its configuration cannot be read: torn | 
+a deleted b->e + e->d => invalid: spec.connects: there is no service d; register it first
+    targets of e: invalid: e is not a registered service | 
+    users of e: ok | b
+sets 0: sha256 41fd5abaa688777f7cce6bc34e07c964bc7e96b850cbe6ef2606c855701719c8
+sets 1: sha256 fb3e9827e0f8650c591787d847d81d6db4d667db3d51a1fadab73ff6a6bb8c2e
+sets 2: sha256 832e940012da5fed88f22f25d1219fd777502c64a5c9da36404ed44740576ecb
+sets 3: sha256 3e210041de429265e4f2354b799cd2b8bc772fc5b334ea6221efd24fa5cb55e2
+sets 4: sha256 fdf0e48facec26716b6af792e7fdecdb4778a161e4f7c193351122c8e1eb1c70
+sets 5: sha256 5749c7dce7bddbf5837c7fd8192df6b67a44d1ae08d5ca654e95a28bc0ca6346
+sets 6: sha256 9c755793d9afb45d0f4dfedaa7b68b269231f5f0716ed7fde3b94bfd5c461e02
+sets 7: sha256 50093ace7efc5c603d232aa2a15a162cce5718d7181d16bfa6628adb4f6ba914
+sets 8: sha256 f2a782c3fe4532e86c5f03f27eb88cb7b014a6c981f32fbddb8e527e75d3097d
+sets 9: sha256 fcc50314b2304b7b42d779af9eb3566a5e9b6f11bd8e7caeee06fe0ff42f8928
+sets 10: sha256 2eb175a10932954719c5ee1fefe1dcd13ebfcab3d5723f86b76eb48fe475c280
+sets 11: sha256 fd8fc07e405a87c75836aa4c9b14b388c7c3989b936d66c6ac1a746b91d586a3
+sets 12: sha256 85d4130419c4643f3d17cbe1a721d1b8748566acb6fbf53e62399b930fab2d95
+sets 13: sha256 9b431ffb00886e0e1e4f0f964e285205531d7dbd745ebe8f816d312e487ae175
+sets 14: sha256 f65d656f43aed67562179abf562bbdaad910d0e82bb80ebb3dc678231dcc5b4f
+sets 15: sha256 c390f1b75d016eabd08406600254bf98003d3485f7f90ae6c800915e353655da
+sets 16: sha256 cdc520569c3b734f44489c99a2090c239830110c067aee319a10bd386d65318a
+sets 17: sha256 1e02b88b84e4d4c9f90e05fdaba75adf04ea8f0607861a2f3e24a7151a6b03c6
+sets 18: sha256 0801245a9a9df29ce884cfcc9956008724842401744bbd26cd16e57481bce45e
+sets 19: sha256 4a4745ef4525dea775dcffa76e44ad77c93250aea30253487656888f6a18de04
+
+[machine]
+machines 0: sha256 4bc0912edfc4c6c024abef9b0999f89ccaddf1257fcfea867758eb1fb4f56561
+machines 1: sha256 b4d4faf4343aec319ce84555ad722e24793282fb1a9bd21ecfc1fbccc6207737
+machines 2: sha256 35500906c601dc7c73c10c6e68fff6d7e4b62d607f35d1f5b1a670f5184383ca
+machines 3: sha256 7fa532916a695d6a39fc6d6b8398d33dc1424aac0eaab21d1bf9a8781abb04e5
+machines 4: sha256 f94ba9776c328ce8a5afdd93bf84d2e14e79b8b73772f474e7f281eb78ddf289
+machines 5: sha256 579af0b4145473bc6b3c6c44539c93690a1a4cf7d470d6633ba9f0066ae99857
+machines 6: sha256 2c8c2a236612166da48348c380e090df1d2035d1c45f97e20e88c983466d9621
+machines 7: sha256 28dd23f2c6e834209b61d5ec05f193fcd36331a8eace5453a06f19637dbd3f65
+machines 8: sha256 e32d7cf1b600e0299b06bb591b7dde7b6356e61a0f3defd67684d8bf90fc5862
+machines 9: sha256 87f62e1bbabfd99afef7c9a9f1286cedb82314568b37ffd1183723250ca81706
+machines 10: sha256 24ab053296a9edefc286221f8b5ed4e66571dc58a4c80bde129f9f482152acf1
+machines 11: sha256 dcdececf605b6117522a3f9d1e43f48b1301391dcfe42ad1a01553a065f459d7
+machines 12: sha256 6fc791a07abc88d922b3939d365ad81a2f46be967ad16ed13c72786f9e77562b
+machines 13: sha256 31efb5ee256ff0fb28e55135a2205cd0441d3c4e2a3a630eb23b41005cd13b1a
+machines 14: sha256 eadd72e45c9f4e109f41f6697a7f8e6966cf8d9b16151fd35b04584ab2a031f4
+machines 15: sha256 e5d12c830c64cff362bae4af29f16b0e44f00fb6e404b43bbfa7d82d55017c7c
+machines 16: sha256 63d06aca1c1271f19af73cbb89ebc90cd020761e9dabe49e937b9ff75f9eb0cd
+machines 17: sha256 b33987109a3d4874faa7c6ed5c69476250b8f1545544e05b281716b99d21c8f0
+machines 18: sha256 5655dae27a0a1fe861df93d32fa604ae9e5015e7ff9c07123c28b0a9f1d6e479
+machines 19: sha256 98bebfd9f816158111b16cc87e2935ac60fe4e0037c78a8c8685263826a888de
+
+[schema]
+{"schema":{"type":"object","properties":{"apiVersion":{"const":"hamn/v1"},"kind":{"const":"Service"},"metadata":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":63,"pattern":"^[A-Za-z0-9_-]+$","not":{"const":"cache"},"description":"The name that --profile gives."}},"required":["name"],"additionalProperties":false},"spec":{"type":"object","properties":{"image":{"type":"object","properties":{"profile":{"type":"string","minLength":1,"maxLength":63,"pattern":"^[A-Za-z0-9_-]+$","not":{"const":"cache"},"description":"The Docker VM of Hamn that builds or has the image: a name that vm list shows, such as default. It must run during vm apply, not later."},"build":{"type":"object","properties":{"context":{"type":"string","minLength":1,"maxLength":1023,"description":"The folder that is sent to the build, relative to the folder of this file and inside it; it cannot be the home folder."},"dockerfile":{"type":"string","minLength":1,"maxLength":1023,"description":"Relative to context; Dockerfile when left out."},"args":{"type":"object","maxProperties":64,"propertyNames":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":4096},"description":"Values of ARG in the Dockerfile. They stay in the image, and other users of this Mac can see them during the build, so no secret belongs here."},"secrets":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"uniqueItems":true,"description":"Names of environment variables of vm apply that RUN --mount=type=secret,id=NAME can read."}},"required":["context"],"additionalProperties":false,"description":"Build the image from a Dockerfile, for linux/arm64, in that Docker VM. vm apply does it with the docker command of this Mac, which needs buildx."},"reference":{"type":"string","minLength":1,"maxLength":512,"pattern":"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$","description":"An image that the Docker VM has already, such as postgres:17."}},"required":["profile"],"additionalProperties":false,"oneOf":[{"required":["build"]},{"required":["reference"]}],"description":"The container image that becomes the root disk: exactly one of build and reference."},"command":{"type":"array","maxItems":256,"prefixItems":[{"type":"string","minLength":1,"maxLength":16384}],"items":{"type":"string","maxLength":16384},"description":"Replaces the image's ENTRYPOINT and CMD."},"args":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":16384},"description":"Replaces the image's CMD."},"port":{"type":"integer","minimum":1,"maximum":65535,"description":"The TCP port in the VM on which the service answers once it is ready, within 60 seconds of a start. Hamn connects to it at 127.0.0.1 in the VM: listen there or on 0.0.0.0."},"listen":{"type":"string","minLength":1,"maxLength":15,"pattern":"^(127\\\\.0\\\\.0\\\\.1|\\\\[::1\\\\]):[1-9][0-9]{0,4}$","not":{"pattern":":(6553[6-9]|655[4-9][0-9]|65[6-9][0-9]{2}|6[6-9][0-9]{3}|[7-9][0-9]{4})$"},"description":"The address on this Mac, 127.0.0.1:<port> or [::1]:<port> with a port up to 65535. Left out, only services that name this one in connects can reach it."},"protocol":{"enum":["http","tcp"],"description":"Required with listen. http: a connection that cannot be served gets a 503 answer; tcp: it is closed."},"idleSeconds":{"type":"integer","minimum":10,"maximum":31536000,"description":"Turn the VM off after this many seconds without an open connection; the next connection starts it again. Left out, it never sleeps."},"cpus":{"type":"integer","minimum":1,"maximum":256,"description":"Virtual CPUs."},"memoryMiB":{"type":"integer","minimum":128,"maximum":1048576,"description":"Memory of the VM, for the kernel and the service."},"rootGiB":{"type":"integer","minimum":1,"maximum":1024,"description":"Size of the root disk, which vm reset and a new image start afresh."},"data":{"type":"object","properties":{"mountPoint":{"type":"string","minLength":2,"maxLength":1023,"pattern":"^/","not":{"pattern":"/[.]{0,2}(/|$)|[\\n\\r]|^/(dev|proc|sys)(/|$)"},"description":"Absolute and normalized path in the VM; not /, nor in /dev, /proc or /sys."},"sizeGiB":{"type":"integer","minimum":1,"maximum":1024,"description":"Fixed once the disk exists."}},"required":["mountPoint","sizeGiB"],"additionalProperties":false,"description":"A second disk that a new image, vm reset and vm delete keep. Its folder starts empty and, as long as it is, belongs to the USER of the image."},"connects":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":63,"pattern":"^[A-Za-z0-9_-]+$","not":{"pattern":"^([0-9]+|0[xX][0-9a-fA-F]*|cache|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|[Ii][Pp]6-([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|[Ll][Oo][Oo][Pp][Bb][Aa][Cc][Kk]))$"}},"uniqueItems":true,"description":"Services of Hamn that this one may reach, by name as host name at the port that they define. No name twice, whatever its case, not this service, and no circle."},"env":{"type":"object","maxProperties":256,"propertyNames":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.-]*$"},"additionalProperties":{"type":"string","maxLength":16384},"description":"Environment variables. Kept in a private file; for a secret use secretEnv."},"secretEnv":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"uniqueItems":true,"description":"Names of variables whose values vm apply takes from its own environment and stores for every later start. A name that is not set there keeps its stored value. None may be in env too."},"atLogin":{"type":"boolean","description":"Also open the address after every login of this user."}},"required":["image","port","cpus","memoryMiB","rootGiB"],"additionalProperties":false,"dependentRequired":{"listen":["protocol"]}}},"required":["apiVersion","kind","metadata","spec"],"additionalProperties":false,"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Hamn service","description":"The YAML file of vm apply --file for kind: Service, at most 65536 bytes. Limits of texts count bytes in UTF-8, and no text holds a NUL. YAML anchors, aliases and tags are refused."},"example":{"name":"web","definition":"apiVersion: hamn/v1\\nkind: Service\\nmetadata:\\n  name: web\\nspec:\\n  image:\\n    # The Docker VM that builds the image. It has to run.\\n    profile: default\\n    build:\\n      # The folder of this file, with the Dockerfile\\n      context: .\\n      args:\\n        GREETING: hello\\n  port: 8080\\n  listen: 127.0.0.1:20080\\n  protocol: http\\n  idleSeconds: 300\\n  cpus: 1\\n  memoryMiB: 256\\n  rootGiB: 1\\n  # Only files under this folder outlive a new image.\\n  data:\\n    mountPoint: /data\\n    sizeGiB: 1\\n  env:\\n    LANG: C.UTF-8\\n","dockerfile":"FROM busybox:1.37\\nARG GREETING\\nRUN mkdir /www && echo \\"$GREETING\\" > /www/index.html\\nCMD [\\"httpd\\", \\"-f\\", \\"-p\\", \\"8080\\", \\"-h\\", \\"/www\\"]\\n"}}
+
+[windows]
+full => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "default"\x0a  build:\x0a    context: "C:\\\\srv\\\\web"\x0a    dockerfile: "C:\\\\srv\\\\web\\\\Dockerfile"\x0a    args:\x0a      "MODE": "fast"\x0a    secrets:\x0a      - "npm_auth"\x0acommand:\x0a  - "node"\x0a  - "server.js"\x0aargs:\x0a  - "--flag"\x0a  - ""\x0aport: 8080\x0alisten: "127.0.0.1:18080"\x0aprotocol: http\x0aidleSeconds: 300\x0acpus: 2\x0amemoryMiB: 512\x0arootGiB: 4\x0adata:\x0a  mountPoint: "/data"\x0a  sizeGiB: 10\x0aconnects:\x0a  - "db"\x0a  - "queue"\x0aenv:\x0a  "EMPTY": ""\x0a  "LEVEL": "info"\x0a  "PORT": "80"\x0asecretEnv:\x0a  - "DB_PASSWORD"\x0a  - "API_KEY"\x0aatLogin: true\x0astored:\x0a  imageId: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"\x0a  rootDisk: "root-7.img"\x0a  secrets:\x0a    "API_KEY": "s\xc3\xa9 \\u0007\\""\x0a    "DB_PASSWORD": "s\xc3\xa9 \\u0007\\""\x0a
+    json: {"name":"web","image":{"profile":"default","build":{"context":"C:\\\\srv\\\\web","dockerfile":"C:\\\\srv\\\\web\\\\Dockerfile","args":{"MODE":"fast"},"secrets":["npm_auth"]}},"port":8080,"listen":"127.0.0.1:18080","protocol":"http","idleSeconds":300,"cpus":2,"memoryMiB":512,"rootGiB":4,"data":{"mountPoint":"/data","sizeGiB":10},"connects":["db","queue"],"env":["EMPTY","LEVEL","PORT"],"secretEnv":["DB_PASSWORD","API_KEY"],"atLogin":true}
+stored => invalid: image.build must hold two absolute paths
+image: {profile: Ubuntu-24.04, reference: x} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "U... 604 bytes, sha256 a6107e65970c3c41
+    json: {"name":"web","image":{"profile":"Ubuntu... 330 bytes, sha256 b2b11c146a3ed365
+image: {profile: ".", reference: x} => invalid: spec.image.profile is not a valid profile name
+image: {profile: .., reference: x} => invalid: spec.image.profile is not a valid profile name
+image: {profile: ..., reference: x} => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: ".... 595 bytes, sha256 ccda11698fcac47b
+    json: {"name":"web","image":{"profile":"...","... 321 bytes, sha256 d4bc2cadf622e9ff
+stored, profile: "default" -> profile: "Ubuntu-24.04" => invalid: image.build must hold two absolute paths
+stored, both paths of Windows => ok
+    stored: ok | kind: Service\x0aimage:\x0a  profile: "d... 538 bytes, sha256 5ce5bb500d3e6922
+    json: {"name":"web","image":{"profile":"defaul... 353 bytes, sha256 053c62a940511a8d
+stored, a root disk of 1 letters => invalid: image.build must hold two absolute paths
+stored, a root disk of 64 letters => invalid: image.build must hold two absolute paths
+stored, line ends of Windows => invalid: image.build must hold two absolute paths
+windows mutations 0: 236 accepted, sha256 2ee5959aaf7e6cd9fb787843a7c3c1f47a2d35c849f135b37505afb5b3ee8655
+windows mutations 1: 269 accepted, sha256 c3647a6907c605b613c2b9a1cd60a39a884e94075bba6de3af6bfe9c3a50ffdc
+windows mutations 2: 225 accepted, sha256 7cad535252c4e02d4696d2ba0608a2379e4cd0b6a3e996346011d0bd46b66681
+windows mutations 3: 252 accepted, sha256 ba22119beee9e730ad6388f947153ef4ece8ab1ed36f521afab89de15a2c6919
+windows mutations 4: 254 accepted, sha256 98d4ef52bd4221e87981a5bbe3afd3dcf1b1145e77b478f37819e8292c6cad3d
+windows mutations 5: 242 accepted, sha256 2f440338fd693cec9e31a0091dee5dfacbdf28ac8e21dd93fe0febc455f5e682
+windows mutations 6: 244 accepted, sha256 6147a25b41e8b958990efc72e1de814ccee98dfff4d9f346ec33d363e6ed6756
+windows mutations 7: 279 accepted, sha256 045205f834d840524ab76bf112fabc068fe3862d5148534a5130116eb74cfbec
+windows mutations 8: 258 accepted, sha256 67fcf0fda45baec143380d6544d286e5c6b8f0eceb1f918ed0b14d6831d45bbd
+windows mutations 9: 244 accepted, sha256 0accad214dc4b38948a1c4bd23564d7b0a40687d08d22e31dba0ee5379fbed61
+windows mutations 10: 254 accepted, sha256 176fb572177ff1c5acfee7068c90e88556bf8ed2b553323eba1eac9e756f5b21
+windows mutations 11: 264 accepted, sha256 7cd54c2d349c0848479755bf1402e1d25120a840f58f4c85786e17da60240835
+windows mutations 12: 256 accepted, sha256 0dafc6fc04a31318bb969614534080e1a6d467eb6e248238b5c6fa8164f65137
+windows mutations 13: 280 accepted, sha256 563e5103b68030ef8acb56129159a30b181b04cdda8f3bfbb09552cb5facabd3
+windows mutations 14: 257 accepted, sha256 9f961ba648847f2a35bbb5da76a07fb1a68a379177fb5f1fdc06806707aa577d
+windows mutations 15: 238 accepted, sha256 2957d14cfef3cad8549ba4814a6db172bfc3ad96ab627f3e3e52056b0c650c74
+windows mutations 16: 265 accepted, sha256 07868ff460d942123ac77d531cd5e3b3966b0650ac4ae7a45328b1c7b9459e68
+windows mutations 17: 259 accepted, sha256 65ac569d05eb5cb2c8d855824477b08ea85e0c7f2d52fac215d00c43cc1d1bb1
+windows mutations 18: 262 accepted, sha256 99da673cb405e1dbd05f37b967862112db381855c7122e8534eeb6adddccbd1b
+windows mutations 19: 279 accepted, sha256 36c4299eb0fae887e486f6f32b53681d242b868d309922428a754e8223563a1c
+{"schema":{"type":"object","properties":{"apiVersion":{"const":"hamn/v1"},"kind":{"const":"Service"},"metadata":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":63,"pattern":"^[A-Za-z0-9_-]+$","not":{"const":"cache"},"description":"The name that --profile gives."}},"required":["name"],"additionalProperties":false},"spec":{"type":"object","properties":{"image":{"type":"object","properties":{"profile":{"type":"string","minLength":1,"maxLength":63,"pattern":"^[A-Za-z0-9._-]+$","not":{"enum":["cache",".",".."]},"description":"The Docker VM of Hamn that builds or has the image: a name that vm list shows, such as default. It must run during vm apply, not later."},"build":{"type":"object","properties":{"context":{"type":"string","minLength":1,"maxLength":1023,"description":"The folder that is sent to the build, relative to the folder of this file and inside it; it cannot be the home folder."},"dockerfile":{"type":"string","minLength":1,"maxLength":1023,"description":"Relative to context; Dockerfile when left out."},"args":{"type":"object","maxProperties":64,"propertyNames":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":4096},"description":"Values of ARG in the Dockerfile. They stay in the image, and other users of this Mac can see them during the build, so no secret belongs here."},"secrets":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"uniqueItems":true,"description":"Names of environment variables of vm apply that RUN --mount=type=secret,id=NAME can read."}},"required":["context"],"additionalProperties":false,"description":"Build the image from a Dockerfile, for linux/arm64, in that Docker VM. vm apply does it with the docker command of this Mac, which needs buildx."},"reference":{"type":"string","minLength":1,"maxLength":512,"pattern":"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$","description":"An image that the Docker VM has already, such as postgres:17."}},"required":["profile"],"additionalProperties":false,"oneOf":[{"required":["build"]},{"required":["reference"]}],"description":"The container image that becomes the root disk: exactly one of build and reference."},"command":{"type":"array","maxItems":256,"prefixItems":[{"type":"string","minLength":1,"maxLength":16384}],"items":{"type":"string","maxLength":16384},"description":"Replaces the image's ENTRYPOINT and CMD."},"args":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":16384},"description":"Replaces the image's CMD."},"port":{"type":"integer","minimum":1,"maximum":65535,"description":"The TCP port in the VM on which the service answers once it is ready, within 60 seconds of a start. Hamn connects to it at 127.0.0.1 in the VM: listen there or on 0.0.0.0."},"listen":{"type":"string","minLength":1,"maxLength":15,"pattern":"^(127\\\\.0\\\\.0\\\\.1|\\\\[::1\\\\]):[1-9][0-9]{0,4}$","not":{"pattern":":(6553[6-9]|655[4-9][0-9]|65[6-9][0-9]{2}|6[6-9][0-9]{3}|[7-9][0-9]{4})$"},"description":"The address on this Mac, 127.0.0.1:<port> or [::1]:<port> with a port up to 65535. Left out, only services that name this one in connects can reach it."},"protocol":{"enum":["http","tcp"],"description":"Required with listen. http: a connection that cannot be served gets a 503 answer; tcp: it is closed."},"idleSeconds":{"type":"integer","minimum":10,"maximum":31536000,"description":"Turn the VM off after this many seconds without an open connection; the next connection starts it again. Left out, it never sleeps."},"cpus":{"type":"integer","minimum":1,"maximum":256,"description":"Virtual CPUs."},"memoryMiB":{"type":"integer","minimum":128,"maximum":1048576,"description":"Memory of the VM, for the kernel and the service."},"rootGiB":{"type":"integer","minimum":1,"maximum":1024,"description":"Size of the root disk, which vm reset and a new image start afresh."},"data":{"type":"object","properties":{"mountPoint":{"type":"string","minLength":2,"maxLength":1023,"pattern":"^/","not":{"pattern":"/[.]{0,2}(/|$)|[\\n\\r]|^/(dev|proc|sys)(/|$)"},"description":"Absolute and normalized path in the VM; not /, nor in /dev, /proc or /sys."},"sizeGiB":{"type":"integer","minimum":1,"maximum":1024,"description":"Fixed once the disk exists."}},"required":["mountPoint","sizeGiB"],"additionalProperties":false,"description":"A second disk that a new image, vm reset and vm delete keep. Its folder starts empty and, as long as it is, belongs to the USER of the image."},"connects":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":63,"pattern":"^[A-Za-z0-9_-]+$","not":{"pattern":"^([0-9]+|0[xX][0-9a-fA-F]*|cache|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|[Ii][Pp]6-([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|[Ll][Oo][Oo][Pp][Bb][Aa][Cc][Kk]))$"}},"uniqueItems":true,"description":"Services of Hamn that this one may reach, by name as host name at the port that they define. No name twice, whatever its case, not this service, and no circle."},"env":{"type":"object","maxProperties":256,"propertyNames":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_.-]*$"},"additionalProperties":{"type":"string","maxLength":16384},"description":"Environment variables. Kept in a private file; for a secret use secretEnv."},"secretEnv":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"uniqueItems":true,"description":"Names of variables whose values vm apply takes from its own environment and stores for every later start. A name that is not set there keeps its stored value. None may be in env too."},"atLogin":{"type":"boolean","description":"Also open the address after every login of this user."}},"required":["image","port","cpus","memoryMiB","rootGiB"],"additionalProperties":false,"dependentRequired":{"listen":["protocol"]}}},"required":["apiVersion","kind","metadata","spec"],"additionalProperties":false,"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Hamn service","description":"The YAML file of vm apply --file for kind: Service, at most 65536 bytes. Limits of texts count bytes in UTF-8, and no text holds a NUL. YAML anchors, aliases and tags are refused."},"example":{"name":"web","definition":"apiVersion: hamn/v1\\nkind: Service\\nmetadata:\\n  name: web\\nspec:\\n  image:\\n    # The Docker VM that builds the image. It has to run.\\n    profile: default\\n    build:\\n      # The folder of this file, with the Dockerfile\\n      context: .\\n      args:\\n        GREETING: hello\\n  port: 8080\\n  listen: 127.0.0.1:20080\\n  protocol: http\\n  idleSeconds: 300\\n  cpus: 1\\n  memoryMiB: 256\\n  rootGiB: 1\\n  # Only files under this folder outlive a new image.\\n  data:\\n    mountPoint: /data\\n    sizeGiB: 1\\n  env:\\n    LANG: C.UTF-8\\n","dockerfile":"FROM busybox:1.37\\nARG GREETING\\nRUN mkdir /www && echo \\"$GREETING\\" > /www/index.html\\nCMD [\\"httpd\\", \\"-f\\", \\"-p\\", \\"8080\\", \\"-h\\", \\"/www\\"]\\n"}}

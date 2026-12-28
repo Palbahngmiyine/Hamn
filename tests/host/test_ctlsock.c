@@ -28,7 +28,6 @@
 #include <dispatch/dispatch.h>
 
 #include "vmrun/ctlsock.h"
-#include "vz/vz_shim.h"
 
 struct serve_result {
     int rc;
@@ -37,11 +36,13 @@ struct serve_result {
     ino_t ino;
 };
 
-enum vz_state vz_vm_state(vz_vm *vm)
+static const char *running(void *context)
 {
-    (void)vm;
-    return VZ_ST_RUNNING;
+    (void)context;
+    return "running";
 }
+
+static const struct ctlsock_handlers STATE_ONLY = { .state = running };
 
 static void fail(const char *message)
 {
@@ -180,8 +181,9 @@ static int stop_release_fd = -1;
 static int server_stops_fd = -1;
 static int server_release_fd = -1;
 
-static void report_stop_and_wait(void)
+static void report_stop_and_wait(void *context)
 {
+    (void)context;
     char byte = 's';
     if (write_all(stop_report_fd, &byte, 1) != 0 ||
         read_all(stop_release_fd, &byte, 1) != 0)
@@ -218,6 +220,53 @@ static void hold_server(const char *path)
             "a stop request must be acknowledged with ok");
     require(close(fd) == 0, "stop client must close");
     expect_stop_reported("an acknowledged stop request must be carried out");
+}
+
+/* An observation as long as one may be: byte i of the string in it follows
+ * from i, so that a lost or repeated piece shows. */
+static char *longest_observation(void *context)
+{
+    (void)context;
+    static const char head[] = "{\"log\":\"", tail[] = "\"}";
+    size_t length = CTLSOCK_OBSERVATION_CAP - 1;
+    char *text = malloc(length + 1);
+    if (!text)
+        return NULL;
+    memcpy(text, head, sizeof(head) - 1);
+    for (size_t i = sizeof(head) - 1; i < length; i++)
+        text[i] = (char)('a' + i * 7 % 23);
+    memcpy(text + length - (sizeof(tail) - 1), tail, sizeof(tail));
+    return text;
+}
+
+/* The peer reads nothing until the server has answered a later connection,
+ * so the whole reply was written into a socket that nobody read. */
+static void test_longest_observation_reaches_a_late_reader(const char *path)
+{
+    char *expected = longest_observation(NULL);
+    char *reply = malloc(CTLSOCK_OBSERVATION_CAP + 1);
+    require(expected && reply, "observation buffers");
+    int fd = connect_client(path);
+    send_text(fd, "{\"cmd\":\"service\"}\n");
+    wait_until_accepted(path);
+    require(read_all(fd, reply, CTLSOCK_OBSERVATION_CAP) == 0 &&
+                memcmp(reply, expected, CTLSOCK_OBSERVATION_CAP - 1) == 0 &&
+                reply[CTLSOCK_OBSERVATION_CAP - 1] == '\n',
+            "the longest observation must arrive whole");
+    require(read(fd, reply, 1) == 0, "nothing may follow an observation");
+    require(close(fd) == 0, "observation client must close");
+
+    require(ctlsock_query_service(path, reply, CTLSOCK_OBSERVATION_CAP,
+                                  FAILURE_DEADLINE_SEC * 1000) ==
+                    CTLSOCK_QUERY_OK &&
+                strcmp(reply, expected) == 0,
+            "a service query must return the reply without its newline");
+    require(ctlsock_query_service(path, reply, CTLSOCK_OBSERVATION_CAP - 1,
+                                  FAILURE_DEADLINE_SEC * 1000) ==
+                CTLSOCK_QUERY_UNCERTAIN,
+            "a reply that does not fit must be no reply");
+    free(reply);
+    free(expected);
 }
 
 static void test_stop_is_acknowledged_then_carried_out(const char *path)
@@ -358,9 +407,16 @@ static void test_serve_and_query(const char *path)
         if (signal(SIGPIPE, SIG_DFL) == SIG_ERR)
             _exit(5);
         struct serve_result result = { 0 };
-        result.rc = ctlsock_serve(path, NULL, 11, 22, report_stop_and_wait,
-                                  &result.dev, &result.ino);
+        struct ctlsock control;
+        result.rc = ctlsock_serve(
+            path,
+            &(struct ctlsock_handlers){ .state = running,
+                                        .stop = report_stop_and_wait,
+                                        .observe = longest_observation },
+            11, 22, &control);
         result.saved_errno = errno;
+        result.dev = control.dev;
+        result.ino = control.ino;
         if (write_all(ready[1], &result, sizeof(result)) != 0)
             _exit(2);
         close(ready[1]);
@@ -411,6 +467,7 @@ static void test_serve_and_query(const char *path)
     test_request_sent_after_accept_is_answered(path);
     test_request_sent_in_pieces_is_answered(path);
     test_request_without_newline_is_answered_at_end_of_input(path);
+    test_longest_observation_reaches_a_late_reader(path);
     test_stop_is_acknowledged_then_carried_out(path);
     test_request_of_a_peer_that_already_closed_is_carried_out(path);
     test_longest_waiting_connection_gives_way(path);
@@ -730,6 +787,65 @@ static void test_status_ends_at_once_when_the_backlog_is_full(
             "full backlog fixture must be removable");
 }
 
+/* Answers a service request with text through a socket that holds 4 bytes,
+ * so the client has to take it in pieces; then the connection is closed, or
+ * kept open for as long as the client waits. */
+static int query_pieces(const char *path, const char *text, int keep_open,
+                        int budget_ms, char *reply, size_t cap)
+{
+    int listener = bind_unix_socket(path);
+    if (listener < 0 || listen(listener, 1) != 0)
+        fail("scripted service fixture");
+    pid_t child = fork();
+    if (child < 0)
+        fail("fork");
+    if (child == 0) {
+        static const char request[] = "{\"cmd\":\"service\"}\n";
+        char asked[sizeof(request)] = { 0 };
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0 || read_all(fd, asked, sizeof(request) - 1) != 0 ||
+            strcmp(asked, request) != 0)
+            _exit(80);
+        int held = 4;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &held, sizeof(held)) != 0 ||
+            write_all(fd, text, strlen(text)) != 0)
+            _exit(81);
+        if (!keep_open)
+            close(fd);
+        for (;;)
+            pause();
+    }
+    close(listener);
+    int result = ctlsock_query_service(path, reply, cap, budget_ms);
+    int status;
+    require(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child &&
+                WIFSIGNALED(status),
+            "scripted service must run until it is killed");
+    require(unlink(path) == 0, "scripted service path must be removable");
+    return result;
+}
+
+static void test_service_query_takes_only_a_whole_line(const char *path)
+{
+    char reply[64];
+    require(query_pieces(path, "{\"a\":1}\n", 0, FAILURE_DEADLINE_SEC * 1000, reply,
+                         sizeof(reply)) == CTLSOCK_QUERY_OK &&
+                strcmp(reply, "{\"a\":1}") == 0,
+            "a reply that arrives in pieces must be put together");
+    require(query_pieces(path, "{\"a\":1}", 0,
+                         FAILURE_DEADLINE_SEC * 1000, reply,
+                         sizeof(reply)) == CTLSOCK_QUERY_UNCERTAIN,
+            "a reply cut before its newline must be no reply");
+    long long started = monotonic_ms();
+    require(query_pieces(path, "{\"a\"", 1, 200,
+                         reply, sizeof(reply)) == CTLSOCK_QUERY_UNCERTAIN &&
+                monotonic_ms() - started < FAILURE_DEADLINE_SEC * 1000,
+            "a reply that never ends must end with the budget");
+    require(ctlsock_query_service(path, reply, sizeof(reply), 1000) ==
+                CTLSOCK_QUERY_UNAVAILABLE,
+            "a missing path has no service");
+}
+
 static void test_existing_regular_file_is_preserved(const char *path)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -738,11 +854,10 @@ static void test_existing_regular_file_is_preserved(const char *path)
     require(write_all(fd, "keep\n", 5) == 0 && close(fd) == 0,
             "foreign regular path must be written");
 
-    dev_t dev = 99;
-    ino_t ino = 99;
-    require(ctlsock_serve(path, NULL, 0, 0, NULL, &dev, &ino) != 0,
+    struct ctlsock control = { .dev = 99, .ino = 99 };
+    require(ctlsock_serve(path, &STATE_ONLY, 0, 0, &control) != 0,
             "serve must fail when the path already exists");
-    require(dev == 0 && ino == 0,
+    require(!control.server && control.dev == 0 && control.ino == 0,
             "failed serve must not claim a path identity");
 
     char contents[6] = { 0 };
@@ -755,14 +870,13 @@ static void test_existing_regular_file_is_preserved(const char *path)
 
 static void test_nonblocking_failure_is_cleaned(const char *path)
 {
-    dev_t dev = 99;
-    ino_t ino = 99;
+    struct ctlsock control = { .dev = 99, .ino = 99 };
     ctlsock_test_fail_nonblocking_once(EIO);
     errno = 0;
-    require(ctlsock_serve(path, NULL, 0, 0, NULL, &dev, &ino) != 0 &&
+    require(ctlsock_serve(path, &STATE_ONLY, 0, 0, &control) != 0 &&
                 errno == EIO,
             "nonblocking failure must fail socket publication");
-    require(dev == 0 && ino == 0,
+    require(!control.server && control.dev == 0 && control.ino == 0,
             "failed nonblocking setup must not publish path identity");
     struct stat sb;
     require(lstat(path, &sb) != 0 && errno == ENOENT,
@@ -778,11 +892,10 @@ static void test_existing_socket_is_preserved(const char *path)
     require(lstat(path, &before) == 0 && S_ISSOCK(before.st_mode),
             "existing foreign path must be a socket");
 
-    dev_t dev = 99;
-    ino_t ino = 99;
-    require(ctlsock_serve(path, NULL, 0, 0, NULL, &dev, &ino) != 0,
+    struct ctlsock control = { .dev = 99, .ino = 99 };
+    require(ctlsock_serve(path, &STATE_ONLY, 0, 0, &control) != 0,
             "serve must fail when a live socket already exists");
-    require(dev == 0 && ino == 0,
+    require(!control.server && control.dev == 0 && control.ino == 0,
             "failed serve must not claim the existing socket identity");
     require(lstat(path, &after) == 0 && after.st_dev == before.st_dev &&
                 after.st_ino == before.st_ino,
@@ -798,10 +911,8 @@ static void test_existing_socket_is_preserved(const char *path)
 static void test_replaced_socket_is_preserved(const char *path,
                                               const char *owned_path)
 {
-    dev_t owned_dev;
-    ino_t owned_ino;
-    require(ctlsock_serve(path, NULL, 0, 0, NULL, &owned_dev,
-                          &owned_ino) == 0,
+    struct ctlsock owned;
+    require(ctlsock_serve(path, &STATE_ONLY, 0, 0, &owned) == 0,
             "owner socket fixture must serve");
     require(rename(path, owned_path) == 0,
             "owner socket node must remain live under another path");
@@ -812,11 +923,11 @@ static void test_replaced_socket_is_preserved(const char *path,
     struct stat before, after;
     require(lstat(path, &before) == 0 && S_ISSOCK(before.st_mode),
             "foreign replacement must be a filesystem socket");
-    require(before.st_dev != owned_dev || before.st_ino != owned_ino,
+    require(before.st_dev != owned.dev || before.st_ino != owned.ino,
             "foreign replacement must have a distinct identity");
 
     errno = 0;
-    require(ctlsock_unlink_owned(path, owned_dev, owned_ino) != 0 &&
+    require(ctlsock_unlink_owned(path, owned.dev, owned.ino) != 0 &&
                 errno == ESTALE,
             "cleanup must reject a same-type foreign replacement");
     require(lstat(path, &after) == 0 && after.st_dev == before.st_dev &&
@@ -864,6 +975,7 @@ int main(void)
     test_status_within_a_budget_sends_again_while_it_lasts(path);
     test_status_within_a_spent_budget_stops(path);
     test_status_ends_at_once_when_the_backlog_is_full(path);
+    test_service_query_takes_only_a_whole_line(path);
     test_nonblocking_failure_is_cleaned(path);
     test_existing_regular_file_is_preserved(path);
     test_existing_socket_is_preserved(path);

@@ -12,6 +12,8 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde_json::Value;
+use crate::model::is_service;
+use crate::tui_failure::single_line;
 
 /// The prompt of `State::input` that takes the ports of `State::forward`.
 pub const PORT_FORWARD: char = 'F';
@@ -197,6 +199,12 @@ pub fn hamn_query_failure(profile: &str, status: Option<&Value>, error: Failure)
     let Some(status) = status else {
         return error;
     };
+    if is_service(status) {
+        return Failure::new(
+            VM_NOT_READY,
+            format!("{}. v shows the service; e selects another environment.", crate::model::no_docker(profile).message),
+        );
+    }
     let docker = status["dockerStatus"].as_str().unwrap_or("unavailable");
     if error.code != crate::native::DOCKER_UNREACHABLE || docker == "ready" {
         return error;
@@ -562,6 +570,13 @@ impl State {
         if CURRENT == Platform::Wsl {
             self.request.profile = None;
         }
+        // A service has no containers to return to: the Docker environment
+        // stays the one that was shown before the panel.
+        let left = self.request.profile.as_deref();
+        if self.data.as_array().into_iter().flatten().any(|row| is_service(row) && row["name"].as_str() == left) {
+            self.request.profile = self.browser.as_ref()
+                .map_or_else(|| Some("default".into()), |browser| browser.request.profile.clone());
+        }
         self.environment_picker = false;
         self.detail = None;
         self.request.words = vec!["docker".into(), "containers".into(), "list".into()];
@@ -924,6 +939,7 @@ impl State {
         request.yes = true;
         if request.words[0] == "vm" {
             request.profile = row["name"].as_str().map(String::from);
+            request.service = is_service(&row);
         } else {
             if CURRENT != Platform::MacVm && request.words[0] == "docker"
                 && request.context.is_none() && request.mutates()
@@ -940,7 +956,7 @@ impl State {
             }
         }
         request.watch = false;
-        request.follow = action == "logs";
+        request.follow = action == "logs" && request.streams_logs();
         request.all_namespaces = false;
         request.validate()?;
         Ok(request)
@@ -961,6 +977,13 @@ impl State {
         };
         if row["configurationError"].is_string() {
             self.show_row_detail(&row);
+            return;
+        }
+        if is_service(&row) {
+            self.warn(format!(
+                "vm apply changes the settings of a service: edit its definition file, then :vm apply --profile {} --file <path>",
+                row["name"].as_str().unwrap_or("<name>")
+            ));
             return;
         }
         self.input = Some((
@@ -1018,6 +1041,14 @@ impl State {
             Ok(value) => {
                 // A detail that arrives is shown, not kept behind the help.
                 self.help = false;
+                if let Some((text, lines)) = service_log(&value) {
+                    self.detail = Some(text);
+                    // The last lines are the ones asked for: ten of them stay
+                    // in view, and more when none is wrapped.
+                    self.scroll = u16::try_from(lines.saturating_sub(10)).unwrap_or(u16::MAX);
+                    self.clear_message();
+                    return;
+                }
                 self.detail = Some(
                     value["yaml"]
                         .as_str()
@@ -1074,7 +1105,12 @@ impl State {
     /// list that arrives makes it again ([`Self::follow_row_detail`]). A row
     /// without an identity cannot be found again; its detail stays as it is.
     fn show_row_detail(&mut self, row: &Value) {
-        let text = row_detail_text(&self.view_request().operation(), row);
+        let operation = self.view_request().operation();
+        let text = if is_service(row) && !row["configurationError"].is_string() {
+            service_detail(row, self.data.as_array().map_or(&[], Vec::as_slice))
+        } else {
+            row_detail_text(&operation, row)
+        };
         self.row_detail = identity(row).map(|row| RowDetail {
             row,
             shown: text.clone(),
@@ -1223,10 +1259,16 @@ fn profile_detail(row: &Value) -> String {
     let value = |key: &str| row[key].as_str().map_or_else(|| row[key].to_string(), |s| s.escape_debug().to_string());
     if let Some(error) = row["configurationError"].as_str() {
         return format!(
-            "Profile: {}\nVM: {}\nConfiguration: cannot be read: {error}\nFile: {}/config.yaml\n\nStart, stop, delete and settings are refused until the file is corrected.",
+            "{}: {}\nVM: {}\nConfiguration: cannot be read: {error}\nFile: {}/config.yaml\n\n{}",
+            if is_service(row) { "Service" } else { "Profile" },
             value("name"),
             value("state"),
-            row["directory"].as_str().unwrap_or("~/.hamn/<profile>")
+            row["directory"].as_str().unwrap_or("~/.hamn/<profile>"),
+            if is_service(row) {
+                "Start, reset and delete are refused until the file is corrected. t stops the service, and X deletes it with every disk."
+            } else {
+                "Start, stop, delete and settings are refused until the file is corrected."
+            }
         );
     }
     // The keys that act on the profile are the hints above the view.
@@ -1261,6 +1303,152 @@ fn profile_detail(row: &Value) -> String {
             panic.detail
         )),
         None => {}
+    }
+    detail
+}
+
+/// The answer of `vm logs` as text, with its number of lines.
+fn service_log(value: &Value) -> Option<(String, usize)> {
+    let lines = value["lines"].as_array().filter(|_| value["truncated"].is_boolean())?;
+    let mut text = String::new();
+    if value["truncated"] == true {
+        text.push_str("(earlier lines are left out)\n");
+    }
+    if lines.is_empty() {
+        text.push_str("The service has printed nothing.");
+    }
+    for line in lines {
+        // A line of the guest cannot add another one.
+        text.push_str(&line.as_str().unwrap_or_default().replace(['\n', '\r'], " "));
+        text.push('\n');
+    }
+    Some((text, lines.len()))
+}
+
+/// A time of a service, milliseconds since 1970, in UTC.
+fn service_time(value: &Value) -> Option<String> {
+    let time = jiff::Timestamp::from_millisecond(value.as_i64()?).ok()?;
+    Some(time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+fn service_image(row: &Value) -> String {
+    let image = &row["image"];
+    match image["reference"].as_str() {
+        Some(reference) => single_line(reference),
+        None => format!("built from {}", single_line(image["build"]["context"].as_str().unwrap_or("-"))),
+    }
+}
+
+/// How the last wake of a service failed, or None when it did not. The
+/// sentence can quote the guest, up to 4 KiB, so it is put on one line.
+fn service_failure(row: &Value) -> Option<String> {
+    let last = &row["lastResult"];
+    if let Some(error) = last["error"].as_str() {
+        return Some(format!("last result unreadable: {}", single_line(error)));
+    }
+    let word = match last["result"].as_str()? {
+        "refused" => "refused",
+        "failed" => "failed",
+        _ => return None,
+    };
+    Some(format!("last start {word}: {}", single_line(last["message"].as_str().unwrap_or_default())))
+}
+
+/// Why a service cannot be woken now, or None when it can or has a VM.
+fn service_wake_refusal(row: &Value) -> Option<String> {
+    let wake = &row["wake"];
+    if let Some(error) = wake["error"].as_str() {
+        return Some(format!("limits unreadable: {}", single_line(error)));
+    }
+    (wake["admitted"] == false).then(|| {
+        let reasons: Vec<_> = wake["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        format!("refused now: {}", reasons.join(", "))
+    })
+}
+
+fn service_label(row: &Value) -> String {
+    let word = |key: &str| row[key].as_str().unwrap_or("-");
+    let mut text = format!("{}  Service  {}  {}  {}", word("name"), word("state"),
+        row["address"].as_str().unwrap_or("services only"), service_image(row));
+    match row["openConnections"].as_u64() {
+        Some(1) => text.push_str("  1 connection"),
+        Some(count) if count > 1 => text.push_str(&format!("  {count} connections")),
+        _ => {}
+    }
+    for problem in [service_wake_refusal(row).map(|text| format!("wake {text}")), service_failure(row)].into_iter().flatten() {
+        text.push_str("  ");
+        text.push_str(&problem);
+    }
+    text
+}
+
+/// The detail of a service. rows is the list it is in, which knows the state
+/// of its targets and who connects to it.
+fn service_detail(row: &Value, rows: &[Value]) -> String {
+    let text = |value: &Value| value.as_str().map(single_line);
+    let connects = |row: &Value| -> Vec<String> {
+        row["connects"].as_array().into_iter().flatten().filter_map(text).collect()
+    };
+    let name = text(&row["name"]).unwrap_or_default();
+    let mut detail = format!(
+        "Service: {name}\nState: {}\nAddress: {}\nPort: {}\nImage: {}\nImage ID: {}\nImage from: Docker of profile {}\nCPU: {}\nMemory: {} MiB\nRoot disk: {} GiB",
+        text(&row["state"]).unwrap_or_default(),
+        text(&row["address"]).unwrap_or_else(|| "none; only services connect to it".into()),
+        row["port"],
+        service_image(row),
+        text(&row["image"]["id"]).unwrap_or_else(|| "-".into()),
+        text(&row["image"]["profile"]).unwrap_or_else(|| "-".into()),
+        row["cpus"], row["memoryMiB"], row["rootGiB"],
+    );
+    let mut add = |key: &str, value: String| detail.push_str(&format!("\n{key}: {value}"));
+    if row["data"].is_object() {
+        add("Data disk", format!("{} GiB at {}, {}", row["data"]["sizeGiB"],
+            text(&row["data"]["mountPoint"]).unwrap_or_default(), text(&row["data"]["path"]).unwrap_or_default()));
+    }
+    add("Sleeps", match row["idleSeconds"].as_u64() {
+        Some(seconds) => format!("after {seconds} s without a connection"),
+        None => "never".into(),
+    });
+    add("At login", if row["atLogin"] == true { "opens" } else { "stays stopped" }.into());
+    if let Some(open) = row["openConnections"].as_u64() {
+        add("Open connections", open.to_string());
+    }
+    for (key, label) in [("readySinceMs", "Ready since"), ("lastActivityMs", "Last activity")] {
+        if let Some(time) = service_time(&row[key]) {
+            add(label, time);
+        }
+    }
+    let targets = connects(row);
+    if !targets.is_empty() {
+        let states: Vec<_> = targets.iter().map(|target| {
+            let state = rows.iter().find(|row| is_service(row) && row["name"] == target.as_str())
+                .and_then(|row| row["state"].as_str()).unwrap_or("missing");
+            format!("{target} ({state})")
+        }).collect();
+        add("Connects to", states.join(", "));
+    }
+    let users: Vec<_> = rows.iter().filter(|row| connects(row).contains(&name))
+        .filter_map(|row| text(&row["name"])).collect();
+    if !users.is_empty() {
+        add("Used by", users.join(", "));
+    }
+    if let Some(refusal) = service_wake_refusal(row) {
+        add("Wake", refusal);
+    } else if row["wake"]["admitted"] == true {
+        add("Wake", "the Mac has room for it now".into());
+    }
+    let last = &row["lastResult"];
+    if let Some(error) = text(&last["error"]) {
+        add("Last result", format!("cannot be read: {error}"));
+    } else if last.is_object() {
+        add("Last result", text(&last["result"]).unwrap_or_default());
+        if let Some(time) = service_time(&last["timeMs"]) {
+            add("Last result at", time);
+        }
+        add("Reason", format!("{} ({})", text(&last["message"]).unwrap_or_default(), text(&last["reason"]).unwrap_or_default()));
+        if let Some(failures) = last["failures"].as_u64().filter(|count| *count > 0) {
+            add("Failures in a row", failures.to_string());
+        }
     }
     detail
 }
@@ -1327,6 +1515,9 @@ fn label(value: &Value) -> String {
         let availability = if value["targetable"] == true { "" } else { "  start/stop unavailable" };
         return clean(&format!("{name}  WSL {}  {status}{availability}", value["wslVersion"]));
     }
+    if is_service(value) && !value["configurationError"].is_string() {
+        return clean(&service_label(value));
+    }
     let docker = match guest_disk_problem(value) {
         Some((true, _)) => format!(
             "{}  guest disk damaged",
@@ -1385,6 +1576,9 @@ fn confirmation(request: &Request, width: u16) -> Vec<String> {
         if let Some(value) = value {
             text.push_str(&format!("{key}: {value:?}\n"));
         }
+    }
+    if request.start {
+        text.push_str("Starts the service: yes\n");
     }
     for (key, value) in [
         ("CPU", request.cpu),
@@ -1599,12 +1793,14 @@ fn info_lines(state: &State, width: u16, full_width: u16) -> (Vec<Line<'static>>
                 }
             }
             None => {
-                let (docker, level) = match state.runtime["dockerStatus"].as_str().unwrap_or("unavailable") {
+                let (docker, level) = if is_service(&state.runtime) {
+                    ("None, this is a service", Level::Warning)
+                } else { match state.runtime["dockerStatus"].as_str().unwrap_or("unavailable") {
                     "ready" => ("Available", Level::Info),
                     "preparing" => ("Docker connection preparing", Level::Warning),
                     "recoveryRequired" => ("Recovery required", Level::Error),
                     _ => ("Connection unavailable", Level::Warning),
-                };
+                } };
                 let vm = state.runtime["state"].as_str().unwrap_or("not created").to_owned();
                 wrapped.extend(wrap_spans(
                     vec![vm_line(vm, Span::styled(docker, theme::level(level)))],
@@ -2183,7 +2379,8 @@ fn label_tone(row: &Value) -> theme::Tone {
         return theme::Tone::Done;
     }
     match row["state"].as_str().or_else(|| row["State"].as_str()).unwrap_or("") {
-        "stopped" | "exited" | "not created" => theme::Tone::Done,
+        _ if service_failure(row).is_some() => theme::Tone::Failed,
+        "stopped" | "asleep" | "exited" | "not created" => theme::Tone::Done,
         "starting" | "stopping" | "created" | "paused" | "restarting" => theme::Tone::Pending,
         _ => theme::Tone::Normal,
     }
@@ -2690,6 +2887,132 @@ mod tests {
             assert!(label.ends_with(shown), "{label}");
         }
     }
+    #[cfg(target_os = "macos")]
+    fn services(rows: Value) -> State {
+        let mut state = State::new(Request::default());
+        state.view("vm").unwrap();
+        state.accept(Ok(rows));
+        state
+    }
+    #[cfg(target_os = "macos")]
+    fn service_row(name: &str, changes: Value) -> Value {
+        let mut row = serde_json::json!({"kind": "Service", "name": name, "state": "asleep",
+            "directory": format!("/Users/me/.hamn/{name}"), "address": "127.0.0.1:8080", "protocol": "http", "port": 80,
+            "image": {"profile": "default", "reference": "nginx", "id": "sha256:00"}, "cpus": 1, "memoryMiB": 256,
+            "rootGiB": 4, "idleSeconds": 60, "atLogin": true, "data": null, "connects": [],
+            "openConnections": null, "lastActivityMs": null, "readySinceMs": null,
+            "wake": {"admitted": true, "reasons": []}, "lastResult": null});
+        for (key, value) in changes.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        row
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_service_row_shows_one_line_whatever_the_guest_said() {
+        let hostile = format!("waited\n> fake  Service  running\x1b[31m{}", "y".repeat(4096));
+        let failed = service_row("web", serde_json::json!({"state": "stopped", "address": null,
+            "wake": {"admitted": false, "reasons": ["memory", "battery"]},
+            "lastResult": {"result": "failed", "reason": "notReady", "timeMs": 1797900000000u64,
+                "message": hostile, "failures": 3}}));
+        let text = label(&failed);
+        assert!(!text.contains(['\n', '\x1b']), "{text:?}");
+        assert!(text.starts_with("web  Service  stopped  services only  nginx  wake refused now: memory, battery  last start failed: waited > fake"), "{text}");
+        assert_eq!(label_tone(&failed), theme::Tone::Failed);
+        let detail = service_detail(&failed, &[]);
+        assert!(!detail.contains('\x1b') && !detail.lines().any(|line| line.starts_with("> fake")), "{detail}");
+        assert!(detail.contains("\nFailures in a row: 3") && detail.contains("Last result at: 2026-12-22T00:40:00Z"), "{detail}");
+        assert!(detail.contains("\nAddress: none; only services connect to it"), "{detail}");
+
+        let asleep = service_row("web", serde_json::json!({}));
+        assert_eq!(label(&asleep), "web  Service  asleep  127.0.0.1:8080  nginx");
+        assert_eq!(label_tone(&asleep), theme::Tone::Done);
+        let running = service_row("web", serde_json::json!({"state": "running", "openConnections": 1, "wake": null,
+            "image": {"profile": "default", "build": {"context": "./app"}, "id": "sha256:00"},
+            "lastResult": {"result": "ready", "message": "answered on port 80"}}));
+        assert_eq!(label(&running), "web  Service  running  127.0.0.1:8080  built from ./app  1 connection");
+        assert_eq!(label_tone(&running), theme::Tone::Normal);
+        // Records that cannot be read say so.
+        let damaged = service_row("web", serde_json::json!({"wake": {"error": "limits"}, "lastResult": {"error": "a\nb"}}));
+        assert_eq!(label(&damaged), "web  Service  asleep  127.0.0.1:8080  nginx  wake limits unreadable: limits  last result unreadable: a b");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_service_detail_follows_its_row_and_its_neighbours() {
+        let rows = |state: &str| serde_json::json!([
+            service_row("db", serde_json::json!({"state": state})),
+            service_row("web", serde_json::json!({"connects": ["db", "gone"],
+                "data": {"mountPoint": "/data", "sizeGiB": 5, "path": "/Users/me/.hamn/web/data.img"}})),
+        ]);
+        let mut state = services(rows("asleep"));
+        assert!(state.enter().unwrap().is_none());
+        assert!(state.detail.as_ref().unwrap().contains("\nUsed by: web"), "{:?}", state.detail);
+        state.move_by(1);
+        state.detail = None;
+        state.selected = Some(1);
+        state.enter().unwrap();
+        for fact in ["Connects to: db (asleep), gone (missing)", "Data disk: 5 GiB at /data, /Users/me/.hamn/web/data.img",
+            "Sleeps: after 60 s without a connection", "At login: opens"] {
+            assert!(state.detail.as_ref().unwrap().contains(fact), "{fact}: {:?}", state.detail);
+        }
+        state.accept(Ok(rows("running")));
+        assert!(state.detail.as_ref().unwrap().contains("db (running)"), "{:?}", state.detail);
+        // Leaving the panel never points the Docker view at the service.
+        assert_eq!(state.request.profile.as_deref(), Some("web"));
+        state.return_to_browser();
+        assert_eq!(state.request.profile.as_deref(), Some("default"));
+        assert_eq!(state.native.as_ref().and_then(|i| i.hamn_profile.as_deref()), Some("default"));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_confirmation_says_what_the_change_does_to_a_service() {
+        let mut state = services(serde_json::json!([service_row("web", serde_json::json!({}))]));
+        for (action, impact) in [
+            ("start", "wait until it answers"),
+            ("stop", "Its data disk and settings are kept"),
+            ("delete", "vm apply brings it back"),
+            ("reset", "every file written outside the data disk is lost"),
+        ] {
+            let request = state.action(action).unwrap();
+            assert!(request.service && request.profile.as_deref() == Some("web"));
+            let text = confirmation(&request, 400).join("\n");
+            assert!(text.contains(impact) && !text.contains("container") && !text.contains("Docker"), "{text}");
+        }
+        let purge = confirmation(&state.purge().unwrap(), 400).join("\n");
+        assert!(purge.contains("data disk with everything on it") && !purge.contains("container"), "{purge}");
+        let logs = state.action("logs").unwrap();
+        assert!(!logs.follow && !logs.mutates() && logs.operation() == "vm logs");
+        state.edit_settings();
+        assert!(state.input.is_none() && state.message.contains(":vm apply --profile web"), "{}", state.message);
+        // The profile of a Docker VM keeps its own text.
+        state.accept(Ok(serde_json::json!([{"name": "work", "state": "stopped", "dockerStatus": "unavailable"}])));
+        state.selected = Some(0);
+        assert!(state.action("stop").unwrap().impact().contains("containers"));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_logs_are_lines_that_open_at_their_end() {
+        let mut state = services(serde_json::json!([service_row("web", serde_json::json!({}))]));
+        let lines: Vec<_> = (0..50).map(|line| format!("line {line}")).collect();
+        state.accept(Ok(serde_json::json!({"profile": "web", "lines": lines, "truncated": true})));
+        let text = state.detail.clone().unwrap();
+        assert!(text.starts_with("(earlier lines are left out)\nline 0\n") && text.ends_with("line 49\n"), "{text}");
+        assert!(rendered(&state, 120, 32).join("\n").contains("line 49"));
+        state.accept(Ok(serde_json::json!({"profile": "web", "lines": ["a\nb\u{1b}[31mc"], "truncated": false})));
+        assert_eq!((state.detail.as_deref(), state.scroll), (Some("a b\u{1b}[31mc\n"), 0));
+        assert!(!rendered(&state, 120, 32).join("").contains('\x1b'));
+        state.accept(Ok(serde_json::json!({"profile": "web", "lines": [], "truncated": false})));
+        assert_eq!(state.detail.as_deref(), Some("The service has printed nothing."));
+    }
+    #[test]
+    fn a_service_as_docker_target_is_named_as_the_reason() {
+        let status = serde_json::json!({"kind": "Service", "name": "web", "state": "running"});
+        for code in [crate::native::DOCKER_UNREACHABLE, "cliFailed"] {
+            let failure = hamn_query_failure("web", Some(&status), Failure::new(code, "docker exited 1"));
+            assert_eq!(failure.code, VM_NOT_READY);
+            assert!(failure.message.starts_with("profile web is a service, and a service VM has no Docker. v shows"), "{}", failure.message);
+        }
+    }
     #[test]
     fn failed_hamn_query_explains_a_vm_that_is_not_ready() {
         let cli = || {
@@ -2762,6 +3085,23 @@ mod tests {
             "{}",
             failure.message
         );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_service_whose_configuration_cannot_be_read_stays_a_service() {
+        let mut state = services(serde_json::json!([{"kind": "Service", "name": "bad", "state": "asleep",
+            "directory": "/Users/me/.hamn/bad", "configurationError": "cpus is required"}]));
+        state.selected = Some(0);
+        assert_eq!(label(&state.selected().unwrap()).trim_end(), "bad  asleep  unreadable configuration: cpus is required");
+        assert!(crate::tui_keys::hints(&state).iter().any(|(key, action)| *key == "l" && *action == "logs"));
+        let stop = state.action("stop").unwrap();
+        assert!(stop.service && !stop.impact().contains("container"), "{}", stop.impact());
+        assert!(state.enter().unwrap().is_none());
+        let detail = state.detail.take().unwrap();
+        for text in ["Service: bad", "VM: asleep", "cannot be read: cpus is required", "t stops the service"] {
+            assert!(detail.contains(text), "{text}: {detail}");
+        }
+        assert!(!detail.contains("null"), "{detail}");
     }
     #[test]
     fn a_profile_whose_configuration_cannot_be_read_says_why_and_offers_no_settings() {
@@ -3799,6 +4139,21 @@ mod tests {
             ratatui::layout::Rect::new(0, 0, 100, 24)
         ));
         assert!(state.request.file.is_none());
+        // That of a service says more and still fits.
+        let mut service = request.clone();
+        service.service = true;
+        assert!(confirmation(&service, 400).join("\n").contains("every file written outside the data disk is lost"));
+        assert!(confirmation_visible(
+            &service,
+            ratatui::layout::Rect::new(0, 0, 80, 24)
+        ));
+        // --start says what is lost and what comes back, also for a name that
+        // no list has shown yet.
+        let start = state.view("vm apply --file work.yaml --start").unwrap();
+        assert!(start.start && !start.service && !state.request.start);
+        let text = confirmation(&start, 400).join("\n");
+        assert!(text.contains("open connections end") && text.contains("Starts the service: yes"), "{text}");
+        assert!(confirmation_visible(&start, ratatui::layout::Rect::new(0, 0, 80, 24)));
 
         // A dry run is a read. The list that Esc and the refresh return to
         // must not carry its arguments, which no list accepts.

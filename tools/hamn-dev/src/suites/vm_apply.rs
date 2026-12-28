@@ -22,8 +22,10 @@ pub fn main(filters: &[String]) -> ExitCode {
         vec![
             case("a_definition_creates_a_profile_and_a_repeat_changes_nothing", a_definition_creates_a_profile_and_a_repeat_changes_nothing),
             case("omitted_settings_return_to_defaults_and_every_change_is_listed", omitted_settings_return_to_defaults_and_every_change_is_listed),
+            case("one_second_is_enough_and_no_plan_is_announced", one_second_is_enough_and_no_plan_is_announced),
             case("a_dry_run_needs_no_confirmation_and_writes_nothing", a_dry_run_needs_no_confirmation_and_writes_nothing),
             case("refused_requests_and_definitions_create_nothing", refused_requests_and_definitions_create_nothing),
+            case("a_service_without_its_docker_vm_creates_nothing", a_service_without_its_docker_vm_creates_nothing),
             case("states_that_forbid_a_change_leave_the_configuration", states_that_forbid_a_change_leave_the_configuration),
             case("an_unreadable_profile_recovers_only_after_its_configuration_is_restored", an_unreadable_profile_recovers_only_after_its_configuration_is_restored),
             case("a_failed_write_is_reported_by_what_it_left", a_failed_write_is_reported_by_what_it_left),
@@ -206,6 +208,25 @@ fn omitted_settings_return_to_defaults_and_every_change_is_listed() {
     assert_eq!(fs::read_to_string(home.config("work")).unwrap(), by_hand);
 }
 
+/// What a service needs besides, a plan for its build, is not seen by the
+/// other kind: not in its time, and not in what is said.
+fn one_second_is_enough_and_no_plan_is_announced() {
+    let home = Home::new();
+    let apply = |text: &str| {
+        let file = home.write(text);
+        api_fixtures::run(&mut home.command(&["vm", "apply", "--profile", "work", "--file", &file, "--yes", "--timeout", "1"]),
+            None, Duration::from_secs(15))
+    };
+    let result = apply(&definition("work", "cpus: 3"));
+    assert!(result.json()["data"]["action"] == "create" && home.config("work").exists(), "{result:?}");
+    assert!(!result.stderr.contains("would be") && result.stderr.matches("created").count() == 1, "{result:?}");
+    // A refusal is said once, and is not about a service.
+    let result = apply(&definition("work", "cpus: 0"));
+    assert_eq!(result.json()["error"]["code"], "invalidRequest", "{result:?}");
+    let said = format!("hamn: {}\n", result.json()["error"]["message"].as_str().unwrap());
+    assert!(result.stderr.matches(&said).count() == 1 && !said.contains("service"), "{result:?}");
+}
+
 fn a_dry_run_needs_no_confirmation_and_writes_nothing() {
     let home = Home::new();
     let text = definition("work", "cpus: 2");
@@ -280,8 +301,8 @@ fn refused_requests_and_definitions_create_nothing() {
         (vec!["vm", "apply", "--profile", "work", "--file", &file, "--cpu", "2", "--yes"], "--cpu, --memory and --disk cannot be combined with vm apply"),
         (vec!["vm", "apply", "--profile", "work", "--file", &file, "--rosetta", "true", "--yes"], "--rosetta is only supported for vm create and vm configure"),
         (vec!["vm", "apply", &file, "--profile", "work", "--yes"], "pass the profile definition with --file <path>"),
-        (vec!["vm", "status", "--profile", "work", "--file", &file], "--file and --dry-run are only supported for vm apply"),
-        (vec!["vm", "status", "--profile", "work", "--dry-run"], "--file and --dry-run are only supported for vm apply"),
+        (vec!["vm", "status", "--profile", "work", "--file", &file], "--file, --dry-run and --start are only supported for vm apply"),
+        (vec!["vm", "status", "--profile", "work", "--dry-run"], "--file, --dry-run and --start are only supported for vm apply"),
     ] {
         let value = home.run(&mut home.command(&arguments));
         assert_eq!(value["error"]["code"], "invalidRequest", "{arguments:?}: {value}");
@@ -292,6 +313,28 @@ fn refused_requests_and_definitions_create_nothing() {
     // None of this created anything, and at the size limit a definition is read.
     assert!(!home.path().join(".hamn").exists());
     assert_eq!(home.applied("work", &oversized[..65536], &["--dry-run"])["action"], "create");
+    assert!(!home.path().join(".hamn").exists());
+}
+
+/// A service is recognized wherever its kind stands. Its image comes from a
+/// Docker VM, so without one it is refused, and nothing is created. The other
+/// rules are for tests/host/test_service_apply.c and test_service_control.c.
+fn a_service_without_its_docker_vm_creates_nothing() {
+    let home = Home::new();
+    let service = "apiVersion: hamn/v1\nkind: Service\nmetadata: {name: web}\nspec:\n  \
+         image: {profile: default, reference: nginx}\n  port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n";
+    let last = format!("{}kind: Service\n", service.replace("kind: Service\n", ""));
+    for text in [service, &last] {
+        let value = home.applied("web", text, &["--dry-run"]);
+        assert_eq!((&value["kind"], &value["action"]), (&json!("Service"), &json!("create")), "{value}");
+        home.refused("web", text, &["--yes"], "operationFailed", "profile default does not exist");
+        home.refused("web", &text.replace("port: 80", "port: 0"), &["--yes"], "invalidRequest", "invalid service definition");
+        // HOME, where the definition is, may not be the context.
+        let build = text.replace("reference: nginx", "build: {context: .}");
+        home.refused("web", &build, &["--yes"], "invalidRequest", "invalid service definition: spec.image.build");
+        // Only a service can be replaced while it runs.
+        home.refused("work", &definition("work", ""), &["--yes", "--start"], "invalidRequest", "");
+    }
     assert!(!home.path().join(".hamn").exists());
 }
 

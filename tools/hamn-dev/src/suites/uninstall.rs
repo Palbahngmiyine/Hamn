@@ -7,6 +7,7 @@ use crate::support::tmp::TempDir;
 use crate::support::upgrade::{self, Output};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
@@ -22,6 +23,7 @@ pub fn main(filters: &[String]) -> ExitCode {
             ),
             case("symlinked_runtime_root_is_never_followed", symlinked_runtime_root_is_never_followed),
             case("empty_data_marker_is_not_ownership_evidence", empty_data_marker_is_not_ownership_evidence),
+            case("services_are_unregistered_before_their_files_go", services_are_unregistered_before_their_files_go),
         ],
         filters,
     )
@@ -34,6 +36,9 @@ struct Install {
     home: PathBuf,
     bindir: PathBuf,
     datadir: PathBuf,
+    /// The folder of a launchctl that writes its arguments to `calls` and
+    /// knows no service, or, while `stuck` is there, cannot tell.
+    launchctl: PathBuf,
     _directory: TempDir,
 }
 
@@ -52,16 +57,31 @@ impl Install {
         fs::write(home.join(".hamn/cache/image"), "cached-image\n").unwrap();
         let hamn = crate::support::hamn();
         upgrade::install(&hamn, &hamn, &bindir, &datadir, &home);
-        Self { home, bindir, datadir, _directory: directory }
+        let launchctl = root.join(format!("{name}-launchctl"));
+        fs::create_dir(&launchctl).unwrap();
+        let program = launchctl.join("launchctl");
+        let text = "#!/bin/sh\nd=${0%/*}\necho \"$*\" >>\"$d/calls\"\n[ ! -e \"$d/stuck\" ] || exit 1\nexit 113\n";
+        fs::write(&program, text).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { home, bindir, datadir, launchctl, _directory: directory }
     }
 
     /// `hamn --headless system uninstall ARGS...` through the managed link,
     /// with `answer` on standard input (`None`: an empty standard input).
     fn uninstall(&self, args: &[&str], answer: Option<&str>) -> Output {
+        let mut arguments = vec!["system", "uninstall"];
+        arguments.extend(args);
+        self.run(&arguments, answer)
+    }
+
+    /// `hamn --headless ARGS...` with the test's launchctl, which must be the
+    /// only one that this HOME ever reaches.
+    fn run(&self, args: &[&str], answer: Option<&str>) -> Output {
         let mut command = Command::new(self.bindir.join("hamn"));
         command
-            .args(["--headless", "system", "uninstall"])
+            .arg("--headless")
             .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.launchctl.display()))
             .env("HOME", &self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -74,6 +94,10 @@ impl Install {
         }
         drop(input);
         real_cli::communicate(child, RUN)
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.launchctl.join("calls")).unwrap_or_default()
     }
 
     fn intact(&self) -> bool {
@@ -103,6 +127,7 @@ fn confirmation_is_exact_and_yes_removes_only_the_managed_install() {
     assert_eq!(result.returncode, 0, "{} {}", result.stdout(), result.stderr());
     assert!(result.stdout().contains("\"completed\":true"), "{}", result.stdout());
     assert!(!install.home.join(".hamn").exists());
+    assert_eq!(install.calls(), "", "launchctl was called without any service");
     assert!(fs::symlink_metadata(install.bindir.join("hamn")).is_err());
     assert!(!install.datadir.exists(), "confirmed uninstall left managed files behind");
     assert!(
@@ -138,4 +163,50 @@ fn empty_data_marker_is_not_ownership_evidence() {
     assert!(result.stdout().contains("refusing unmanaged or unsafe installation root"), "{}", result.stdout());
     assert!(install.intact(), "a refused uninstall changed the installation");
     assert_eq!(fs::metadata(install.datadir.join(".hamn-managed")).unwrap().len(), 0);
+}
+
+/// launchd would go on starting a service whose files are gone, so every
+/// registration ends first, and when that cannot be told nothing is removed.
+/// Files of another HOME stay.
+fn services_are_unregistered_before_their_files_go() {
+    let install = Install::new("services");
+    let web = install.home.join(".hamn/web");
+    fs::create_dir(&web).unwrap();
+    fs::set_permissions(install.home.join(".hamn"), fs::Permissions::from_mode(0o700)).unwrap();
+    // Its kind is enough: a definition that cannot be read has a job as well.
+    fs::write(web.join("config.yaml"), "kind: Service\nport: [\n").unwrap();
+    install.run(&["vm", "stop", "--profile", "web", "--yes"], None);
+    let calls = install.calls();
+    let label = calls.split_whitespace().find_map(|word| word.rsplit_once('/')).expect("no launchctl call").1.to_string();
+    assert!(label.starts_with("dev.hamn.service.") && label.ends_with(".web"), "{calls}");
+    // `ghost` is known only by its file.
+    let ghost = label.replace(".web", ".ghost");
+    let agents = install.home.join("Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    let (own, other) = (agents.join(format!("{ghost}.plist")), agents.join("dev.hamn.service.00000000.web.plist"));
+    fs::write(&own, "").unwrap();
+    fs::write(&other, "").unwrap();
+
+    // A damaged list may name a service that nothing else names: said, not guessed.
+    let list = install.home.join(".hamn/.services.json");
+    fs::write(&list, "{").unwrap();
+    let result = install.uninstall(&["--yes"], None);
+    assert_ne!(result.returncode, 0, "uninstall ignored a damaged list of services");
+    assert!(result.stdout().contains("remove ~/.hamn/.services.json"), "{}", result.stdout());
+    assert!(install.intact() && web.is_dir() && own.exists());
+    fs::remove_file(&list).unwrap();
+
+    fs::write(install.launchctl.join("stuck"), "").unwrap();
+    let result = install.uninstall(&["--yes"], None);
+    assert_ne!(result.returncode, 0, "uninstall ignored a service in an unknown state");
+    assert!(result.stdout().contains("nothing was removed"), "{}", result.stdout());
+    assert!(install.intact() && web.is_dir());
+
+    fs::remove_file(install.launchctl.join("stuck")).unwrap();
+    fs::remove_file(install.launchctl.join("calls")).unwrap();
+    let result = install.uninstall(&["--yes"], None);
+    assert_eq!(result.returncode, 0, "{} {}", result.stdout(), result.stderr());
+    let calls = install.calls();
+    assert!(calls.contains(&label) && calls.contains(&ghost) && !calls.contains(".default"), "{calls}");
+    assert!(!install.home.join(".hamn").exists() && !own.exists() && other.exists());
 }

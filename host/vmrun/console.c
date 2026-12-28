@@ -2,23 +2,18 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include <dispatch/dispatch.h>
-
 #include "core/log.h"
+#include "vmrun/pipe_relay.h"
 
 static const char START_BANNER[] = "Kernel panic - not syncing";
 static const char END_BANNER[] = "---[ end Kernel panic - not syncing";
 
 #define START_LENGTH (sizeof(START_BANNER) - 1)
 #define END_LENGTH (sizeof(END_BANNER) - 1)
-
-/* Reads per wakeup before the relay yields its queue. */
-#define RELAY_READS_PER_EVENT 64
 
 void console_scan_init(struct console_scan *scan)
 {
@@ -96,12 +91,12 @@ const char *console_scan_reason(const struct console_scan *scan)
 }
 
 struct console_relay {
-    dispatch_source_t source;
-    int read_fd;
     int log_fd;
+    const char *log_name;
     int log_failed;
     struct console_scan scan;
     console_panic_fn on_panic;
+    console_closed_fn on_closed;
     void *context;
 };
 
@@ -118,8 +113,8 @@ static void relay_write_log(struct console_relay *relay,
         if (written < 0 && errno == EINTR)
             continue;
         if (!relay->log_failed) {
-            logerr("vmrun: cannot write the serial log: %s; the guest "
-                   "console is still watched",
+            logerr("%s: cannot write the serial log: %s; the guest "
+                   "console is still watched", relay->log_name,
                    written < 0 ? strerror(errno) : "no progress");
             relay->log_failed = 1;
         }
@@ -127,83 +122,56 @@ static void relay_write_log(struct console_relay *relay,
     }
 }
 
-static void relay_read(void *context)
+static void relay_bytes(void *context, const void *bytes, size_t length)
 {
     struct console_relay *relay = context;
-    unsigned char buffer[4096];
-    for (int reads = 0; reads < RELAY_READS_PER_EVENT; reads++) {
-        ssize_t n = read(relay->read_fd, buffer, sizeof(buffer));
-        if (n > 0) {
-            relay_write_log(relay, buffer, (size_t)n);
-            enum console_panic_stage before = relay->scan.stage;
-            enum console_panic_stage after =
-                console_scan_feed(&relay->scan, buffer, (size_t)n);
-            const char *reason = console_scan_reason(&relay->scan);
-            if (before < CONSOLE_PANIC_STARTED &&
-                after >= CONSOLE_PANIC_STARTED)
-                relay->on_panic(CONSOLE_PANIC_STARTED, reason, relay->context);
-            if (before < CONSOLE_PANIC_ENDED && after == CONSOLE_PANIC_ENDED)
-                relay->on_panic(CONSOLE_PANIC_ENDED, reason, relay->context);
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return;
-        if (n < 0)
-            logerr("vmrun: cannot read the guest console: %s",
-                   strerror(errno));
-        dispatch_source_cancel(relay->source);
-        return;
-    }
+    relay_write_log(relay, bytes, length);
+    enum console_panic_stage before = relay->scan.stage;
+    enum console_panic_stage after =
+        console_scan_feed(&relay->scan, bytes, length);
+    const char *reason = console_scan_reason(&relay->scan);
+    if (before < CONSOLE_PANIC_STARTED && after >= CONSOLE_PANIC_STARTED)
+        relay->on_panic(CONSOLE_PANIC_STARTED, reason, relay->context);
+    if (before < CONSOLE_PANIC_ENDED && after == CONSOLE_PANIC_ENDED)
+        relay->on_panic(CONSOLE_PANIC_ENDED, reason, relay->context);
 }
 
-static void relay_cancel(void *context)
+static void relay_ended(void *context)
 {
     struct console_relay *relay = context;
-    close(relay->read_fd);
     close(relay->log_fd);
-    dispatch_release(relay->source);
+    if (relay->on_closed)
+        relay->on_closed(relay->context);
     free(relay);
 }
 
-int console_relay_start(int read_fd, int log_fd, console_panic_fn on_panic,
-                        void *context)
+int console_relay_start(int read_fd, int log_fd, const char *log_name,
+                        console_panic_fn on_panic,
+                        console_closed_fn on_closed, void *context)
 {
     assert(on_panic);
-    struct console_relay *relay = NULL;
-    int flags = read_fd >= 0 ? fcntl(read_fd, F_GETFL) : -1;
-    if (read_fd < 0 || log_fd < 0 || flags < 0 ||
-        fcntl(read_fd, F_SETFL, flags | O_NONBLOCK) != 0 ||
-        !(relay = calloc(1, sizeof(*relay))))
-        goto fail;
-
-    dispatch_queue_t queue =
-        dispatch_queue_create("dev.hamn.console", DISPATCH_QUEUE_SERIAL);
-    if (!queue)
-        goto fail;
-    relay->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,
-                                           (uintptr_t)read_fd, 0, queue);
-    /* The source keeps its target queue alive. */
-    dispatch_release(queue);
-    if (!relay->source)
-        goto fail;
-    relay->read_fd = read_fd;
+    struct console_relay *relay =
+        log_fd >= 0 ? calloc(1, sizeof(*relay)) : NULL;
+    if (!relay) {
+        if (read_fd >= 0)
+            close(read_fd);
+        if (log_fd >= 0)
+            close(log_fd);
+        return -1;
+    }
     relay->log_fd = log_fd;
+    relay->log_name = log_name;
     relay->on_panic = on_panic;
+    relay->on_closed = on_closed;
     relay->context = context;
     console_scan_init(&relay->scan);
-    dispatch_set_context(relay->source, relay);
-    dispatch_source_set_event_handler_f(relay->source, relay_read);
-    dispatch_source_set_cancel_handler_f(relay->source, relay_cancel);
-    dispatch_resume(relay->source);
-    return 0;
-
-fail:
-    free(relay);
-    if (read_fd >= 0)
-        close(read_fd);
-    if (log_fd >= 0)
+    if (pipe_relay_start(read_fd, log_name,
+                         &(struct pipe_relay_sink){
+                             .bytes = relay_bytes, .ended = relay_ended,
+                             .context = relay }) != 0) {
         close(log_fd);
-    return -1;
+        free(relay);
+        return -1;
+    }
+    return 0;
 }

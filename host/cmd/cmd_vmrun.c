@@ -7,11 +7,16 @@
  *
  * SIGINT/SIGTERM: 게스트에 graceful stop 요청 후 15초 내 미종료 시 강제 종료.
  *
- * Guest kernel panic: the guest console (hvc0) passes through vmrun's console
- * relay (vmrun/console.h) on its way to --serial-log. When the kernel's panic
- * banner appears there, vmrun stops the VM once the panic report has ended,
- * or PANIC_REPORT_GRACE_SEC after the banner, and exits 1. Before the stop
- * it writes the panic's reason to --panic-record (core/guest_panic.h), which
+ * vmrun/owner.h has the parts that show this process as the VM's owner: the
+ * identity files, the control socket, and the guest console with its panic
+ * watch. This file has vmrun's own order of them, its stop sequence and the
+ * spawn guard that `vm start` hands over.
+ *
+ * Guest kernel panic: the guest console (hvc0) passes through the console
+ * relay on its way to --serial-log. When the kernel's panic banner appears
+ * there, vmrun stops the VM once the panic report has ended, or shortly after
+ * the banner (vm_owner_open_console), and exits 1. Before the stop the
+ * panic's reason is written to --panic-record (core/guest_panic.h), which
  * `vm status` reports until the next start removes it. The guest image
  * boots with `panic=0`, so the panicked kernel waits for this instead of
  * rebooting inside the VM, which Virtualization.framework would allow
@@ -36,50 +41,26 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <dispatch/dispatch.h>
 
 #include "cli.h"
-#include "core/guest_panic.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/workspace.h"
-#include "util/fs.h"
 #include "util/proc.h"
-#include "vmrun/console.h"
-#include "vmrun/ctlsock.h"
+#include "vmrun/owner.h"
 #include "vz/vz_shim.h"
 
 #define STOP_GRACE_SEC 15
-/* After the panic banner the kernel prints its report (registers, call
- * trace) and ends it with "---[ end Kernel panic"; a CPU wedged by the damage
- * may never print the end, so the wait for it is bounded. */
-#define PANIC_REPORT_GRACE_SEC 2
 /* A test build sets a shorter interval. */
 #ifndef WORKSPACE_CHECK_MS
 #define WORKSPACE_CHECK_MS 10000
 #endif
 
-/* Every reason the console relay can report fits the panic record. */
-_Static_assert(CONSOLE_PANIC_REASON_CAP <= GUEST_PANIC_DETAIL_CAP,
-               "a console panic reason must fit the guest panic record");
-
 static vz_vm *g_vm;
-static const char *g_pidfile;
-static const char *g_identity_file;
-static const char *g_ctl_sock;
-static const char *g_panic_record;
-static char g_pid_text[32];
-static char g_identity_text[192];
-static size_t g_pid_text_len;
-static size_t g_identity_text_len;
-static int g_pid_owned;
-static int g_identity_owned;
-static dev_t g_ctl_dev;
-static ino_t g_ctl_ino;
-static int g_ctl_owned;
+static struct vm_owner g_owner = { .name = "vmrun" };
 static const char *g_spawn_guard_path;
 static const char *g_spawn_token;
 static int g_spawn_guard_fd = -1;
@@ -98,27 +79,6 @@ static int path_is_inode(const char *path, dev_t dev, ino_t ino,
     struct stat sb;
     return path && lstat(path, &sb) == 0 && (sb.st_mode & S_IFMT) == type &&
            sb.st_dev == dev && sb.st_ino == ino;
-}
-
-static int regular_file_matches(const char *path, const char *expected,
-                                size_t expected_len)
-{
-    if (!path || !expected || expected_len >= 256)
-        return 0;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0)
-        return 0;
-    struct stat open_sb, path_sb;
-    char buf[256];
-    ssize_t n = pread(fd, buf, expected_len + 1, 0);
-    int matches = fstat(fd, &open_sb) == 0 && S_ISREG(open_sb.st_mode) &&
-                  lstat(path, &path_sb) == 0 && S_ISREG(path_sb.st_mode) &&
-                  open_sb.st_dev == path_sb.st_dev &&
-                  open_sb.st_ino == path_sb.st_ino &&
-                  n == (ssize_t)expected_len &&
-                  memcmp(buf, expected, expected_len) == 0;
-    close(fd);
-    return matches;
 }
 
 static int sync_parent_dir(const char *path)
@@ -145,16 +105,7 @@ static int sync_parent_dir(const char *path)
 
 static void cleanup_files(void)
 {
-    if (g_identity_owned &&
-        regular_file_matches(g_identity_file, g_identity_text,
-                             g_identity_text_len)) {
-        if (g_pid_owned &&
-            regular_file_matches(g_pidfile, g_pid_text, g_pid_text_len))
-            (void)unlink(g_pidfile);
-        (void)unlink(g_identity_file);
-    }
-    if (g_ctl_owned)
-        (void)ctlsock_unlink_owned(g_ctl_sock, g_ctl_dev, g_ctl_ino);
+    vm_owner_release(&g_owner);
     if (g_spawn_guard_owned && g_spawn_guard_fd >= 0 &&
         path_is_inode(g_spawn_guard_path, g_spawn_guard_dev,
                       g_spawn_guard_ino, S_IFREG))
@@ -171,33 +122,6 @@ static void cleanup_files(void)
             (void)fclose(ready);
         }
     }
-}
-
-static int identity_files_write(uint64_t sec, uint64_t usec,
-                                const unsigned char executable_uuid[16])
-{
-    char executable_uuid_hex[33];
-    proc_executable_uuid_format(executable_uuid, executable_uuid_hex);
-    int identity_len = snprintf(g_identity_text, sizeof(g_identity_text),
-                                "%d %llu %llu %s\n", getpid(),
-                                (unsigned long long)sec,
-                                (unsigned long long)usec,
-                                executable_uuid_hex);
-    int pid_len = snprintf(g_pid_text, sizeof(g_pid_text), "%d\n", getpid());
-    if (identity_len <= 0 || identity_len >= (int)sizeof(g_identity_text) ||
-        pid_len <= 0 || pid_len >= (int)sizeof(g_pid_text))
-        return -1;
-    if (fs_write_file_atomic(g_identity_file, g_identity_text,
-                             (size_t)identity_len, 0600) != 0)
-        return -1;
-    g_identity_text_len = (size_t)identity_len;
-    g_identity_owned = 1;
-    if (fs_write_file_atomic(g_pidfile, g_pid_text,
-                             (size_t)pid_len, 0600) != 0)
-        return -1;
-    g_pid_text_len = (size_t)pid_len;
-    g_pid_owned = 1;
-    return 0;
 }
 
 static int spawn_guard_validate(void)
@@ -323,6 +247,32 @@ static void handle_stop_signal(void)
                    });
 }
 
+/* The control socket's answers: the VM's own state, whatever runs in it. */
+static const char *control_state(void *context)
+{
+    (void)context;
+    switch (vz_vm_state(g_vm)) {
+    case VZ_ST_STOPPED:  return "stopped";
+    case VZ_ST_RUNNING:  return "running";
+    case VZ_ST_PAUSED:   return "paused";
+    case VZ_ST_ERROR:    return "error";
+    case VZ_ST_STARTING: return "starting";
+    case VZ_ST_STOPPING: return "stopping";
+    default:             return "unknown";
+    }
+}
+
+static void control_stop(void *context)
+{
+    (void)context;
+    handle_stop_signal();
+}
+
+static const struct ctlsock_handlers control_handlers = {
+    .state = control_state,
+    .stop = control_stop,
+};
+
 /* Main queue only, like handle_stop_signal: the first check that finds the
  * workspace absent stops the VM, unless a stop was already asked for, which
  * ends vmrun all the same. */
@@ -398,76 +348,19 @@ static void workspace_watch_open(const char *name)
         die("vmrun: the log path of profile %s is too long", name);
 }
 
-/* Main queue only: the first call records the panic, stops the VM and ends
- * vmrun. context is a malloc'd copy of the panic's reason, freed here. */
-static void stop_after_panic(void *context)
+/* Main queue, once: the panic is recorded; stops the VM and ends vmrun. */
+static void stop_after_panic(const char *reason, void *context)
 {
-    static int stopping;
-    char *reason = context;
-    if (stopping) {
-        free(reason);
-        return;
-    }
-    stopping = 1;
-    if (g_panic_record &&
-        guest_panic_record(g_panic_record, reason ? reason : "",
-                           (long long)time(NULL)) != 0)
-        logerr("vmrun: cannot record the guest kernel panic in %s: %s",
-               g_panic_record, strerror(errno));
+    (void)context;
     logmsg("vmrun: stopping the VM after a guest kernel panic (%s); the "
            "panic report is in the serial log",
-           reason && reason[0] ? reason : "no reason printed");
-    free(reason);
+           reason[0] ? reason : "no reason printed");
     char *err = NULL;
     if (vz_vm_force_stop(g_vm, &err) != 0) {
         logerr("vmrun: %s", err ? err : "force stop failed");
         free(err);
     }
     exit(1);
-}
-
-/* Console relay queue: schedules the stop on the main queue, each time with
- * its own copy of the reason (NULL when no memory is left: the stop happens
- * all the same, without it). */
-static void on_console_panic(enum console_panic_stage stage,
-                             const char *reason, void *context)
-{
-    (void)context;
-    char *copy = strdup(reason);
-    if (stage == CONSOLE_PANIC_STARTED) {
-        logmsg("vmrun: guest kernel panic on the console");
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,
-                                       PANIC_REPORT_GRACE_SEC * NSEC_PER_SEC),
-                         dispatch_get_main_queue(), copy, stop_after_panic);
-        return;
-    }
-    dispatch_async_f(dispatch_get_main_queue(), copy, stop_after_panic);
-}
-
-/*
- * Opens the serial log (truncating it, as before the relay existed), starts
- * the console relay into it, and returns the write end for the VM.
- */
-static int serial_console_open(const char *serial_log)
-{
-    int log_fd = open(serial_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                      0644);
-    if (log_fd < 0)
-        die("vmrun: cannot open serial log %s: %s", serial_log,
-            strerror(errno));
-    int pipe_fds[2];
-    if (pipe(pipe_fds) != 0 ||
-        fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
-        fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC) != 0)
-        die("vmrun: cannot create the guest console pipe: %s",
-            strerror(errno));
-    /* vz_vm_spec reads descriptor 0 as "no console"; vmrun's standard
-     * descriptors are open, so the pipe never gets it. */
-    if (pipe_fds[0] <= STDERR_FILENO || pipe_fds[1] <= STDERR_FILENO)
-        die("vmrun: the guest console pipe got a standard descriptor");
-    if (console_relay_start(pipe_fds[0], log_fd, on_console_panic, NULL) != 0)
-        die("vmrun: cannot relay the guest console to %s", serial_log);
-    return pipe_fds[1];
 }
 
 static void watch_signal(int sig)
@@ -527,6 +420,10 @@ int cmd_vmrun(int argc, char **argv)
         .serial_fd = -1,
     };
     const char *serial_log = NULL;
+    const char *pidfile = NULL;
+    const char *identity_file = NULL;
+    const char *ctl_sock = NULL;
+    const char *panic_record = NULL;
     const char *profile_name = NULL;
     char efi_default[1024];
 
@@ -583,10 +480,10 @@ int cmd_vmrun(int argc, char **argv)
             spec.mem_bytes = (uint64_t)atoll(optarg) << 20;
             break;
         case 'p':
-            g_pidfile = optarg;
+            pidfile = optarg;
             break;
         case 'I':
-            g_identity_file = optarg;
+            identity_file = optarg;
             break;
         case 'G':
             g_spawn_guard_path = optarg;
@@ -603,10 +500,10 @@ int cmd_vmrun(int argc, char **argv)
             g_spawn_token = optarg;
             break;
         case 'k':
-            g_ctl_sock = optarg;
+            ctl_sock = optarg;
             break;
         case 'P':
-            g_panic_record = optarg;
+            panic_record = optarg;
             break;
         case 'W':
             profile_name = optarg;
@@ -635,7 +532,7 @@ int cmd_vmrun(int argc, char **argv)
     }
     if (!spec.disk_img)
         return vmrun_usage();
-    if (!!g_pidfile != !!g_identity_file) {
+    if (!!pidfile != !!identity_file) {
         logerr("vmrun: --pidfile and --identity-file must be used together");
         return 1;
     }
@@ -645,7 +542,7 @@ int cmd_vmrun(int argc, char **argv)
         logerr("vmrun: spawn guard path, fd, and token must be used together");
         return 1;
     }
-    if (guard_args && !g_pidfile) {
+    if (guard_args && !pidfile) {
         logerr("vmrun: spawn guard requires process identity files");
         return 1;
     }
@@ -669,15 +566,9 @@ int cmd_vmrun(int argc, char **argv)
     if (test_barrier("HAMN_TEST_VMRUN_PRE_IDENTITY_READY_FIFO",
                      "HAMN_TEST_VMRUN_PRE_IDENTITY_RELEASE_FIFO") != 0)
         die("vmrun: pre-identity startup test barrier failed");
-    uint64_t start_sec = 0, start_usec = 0;
-    unsigned char executable_uuid[16];
-    if (g_pidfile) {
-        if (proc_start_identity(getpid(), &start_sec, &start_usec) != 0 ||
-            proc_executable_identity(getpid(), executable_uuid) != 0 ||
-            identity_files_write(start_sec, start_usec,
-                                 executable_uuid) != 0)
-            die("vmrun: cannot persist process identity");
-    }
+    if (pidfile &&
+        vm_owner_write_identity(&g_owner, pidfile, identity_file) != 0)
+        die("vmrun: cannot persist process identity");
     if (spawn_guard_complete() != 0)
         die("vmrun: cannot complete process identity handoff");
     if (test_barrier("HAMN_TEST_VMRUN_PRE_CTL_READY_FIFO",
@@ -685,8 +576,13 @@ int cmd_vmrun(int argc, char **argv)
         die("vmrun: pre-control startup test barrier failed");
 
     char *err = NULL;
-    if (serial_log)
-        spec.serial_fd = serial_console_open(serial_log);
+    if (serial_log) {
+        spec.serial_fd = vm_owner_open_console(&g_owner, serial_log,
+                                               panic_record, stop_after_panic,
+                                               NULL, &err);
+        if (spec.serial_fd < 0)
+            die("vmrun: %s", err ? err : "cannot open the guest console");
+    }
     g_vm = vz_vm_create(&spec, on_state, NULL, &err);
     if (!g_vm)
         die("vmrun: %s", err ? err : "vm creation failed");
@@ -701,13 +597,9 @@ int cmd_vmrun(int argc, char **argv)
     logmsg("vmrun: vm started (cpus=%u mem=%lluMiB disk=%s)", spec.cpus,
            (unsigned long long)(spec.mem_bytes >> 20), spec.disk_img);
 
-    if (g_ctl_sock) {
-        if (ctlsock_serve(g_ctl_sock, g_vm, start_sec, start_usec,
-                          handle_stop_signal, &g_ctl_dev,
-                          &g_ctl_ino) != 0)
-            die("vmrun: cannot serve control socket %s", g_ctl_sock);
-        g_ctl_owned = 1;
-    }
+    if (ctl_sock && vm_owner_serve_control(&g_owner, ctl_sock,
+                                           &control_handlers) != 0)
+        die("vmrun: cannot serve control socket %s", ctl_sock);
 
     watch_signal(SIGINT);
     watch_signal(SIGTERM);

@@ -10,10 +10,42 @@
  *   {"cmd":"status"} →
  *     {"state":"running","pid":123,"start_sec":1,"start_usec":2}
  *   {"cmd":"stop"}   → {"ok":true}  (graceful stop 시퀀스 개시)
+ *   {"cmd":"service"} → one JSON object of the owner of a service VM
+ *
+ * Other Hamn processes decide from the "status" reply whether a VM exists
+ * (core/lifecycle.h), so its form and size stay as they are. Everything a
+ * service has to tell besides goes into the "service" reply, which nothing
+ * depends on.
  */
 
-typedef struct vz_vm vz_vm;
-typedef void (*ctl_stop_fn)(void);
+/*
+ * What a server asks its owner, on the main queue and with context. None may
+ * wait: the process answers nobody meanwhile, and a process whose socket does
+ * not answer in 300 ms is a VM that no other process dares to touch.
+ */
+struct ctlsock_handlers {
+    /* Required. The "state" of the reply: a constant of at most 31 lowercase
+     * letters. */
+    const char *(*state)(void *context);
+    /* Called after a stop request was acknowledged; may call ctlsock_close.
+     * NULL: a stop is acknowledged and nothing happens. */
+    void (*stop)(void *context);
+    /* A malloc'd JSON object on one line without a newline, shorter than
+     * CTLSOCK_OBSERVATION_CAP, that the server frees; anything else is
+     * answered as an error. NULL: "service" is an unknown command. */
+    char *(*observe)(void *context);
+    void *context;
+};
+
+/* Bytes of the longest "service" reply, its newline included. */
+#define CTLSOCK_OBSERVATION_CAP 65536
+
+/* A served socket. The identity is that of the path ctlsock_serve made. */
+struct ctlsock {
+    struct ctl_server *server; /* NULL when nothing is served */
+    dev_t dev;
+    ino_t ino;
+};
 
 /* How many accepted connections may wait for their request at once. */
 #define CTLSOCK_WAITING_MAX 16
@@ -29,6 +61,9 @@ enum ctlsock_query_result {
 
 /*
  * vmrun 쪽: 수신 소켓 개설(0600). dispatch 메인 큐에서 서빙. 0=성공
+ * path must not exist. *handlers is copied. On failure (-1 with errno)
+ * *control is zero and nothing this call made is left at path. start_sec and
+ * start_usec are the start time in the status reply.
  *
  * A connection is answered once, when its request is complete: at the first
  * newline, at the peer's end of input, or at 511 bytes. The request may
@@ -40,9 +75,18 @@ enum ctlsock_query_result {
  * that has waited longest, so a peer that never sends holds one descriptor
  * at most until that many others have connected.
  */
-int ctlsock_serve(const char *path, vz_vm *vm, uint64_t start_sec,
-                  uint64_t start_usec, ctl_stop_fn on_stop,
-                  dev_t *dev_out, ino_t *ino_out);
+int ctlsock_serve(const char *path, const struct ctlsock_handlers *handlers,
+                  uint64_t start_sec, uint64_t start_usec,
+                  struct ctlsock *control);
+
+/*
+ * Ends the server, from any thread and without waiting: its handlers are not
+ * called any more, and every connection is closed without a reply, those that
+ * were made before included. Called on the main queue that holds when it
+ * returns; called elsewhere, a request that is being answered may still
+ * finish. The path stays (ctlsock_unlink_owned). Closing again does nothing.
+ */
+void ctlsock_close(struct ctlsock *control);
 
 /* bind 직후 캡처한 filesystem socket identity와 같을 때만 path 제거. */
 int ctlsock_unlink_owned(const char *path, dev_t dev, ino_t ino);
@@ -72,6 +116,16 @@ int ctlsock_query_status(const char *path, char *resp, size_t cap,
  */
 int ctlsock_query_status_within(const char *path, char *resp, size_t cap,
                                 int budget_ms);
+
+/*
+ * The reply of a "service" request without its newline, as a string; the
+ * whole query ends within budget_ms (at least 1). UNAVAILABLE as above;
+ * UNCERTAIN when no complete line that fits cap came in time, also from a
+ * server that ended meanwhile. A process without observations answers with an
+ * object whose only member is "error".
+ */
+int ctlsock_query_service(const char *path, char *resp, size_t cap,
+                          int budget_ms);
 
 #ifdef HAMN_TEST
 void ctlsock_test_fail_nonblocking_once(int error);

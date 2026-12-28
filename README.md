@@ -101,6 +101,105 @@ The query never starts or reclaims a VM. It runs as the calling user and
 does not check individual agent identities or permission to make changes.
 Agents using the same directory cannot be distinguished.
 
+## Run one image as a service on macOS
+
+A service is a small VM that runs one image and nothing else. It has no
+Docker Engine, SSH or shared directory. With `idleSeconds` it goes to sleep
+when nobody is connected, and the next connection to its address wakes it.
+Describe it in a file and apply it.
+
+```yaml
+apiVersion: hamn/v1
+kind: Service
+metadata:
+  name: web
+spec:
+  image:
+    profile: work   # the Docker VM that builds the image; it has to run
+    build:
+      context: .    # the folder of this file, with a Dockerfile
+  port: 8080
+  listen: 127.0.0.1:20080
+  protocol: http
+  cpus: 1
+  memoryMiB: 256
+  rootGiB: 4
+  idleSeconds: 600
+```
+
+An image that is already in that Docker VM needs no build: write
+`reference: nginx:1.27` in place of `build`.
+
+```sh
+hamn --headless vm schema
+hamn --headless vm apply --profile web --file web.yaml --dry-run
+hamn --headless vm apply --profile web --file web.yaml --start --yes
+```
+
+1. `vm schema` prints the JSON Schema of the file and an example with its
+   Dockerfile. It needs no profile.
+2. `vm apply --dry-run` changes nothing. It lists the changes, runs Docker's
+   check of the Dockerfile (`buildCheck`) if the Docker VM runs, and warns
+   when the root disk would be replaced or a running version stopped. `action`
+   is `unknown` when the definition is unchanged but the image has to be built:
+   only the build tells whether the service is replaced.
+3. `vm apply --start` builds the image, starts the service with it and waits
+   until its port answers.
+4. If that fails, `error.details` says why: `stage` is the step that failed,
+   `output` holds the last lines of the build or of the service,
+   `waitedForPort` and `listening` tell a wrong port, and `exitCode`,
+   `exitSignal` and `oom` tell how the service ended. Correct the source or
+   the file and repeat step 3.
+
+What to know:
+
+- During a build the running version keeps answering. `--start` stops it once
+  the new image is converted and the data disk is ready, and its open
+  connections end then. The new root disk is made after that. If this fails or
+  the new version does not answer, the previous settings and root disk come
+  back (`rolledBack` is `true`); that can take up to 220 seconds, in which the
+  service does not answer. The data disk is not rolled back: what the new
+  version wrote there stays. `rolledBack` is `null` when nothing had been
+  replaced, and `false` when the way back failed; look at `vm status` then.
+- `--timeout` (600 seconds by default) covers the build and the start. Going
+  back to the previous version can take longer.
+- Without `--start`, `vm apply` changes only a stopped service, and `vm start`
+  starts it.
+- With another image or `rootGiB` the root disk is replaced, and every file
+  written outside the data disk is lost. A tag that names a newer image counts
+  as another image.
+- A build uses the `docker` command of this Mac with buildx, and your registry
+  logins, but always the Docker VM of `image.profile`. The build context has to
+  be inside the folder of the definition file and cannot be your home folder.
+  The Dockerfile cannot be directly in your home folder either.
+- Read a definition and its Dockerfile from elsewhere before you apply them.
+  The Dockerfile gets the value of every name in `build.secrets`, and what it
+  runs can send them away.
+- Do not put a secret in `build.args`: the image can keep the value, other users
+  of this Mac can see it in the process list during the build, and the output of
+  the build, which `vm apply` prints and returns after a failure, shows it. List
+  the names of environment variables in `build.secrets` and read them with
+  `RUN --mount=type=secret`.
+- The values of `build.secrets` and `secretEnv` come from the environment of
+  `vm apply`. Those of `secretEnv` are stored: `vm start` does not need them
+  again, and a later `vm apply` keeps the stored value of a name that is not
+  set. No result shows them, not even in `output`; of a value with
+  several lines, only a line of nothing but brackets and commas can stay
+  visible. `vm logs` shows what the service itself printed as it is;
+  `vm diagnostics` leaves that out.
+- `vm list` and `vm status` tell the state (`asleep` means that a connection
+  wakes it), why the last start failed, how many connections are open and
+  whether the Mac has room for a wake now. `vm status` also tells which
+  services are connected. Neither they nor `vm logs` wake a service.
+- `vm logs` shows the last lines that the service printed. It does not
+  follow. Repeat it with `--watch`.
+- `vm delete` keeps the data disk. `vm delete --purge` removes it. The build
+  cache stays in the Docker VM after both.
+- Docker commands, `vm env` and `vm access` do not apply to a service.
+
+In the VM panel (**v**), **s** starts a service, **t** stops it and **l**
+shows its logs.
+
 ## Development
 
 Use the Rust toolchain in `rust-toolchain.toml` and a native C toolchain.

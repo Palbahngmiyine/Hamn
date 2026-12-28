@@ -158,12 +158,43 @@ jobs:
             sudo install -o "$(id -u)" -g "$(id -g)" -m 0644 \
               "$guest_output.$suffix" "$RUNNER_TEMP/hamn-guest.img.$suffix"
           done
+      # Service VMs boot this kernel directly, so the kit comes from the exact
+      # image this release ships: its only kernel and that kernel's modules.
+      # The candidate job embeds the kit in the hamn executable; it is no
+      # release asset of its own.
+      - name: Build the service boot kit from the completed guest image
+        shell: bash
+        env:
+          LIBGUESTFS_BACKEND: direct
+          LIBGUESTFS_BACKEND_SETTINGS: force_tcg
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/hamn-guest.img"
+          inputs="$RUNNER_TEMP/hamn-boot-kit-inputs"
+          mkdir "$inputs"
+          kernels=$(guestfish --ro --format=qcow2 -a "$image" -i \
+            glob-expand '/boot/vmlinuz-*')
+          if [[ ! "$kernels" =~ ^/boot/vmlinuz-([A-Za-z0-9._+~-]+)$ ]]; then
+            echo "the guest image must have exactly one kernel: $kernels" >&2
+            exit 1
+          fi
+          release=${BASH_REMATCH[1]}
+          guestfish --ro --format=qcow2 -a "$image" -i \
+            copy-out "/boot/vmlinuz-$release" "/usr/lib/modules/$release" "$inputs"
+          make --no-print-directory -C guest boot-kit \
+            KERNEL="$inputs/vmlinuz-$release" \
+            MODULES="$inputs/$release" \
+            OUT="$RUNNER_TEMP/hamn-boot-kit"
+          grep -Fxq "release $release" "$RUNNER_TEMP/hamn-boot-kit/manifest"
       - name: Attest completed guest image
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             ${{ runner.temp }}/hamn-guest.img
             ${{ runner.temp }}/hamn-guest.img.size-report.json
+            ${{ runner.temp }}/hamn-boot-kit/kernel
+            ${{ runner.temp }}/hamn-boot-kit/initrd
+            ${{ runner.temp }}/hamn-boot-kit/manifest
       - name: Upload completed guest image
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -174,6 +205,9 @@ jobs:
             ${{ runner.temp }}/hamn-guest.img.size-report.json
             ${{ runner.temp }}/hamn-guest.img.packages-before.tsv
             ${{ runner.temp }}/hamn-guest.img.packages-after.tsv
+            ${{ runner.temp }}/hamn-boot-kit/kernel
+            ${{ runner.temp }}/hamn-boot-kit/initrd
+            ${{ runner.temp }}/hamn-boot-kit/manifest
           if-no-files-found: error
           retention-days: 14
 
@@ -222,11 +256,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh attestation verify "$RUNNER_TEMP/hamn-guest/hamn-guest.img" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --source-digest "$GITHUB_SHA" \
-            --deny-self-hosted-runners
+          for file in hamn-guest.img hamn-boot-kit/kernel \
+            hamn-boot-kit/initrd hamn-boot-kit/manifest; do
+            gh attestation verify \
+              "$RUNNER_TEMP/hamn-guest/$file" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA" \
+              --deny-self-hosted-runners
+          done
       - name: Test source, build candidate, and record hosted validation
         id: validate
         shell: bash
@@ -241,7 +279,8 @@ jobs:
             RELEASE_REF="$GITHUB_SHA" \
             RELEASE_TAG="$RELEASE_TAG" \
             OUTPUT_DIR="$RUNNER_TEMP/hamn-candidate" \
-            HAMN_GUEST_IMAGE="$RUNNER_TEMP/hamn-guest/hamn-guest.img"
+            HAMN_GUEST_IMAGE="$RUNNER_TEMP/hamn-guest/hamn-guest.img" \
+            HAMN_BOOT_KIT_DIR="$RUNNER_TEMP/hamn-guest/hamn-boot-kit"
           nix develop .#ci --command make release-hosted-validation \
             RELEASE_REF="$GITHUB_SHA" \
             RELEASE_TAG="$RELEASE_TAG" \

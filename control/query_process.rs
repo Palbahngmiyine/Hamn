@@ -133,6 +133,14 @@ impl QueryProcess {
         ))
     }
 
+    /// The process group that `spawn` made, for a caller that asks it to stop
+    /// before it drops the process. It is this one's only until `wait` has
+    /// returned the status.
+    #[cfg(target_os = "macos")]
+    pub fn group(&self) -> libc::pid_t {
+        self.pid
+    }
+
     fn terminate_group(&self) -> io::Result<()> {
         // The leader may have moved to another group. It remains our exact
         // unreaped child; never signal its new group, which may contain the UI.
@@ -301,7 +309,11 @@ pub(crate) fn reports_test_lock() -> MutexGuard<'static, ()> {
 pub(crate) fn report(message: String) {
     match held_reports().as_mut() {
         Some(held) => held.push(message),
-        None => eprintln!("hamn: {message}"),
+        // A closed terminal took stderr with it; what is left to clean up is
+        // worth more than a panic.
+        None => {
+            let _ = io::Write::write_fmt(&mut io::stderr(), format_args!("hamn: {message}\n"));
+        }
     }
 }
 

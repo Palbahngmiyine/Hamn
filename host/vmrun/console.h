@@ -4,14 +4,14 @@
 #include <stddef.h>
 
 /*
- * Guest console relay of vmrun.
+ * Guest console relay of a process that owns a VM.
  *
  * Virtualization.framework writes the guest's virtio console (hvc0) into a
- * pipe that vmrun owns. The relay copies every byte, unchanged and in order,
- * to the profile's serial log, and watches the same bytes for the Linux
- * kernel's panic banner. The guest image boots with `oops=panic panic=0`, so
- * a damaged kernel panics and then waits; vmrun stops the VM after the banner
- * (cmd_vmrun.c has the timing; a reboot would restart the guest inside the
+ * pipe that this process owns. The relay copies every byte, unchanged and in
+ * order, to the profile's serial log, and watches the same bytes for the Linux
+ * kernel's panic banner. The guest boots with `oops=panic panic=0`, so a
+ * damaged kernel panics and then waits; the owner stops the VM after the
+ * banner (owner.h has the timing; a reboot would restart the guest inside the
  * same VM, unseen by Hamn).
  *
  * The banner is the kernel's own text, printed on every console:
@@ -72,6 +72,10 @@ const char *console_scan_reason(const struct console_scan *scan);
 typedef void (*console_panic_fn)(enum console_panic_stage stage,
                                  const char *reason, void *context);
 
+/* Called on the relay's queue as its last act: the console has ended and the
+ * serial log holds all of it and is closed. */
+typedef void (*console_closed_fn)(void *context);
+
 /*
  * Starts relaying read_fd (the read end of the console pipe) to log_fd (the
  * serial log, opened for writing). Takes ownership of both descriptors:
@@ -80,9 +84,12 @@ typedef void (*console_panic_fn)(enum console_panic_stage stage,
  *
  * A failed write to the serial log is reported once through logerr and does
  * not stop the relay: the console is still read (so the guest never blocks
- * on a full pipe) and still watched. 0 = started.
+ * on a full pipe) and still watched. log_name begins such lines and must stay
+ * valid until the relay has ended. on_closed may be NULL; it is not called
+ * when the relay cannot start. 0 = started.
  */
-int console_relay_start(int read_fd, int log_fd, console_panic_fn on_panic,
-                        void *context);
+int console_relay_start(int read_fd, int log_fd, const char *log_name,
+                        console_panic_fn on_panic,
+                        console_closed_fn on_closed, void *context);
 
 #endif
