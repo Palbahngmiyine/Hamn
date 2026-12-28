@@ -105,11 +105,27 @@ static int add_default_route(const char *device, const uint8_t gateway[4])
     return netlink_transact(&batch, NETLINK_ROUTE);
 }
 
+/* The one of an earlier lease; there may be none. */
+static int remove_default_route(const char *device)
+{
+    struct netlink_batch batch = { 0 };
+    struct rtmsg *route =
+        netlink_begin(&batch, RTM_DELROUTE, 0, sizeof(*route), 1);
+    route->rtm_family = AF_INET;
+    route->rtm_table = RT_TABLE_MAIN;
+    route->rtm_protocol = RTPROT_DHCP;
+    route->rtm_scope = RT_SCOPE_NOWHERE; /* any */
+    netlink_put_u32(&batch, RTA_OIF, if_nametoindex(device));
+    return netlink_transact(&batch, NETLINK_ROUTE) == 0 || errno == ESRCH
+               ? 0 : -1;
+}
+
 int link_configure(const char *device, const struct dhcp_lease *lease)
 {
     if (link_add_address(device, lease->address, lease->prefix) != 0)
         return -1;
-    return lease->has_gateway ? add_default_route(device, lease->gateway) : 0;
+    return lease->has_gateway ? add_default_route(device, lease->gateway)
+                              : remove_default_route(device);
 }
 
 int link_forget(const char *device, const struct dhcp_lease *lease)

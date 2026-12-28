@@ -31,7 +31,8 @@
  *       disk.raw    the converted image, 0400, never written again
  *       image.json  its digest and what the image says about running it. Env
  *                   can hold a credential: 0400 in a directory of mode 0700.
- *   ~/.hamn/cache/.service-root.lock   never removed
+ *   ~/.hamn/cache/.service-root.lock   never removed; holds the token of a
+ *                   conversion until its work in the VM has ended
  *   <service directory>/root-<16 hex digits>.img, data.img   0600
  * A converted image gets its name by one rename, after both files are
  * verified and synced; so a crash leaves the whole of it or a ".stage" that

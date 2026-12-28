@@ -1,5 +1,6 @@
 use clap::Parser;
 use std::io::{IsTerminal, Write};
+mod build_text;
 mod capabilities;
 mod cluster_kinds;
 mod command_input;
@@ -10,6 +11,7 @@ mod conpty;
 #[cfg(target_os = "macos")]
 mod core;
 mod docker;
+mod docker_build;
 mod docker_context;
 mod environments;
 mod exec_auth;
@@ -24,6 +26,7 @@ mod native_actions;
 mod native_flags;
 mod platform;
 mod preferences;
+mod private_files;
 mod process_job;
 mod query_process;
 mod resource_table;

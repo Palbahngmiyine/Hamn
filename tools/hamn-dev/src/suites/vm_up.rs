@@ -149,7 +149,8 @@ impl Home {
             String::from_utf8(output.stdout).unwrap()
         };
         git(&["init", "-q", "main"]);
-        git(&["-C", "main", "-c", "user.name=Hamn", "-c", "user.email=hamn@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]);
+        // No detached maintenance that could work while the home is removed.
+        git(&["-C", "main", "-c", "maintenance.auto=false", "-c", "user.name=Hamn", "-c", "user.email=hamn@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]);
         git(&["-C", "main", "worktree", "add", "-q", "--detach", &format!("../{name}")]);
         let common = git(&["-C", name, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
         (self.path().join(name), fs::canonicalize(common.trim()).unwrap())

@@ -583,7 +583,6 @@ static int parse_root(struct yaml_parse *parse, yaml_event_t *event,
 }
 
 #define PROFILE_DEFINITION_API_VERSION "hamn/v1"
-#define PROFILE_DEFINITION_KIND "Profile"
 
 /* A scalar of a profile definition that must be exactly `expected`. */
 static int parse_constant(struct yaml_parse *parse, yaml_event_t *event,

@@ -585,7 +585,8 @@ static int check_connects(const struct service_definition *definition,
         const char *name = connects->items[index];
         const char *problem = NULL;
         if (is_local_name(name))
-            problem = "always means the VM itself";
+            problem = "always means the " SERVICE_WORDS("VM", "container")
+                      " itself";
         else if (reads_as_number(name))
             problem = "reads as a network address";
         else if (!profile_name_valid(name))
@@ -893,7 +894,8 @@ static int read_field(struct reader *reader, const yaml_node_t *node,
     if (invalid && field->offset == AT(listen))
         return fail(reader->reason, EINVAL, "%slisten must be "
                     "127.0.0.1:<port> or [::1]:<port>: only programs on this "
-                    "Mac may connect (line %zu)", reader->prefix,
+                    SERVICE_WORDS("Mac", "computer") " may connect (line "
+                    "%zu)", reader->prefix,
                     line_of(node));
     if (invalid)
         return fail(reader->reason, EINVAL, "%s%s is not a valid value (line "
@@ -968,8 +970,9 @@ static int read_object(struct reader *reader, const yaml_node_t *node,
                         "valid name (line %zu)", whole, line_of(key));
         if (index == SERVICE_FIELDS)
             return fail(reader->reason, EINVAL, !path[0] && is_docker_key(text) ?
-                        "%s%s is a setting of a Docker VM and cannot be used "
-                        "in a service (line %zu)" : "unknown key %s%s (line "
+                        "%s%s is a setting of a Docker VM "
+                        SERVICE_WORDS("", "of Hamn on macOS ")
+                        "and cannot be used in a service (line %zu)" : "unknown key %s%s (line "
                         "%zu)", reader->prefix, full, line_of(key));
         if (seen & UINT32_C(1) << index)
             return fail(reader->reason, EINVAL, "%s%s is there twice (line "
@@ -1073,8 +1076,9 @@ static int definition_read_text(enum service_rules rules, const char *text,
         goto fail;
     }
     if (root.kind != PROFILE_KIND_SERVICE) {
-        fail(reason, EINVAL, stored ?
-             "without kind: Service it is that of a Docker VM" :
+        fail(reason, !stored && root.is_docker ? ENOTSUP : EINVAL, stored ?
+             "without kind: Service it is "
+             SERVICE_WORDS("that of a Docker VM", "not that of a service") :
              "kind must be Service");
         goto fail;
     }

@@ -280,6 +280,31 @@ static void test_refusals(void)
     CHECK(no_manifest("bad"));
 }
 
+/* OUTPUT is 1024 bytes long: cut to that size, the path of each file in it
+ * names the file beside it. */
+static void test_long_output(void)
+{
+    char image[4096], output[1025], command[2048];
+    size_t length, slashes = sizeof(output) - 1 - strlen(work) -
+                             strlen("long/kit2");
+    make_kernel(image, RELEASE);
+    put("kernel", image, sizeof(image));
+    put_text("long/kit", "somebody's");
+    put_text("long/kit2/.keep", "");
+    memset(output, '/', sizeof(output));
+    memcpy(output, work, strlen(work));
+    strcpy(output + strlen(work) + slashes, "long/kit2");
+    snprintf(command, sizeof(command),
+             "'%s' '%s' '%s/kernel' '%s/" RELEASE "' '%s/init' 2>'%s/said'",
+             tool, output, work, work, work, work);
+    int status = system(command);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1 && says("too long"));
+    char *kept = get("cat", "long/kit", &length);
+    CHECK(strcmp(kept, "somebody's") == 0);
+    free(kept);
+    CHECK(no_manifest("long/kit2"));
+}
+
 static int remove_entry(const char *path, const struct stat *info, int flag,
                         struct FTW *walk_state)
 {
@@ -309,6 +334,7 @@ int main(int argc, char **argv)
     atexit(clean_up);
     test_contents();
     test_refusals();
+    test_long_output();
     if (failures)
         return 1;
     printf("PASS: hamn-kit-tool\n");

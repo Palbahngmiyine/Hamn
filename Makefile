@@ -98,6 +98,8 @@ RAW_CACHE_TEST_CFLAGS := -std=c11 -Wall -Wextra -Werror=implicit-function-declar
 	-Wno-deprecated-declarations -DHAMN_TEST -Ihost \
 	$(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLAGS))
 SERVICE_TEST_CFLAGS := $(if $(filter 1,$(HAMN_TEST_SANITIZERS)),$(SANITIZER_CFLAGS))
+# Holds these flags, so that other ones build the tests again.
+SANITIZER_STAMP := $(BUILD)/.hamn-test-sanitizers
 
 -include $(HOST_DEPS)
 
@@ -126,6 +128,13 @@ $(VERSION_STAMP): FORCE
 	fi
 
 $(VERSIONED_OBJS): $(VERSION_STAMP)
+
+$(SANITIZER_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@if ! test -f $@ || ! test "$$(cat $@)" = "$(SERVICE_TEST_CFLAGS)"; then \
+		printf '%s\n' "$(SERVICE_TEST_CFLAGS)" > $@.tmp; \
+		mv $@.tmp $@; \
+	fi
 
 install: host
 	$(HOST_BIN) __install-support install "$(HOST_BIN)" "$(BINDIR)" "$(DATADIR)"
@@ -197,7 +206,7 @@ $(CAPPED_LOG_TEST): tests/host/test_capped_log.c $(HOST_TEST_OBJS)
 $(SERVICE_LIFECYCLE_TEST): tests/host/test_service_lifecycle.c \
 		host/core/lifecycle.c $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
-	clang $(filter-out -MMD -MP,$(CFLAGS)) $< \
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
 		$(filter-out $(BUILD)/host/core/lifecycle.o,$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
@@ -205,7 +214,7 @@ $(SERVICE_LIFECYCLE_TEST): tests/host/test_service_lifecycle.c \
 $(SERVICE_LAUNCHD_TEST): tests/host/test_service_launchd.c \
 		host/service/launchd.c $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
-	clang $(filter-out -MMD -MP,$(CFLAGS)) $< \
+	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
 		$(filter-out $(BUILD)/host/service/launchd.o,$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
@@ -248,12 +257,14 @@ $(SERVICE_IMAGE_TEST): tests/host/test_service_image.c host/service/image.c \
 SERVICE_SETTINGS_SRCS := host/service/definition.c \
 	host/service/definition_parse.c host/service/record.c \
 	host/core/profile.c host/core/yaml_scan.c
+# The test includes it, so that its reads and writes can be made to fail.
+$(SERVICE_RECORD_TEST): SERVICE_INCLUDED_SRCS := host/service/record.c
 $(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) \
 		$(SERVICE_PATTERNS_TEST): $(BUILD)/tests/%: \
 		tests/host/%.c $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
-		$(SERVICE_SETTINGS_SRCS) \
+		$(filter-out $(SERVICE_INCLUDED_SRCS),$(SERVICE_SETTINGS_SRCS)) \
 		$(filter-out $(SERVICE_SETTINGS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
@@ -282,7 +293,7 @@ $(SERVICE_DEFINITION_FAULTS_TEST): tests/host/test_service_definition_faults.c \
 		$(filter-out $(SERVICE_FAULTS_SRCS:%.c=$(BUILD)/%.o),$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
 
-# Its cases are those of control/service/policy/folders.rs.
+# Its cases are those of control/service/folders.rs.
 $(SERVICE_FOLDERS_TEST): tests/host/test_service_folders.c \
 		tests/host/service_folders.txt $(SERVICE_SETTINGS_SRCS) $(HOST_TEST_OBJS)
 	@mkdir -p $(dir $@)
@@ -343,7 +354,8 @@ $(SERVICE_REPLACE_TEST): SERVICE_STEPS := $(foreach step,fs_write_file_atomic \
 	operation_begin service_definition_save \
 	service_registration_lock_acquire vm_lifecycle_lock_acquire_within \
 	profile_mutation_lock service_job_register service_job_unregister \
-	service_job_registered service_job_start,-D$(step)=step_$(step))
+	service_job_registered service_job_start service_disk_wait_free, \
+	-D$(step)=step_$(step))
 $(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST): $(BUILD)/tests/%: \
 		tests/host/%.c tests/host/helpers/service_world.h \
 		$(SERVICE_CONTROL_SRCS) $(HOST_TEST_OBJS)
@@ -382,10 +394,13 @@ $(SERVICE_BOOTKIT_TEST): tests/host/test_service_bootkit.c \
 		$< host/service/bootkit.c \
 		$(filter-out $(BUILD)/host/service/bootkit.o,$(HOST_TEST_OBJS)) \
 		$(LDFLAGS) -o $@
+
+$(SERVICE_BOOTKIT_TEST)-embedded: tests/host/test_service_bootkit.c \
+		$(SERVICE_BOOTKIT_TEST) $(HOST_TEST_OBJS)
 	rm -rf $@-kit
-	$@ --write $@-kit
+	$(SERVICE_BOOTKIT_TEST) --write $@-kit
 	clang $(filter-out -MMD -MP,$(CFLAGS)) $(SERVICE_TEST_CFLAGS) $< \
-		$(HOST_TEST_OBJS) $(LDFLAGS) -o $@-embedded \
+		$(HOST_TEST_OBJS) $(LDFLAGS) -o $@ \
 		-sectcreate __HAMN_KIT __manifest $@-kit/manifest \
 		-sectcreate __HAMN_KIT __kernel $@-kit/kernel.gz \
 		-sectcreate __HAMN_KIT __initrd $@-kit/initrd
@@ -424,6 +439,14 @@ $(RAW_CACHE_TEST): tests/host/test_raw_cache.c host/image/raw_cache.c \
 		-c host/image/raw_cache.c -o $@-raw_cache.o
 	clang $(RAW_CACHE_TEST_CFLAGS) tests/host/test_raw_cache.c host/image/disk.c \
 		host/image/qcow2.c $@-raw_cache.o -lz -o $@
+
+$(SERVICE_LIFECYCLE_TEST) $(SERVICE_LAUNCHD_TEST) $(SERVICE_MACHINE_TEST) \
+$(SERVICE_RELAY_TEST) $(SERVICE_MESH_TEST) $(SERVICE_IMAGE_TEST) \
+$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_POLICY_TEST) \
+$(SERVICE_PATTERNS_TEST) $(SERVICE_DEFINITION_FAULTS_TEST) \
+$(SERVICE_FOLDERS_TEST) $(SERVICE_RUN_TEST) $(SERVICE_VIEW_TESTS) \
+$(SERVICE_CONTROL_TEST) $(SERVICE_REPLACE_TEST) $(SERVICE_APPLY_TEST) \
+$(SERVICE_BOOTKIT_TEST) $(SERVICE_BOOTKIT_TEST)-embedded: $(SANITIZER_STAMP)
 
 $(MANAGED_GUEST_IMAGE_TEST): tests/host/test_managed_guest_image.c \
 		$(HOST_TEST_OBJS)
@@ -777,6 +800,7 @@ test-profile-state: host $(LIFECYCLE_LOCK_TEST) $(CTLSOCK_TEST) $(CONSOLE_TEST) 
 		$(CAPPED_LOG_TEST) $(SERVICE_LIFECYCLE_TEST) \
 		$(SERVICE_LAUNCHD_TEST) $(FS_TEST) \
 		$(SERVICE_MACHINE_TEST) $(SERVICE_RELAY_TEST) $(SERVICE_BOOTKIT_TEST) \
+		$(SERVICE_BOOTKIT_TEST)-embedded \
 		$(SERVICE_MESH_TEST) $(SERVICE_RUN_TEST) \
 		$(SERVICE_IMAGE_TEST) \
 		$(SERVICE_DEFINITION_TEST) $(SERVICE_RECORD_TEST) $(SERVICE_APPLY_TEST) \

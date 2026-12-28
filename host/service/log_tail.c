@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "service/redact.h"
+
 #define OPEN_ATTEMPTS 5
 #define REPLACEMENT_CHARACTER "\xef\xbf\xbd"
 
@@ -223,7 +225,36 @@ static int add_lines(cJSON *lines, const char *text, size_t length, int cut,
     return 0;
 }
 
-cJSON *service_log_tail(const char *dir, unsigned lines)
+/* text[0..*length] with SERVICE_REDACTED for each run of bytes of secrets, and
+ * every other byte as it is: owned, with its length in *length, or NULL. cut:
+ * the text begins in the middle of a longer one. What is left there of a value
+ * cannot be told from other text, so as many bytes as that can have are left
+ * out. */
+static char *without_secrets(const char *text, size_t *length, int cut,
+                             const struct service_map *secrets)
+{
+    char *marks = calloc(1, *length + 1);
+    char *shown = malloc(*length * strlen(SERVICE_REDACTED) + 1), *out = shown;
+    if (!marks || !shown) {
+        free(marks);
+        free(shown);
+        return NULL;
+    }
+    size_t longest = service_redact_mark(text, *length, &secrets, 1, marks);
+    size_t from = cut && longest > 1 ? longest - 1 : 0;
+    for (size_t i = from; i < *length; i++) {
+        if (!marks[i])
+            *out++ = text[i];
+        else if (i == from || !marks[i - 1])
+            out = stpcpy(out, SERVICE_REDACTED);
+    }
+    free(marks);
+    *length = (size_t)(out - shown);
+    return shown;
+}
+
+cJSON *service_log_tail(const char *dir, unsigned lines,
+                        const struct service_map *secrets)
 {
     if (lines < 1 || lines > SERVICE_LOG_LINES_MAX) {
         errno = EINVAL;
@@ -248,6 +279,7 @@ cJSON *service_log_tail(const char *dir, unsigned lines)
         errno = error;
     }
     cJSON *result = NULL, *array;
+    char *shown = NULL;
     char *text = rc == 0 ? malloc(SERVICE_LOG_TEXT_MAX) : NULL;
     if (!text)
         goto out;
@@ -261,10 +293,12 @@ cJSON *service_log_tail(const char *dir, unsigned lines)
     int cut = (current.fd >= 0 && current.status.st_size > newer) ||
               (previous.fd >= 0 && previous.status.st_size > older);
     int truncated = 0;
-    result = cJSON_CreateObject();
+    size_t length = SERVICE_LOG_TEXT_MAX - begin;
+    shown = without_secrets(text + begin, &length, cut, secrets);
+    result = shown ? cJSON_CreateObject() : NULL;
     array = result ? cJSON_AddArrayToObject(result, "lines") : NULL;
-    if (!array || add_lines(array, text + begin, SERVICE_LOG_TEXT_MAX - begin,
-                            cut, lines, &truncated) != 0 ||
+    if (!array ||
+        add_lines(array, shown, length, cut, lines, &truncated) != 0 ||
         !cJSON_AddBoolToObject(result, "truncated", truncated)) {
         cJSON_Delete(result);
         result = NULL;
@@ -272,6 +306,7 @@ cJSON *service_log_tail(const char *dir, unsigned lines)
     }
 out:
     error = errno;
+    free(shown);
     free(text);
     close_file(&current);
     close_file(&previous);

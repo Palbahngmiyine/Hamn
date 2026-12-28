@@ -173,7 +173,8 @@ fn completion_notes(value: &Value) -> (String, Option<String>) {
 /// What the details of a failed `vm apply` of a service say (core/control.h),
 /// as lines of the operation log: the step, what became of the service, and
 /// the last output of the build or of the service. Empty for other details.
-fn failure_notes(details: &Value) -> String {
+/// `container`: of a service that is one, and has no VM.
+fn failure_notes(details: &Value, container: bool) -> String {
     use crate::tui_failure::single_line;
     let Some(stage) = details["stage"].as_str() else {
         return String::new();
@@ -191,19 +192,21 @@ fn failure_notes(details: &Value) -> String {
     }
     if let Some(port) = details["waitedForPort"].as_u64() {
         let open: Vec<_> = details["listening"].as_array().into_iter().flatten().map(ToString::to_string).collect();
-        note(format!("Waited for port {port}; open in the VM: {}", if open.is_empty() { "none".into() } else { single_line(&open.join(", ")) }));
+        let place = if container { "the container" } else { "the VM" };
+        note(format!("Waited for port {port}; open in {place}: {}", if open.is_empty() { "none".into() } else { single_line(&open.join(", ")) }));
     }
     if let Some(code) = details["exitCode"].as_i64() {
         note(format!("The service ended with exit code {code}"));
     }
     if let Some(signal) = details["exitSignal"].as_i64() {
-        note(format!("The service was ended by signal {signal}"));
+        note(format!("The service was {}ended by signal {signal}", if container { "perhaps " } else { "" }));
     }
     if details["oom"] == true {
-        note("The VM ran out of memory".into());
+        let what = if container { "A process in the container was ended for lack of memory" } else { "The VM ran out of memory" };
+        note(what.into());
     }
     if details["dataDiskNotRolledBack"] == true {
-        note("What the new version wrote to the data disk stays".into());
+        note(format!("What the new version wrote to the data {} stays", if container { "volume" } else { "disk" }));
     }
     let output: Vec<_> = details["output"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !output.is_empty() {
@@ -234,7 +237,7 @@ impl Job {
             }
         }
         if let Err(Some(details)) = result.as_ref().map_err(|error| error.details.as_ref()) {
-            progress.operation_log.push_str(&failure_notes(details));
+            progress.operation_log.push_str(&failure_notes(details, CURRENT != Platform::MacVm));
         }
         let (status, error) = match result {
             Ok(_) => ("Operation completed".into(), None),
@@ -384,7 +387,14 @@ impl Job {
                 }
                 state.pending = Some(request);
             }
-            Ok(request) => self.start(request, state),
+            Ok(request) => {
+                // Only there is a profile a Docker environment.
+                if CURRENT == Platform::MacVm {
+                    let profile = request.profile.clone().filter(|_| request.words[0] == "vm");
+                    state.typed_service = profile.filter(|name| crate::platform::is_service_profile(name));
+                }
+                self.start(request, state)
+            }
             Err(error) => state.fail(error),
         }
     }
@@ -1442,12 +1452,12 @@ pub async fn run(request: Request) -> std::io::Result<()> {
                             crate::native::toggle_all(invocation); state.selected = Some(0); job.refresh(&mut state);
                         }
                     },
-                    KeyCode::Char('c') if state.vm_panel() && CURRENT == Platform::MacVm => state.edit_settings(),
+                    KeyCode::Char('c') if state.vm_panel() && crate::platform::offers_services() => state.edit_settings(),
                     // A mutation: dispatch asks for confirmation with its impact.
-                    KeyCode::Char('x') if state.vm_panel() && CURRENT == Platform::MacVm => {
+                    KeyCode::Char('x') if state.vm_panel() && crate::platform::offers_services() => {
                         let request = state.action("reset"); job.dispatch(request, &mut state);
                     },
-                    KeyCode::Char('X') if state.vm_panel() && CURRENT == Platform::MacVm => {
+                    KeyCode::Char('X') if state.vm_panel() && crate::platform::offers_services() => {
                         let request = state.purge(); job.dispatch(request, &mut state);
                     },
                     KeyCode::Char('v') if !state.environment_picker && state.offers_vm_panel() => {
@@ -1870,7 +1880,7 @@ mod tests {
 
     #[test]
     fn a_failed_apply_logs_the_step_the_way_back_and_the_last_output() {
-        let notes = |details: Value| failure_notes(&details);
+        let notes = |details: Value| failure_notes(&details, false);
         let failed = notes(serde_json::json!({"stage": "start", "rolledBack": true, "previousRunning": true,
             "output": ["listening on 3000", "a\nb \u{1b}]0;title\u{7}"], "waitedForPort": 8080, "listening": [3000, 9000],
             "exitCode": null, "exitSignal": null, "oom": false, "dataDiskNotRolledBack": true}));
@@ -1883,6 +1893,12 @@ mod tests {
         assert_eq!(ended, "Failed step: start\nThe previous version is back, and stopped\nThe service ended with exit code 1\nThe VM ran out of memory\n");
         let unknown = notes(serde_json::json!({"stage": "start", "rolledBack": false, "exitSignal": 9, "waitedForPort": 80, "listening": []}));
         assert!(unknown.contains("not known to be back; vm status") && unknown.contains("signal 9") && unknown.contains("open in the VM: none"), "{unknown}");
+        let container = failure_notes(&serde_json::json!({"stage": "start", "rolledBack": null, "exitCode": 137, "exitSignal": 9, "oom": true,
+            "waitedForPort": 80, "listening": [], "dataDiskNotRolledBack": true}), true);
+        assert_eq!(container, "Failed step: start\nNothing was replaced\nWaited for port 80; open in the container: none\n\
+            The service ended with exit code 137\nThe service was perhaps ended by signal 9\n\
+            A process in the container was ended for lack of memory\n\
+            What the new version wrote to the data volume stays\n");
         // The details of another failure have no step.
         assert_eq!(notes(serde_json::json!({"startedTargets": []})), "");
     }

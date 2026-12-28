@@ -1,6 +1,7 @@
 /*
  * vm apply --start (service/replace.h, requirement 12) without launchd, a VM
- * or an image: helpers/service_world.h plays those.
+ * or an image: helpers/service_world.h plays those. And vm stop, vm delete and
+ * vm reset, for what design 6.5 says of each of their steps.
  *
  * The versions of a service are called one, two and three (VERSION in env):
  * one runs before the command under test, two is what that applies, and three
@@ -11,8 +12,9 @@
  * command, the steps of going back included. The steps are the calls below
  * that change something outside of the process or wait for a lock, those of
  * service/image.h, and each write of operation.json; the Makefile gives the
- * calls other names in the sources under test. A run looks at every fourth
- * step, from a random one on, since each takes some seconds; with
+ * calls other names in the sources under test. For vm stop, vm delete and vm
+ * reset each file that they remove is a step as well. A run looks at every
+ * fourth step, from a random one on, since each takes some seconds; with
  * HAMN_TEST_ALL_STEPS set at all of them. HAMN_TEST_SEED repeats the random
  * choices of a run.
  */
@@ -26,6 +28,7 @@
 #undef service_job_unregister
 #undef service_job_registered
 #undef service_job_start
+#undef service_disk_wait_free
 
 #include "helpers/service_world.h"
 
@@ -33,6 +36,7 @@
 
 #include "core/operation.h"
 #include "service/failure.h"
+#include "service/run_steps.h"
 
 static uint32_t seed; /* printed when a run begins */
 
@@ -58,7 +62,27 @@ static struct {
     const char *only, *after;
     const char *until; /* what FAULT_WAITS waits for, FAKE/go when NULL */
     enum fault fault;
+    /* The command is a vm stop, vm delete or vm reset: the steps that only
+     * those have count too, and FAKE/reached gets a line for each step. */
+    int ends;
 } steps;
+
+/* No process runs the service, and launchd does not know it: only then may a
+ * command touch what the service is made of (design 6.5, 4 and 5). */
+static void must_be_down(void)
+{
+    REQUIRE(!registered("web") && !there(vm_file("web")) &&
+            !there(HAMN("web/service.plist")));
+}
+
+static void note_reached(const char *what)
+{
+    int fd = open(at("reached"), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    REQUIRE(fd >= 0 && dprintf(fd, "%s\n", what) > 0 && close(fd) == 0);
+    if (strcmp(what, "/deleted") == 0 ||
+        strcmp(what, "service_definition_save") == 0)
+        must_be_down();
+}
 
 /* FAKE/step says which step the fault was at: without that file the command
  * ended before. */
@@ -66,6 +90,10 @@ static int step(const char *what)
 {
     char text[128];
     if (getpid() != steps.process)
+        return 0;
+    if (steps.ends)
+        note_reached(what);
+    else if (strcmp(what, WORLD_VM_GONE) == 0 || strcmp(what, WORLD_SWEEP) == 0)
         return 0;
     if (steps.after) {
         if (strcmp(what, steps.after) == 0)
@@ -134,6 +162,15 @@ int step_vm_lifecycle_lock_acquire_within(const char *name,
 int step_profile_mutation_lock(const struct profile *profile)
 {
     return step("profile_mutation_lock") ? -1 : profile_mutation_lock(profile);
+}
+
+int step_service_disk_wait_free(const char *path, int timeout_ms,
+                                char reason[SERVICE_REASON_CAP])
+{
+    if (!steps.ends || !step("service_disk_wait_free"))
+        return service_disk_wait_free(path, timeout_ms, reason);
+    snprintf(reason, SERVICE_REASON_CAP, "injected");
+    return -1;
 }
 
 /* When FAKE/<file> is there, once: what a vm stop does before it has the
@@ -224,11 +261,46 @@ static void release(void *memory)
 int renameat(int from_directory, const char *from, int directory,
              const char *name)
 {
-    if (strcmp(name, "operation.json") == 0 && step(name))
+    if ((strcmp(name, "operation.json") == 0 ||
+         (steps.ends && strcmp(name, "state.json") == 0)) && step(name))
         return -1;
     if (strcmp(name, "swept") == 0 && went_back)
         is_lost = 1;
     return renameatx_np(from_directory, from, directory, name, 0);
+}
+
+#define LOGIN_PLIST "the property list for the login"
+#define ROOT_DISK "the root disk"
+
+/* Every removal of one file by name, as fs_unlink_if_exists does it. */
+int unlink(const char *path)
+{
+    const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    int is_login = strstr(path, "/LaunchAgents/") != NULL;
+    int is_disk = strncmp(name, "root-", 5) == 0;
+    if (steps.ends && getpid() == steps.process &&
+        (is_login || strstr(path, "/.hamn/"))) {
+        /* The one in use goes after the mark, and with nobody on it. */
+        if (is_disk && strcmp(path, root_disk("web")) == 0) {
+            must_be_down();
+            REQUIRE(there(HAMN("web/deleted")));
+        }
+        if (step(is_login ? LOGIN_PLIST : is_disk ? ROOT_DISK : name))
+            return -1;
+    }
+    return unlinkat(AT_FDCWD, path, 0);
+}
+
+#define LOOK_AT_PLIST "a look at the property list"
+
+/* Counts as a step only for a case that asks for it. */
+int lstat(const char *path, struct stat *status)
+{
+    const char *name = strrchr(path, '/');
+    if (steps.only && strcmp(steps.only, LOOK_AT_PLIST) == 0 && name &&
+        strcmp(name, "/service.plist") == 0)
+        (void)step(LOOK_AT_PLIST);
+    return fstatat(AT_FDCWD, path, status, AT_SYMLINK_NOFOLLOW);
 }
 
 /* ---- Commands ---- */
@@ -263,6 +335,16 @@ static int run_stop_with_steps(const char *name)
 {
     steps.process = getpid();
     return hamn_control_stop(name);
+}
+
+/* vm stop, vm delete or vm reset, with the fault that was chosen. */
+static int (*ending)(const char *name);
+static int run_ending(const char *name)
+{
+    steps.process = getpid();
+    steps.ends = 1;
+    world_step = step;
+    return ending(name);
 }
 
 /* The next command with steps stands still before the step only, the nth of that
@@ -513,6 +595,8 @@ static int once(int chosen, enum fault fault, enum state state,
             return 1;
         }
         REQUIRE(!there(at("step")));
+        REQUIRE(WIFEXITED(status) &&
+                WEXITSTATUS(status) == (answers ? OK : FAILED));
         return 0;
     }
     int rc = finish(command);
@@ -644,6 +728,292 @@ static void at_every_write_of_the_operation_a_failure(void)
 static void at_every_write_of_the_operation_a_failure_while_going_back(void)
 {
     every_write_of_the_operation("failed");
+}
+
+/* ---- Every step of vm stop, vm delete and vm reset ---- */
+
+static int is_deleted(void)
+{
+    return there(HAMN("web/deleted"));
+}
+
+/* Whether the command under test came to a step of that name. */
+static int reached(const char *what)
+{
+    char line[128], text[8192];
+    snprintf(line, sizeof(line), "\n%s\n", what);
+    snprintf(text, sizeof(text), "\n%s", text_of(at("reached")));
+    return strstr(text, line) != NULL;
+}
+
+static int failed_at(const char *what)
+{
+    const char *text = strchr(text_of(at("step")), ' ');
+    return text && strcmp(text + 1, what) == 0;
+}
+
+/* Whether it got past the only step of that name. */
+static int did(const char *what)
+{
+    return reached(what) && !failed_at(what);
+}
+
+/* Whatever became of the command: the definition and the data are whole, and
+ * the root disk that the definition names is there unless the service is
+ * marked as deleted: the one of before, or after a reset a fresh one, and since
+ * then so many starts have left their letter on it. */
+static void nothing_is_lost(int starts)
+{
+    char expected[32] = "from the imageooo";
+    REQUIRE(data_at(0) == 'd' && data_at('o') == 'o');
+    REQUIRE(is_one() || ending == hamn_control_reset);
+    REQUIRE(!is_deleted() || ending == hamn_control_delete);
+    struct service_definition definition = stored("web");
+    REQUIRE(strcmp(service_map_get(&definition.env, "VERSION"), "one") == 0);
+    service_definition_free(&definition);
+    expected[strlen("from the image") + (size_t)(starts + is_one())] = '\0';
+    if (there(root_disk("web")))
+        REQUIRE(strcmp(text_of(root_disk("web")), expected) == 0);
+    else
+        REQUIRE(is_deleted());
+}
+
+/* What the command left when it had a fault, by the step that it was at. */
+static void what_is_left(enum fault fault, enum state state)
+{
+    nothing_is_lost(0);
+    if (is_deleted() || !is_one())
+        must_be_down();
+    if (reached("vm_lifecycle_lock_acquire_within"))
+        must_be_down();
+    else if (fault == FAULT_FAILS && reached(LOGIN_PLIST))
+        /* Also when a property list could not be removed. */
+        REQUIRE(!registered("web") && !there(vm_file("web")));
+    else
+        REQUIRE(is_in_state(state) && there(HAMN("web/service.plist")) ==
+                (state != STATE_STOPPED));
+    int disks = root_disks("web");
+    if (ending == hamn_control_stop)
+        REQUIRE(disks == 1);
+    if (ending == hamn_control_delete) {
+        /* First the mark, then the record, then the disk, which is not left to
+         * the sweep: that does nothing while a profile cannot be read. */
+        REQUIRE(is_deleted() == did("/deleted"));
+        REQUIRE(has_record() == !did("service-replacement.json"));
+        REQUIRE(there(root_disk("web")) == !did(ROOT_DISK));
+        REQUIRE(disks == !did(ROOT_DISK));
+    }
+    if (ending == hamn_control_reset)
+        REQUIRE(is_one() == !did("service_definition_save"));
+    /* A reset removes the disk that is not used, but the one of before stays
+     * for the next command when the last write or the sweep failed. A process
+     * that was killed can leave either of them. */
+    if (ending == hamn_control_reset && fault == FAULT_FAILS)
+        REQUIRE(disks == (failed_at(WORLD_SWEEP) ||
+                          (failed_at("operation.json") && !is_one()) ? 2 : 1));
+    if (ending == hamn_control_reset && fault == FAULT_KILL)
+        REQUIRE(disks == 1 || disks == 2);
+    /* Nobody waits for a stop whose process is gone. */
+    struct service_definition definition = stored("web");
+    REQUIRE(service_stop_under_way(definition.dir) == 0);
+    service_definition_free(&definition);
+}
+
+/* What the command is for, whole. */
+static void it_is_done(int starts)
+{
+    nothing_is_lost(starts);
+    NOT_OPEN("web");
+    must_be_down();
+    REQUIRE(is_deleted() == (ending == hamn_control_delete));
+    REQUIRE(root_disks("web") == (ending == hamn_control_delete ? 0 : 1));
+    REQUIRE(is_one() == (ending != hamn_control_reset));
+    REQUIRE(ending != hamn_control_delete || !has_record());
+}
+
+/* A vm start before the work is finished finds a service that works, or one
+ * that is deleted. Returns how often the service was started. */
+static int start_in_between(void)
+{
+    if (is_deleted()) {
+        EXPECT(run_start, "web", FAILED, "deleted");
+        must_be_down();
+        return 0;
+    }
+    int was_awake = is_awake();
+    EXPECT(run_start, "web", OK, NULL);
+    REQUIRE(is_awake() && registered("web"));
+    return !was_awake;
+}
+
+/* Something that vm delete has to remove: what a vm apply --start that was
+ * killed left. */
+static void leave_a_record(void)
+{
+    fflush(NULL);
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        char reason[SERVICE_REASON_CAP];
+        _exit(service_replacement_begin("web", 0, reason) != 0);
+    }
+    int status;
+    REQUIRE(waitpid(child, &status, 0) == child && status == 0 && has_record());
+}
+
+/* The command under test with a fault at the step chosen, and then the next
+ * command, which finishes the work. 0 when it had fewer steps. */
+static int end_once(int chosen, enum fault fault, enum state state)
+{
+    begin_with_one(state);
+    if (ending == hamn_control_delete)
+        leave_a_record();
+    unlink(at("reached"));
+    steps.chosen = chosen;
+    steps.fault = fault;
+    pid_t command = begin(run_ending, "web");
+    steps.fault = FAULT_NONE;
+    int status, rc = -1;
+    if (fault == FAULT_KILL) {
+        REQUIRE(waitpid(command, &status, 0) == command);
+        REQUIRE(there(at("step")) ?
+                WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL :
+                WIFEXITED(status) && WEXITSTATUS(status) == OK);
+    } else {
+        rc = finish(command);
+    }
+    snprintf(last, sizeof(last), "step %s, state %d: %d: %.600s",
+             text_of(at("step")), (int)state, rc, rc < 0 ? "" : why);
+    if (!there(at("step"))) {
+        HOLDS(rc <= OK);
+        it_is_done(0);
+        return 0;
+    }
+    what_is_left(fault, state);
+    if (rc == OK) {
+        /* What nobody needs for the result does not fail it: the list of the
+         * services that launchd may know, the note beside a replacement record
+         * that is gone, and the disks for the next sweep. */
+        HOLDS(failed_at("/.services.json") || failed_at(".services.json") ||
+              failed_at("service-answered.json") || failed_at(WORLD_SWEEP));
+        must_be_down();
+        REQUIRE(is_one() == (ending != hamn_control_reset));
+        REQUIRE(is_deleted() == (ending == hamn_control_delete));
+    } else if (rc >= 0) {
+        HOLDS(rc == FAILED && why[0]);
+        if (failed_at("service-replacement.json") || failed_at(ROOT_DISK))
+            HOLDS(strstr(why, "run vm delete again"));
+        if (failed_at(WORLD_VM_GONE) || failed_at("service_disk_wait_free"))
+            HOLDS(strstr(why, "is not registered any more, but its VM"));
+    }
+    int starts = choose(2) ? start_in_between() : 0;
+    nothing_is_lost(starts);
+    EXPECT(ending, "web", OK, NULL);
+    it_is_done(ending == hamn_control_stop ? starts : 0);
+    return 1;
+}
+
+static void every_step_of(int (*command)(const char *), enum fault fault)
+{
+    static const char *const both[] = { LOGIN_PLIST, "service.plist",
+        "vm_lifecycle_lock_acquire_within", "service-start.json", WORLD_VM_GONE,
+        "service_disk_wait_free", "vmrun.pid", "state.json", ".services.json",
+        "profile_mutation_lock" };
+    static const char *const of_stop[] = { "operation_begin", "operation.json",
+                                           NULL };
+    static const char *const of_delete[] = {
+        "service_registration_lock_acquire", "/deleted",
+        "service-replacement.json", ROOT_DISK, WORLD_SWEEP, NULL };
+    static const char *const of_reset[] = {
+        "service_registration_lock_acquire", "root disk", "operation_begin",
+        "service_definition_save", "operation.json", WORLD_SWEEP, NULL };
+    alarm(600);
+    ending = command;
+    /* All of the steps come in all of the states: some leave nothing to see
+     * when the service was stopped before. */
+    int all = getenv("HAMN_TEST_ALL_STEPS") != NULL, stride = all ? 1 : 4;
+    for (int state = 0; state < (all ? STATES : 1); state++) {
+        int chosen = 1 + (int)choose((unsigned)stride);
+        while (end_once(chosen, fault,
+                        (enum state)(all ? state : (int)choose(STATES)))) {
+            remove_service();
+            chosen += stride;
+        }
+        remove_service();
+    }
+    /* Without a fault a command goes through everything that design 6.5 names,
+     * so none of that was left out before. */
+    REQUIRE(end_once(INT_MAX, fault, STATE_AWAKE) == 0);
+    const char *const *own = command == hamn_control_stop ? of_stop :
+        command == hamn_control_delete ? of_delete : of_reset;
+    for (size_t i = 0; i < sizeof(both) / sizeof(both[0]); i++)
+        if (!reached(both[i]))
+            die_here(__LINE__, both[i]);
+    for (; *own; own++)
+        if (!reached(*own))
+            die_here(__LINE__, *own);
+}
+
+static void at_every_step_of_vm_stop_a_failure(void)
+{
+    every_step_of(hamn_control_stop, FAULT_FAILS);
+}
+
+static void at_every_step_of_vm_stop_the_end_of_the_process(void)
+{
+    every_step_of(hamn_control_stop, FAULT_KILL);
+}
+
+static void at_every_step_of_vm_delete_a_failure(void)
+{
+    every_step_of(hamn_control_delete, FAULT_FAILS);
+}
+
+static void at_every_step_of_vm_delete_the_end_of_the_process(void)
+{
+    every_step_of(hamn_control_delete, FAULT_KILL);
+}
+
+static void at_every_step_of_vm_reset_a_failure(void)
+{
+    every_step_of(hamn_control_reset, FAULT_FAILS);
+}
+
+static void at_every_step_of_vm_reset_the_end_of_the_process(void)
+{
+    every_step_of(hamn_control_reset, FAULT_KILL);
+}
+
+/* Between the property list, which is gone, and the end of the job: launchd
+ * still has the service, and it still runs. */
+static void a_command_that_dies_while_launchd_ends_the_service_is_repeated(void)
+{
+    static int (*const commands[])(const char *) = {
+        hamn_control_stop, hamn_control_delete, hamn_control_reset };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        int status;
+        ending = commands[i];
+        begin_with_one(STATE_AWAKE);
+        unlink(at("go"));
+        unlink(at("bootout-stands"));
+        put(at("bootout-waits"), "");
+        pid_t command = begin(ending, "web");
+        wait_for(at("bootout-stands"), 1);
+        REQUIRE(kill(command, SIGKILL) == 0 &&
+                waitpid(command, &status, 0) == command && WIFSIGNALED(status));
+        REQUIRE(is_in_state(STATE_AWAKE) && !is_deleted() && is_one() &&
+                !there(HAMN("web/service.plist")));
+        nothing_is_lost(0);
+        put(at("go"), "");
+        /* launchctl may outlive the command: until it is done, or gone. */
+        int lock = open(at("launchd.lock"), O_RDWR);
+        REQUIRE(lock >= 0 && flock(lock, LOCK_EX) == 0 && close(lock) == 0);
+        int starts = choose(2) ? start_in_between() : 0;
+        nothing_is_lost(starts);
+        EXPECT(ending, "web", OK, NULL);
+        it_is_done(ending == hamn_control_stop ? starts : 0);
+        remove_service();
+    }
 }
 
 /* ---- What a replacement does ---- */
@@ -1507,15 +1877,26 @@ static void a_stop_of_a_version_that_only_sleeps_needs_no_record(void)
 
 /* ---- A vm start that fails, and is no vm stop ---- */
 
+/* A vm start of web, whose process is late, has given the lock back and waits
+ * for the result. */
+static void it_waits_for_the_result(void)
+{
+    struct vm_lifecycle_lock lock;
+    wait_for(at("late-web"), 1);
+    REQUIRE(vm_lifecycle_lock_acquire("web", &lock) == 0);
+    vm_lifecycle_lock_release(&lock);
+}
+
 /* While the replacement, or another vm start, wakes what two connects to, the
- * user starts two. The Mac has no room for it, and that vm start stands before
- * it ends the registration that it made, which the first command can find. */
+ * user starts two. That vm start is cancelled before two has answered, and
+ * stands before it ends the registration that it made, which the first command
+ * can find. The Mac has no room for two. */
 static void two_connects(void)
 {
     write_definition("db", "  # idleSeconds\n  atLogin: true\n");
     EXPECT(run_apply, "db", OK, NULL);
     put(at("plan-db"), "hold");
-    plan("two", "refused");
+    plan("two", "late refused");
     define("two", "  connects: [db]\n  atLogin: true\n");
 }
 
@@ -1529,6 +1910,8 @@ static pid_t a_failed_start_that_ends_later(pid_t *command,
     stand_before("service_job_unregister", "service_job_start", 1);
     steps.until = "undo";
     pid_t start = begin_standing(run_start_with_steps);
+    it_waits_for_the_result();
+    REQUIRE(kill(start, SIGTERM) == 0);
     wait_for(at("step"), 1);
     return start;
 }
@@ -1590,6 +1973,77 @@ static void the_last_failed_start_leaves_nothing_registered(void)
             !there(job("web").login_plist));
 }
 
+/* The first vm start is cancelled before its process has the lock. The second
+ * one restarts that when the first is about to end the registration. */
+static void a_failed_start_leaves_the_next_one_alone(void)
+{
+    begin_with_one(STATE_STOPPED);
+    plan("one", "late");
+    /* After its own registration it looks again to undo that. */
+    stand_before(LOOK_AT_PLIST, NULL, 2);
+    steps.until = "look";
+    pid_t first = begin_standing(run_start_with_steps);
+    it_waits_for_the_result();
+    REQUIRE(kill(first, SIGTERM) == 0);
+    wait_for(at("step"), 1);
+    plan("one", "ready");
+    put(at("kickstart-waits"), "");
+    pid_t second = begin(run_start, "web");
+    wait_for(at("kickstart-stands"), 1);
+    put(at("look"), "");
+    put(at("go"), "");
+    REQUIRE(finish(first) == CANCELLED);
+    REQUIRE(finish(second) == OK);
+    REQUIRE(is_awake() && registered("web") && listed("web") &&
+            there(HAMN("web/service.plist")));
+}
+
+/* The Mac had no room for the first vm start. The second one has the lock by
+ * then, and nothing says so yet. */
+static void a_failed_start_waits_for_the_one_with_the_lock(void)
+{
+    int status;
+    begin_with_one(STATE_STOPPED);
+    plan("one", "late refused");
+    stand_before("vm_lifecycle_lock_acquire_within", "service_job_start", 1);
+    steps.until = "undo";
+    pid_t first = begin_standing(run_start_with_steps);
+    it_waits_for_the_result();
+    REQUIRE(kill(first, SIGSTOP) == 0);
+    REQUIRE(waitpid(first, &status, WUNTRACED) == first && WIFSTOPPED(status));
+    put(at("go"), "");
+    wait_for(HAMN("web/service-result.json"), 1);
+    plan("one", "ready");
+    stand_before("operation_begin", NULL, 1);
+    steps.until = "second";
+    pid_t second = begin_standing(run_start_with_steps);
+    wait_for(at("step"), 1);
+    unlink(at("step"));
+    REQUIRE(kill(first, SIGCONT) == 0);
+    wait_for(at("step"), 1);
+    REQUIRE(registered("web") && there(HAMN("web/service.plist")));
+    put(at("second"), "");
+    REQUIRE(finish(second) == OK);
+    put(at("undo"), "");
+    REQUIRE(finish(first) == REFUSED && strstr(why, "no room"));
+    REQUIRE(is_awake() && registered("web") && listed("web"));
+}
+
+/* vm apply without --start refuses this one, and says to use --start. */
+static void a_service_that_only_the_login_opens_is_replaced(void)
+{
+    define("one", "  atLogin: true\n");
+    EXPECT(run_apply, "web", OK, NULL);
+    EXPECT(run_start, "web", OK, NULL);
+    fall_asleep();
+    REQUIRE(unlink(at("job-%s", job("web").label)) == 0);
+    REQUIRE(there(job("web").login_plist));
+    define("two", "");
+    EXPECT(run_apply, "web", CONFLICT, "the next login opens it");
+    EXPECT(run_replace, "web", OK, NULL);
+    REQUIRE(is_version("two") && !there(job("web").login_plist));
+}
+
 /* A vm start after the stop that ended the start is the last word, unless it
  * fails. */
 static void a_start_after_the_stop_counts_if_it_succeeds(void)
@@ -1639,6 +2093,47 @@ static void a_reset_does_not_take_back_a_stop(void)
         one_is_back(STATE_STOPPED);
         remove_service();
     }
+}
+
+/* two answers while vm reset makes the new root disk, and only the version that
+ * is stored then has that answer. */
+static void an_answer_during_a_reset_counts(void)
+{
+    begin_with_one(STATE_AWAKE);
+    two_is_interrupted("");
+    ending = hamn_control_reset;
+    stand_before("root disk", NULL, 1);
+    steps.until = "made";
+    pid_t reset = begin_standing(run_ending);
+    wait_for(at("step"), 1);
+    put(at("go"), "");
+    let_it_settle();
+    REQUIRE(is_awake() && has_record());
+    put(at("made"), "");
+    REQUIRE(finish(reset) == OK);
+    REQUIRE(!has_record() && root_disks("web") == 1);
+    plan("three", "failed");
+    define("three", "");
+    EXPECT(run_replace, "web", FAILED, "stopped, as it was");
+    REQUIRE(is_version("two") && !has_record());
+}
+
+/* launchd starts the process at the registration, and does not say which one it
+ * is afterwards. The process has the lifecycle lock as soon as the start gives
+ * it back, and keeps it until the service has answered. */
+static void a_start_that_knows_no_process_undoes_itself(void)
+{
+    define("one", "  # idleSeconds\n");
+    EXPECT(run_apply, "web", OK, NULL);
+    plan("one", "hold");
+    put(at("kickstart-rc"), "5");
+    /* If the start asks for the lock again, the process has it by then. */
+    stand_before("vm_lifecycle_lock_acquire_within", "service_job_start", 1);
+    steps.until = "holds-web";
+    pid_t start = begin_standing(run_start_with_steps);
+    REQUIRE(finish(start) == FAILED &&
+            strstr(why, "launchd did not start service web"));
+    NOT_OPEN("web");
 }
 
 /* A service that never sleeps, and has no VM all the same, gets back what it
@@ -2171,8 +2666,13 @@ static const struct world_case cases[] = {
     CASE(the_undoing_of_another_start_is_no_stop),
     CASE(the_undoing_before_the_look_for_a_result_is_no_stop),
     CASE(the_last_failed_start_leaves_nothing_registered),
+    CASE(a_failed_start_leaves_the_next_one_alone),
+    CASE(a_failed_start_waits_for_the_one_with_the_lock),
+    CASE(a_service_that_only_the_login_opens_is_replaced),
     CASE(a_start_after_the_stop_counts_if_it_succeeds),
     CASE(a_reset_does_not_take_back_a_stop),
+    CASE(an_answer_during_a_reset_counts),
+    CASE(a_start_that_knows_no_process_undoes_itself),
     CASE(a_version_that_did_not_answer_before_is_no_failed_return),
     CASE(a_dry_run_tells_what_becomes_of_the_root_disk),
     CASE(a_start_ends_only_the_replacement_that_it_looked_at),
@@ -2196,6 +2696,13 @@ static const struct world_case cases[] = {
     CASE(at_every_step_a_cancellation_while_going_back),
     CASE(at_every_step_the_end_of_the_process),
     CASE(at_every_step_the_end_of_the_process_while_going_back),
+    CASE(at_every_step_of_vm_stop_a_failure),
+    CASE(at_every_step_of_vm_stop_the_end_of_the_process),
+    CASE(at_every_step_of_vm_delete_a_failure),
+    CASE(at_every_step_of_vm_delete_the_end_of_the_process),
+    CASE(at_every_step_of_vm_reset_a_failure),
+    CASE(at_every_step_of_vm_reset_the_end_of_the_process),
+    CASE(a_command_that_dies_while_launchd_ends_the_service_is_repeated),
 #undef CASE
 };
 

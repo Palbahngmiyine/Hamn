@@ -134,7 +134,9 @@ static int parse(struct service_definition *definition)
     has_no_value(reason);
     if (rc != 0) {
         static const struct service_definition empty;
-        REQUIRE(rc == -1 && error == EINVAL && reason[0]);
+        int is_docker = strstr(document.text, "\nkind: Profile\n") != NULL;
+        REQUIRE(rc == -1 && error == (is_docker ? ENOTSUP : EINVAL) &&
+                reason[0]);
         REQUIRE(memcmp(definition, &empty, sizeof(empty)) == 0);
         for (const char *cursor = reason; *cursor; cursor++)
             REQUIRE(*cursor >= 0x20 && *cursor < 0x7f);
@@ -1505,6 +1507,12 @@ static void a_service_is_one_without_its_kind_too(void)
     REQUIRE(!service_kind_lost("lost", reason));
     write_file(at_home(".hamn/lost/config.yaml"), "kind: Service\nport: x\n");
     REQUIRE(!service_kind_lost("lost", reason));
+    /* Behind a link the files are those of somebody else. */
+    write_file(at_home(".hamn/lost/config.yaml"), "[");
+    REQUIRE(service_kind_lost("lost", reason) &&
+            symlink("lost", at_home(".hamn/behind")) == 0 &&
+            !service_kind_lost("behind", reason) &&
+            unlink(at_home(".hamn/behind")) == 0);
     REQUIRE(unlink(at_home(".hamn/lost/data.img")) == 0 &&
             unlink(at_home(".hamn/lost/disk.img")) == 0 &&
             unlink(at_home(".hamn/lost/config.yaml")) == 0 &&
@@ -1529,6 +1537,20 @@ static void a_directory_without_a_configuration_is_no_profile(void)
     service_set_free(&set);
     REQUIRE(unlink(at_home(".hamn/backup/config.yaml")) == 0 &&
             rmdir(at_home(".hamn/backup")) == 0);
+}
+
+/* A directory of which the volume says nothing for now is no missing one:
+ * whoever removes unused disks would take its disks for unused. */
+static void a_profile_that_cannot_be_looked_at_is_not_left_out(void)
+{
+    struct service_set set;
+    REQUIRE(chmod(at_home(".hamn"), 0600) == 0);
+    int rc = service_set_read(&set, reason);
+    REQUIRE(chmod(at_home(".hamn"), 0700) == 0);
+    REQUIRE(rc == 0 && entry_of(&set, "web") &&
+            entry_of(&set, "web")->state == SERVICE_ENTRY_UNREADABLE &&
+            strcmp(entry_of(&set, "web")->reason, strerror(EACCES)) == 0);
+    service_set_free(&set);
 }
 
 static void a_long_directory_has_no_room_for_sockets(void)
@@ -1638,6 +1660,7 @@ static void cases(uint32_t seed)
     the_set_is_what_the_directories_hold();
     a_service_is_one_without_its_kind_too();
     a_directory_without_a_configuration_is_no_profile();
+    a_profile_that_cannot_be_looked_at_is_not_left_out();
     a_long_directory_has_no_room_for_sockets();
     the_registration_lock_excludes_and_can_be_cancelled();
     mutated_files_are_read_or_refused(seed);

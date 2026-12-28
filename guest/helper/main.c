@@ -10,11 +10,13 @@
  *       Listens on each address, says READY when all are open, and asks the
  *       host with OPEN for every connection that comes. 1 to INIT_TARGETS_MAX.
  *
- * Three more roles answer one question of the host in lines of text and have
+ * Four more roles answer one question of the host in lines of text and have
  * no connections to carry; they are in files of their own.
  *
  *   hamn-helper machine
  *       What kernel this is, and how much memory it has left (machine.h).
+ *   hamn-helper routes
+ *       Which address ranges this computer uses (routes.h).
  *   hamn-helper receive PORT
  *   hamn-helper send ADDRESS:PORT MILLISECONDS
  *       Whether one network reaches another (isolation.h).
@@ -51,6 +53,7 @@
 #include "helper/machine.h"
 #include "helper/mux.h"
 #include "helper/probe.h"
+#include "helper/routes.h"
 
 /* Docker's name server listens here inside a container, always and on a port of
  * its choice (design 17.3, E4). As /proc/net/tcp writes the address. */
@@ -536,6 +539,8 @@ static void answer_once(int argc, char **argv)
     int wait_ms;
     if (argc == 2 && strcmp(argv[1], "machine") == 0)
         machine_run();
+    if (argc == 2 && strcmp(argv[1], "routes") == 0)
+        routes_run();
     if (argc == 3 && strcmp(argv[1], "receive") == 0 &&
         (port = parse_port(argv[2])) != 0)
         isolation_receive(port);
@@ -582,7 +587,8 @@ int main(int argc, char **argv)
     if (parse_arguments(argc, argv) != 0)
         end(STATUS_USAGE, "usage: hamn-helper inner PORT | "
                           "outer ADDRESS:PORT=NAME ... | machine | "
-                          "receive PORT | send ADDRESS:PORT MILLISECONDS", 0);
+                          "routes | receive PORT | "
+                          "send ADDRESS:PORT MILLISECONDS", 0);
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
         if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) != 0)
             end(STATUS_FAILED, "prepare the standard streams", errno);

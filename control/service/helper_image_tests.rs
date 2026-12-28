@@ -5,7 +5,7 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const REPOSITORY: &str = "hamn/helper";
+const REPOSITORY: &str = "hamn-helper/0123456789abcdef";
 
 fn image(architecture: Architecture) -> HelperImage {
     HelperImage::new(architecture, &fixture::program(architecture))
@@ -174,6 +174,7 @@ struct Engine {
     after_load: Option<(String, Vec<String>)>,
     /// Sent instead of a success of the load.
     load_error: Option<&'static str>,
+    goes_before_it_is_named: bool,
     /// Status of every inspection, when not by the images.
     inspect_status: Option<u16>,
     requests: Vec<String>,
@@ -243,6 +244,9 @@ impl Engine {
             return (200, json!({"stream": "Loaded image"}).to_string());
         }
         let (id, query) = target.split_once("/tag?").unwrap();
+        if self.goes_before_it_is_named {
+            self.images.remove(id);
+        }
         let value = |key: &str| {
             let pair = query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='));
             pair.unwrap().replace("%2F", "/")
@@ -282,6 +286,23 @@ async fn an_image_is_loaded_once_and_known_by_the_id_of_either_store() {
         assert_eq!(engine.lock().unwrap().count("/images/load"), 1);
         assert_eq!(engine.lock().unwrap().images[&id], ["another/name:1".to_owned(), name]);
     }
+}
+
+/// Another home can take the last name of the image away between the look at it and
+/// the name that this home gives it.
+#[tokio::test]
+async fn an_image_that_goes_before_it_has_its_name_is_loaded() {
+    let image = image(Architecture::Arm64);
+    let (id, name) = (image.ids()[0].clone(), format!("{REPOSITORY}:{}", image.tag()));
+    let engine = Arc::new(Mutex::new(Engine {
+        images: [(id.clone(), vec!["another/name:1".to_owned()])].into(),
+        goes_before_it_is_named: true,
+        after_load: Some((id.clone(), vec![name])),
+        ..Default::default()
+    }));
+    assert_eq!(image.ensure(&serve(engine.clone()).await, REPOSITORY).await.unwrap(), id);
+    let engine = engine.lock().unwrap();
+    assert_eq!((engine.count("/tag?"), engine.count("/images/load")), (1, 1));
 }
 
 /// What is loaded under the right name but with other content is not used.

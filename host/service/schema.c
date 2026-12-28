@@ -44,49 +44,77 @@ static const char *description(const char *key)
         const char *key;
         const char *text;
     } texts[] = {
-        { "image", "The container image that becomes the root disk: exactly "
-          "one of build and reference." },
-        { "image.profile", "The Docker VM of Hamn that builds or has the "
+        { "image", "The container image that "
+          SERVICE_WORDS("becomes the root disk", "the service runs")
+          ": exactly one of build and reference." },
+        { "image.profile", SERVICE_WORDS(
+          "The Docker VM of Hamn that builds or has the "
           "image: a name that vm list shows, such as default. It must run "
-          "during vm apply, not later." },
-        { "image.build", "Build the image from a Dockerfile, for "
+          "during vm apply, not later.",
+          "default: the Docker Engine of this computer, which builds or has "
+          "the image and runs the service.") },
+        { "image.build", SERVICE_WORDS(
+          "Build the image from a Dockerfile, for "
           "linux/arm64, in that Docker VM. vm apply does it with the docker "
-          "command of this Mac, which needs buildx." },
+          "command of this Mac, which needs buildx.",
+          "Build the image from a Dockerfile in that Docker Engine. vm apply "
+          "does it with the docker command, which needs buildx.") },
         { "image.build.context", "The folder that is sent to the build, "
           "relative to the folder of this file and inside it; it cannot be "
           "the home folder." },
         { "image.build.dockerfile", "Relative to context; Dockerfile when "
           "left out." },
         { "image.build.args", "Values of ARG in the Dockerfile. They stay in "
-          "the image, and other users of this Mac can see them during the "
-          "build, so no secret belongs here." },
+          "the image, and other users of this "
+          SERVICE_WORDS("Mac", "computer")
+          " can see them during the build, so no secret belongs here." },
         { "image.build.secrets", "Names of environment variables of vm apply "
           "that RUN --mount=type=secret,id=NAME can read." },
-        { "image.reference", "An image that the Docker VM has already, such "
-          "as postgres:17." },
+        { "image.reference", SERVICE_WORDS(
+          "An image that the Docker VM has already, such as postgres:17.",
+          "An image that the Docker Engine has already, such as postgres:17; "
+          "docker pull gets it.") },
         { "command", "Replaces the image's ENTRYPOINT and CMD." },
         { "args", "Replaces the image's CMD." },
-        { "port", "The TCP port in the VM on which the service answers once "
+        { "port", "The TCP port in the " SERVICE_WORDS("VM", "container")
+          " on which the service answers once "
           "it is ready, within 60 seconds of a start. Hamn connects to it at "
-          "127.0.0.1 in the VM: listen there or on 0.0.0.0." },
-        { "listen", "The address on this Mac, 127.0.0.1:<port> or "
-          "[::1]:<port> with a port up to 65535. Left out, only services that "
-          "name this one in connects can reach it." },
+          "127.0.0.1 in the " SERVICE_WORDS("VM", "container") ": listen there or on 0.0.0.0." },
+        { "listen", "The address on this "
+          SERVICE_WORDS("Mac", "computer") ", 127.0.0.1:<port> or "
+          "[::1]:<port> with a port up to 65535. Left out, "
+          SERVICE_WORDS("only services that name this one in connects can "
+          "reach it.",
+          "only services that name this one in connects can reach it, and on "
+          "Linux every program of this computer, by the IP address of the "
+          "container.") },
         { "protocol", "Required with listen. http: a connection that cannot "
           "be served gets a 503 answer; tcp: it is closed." },
-        { "idleSeconds", "Turn the VM off after this many seconds without an "
+        { "idleSeconds", SERVICE_WORDS("Turn the VM off", "Stop the "
+          "container") " after this many seconds without an "
           "open connection; the next connection starts it again. Left out, it "
           "never sleeps." },
-        { "cpus", "Virtual CPUs." },
-        { "memoryMiB", "Memory of the VM, for the kernel and the service." },
-        { "rootGiB", "Size of the root disk, which vm reset and a new image "
-          "start afresh." },
-        { "data", "A second disk that a new image, vm reset and vm delete "
-          "keep. Its folder starts empty and, as long as it is, belongs to "
-          "the USER of the image." },
-        { "data.mountPoint", "Absolute and normalized path in the VM; not /, "
-          "nor in /dev, /proc or /sys." },
-        { "data.sizeGiB", "Fixed once the disk exists." },
+        { "cpus", SERVICE_WORDS("Virtual CPUs.",
+          "The most CPUs that the container may use at once.") },
+        { "memoryMiB", SERVICE_WORDS(
+          "Memory of the VM, for the kernel and the service.",
+          "The most memory that the container may use.") },
+        { "rootGiB", SERVICE_WORDS(
+          "Size of the root disk, which vm reset and a new image start "
+          "afresh.",
+          "Not applied: Docker sets no limit there. Files outside of the data "
+          "volume are lost with a new container, which vm reset makes, and a "
+          "change of the image, rootGiB, env, secretEnv, command, args, "
+          "connects or the place of data.") },
+        { "data", SERVICE_WORDS("A second disk", "A Docker volume")
+          " that a new image, vm reset and vm delete keep. Its folder starts "
+          "empty and belongs to the USER of the first image, other than root, "
+          "that finds it empty; a later USER does not get it." },
+        { "data.mountPoint", "Absolute and normalized path in the "
+          SERVICE_WORDS("VM", "container") "; not /, nor in /dev, /proc or /sys." },
+        { "data.sizeGiB", SERVICE_WORDS("Fixed once the disk exists.",
+          "Not applied, and fixed once the volume exists: Docker sets no "
+          "limit there.") },
         { "connects", "Services of Hamn that this one may reach, by name as "
           "host name at the port that they define. No name twice, whatever "
           "its case, not this service, and no circle." },
@@ -335,7 +363,7 @@ static cJSON *file_schema(enum service_rules rules, int *failed)
     return schema;
 }
 
-/* Works as it is, with a Docker VM that is called default and runs:
+/* Works as it is, on macOS with a Docker VM that is called default and runs:
  * http://127.0.0.1:20080 says hello. The base is small, public and has a web
  * server. */
 static const char example_definition[] =
@@ -345,7 +373,8 @@ static const char example_definition[] =
     "  name: web\n"
     "spec:\n"
     "  image:\n"
-    "    # The Docker VM that builds the image. It has to run.\n"
+    "    # " SERVICE_WORDS("The Docker VM that builds the image. It has to run.",
+                            "The Docker Engine of this computer.") "\n"
     "    profile: default\n"
     "    build:\n"
     "      # The folder of this file, with the Dockerfile\n"

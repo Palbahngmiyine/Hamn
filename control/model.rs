@@ -1,11 +1,23 @@
+use crate::platform::{CURRENT, Platform};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+const LONG_ABOUT: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on macOS: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it.\nvm stop keeps the disks and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.";
+/// The `vm` operations of Linux are those of a service.
+const LONG_ABOUT_LINUX: &str = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on Linux: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it. A service is a container of this computer's Docker Engine; Hamn manages no VM here.\nvm stop keeps the contents and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the data volume and settings of a service, not its container. vm delete --purge permanently deletes one service with its data volume. vm delete --forget removes what Hamn keeps of a service whose Docker Engine is gone. vm reset permanently deletes every file outside the data volume.\nvm start refuses a service that the memory of this computer cannot take; HAMN_ADMISSION_MEMORY_RESERVE_MIB keeps some of it free.";
+fn long_about(platform: Platform) -> &'static str {
+    if platform == Platform::LinuxHost { LONG_ABOUT_LINUX } else { LONG_ABOUT }
+}
+/// The help of an argument that means only a service on Linux.
+fn help(linux: &'static str, others: &'static str) -> &'static str {
+    if CURRENT == Platform::LinuxHost { linux } else { others }
+}
+
 #[derive(Clone, Debug, Default, Parser, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[command(name = "hamn", version = crate::platform::version(), about = "VM, Docker and Kubernetes console",
-    long_about = "VM, Docker and Kubernetes console. Run without arguments for TUI, or use --headless <operation> for JSON.\nTo run an image, or an app with a Dockerfile, as a service on macOS: hamn --headless vm schema shows the definition file to write, and hamn --headless vm apply --profile <name> --file <file> --start --yes starts it.\nvm stop keeps the disks and settings; a stopped service refuses connections until the next vm start.\nvm delete preserves the VM disk and Docker data of a Docker VM; of a service it preserves the data disk and settings, not the root disk. vm delete --purge permanently deletes one profile with every disk. vm reset permanently deletes one profile's VM disk; a service keeps its data disk. system uninstall permanently removes all Hamn data.\nvm start refuses a new VM that the host's memory, load or battery cannot take; HAMN_ADMISSION_* environment variables set the limits.",
+    long_about = long_about(CURRENT),
     after_help = "Operations and their arguments: hamn --headless capabilities (about 65 KB of JSON on one line; data.operations has an entry for each). For a service, vm schema and this help are enough.")]
 pub struct Request {
     #[arg(long)]
@@ -18,7 +30,7 @@ pub struct Request {
     pub headless: bool,
     #[arg(num_args = 1..=4, help = "The operation, such as vm status; docker and k8s operations take the name of the resource after it")]
     pub words: Vec<String>,
-    #[arg(long, help = "Name of the VM, a Docker VM or a service: the name in vm list")]
+    #[arg(long, help = help("Name of the service: the name in vm list", "Name of the VM, a Docker VM or a service: the name in vm list"))]
     pub profile: Option<String>,
     #[cfg_attr(target_os = "macos", arg(skip))]
     #[cfg_attr(not(target_os = "macos"), arg(long, help = "Target the Docker Engine at DOCKER_HOST or the OS default endpoint"))]
@@ -56,7 +68,7 @@ pub struct Request {
     pub path: Option<String>,
     // The vm apply arguments are left out of the worker request unless
     // they are set, so that every other request keeps its form.
-    #[arg(long, help = "Definition file for vm apply, of a service (see vm schema) or a Docker VM")]
+    #[arg(long, help = help("Definition file for vm apply (see vm schema)", "Definition file for vm apply, of a service (see vm schema) or a Docker VM"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[arg(
@@ -79,10 +91,21 @@ pub struct Request {
     // Left out of the worker request unless set, as the vm apply arguments.
     #[arg(
         long,
-        help = "Permanently delete the profile with vm delete: every disk, its settings and everything in the VM"
+        help = help(
+            "Permanently delete the service with vm delete: its container, its data volume and its settings",
+            "Permanently delete the profile with vm delete: every disk, its settings and everything in the VM"
+        )
     )]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub purge: bool,
+    // macOS has no engine that can be gone.
+    #[cfg_attr(target_os = "macos", arg(hide = true))]
+    #[arg(
+        long,
+        help = "With vm delete: remove what Hamn keeps of a service whose Docker Engine is gone, without asking an engine, and name what may be left there"
+    )]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forget: bool,
     // vm up and vm down select their VM by this directory, not by --profile.
     // Left out of the worker request unless set, as the vm apply arguments.
     #[cfg_attr(not(target_os = "macos"), arg(hide = true))]
@@ -280,15 +303,34 @@ impl Request {
     }
     pub fn impact(&self) -> String {
         // Only a service can be started with vm apply.
-        match self.service_impact().filter(|_| self.service || self.start) {
+        self.impact_on(CURRENT)
+    }
+    fn impact_on(&self, platform: Platform) -> String {
+        match self.service_impact(platform).filter(|_| self.service || self.start) {
             Some(impact) => impact.into(),
-            None => self.impact_for(crate::platform::CURRENT),
+            None => self.impact_for(platform),
         }
     }
     /// As `impact`, for an operation on a service whose effect differs from
     /// that on a Docker VM.
-    pub fn service_impact(&self) -> Option<&'static str> {
-        Some(match self.operation().as_str() {
+    pub fn service_impact(&self, platform: Platform) -> Option<&'static str> {
+        let operation = self.operation();
+        if platform == Platform::LinuxHost {
+            return Some(match operation.as_str() {
+                "vm apply" if self.start => "Build or find the image, then replace the service with this version and start it. The running version answers until then; at the replacement its open connections end. If the new version does not answer, the previous settings and container come back, and what the new one wrote to the data volume stays. If the image, rootGiB, command, args, connects, env, secretEnv or the place of the data is another one, the container is replaced: every file written outside the data volume is lost. The values of env and secretEnv can be read with docker inspect.",
+                "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker Engine of this computer builds or finds the image and must run. If the image, rootGiB, command, args, connects, env, secretEnv or the place of the data is another one, the container is replaced: every file written outside the data volume is lost. The values of env and secretEnv can be read with docker inspect. Without --start the service is not started, and a running one is refused; with --start a running one is replaced.",
+                "vm start" => "Start the service, wait until it answers, and open its address. The services it connects to are opened first. With idleSeconds it sleeps when unused, and a connection wakes it.",
+                "vm status" => "Read the state without changing it or waking the service: running, asleep (the next connection wakes it), stopped (connections are refused until vm start), closed (its address was lost, and vm start opens it again), starting, stopping or unknown.",
+                "vm stop" => "Stop the service: its open connections end, and until the next vm start new ones are refused and do not wake it. Its container, data volume and settings are kept.",
+                "vm delete" if self.purge => "Stop the service and permanently delete it: its settings, stored secrets, logs, container and data volume with everything on it. Its open connections end.",
+                "vm delete" if self.forget => "Close the address of the service and permanently delete its settings, stored secrets, logs and records, without asking the Docker Engine. Its open connections end. If that engine is still there, the container may go on running, and it, its network and its data volume stay; the answer names them.",
+                "vm delete" => "Stop the service and remove it from active listings, with its container: every file written outside the data volume is lost. Its open connections end. Its data volume and settings are kept, and vm apply brings it back.",
+                "vm reset" => "Stop the service and replace its container with a new one of its image: every file written outside the data volume is lost. Its open connections end. Its data volume and settings are kept.",
+                "vm list" => "List the services. The address of one that was removed without vm delete is closed first; nothing else changes.",
+                _ => return None,
+            });
+        }
+        Some(match operation.as_str() {
             "vm apply" if self.start => "Build or find the image, then replace the service with this version and start it. The running version answers until then; at the replacement its open connections end. If the new version does not answer, the previous settings and root disk come back, and what the new one wrote to the data disk stays. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost.",
             "vm apply" => "Create the service or replace the settings of a stopped one with the definition file; settings the file omits return to their defaults. The Docker VM of image.profile builds and converts the image and must run. If the image or rootGiB is another one, the root disk is replaced: every file written outside the data disk is lost. Without --start the service is not started, and a running one is refused; with --start a running one is replaced.",
             "vm start" => "Start the service, wait until it answers, and open its address. The services it connects to are opened first. With idleSeconds it sleeps when unused, and a connection wakes it.",
@@ -300,10 +342,12 @@ impl Request {
             _ => return None,
         })
     }
-    pub(crate) fn impact_for(&self, platform: crate::platform::Platform) -> String {
-        use crate::platform::Platform::*;
+    pub(crate) fn impact_for(&self, platform: Platform) -> String {
+        use Platform::*;
+        if platform == LinuxHost && let Some(impact) = self.service_impact(platform) {
+            return impact.into();
+        }
         match (platform, self.operation().as_str()) {
-            (LinuxHost, "vm list") => return "Linux has no Hamn-managed VMs.".into(),
             (Wsl, "vm list") => return "List installed WSL distributions and their versions.".into(),
             (Wsl, "vm start") => return "Start the WSL 2 distribution and leave a sleep process running until it stops.".into(),
             (Wsl, "vm stop") => return "Terminate the selected WSL 2 distribution and all processes in it.".into(),
@@ -485,6 +529,12 @@ impl Request {
         }
         if self.purge && !matches!(self.operation().as_str(), "vm delete" | "vm down") {
             return Err(invalid("--purge is only supported for vm delete and vm down"));
+        }
+        if self.forget && (platform == Platform::MacVm || self.operation() != "vm delete") {
+            return Err(invalid("--forget is only supported for vm delete on Linux and Windows"));
+        }
+        if self.forget && self.purge {
+            return Err(invalid("--forget asks no Docker Engine, so it cannot be combined with --purge"));
         }
         let apply = self.operation() == "vm apply";
         if !apply && (self.file.is_some() || self.dry_run || self.start) {
@@ -685,6 +735,70 @@ mod platform {
         r.normalize().unwrap();
         r.validate().unwrap();
         assert_eq!(r.target()["hostEngine"], true);
+    }
+
+    fn impact(operation: &str, platform: Platform) -> String {
+        Request { words: operation.split(' ').map(Into::into).collect(), ..Default::default() }.impact_for(platform)
+    }
+
+    /// Requirements 6.7 and 12.18: what a container loses and shows.
+    #[test]
+    fn linux_says_what_an_operation_does_to_a_container() {
+        for operation in ["vm apply", "vm start", "vm stop", "vm status", "vm list", "vm logs", "vm delete", "vm reset"] {
+            let text = impact(operation, LinuxHost);
+            assert!(text.contains("service"), "{operation}: {text}");
+            assert!(!text.contains("VM") && !text.contains(" disk"), "{operation}: {text}");
+        }
+        let apply = impact("vm apply", LinuxHost);
+        for part in ["env, secretEnv", "every file written outside the data volume is lost", "docker inspect"] {
+            assert!(apply.contains(part), "{part}: {apply}");
+        }
+        let replace = Request { words: vec!["vm".into(), "apply".into()], start: true, ..Default::default() };
+        for part in ["open connections end", "previous settings and container come back", "docker inspect"] {
+            assert!(replace.impact_for(LinuxHost).contains(part), "{part}");
+        }
+        let delete = Request { words: vec!["vm".into(), "delete".into()], ..Default::default() };
+        assert!(delete.impact_for(LinuxHost).contains("Its data volume and settings are kept"));
+        let purge = Request { purge: true, ..delete };
+        assert!(purge.impact_for(LinuxHost).contains("permanently delete it"));
+        assert!(purge.impact_for(LinuxHost).contains("data volume with everything on it"));
+        let forget = Request { purge: false, forget: true, ..purge };
+        assert!(forget.impact_for(LinuxHost).contains("without asking the Docker Engine"));
+        // What Linux refuses, and other systems, keep their words.
+        assert_eq!(impact("vm create", LinuxHost), impact("vm create", MacVm));
+        assert_eq!(impact("vm stop", Wsl), "Terminate the selected WSL 2 distribution and all processes in it.");
+    }
+
+    /// Requirement 13.28.
+    #[test]
+    fn forget_belongs_to_vm_delete_where_an_engine_can_be_gone() {
+        let request = |words: &str| Request {
+            words: words.split(' ').map(Into::into).collect(),
+            profile: Some("web".into()),
+            forget: true,
+            yes: true,
+            timeout: 600,
+            tail: 200,
+            ..Default::default()
+        };
+        let delete = request("vm delete");
+        delete.validate_for(LinuxHost).unwrap();
+        assert!(delete.validate_for(MacVm).unwrap_err().message.contains("only supported for vm delete"));
+        assert!(request("vm stop").validate_for(LinuxHost).unwrap_err().message.contains("only supported for vm delete"));
+        let both = Request { purge: true, ..delete.clone() };
+        assert!(both.validate_for(LinuxHost).unwrap_err().message.contains("--purge"));
+        assert!(Request { yes: false, ..delete }.validate_for(LinuxHost).is_err());
+    }
+
+    #[test]
+    fn the_help_of_linux_leads_to_a_service_and_not_to_a_vm() {
+        let help = long_about(LinuxHost);
+        let place = |text: &str| help.find(text).unwrap_or_else(|| panic!("no {text}: {help}"));
+        assert!(place("vm schema") < place("--start --yes") && place("--start --yes") < place("vm delete"));
+        assert!(!help.contains("Docker VM") && !help.contains("system uninstall"), "{help}");
+        for os in [MacVm, Wsl] {
+            assert_eq!(long_about(os), LONG_ABOUT);
+        }
     }
 }
 
@@ -992,22 +1106,22 @@ mod tests {
     fn the_impact_on_a_service_is_told_only_for_a_known_service() {
         for operation in ["apply", "start", "stop", "delete", "reset"] {
             let mut request = Request { words: vec!["vm".into(), operation.into()], ..Default::default() };
-            let docker = request.impact();
+            let docker = request.impact_on(Platform::MacVm);
             request.service = true;
-            assert!(request.impact() != docker && request.impact().contains("service"), "{operation}");
+            assert!(request.impact_on(Platform::MacVm) != docker && request.impact_on(Platform::MacVm).contains("service"), "{operation}");
             // The worker takes its request as before.
             assert!(!serde_json::to_string(&request).unwrap().contains("\"service\""));
         }
         let apply = Request { words: vec!["vm".into(), "apply".into()], service: true, ..Default::default() };
-        assert!(apply.impact().contains("every file written outside the data disk is lost"), "{}", apply.impact());
+        assert!(apply.impact_on(Platform::MacVm).contains("every file written outside the data disk is lost"), "{}", apply.impact_on(Platform::MacVm));
         // --start is for services alone, so its text needs no known service.
         let started = Request { start: true, service: false, ..apply };
         for part in ["open connections end", "previous settings and root disk come back", "data disk stays",
             "every file written outside the data disk is lost"] {
-            assert!(started.impact().contains(part), "{part}: {}", started.impact());
+            assert!(started.impact_on(Platform::MacVm).contains(part), "{part}: {}", started.impact_on(Platform::MacVm));
         }
         let status = Request { words: vec!["vm".into(), "status".into()], service: true, ..Default::default() };
-        assert!(status.impact().contains("asleep (the next connection wakes it)"), "{}", status.impact());
+        assert!(status.impact_on(Platform::MacVm).contains("asleep (the next connection wakes it)"), "{}", status.impact_on(Platform::MacVm));
     }
     #[test]
     fn only_vm_apply_adds_its_arguments_to_the_worker_request() {

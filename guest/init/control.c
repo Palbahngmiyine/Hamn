@@ -56,7 +56,7 @@ int refusals_pending(const struct refusals *refusals)
 }
 
 void refusals_say(struct refusals *refusals, struct control_output *output,
-                  const struct init_target *targets, size_t count)
+                  const struct init_target *targets, size_t count, int last)
 {
     struct refusal said[INIT_TARGETS_MAX];
     char line[INIT_GUEST_LINE_MAX + 2];
@@ -78,7 +78,7 @@ void refusals_say(struct refusals *refusals, struct control_output *output,
     if (length < 0)
         return;
     ssize_t n = write_now(output->fd, line, (size_t)length);
-    if (n <= 0)
+    if (n < 0 || (n == 0 && !last))
         return;
     /* Nothing waited, so the rest of one line fits. */
     (void)keep(output, line + n, (size_t)(length - n));

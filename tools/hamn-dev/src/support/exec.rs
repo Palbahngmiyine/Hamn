@@ -2,6 +2,7 @@
 //! capture (Python's `subprocess.run(..., timeout=)`), PATH lookup, and a
 //! guard that reaps a test's process session.
 use std::io::{self, Read};
+#[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};

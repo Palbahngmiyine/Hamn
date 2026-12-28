@@ -66,7 +66,8 @@ int service_job_init(struct service_job *job, const char *name);
 /* The names in the property lists in ~/Library/LaunchAgents that belong to this
  * HOME, by the hash in their file names; those of another HOME are not among
  * them. Reads the folder only. Release names with service_list_free, also
- * after a failure, which is not logged; no folder is an empty list. */
+ * after a failure, which is not logged and leaves those that were found; no
+ * folder is an empty list. */
 int service_job_login_names(struct service_list *names);
 
 struct service_job_settings {

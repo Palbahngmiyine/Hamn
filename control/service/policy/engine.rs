@@ -177,6 +177,12 @@ pub struct Info {
     /// refused there.
     pub abilities: Abilities,
     pub rootless: bool,
+    /// The user and the group that files of root in a container have for the
+    /// engine: 0 and 0, but with `userns-remap` the first of those that it maps
+    /// its containers to. It names them only in its folder
+    /// (`/var/lib/docker/100000.100000`). `None`: it maps them, and the folder
+    /// does not say to which.
+    pub root_owner: Option<(u64, u64)>,
     /// `FirewallBackend` as JSON, to compare with what it was. It says nothing
     /// about whether networks are kept apart. `None` before Docker 28.
     pub firewall: Option<String>,
@@ -238,15 +244,27 @@ pub fn read_info(answer: &[u8]) -> Result<Info, Unusable> {
         None => &[],
         Some(options) => options.as_array().ok_or(answer.bad("SecurityOptions"))?.as_slice(),
     };
-    let rootless = options
-        .iter()
-        .filter_map(Value::as_str)
-        .any(|option| option.split(',').any(|part| part == "name=rootless"));
+    let has = |name: &str| {
+        options.iter().filter_map(Value::as_str).any(|option| option.split(',').any(|part| part == name))
+    };
+    let rootless = has("name=rootless");
+    let root_owner = if has("name=userns") {
+        answer.get("DockerRootDir").and_then(Value::as_str).and_then(first_ids)
+    } else {
+        Some((0, 0))
+    };
     let firewall = answer.get("FirewallBackend").map(Value::to_string);
     if firewall.as_ref().is_some_and(|firewall| firewall.len() > FIREWALL_MAX) {
         return Err(answer.bad("FirewallBackend"));
     }
-    Ok(Info { architecture, total_memory_bytes: answer.positive("MemTotal")?, abilities, rootless, firewall })
+    Ok(Info { architecture, total_memory_bytes: answer.positive("MemTotal")?, abilities, rootless, root_owner, firewall })
+}
+
+/// Of the folder `.../<user>.<group>`.
+fn first_ids(folder: &str) -> Option<(u64, u64)> {
+    let (user, group) = folder.rsplit('/').next()?.split_once('.')?;
+    let id = |text: &str| text.parse::<u32>().ok().map(u64::from);
+    Some((id(user)?, id(group)?))
 }
 
 struct Answer {
@@ -454,6 +472,7 @@ mod tests {
         let Abilities { memory, swap, cpu, cpus } = info.abilities;
         assert_eq!((memory, swap, cpu, cpus), (true, true, true, 2));
         assert!(!info.rootless);
+        assert_eq!(info.root_owner, Some((0, 0)));
         assert_eq!(info.firewall.as_deref(), Some(r#"{"Driver":"iptables"}"#));
     }
 
@@ -494,6 +513,24 @@ mod tests {
         assert!(!rootless(json!(["name=rootlesskit", "rootless", 5])));
         assert!(!rootless(json!([])));
         assert!(!rootless(json!(null)));
+    }
+
+    /// Docker 29.1.3 with `userns-remap` has both in its answer.
+    #[test]
+    fn an_engine_that_maps_users_tells_whom_it_maps_root_to() {
+        let owner = |folder: Value| {
+            let mut answer: Value = serde_json::from_str(INFO).unwrap();
+            answer["SecurityOptions"] = json!(["name=seccomp,profile=builtin", "name=userns", "name=cgroupns"]);
+            answer["DockerRootDir"] = folder;
+            read_info(answer.to_string().as_bytes()).unwrap().root_owner
+        };
+        assert_eq!(owner(json!("/var/lib/docker/100000.200000")), Some((100_000, 200_000)));
+        for folder in ["", "/var/lib/docker", "/1.2/docker", "/a/1.x", "/a/-1.1", "/a/1.2.3", "/a/1.4294967296"] {
+            assert_eq!(owner(json!(folder)), None, "{folder}");
+        }
+        assert_eq!(owner(json!(null)), None);
+        // The folder of an engine that maps nobody can have any name.
+        assert_eq!(read_info(&changed(INFO, "DockerRootDir", json!("/a/5.6"))).unwrap().root_owner, Some((0, 0)));
     }
 
     #[test]

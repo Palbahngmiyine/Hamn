@@ -135,7 +135,8 @@ static int parse_answer(const struct dhcp *dhcp, const uint8_t *packet,
     memset(lease, 0, sizeof(*lease));
     memcpy(lease->address, packet + 16, 4);
     int type = 0;
-    for (size_t i = OPTIONS_OFFSET; i < length && packet[i] != OPTION_END;) {
+    size_t i = OPTIONS_OFFSET;
+    while (i < length && packet[i] != OPTION_END) {
         if (packet[i] == OPTION_PAD) {
             i++;
             continue;
@@ -174,10 +175,13 @@ static int parse_answer(const struct dhcp *dhcp, const uint8_t *packet,
         }
         i += 2 + size;
     }
+    /* RFC 2131, section 4.1 and table 3: a packet without its end was cut, and
+     * a refusal, which costs the address, names its server too. */
+    if (i >= length || !address_usable(lease->server))
+        return 0;
     if (type == NAK)
         return NAK;
-    int complete = address_usable(lease->address) &&
-                   address_usable(lease->server) && lease->prefix > 0 &&
+    int complete = address_usable(lease->address) && lease->prefix > 0 &&
                    lease->seconds > 0;
     return (type == OFFER || type == ACK) && complete ? type : 0;
 }

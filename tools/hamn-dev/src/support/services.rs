@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Values that a stored service holds and that no command may show.
 pub const CANARIES: [&str; 4] =
@@ -69,16 +70,21 @@ pub fn make_service(home: &Path, name: &str, settings: &str) -> PathBuf {
     directory
 }
 
+const RESULT_MS: u64 = 1797900000000;
+
 /// Records how the last wake of the service in `directory` ended. `changes`
-/// replaces members of a failure that saw port 3000 open.
+/// replaces members of a failure that saw port 3000 open. The definition that
+/// is there gets the age to be the one of that wake.
 pub fn record_result(directory: &Path, changes: &Value) {
     let mut record = json!({"schemaVersion": 1, "result": "failed", "reason": "notReady",
-        "timeMs": 1797900000000u64, "pid": 1, "startSec": 1, "startUsec": 1, "request": "", "detail": "",
-        "listening": [3000], "failures": 1, "lastFailureMs": 1797900000000u64});
+        "timeMs": RESULT_MS, "pid": 1, "startSec": 1, "startUsec": 1, "request": "", "detail": "",
+        "listening": [3000], "failures": 1, "lastFailureMs": RESULT_MS});
     for (key, value) in changes.as_object().unwrap() {
         record[key] = value.clone();
     }
     private_file(&directory.join("service-result.json"), &record.to_string());
+    let config = fs::File::open(directory.join("config.yaml")).unwrap();
+    config.set_modified(UNIX_EPOCH + Duration::from_millis(RESULT_MS)).unwrap();
 }
 
 /// The process that owns the VM of a profile, played by this test process.

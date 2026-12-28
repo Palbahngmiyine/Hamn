@@ -138,6 +138,7 @@ static void scan_root_pair(struct profile_yaml_root *root, const char *key,
         root->has_kind = 1;
         root->kind = strcmp(value, PROFILE_KIND_SERVICE_NAME) == 0 ?
             PROFILE_KIND_SERVICE : PROFILE_KIND_DOCKER;
+        root->is_docker = strcmp(value, PROFILE_DEFINITION_KIND) == 0;
     } else if (strcmp(key, "cpus") == 0) {
         (void)profile_parse_positive(value, &root->cpus);
     } else if (strcmp(key, "memoryMiB") == 0) {

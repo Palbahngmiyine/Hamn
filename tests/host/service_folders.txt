@@ -1,5 +1,5 @@
 # Which files a build of a service may see. test_service_folders.c judges these
-# cases with the C core and control/service/policy/folders.rs with the code of
+# cases with the C core and control/service/folders.rs with the code of
 # Linux and Windows. Each line is run in order, below a new empty HOME; words
 # are separated by one blank.
 #

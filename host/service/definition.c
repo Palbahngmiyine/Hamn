@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -36,6 +37,28 @@ void service_text_version(const char *text, size_t length,
         snprintf(version + 2 * index, 3, "%02x", digest[index]);
 }
 
+int service_name_spelled(const char *name, const char *dir,
+                         char reason[SERVICE_REASON_CAP])
+{
+    char path[PATH_MAX];
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int found = fd >= 0 && fcntl(fd, F_GETPATH, path) == 0;
+    int error = errno;
+    if (fd >= 0)
+        close(fd);
+    if (!found && error == ENOENT)
+        return 0;
+    if (!found)
+        return fail(reason, error, "cannot inspect profile %s: %s", name,
+                    strerror(error));
+    const char *slash = strrchr(path, '/');
+    if (slash && strcmp(slash + 1, name) == 0)
+        return 0;
+    return fail(reason, EEXIST, "profile %s has the directory of profile %s, "
+                "whose name differs only in case", name,
+                slash ? slash + 1 : path);
+}
+
 int service_definition_read(const char *name,
                             struct service_definition *definition,
                             char version[SERVICE_VERSION_CAP],
@@ -60,6 +83,8 @@ int service_definition_read(const char *name,
     if (!private)
         return fail(reason, EINVAL, "the profile directory is not a directory "
                     "that only this user can write");
+    if (service_name_spelled(name, located.dir, reason) != 0)
+        return -1;
     char *text, why[PROFILE_REASON_CAP] = "";
     size_t length;
     if (profile_config_read(&located, &text, &length, why) != 0)
@@ -258,10 +283,16 @@ int service_kind_lost(const char *name, char reason[SERVICE_REASON_CAP])
         return 0;
     memset(&profile, 0, sizeof(profile));
     snprintf(profile.name, sizeof(profile.name), "%s", name);
-    DIR *directory = profile_locate(&profile) == 0 ? opendir(profile.dir) :
-        NULL;
-    if (!directory)
+    /* Every reader refuses a profile behind a link; what is there is not of
+     * Hamn. */
+    int fd = profile_locate(&profile) == 0 ?
+        open(profile.dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    DIR *directory = fd < 0 ? NULL : fdopendir(fd);
+    if (!directory) {
+        if (fd >= 0)
+            close(fd);
         return 0;
+    }
     int found = 0;
     for (struct dirent *entry; !found && (entry = readdir(directory));)
         found = service_file_name(entry->d_name);
@@ -281,17 +312,21 @@ static int read_entry(const char *name, struct service_entry *entry,
     if (profile_locate(&located) != 0)
         return fail(reason, errno, "%s", strerror(errno));
     struct stat status;
-    /* Every reader refuses a profile behind a link, and a file is none. */
-    if (lstat(located.dir, &status) != 0 || !S_ISDIR(status.st_mode))
+    int unseen = lstat(located.dir, &status) != 0 ? errno : 0;
+    /* Every reader refuses a profile behind a link, and a file is none. What
+     * cannot be looked at now may well be a service. */
+    if (unseen == ENOENT || (!unseen && !S_ISDIR(status.st_mode)))
         return 0;
     snprintf(entry->name, sizeof(entry->name), "%s", name);
     char marker[PROFILE_PATH_CAP + sizeof("/deleted")];
     snprintf(marker, sizeof(marker), "%s/deleted", located.dir);
-    if (lstat(marker, &status) == 0) {
+    if (!unseen && lstat(marker, &status) == 0) {
         entry->state = SERVICE_ENTRY_DELETED;
         *found = 1;
         return 0;
     }
+    if (unseen)
+        errno = unseen;
     enum profile_kind kind;
     char why[SERVICE_REASON_CAP] = "";
     int rc = -1;

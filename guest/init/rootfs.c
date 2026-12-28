@@ -118,6 +118,25 @@ static int real_directory(const char *path)
     return 0;
 }
 
+/* A link of the image can lead the data disk to a place that a mount of init's
+ * own covered later. The service would then write to that one. */
+static int data_disk_shows(int root_fd, const struct rootfs_inputs *inputs)
+{
+    struct stat disk, seen;
+    int fd = open_inside(root_fd, inputs->data_mount, O_PATH | O_DIRECTORY, 0);
+    if (fd < 0)
+        return -1;
+    int failed = fstat(fd, &seen) != 0 || stat(inputs->data, &disk) != 0;
+    int error = errno;
+    close(fd);
+    errno = error;
+    if (!failed && (seen.st_dev != disk.st_dev || seen.st_ino != disk.st_ino)) {
+        errno = EBUSY;
+        failed = 1;
+    }
+    return failed ? -1 : 0;
+}
+
 static int mount_kernel_files(const char *root, const char *where,
                               const char *type, unsigned long flags,
                               const char *options)
@@ -229,7 +248,10 @@ int rootfs_assemble(const struct rootfs_inputs *inputs, const char **what)
         fill_dev(root) != 0)
         goto out;
     *what = "protect kernel files";
-    result = protect_paths(root);
+    if (protect_paths(root) != 0)
+        goto out;
+    *what = "keep the data disk out of /dev, /proc and /sys";
+    result = inputs->data ? data_disk_shows(root_fd, inputs) : 0;
 out:;
     int error = errno;
     close(root_fd);

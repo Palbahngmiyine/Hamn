@@ -67,10 +67,11 @@ impl Repo {
         fs::write(path, contents).unwrap();
     }
 
-    /// Commits every change and returns the new commit.
+    /// Commits every change and returns the new commit. No detached `git
+    /// maintenance` stays behind that could work while the checkout is removed.
     pub fn commit_all(&self, message: &str) -> String {
         git(&self.root, &["add", "-A"]);
-        git(&self.root, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(&self.root, &["-c", "maintenance.auto=false", "commit", "-q", "--allow-empty", "-m", message]);
         self.head()
     }
 

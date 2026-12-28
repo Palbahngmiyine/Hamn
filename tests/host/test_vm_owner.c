@@ -37,6 +37,18 @@
 static char root[PATH_MAX];
 static dispatch_semaphore_t stopped;
 
+/* For the sources of the program too: how often a descriptor was closed that
+ * was not open, and could have been another thread's by then. */
+static atomic_int closed_twice;
+int real_close(int fd) __asm__("_close$NOCANCEL");
+int close(int fd)
+{
+    int rc = real_close(fd);
+    if (rc != 0 && errno == EBADF)
+        atomic_fetch_add(&closed_twice, 1);
+    return rc;
+}
+
 static const char *running(void *context)
 {
     (void)context;
@@ -199,6 +211,19 @@ static void what_is_left_of_an_identity_goes(void)
     write_file(pidfile, "1\n");
     vm_owner_release(&replaced);
     assert(exists(pidfile) && unlink(pidfile) == 0);
+}
+
+/* The main queue runs the release: a file that nobody writes to must not hold
+ * it, or the end of the VM is never seen. */
+static void a_release_does_not_wait_for_a_pipe(void)
+{
+    static struct vm_owner owner;
+    char *pidfile = at("pipe.pid"), *identity = at("pipe.identity");
+    assert(vm_owner_write_identity(&owner, pidfile, identity) == 0);
+    assert(unlink(identity) == 0 && mkfifo(identity, 0600) == 0);
+    vm_owner_release(&owner);
+    assert(exists(identity) && exists(pidfile));
+    assert(unlink(identity) == 0 && unlink(pidfile) == 0);
 }
 
 static void a_half_written_identity_is_released(void)
@@ -520,7 +545,7 @@ static void a_console_that_cannot_be_opened_leaves_nothing_open(void)
            dup2(output, STDOUT_FILENO) == STDOUT_FILENO);
     close(input);
     close(output);
-    assert(console == -1 && !left);
+    assert(console == -1 && !left && !closed_twice);
     assert(err && strcmp(err, "the guest console pipe got a standard "
                               "descriptor") == 0);
     free(err);
@@ -683,7 +708,8 @@ static void the_logs_are_complete_when_their_end_is_told(void)
     write_file(output, "an earlier wake\n");
     int console = vm_owner_open_console(&owner, serial, NULL, never_panics,
                                         NULL, &err);
-    int service = vm_owner_open_service_log(&owner, output, previous, &err);
+    int service = vm_owner_open_service_log(&owner, output, previous, NULL,
+                                            &err);
     assert(console > STDERR_FILENO && service > STDERR_FILENO && !err);
     assert(fcntl(service, F_GETFD) & FD_CLOEXEC);
     vm_owner_when_logs_end(&owner, signal_event, ended);
@@ -719,12 +745,98 @@ static void the_logs_are_complete_when_their_end_is_told(void)
            unlink(previous) == 0);
 }
 
+/* The console begins its log anew, and must not empty another file for it. */
+static void a_serial_log_that_is_another_file_is_replaced(void)
+{
+    enum { HARD, SYMBOLIC, FIFO, KINDS };
+    char *serial = at("linked.log"), *disk = at("data.img"), text[64];
+    for (int kind = 0; kind < KINDS; kind++) {
+        struct vm_owner *owner = calloc(1, sizeof(*owner));
+        dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+        char *err = NULL;
+        assert(owner);
+        owner->name = "test";
+        write_file(disk, "of the user\n");
+        assert((kind == HARD ? link(disk, serial) :
+                kind == SYMBOLIC ? symlink(disk, serial) :
+                mkfifo(serial, 0600)) == 0);
+        int console = vm_owner_open_console(owner, serial, NULL, never_panics,
+                                            NULL, &err);
+        assert(console > STDERR_FILENO && !err);
+        assert(write(console, "boot\n", 5) == 5);
+        close(console);
+        vm_owner_when_logs_end(owner, signal_event, ended);
+        wait_for(ended);
+        read_file(disk, text, sizeof(text));
+        assert(strcmp(text, "of the user\n") == 0);
+        read_file(serial, text, sizeof(text));
+        assert(strcmp(text, "boot\n") == 0);
+        assert(unlink(serial) == 0 && unlink(disk) == 0);
+    }
+}
+
+struct counting {
+    int pieces, ends, frees;
+};
+static void in_brackets(void *self, const void *bytes, size_t length,
+                        void (*write)(void *, const void *, size_t),
+                        void *context)
+{
+    struct counting *counting = self;
+    assert(!counting->ends && !counting->frees);
+    counting->pieces++;
+    write(context, "<", 1);
+    write(context, bytes, length);
+    write(context, ">", 1);
+}
+static void with_a_last_word(void *self,
+                             void (*write)(void *, const void *, size_t),
+                             void *context)
+{
+    struct counting *counting = self;
+    assert(!counting->frees);
+    counting->ends++;
+    write(context, "end", 3);
+}
+static void count_free(void *self)
+{
+    ((struct counting *)self)->frees++;
+}
+
+static void a_filter_has_the_last_word_and_is_freed_once(void)
+{
+    static struct counting used, unused;
+    static struct vm_owner owner = { .name = "test" }, none = { .name = "no" };
+    struct console_filter filter = { &used, in_brackets, with_a_last_word,
+                                      count_free };
+    char *output = at("service.log"), *previous = at("service.log.1");
+    char *err = NULL, text[64];
+    int service = vm_owner_open_service_log(&owner, output, previous, &filter,
+                                            &err);
+    assert(service > STDERR_FILENO && write(service, "one", 3) == 3);
+    close(service);
+    dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+    vm_owner_when_logs_end(&owner, signal_event, ended);
+    wait_for(ended);
+    read_file(output, text, sizeof(text));
+    assert(strcmp(text, "<one>end") == 0);
+    assert(used.pieces == 1 && used.ends == 1 && used.frees == 1);
+    assert(unlink(output) == 0);
+
+    filter.self = &unused;
+    assert(vm_owner_open_service_log(&none, at("no/service.log"), previous,
+                                     &filter, &err) == -1 && err);
+    free(err);
+    assert(unused.pieces == 0 && unused.ends == 0 && unused.frees == 1);
+}
+
 static void run_beside_the_main_queue(void *unused)
 {
     (void)unused;
     releasing_twice_leaves_a_successors_files();
     what_another_process_put_there_stays();
     what_is_left_of_an_identity_goes();
+    a_release_does_not_wait_for_a_pipe();
     a_half_written_identity_is_released();
     files_in_place_after_a_failed_write_are_released();
     files_that_a_failed_write_did_not_replace_stay();
@@ -734,6 +846,8 @@ static void run_beside_the_main_queue(void *unused)
     a_release_does_not_wait_for_the_main_queue();
     served_sockets_do_not_add_up();
     the_logs_are_complete_when_their_end_is_told();
+    a_filter_has_the_last_word_and_is_freed_once();
+    a_serial_log_that_is_another_file_is_replaced();
     a_panic_is_recorded_and_handed_over_once();
     if (rmdir(root) != 0) {
         fprintf(stderr, "FAIL: %s is not empty\n", root);

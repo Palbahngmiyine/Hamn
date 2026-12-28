@@ -57,6 +57,18 @@ static int printable(const char *text, size_t length)
     return 1;
 }
 
+/* Whether init can have written line: printable ASCII, and no escapes but \"
+ * and \\. cJSON is lax about control characters, and lets \u0000 end a
+ * string. */
+static int plain(const char *line, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+        if (line[i] == '\\' &&
+            (++i == length || (line[i] != '"' && line[i] != '\\')))
+            return 0;
+    return printable(line, length);
+}
+
 static int take_hello(const cJSON *object, struct service_guest_message *out)
 {
     static const char *const keys[] = { "type", "protocol" };
@@ -204,9 +216,8 @@ int service_guest_parse(const char *line, size_t length,
     memset(message, 0, sizeof(*message));
     if (length > SERVICE_GUEST_LINE_MAX)
         return refuse_line(reason, "a line is too long");
-    /* init writes nothing else, and cJSON is lax about control characters. */
-    if (!printable(line, length))
-        return refuse_line(reason, "a line is not printable ASCII");
+    if (!plain(line, length))
+        return refuse_line(reason, "a line is not plain ASCII");
     memcpy(text, line, length);
     text[length] = '\0';
     cJSON *object = cJSON_ParseWithOpts(text, NULL, 1);
@@ -459,6 +470,7 @@ struct service_guest {
     size_t used;
     char *output;             /* output_used bytes that wait */
     size_t output_used;
+    size_t config_left;       /* up to the end of the configuration */
 };
 
 static void free_if_unused(struct service_guest *guest)
@@ -516,6 +528,12 @@ static void end(struct service_guest *guest, const char *reason)
 }
 
 /* NULL when message may come now, otherwise what is wrong. */
+/* What was not even written cannot have begun a service. */
+static int has_config(const struct service_guest *guest)
+{
+    return guest->configured && guest->config_left == 0;
+}
+
 static const char *out_of_turn(const struct service_guest *guest,
                                const struct service_guest_message *message)
 {
@@ -528,14 +546,14 @@ static const char *out_of_turn(const struct service_guest *guest,
     case SERVICE_GUEST_HELLO:
         return "the guest says hello again";
     case SERVICE_GUEST_READY:
-        return guest->configured && !guest->ready
+        return has_config(guest) && !guest->ready
                    ? NULL : "the guest is ready at a wrong time";
     case SERVICE_GUEST_EXITED:
-        return guest->configured ? NULL : "a service ended that never began";
+        return has_config(guest) ? NULL : "a service ended that never began";
     case SERVICE_GUEST_PORTS:
         return guest->asked ? NULL : "the guest names ports without a question";
     case SERVICE_GUEST_REFUSED:
-        return guest->configured
+        return has_config(guest)
                    ? NULL : "the guest refuses connections before it has targets";
     case SERVICE_GUEST_FAILED:
         return NULL;
@@ -629,6 +647,8 @@ static void write_event(void *context)
             break;
         }
         sent += (size_t)count;
+        guest->config_left -= (size_t)count < guest->config_left
+                                  ? (size_t)count : guest->config_left;
     }
     guest->output_used -= sent;
     memmove(guest->output, guest->output + sent, guest->output_used);
@@ -710,6 +730,7 @@ void service_guest_configure(struct service_guest *guest, const char *config)
 {
     guest->configured = 1;
     send_text(guest, "%s,\"timeMs\":%lld}\n", config, now_ms());
+    guest->config_left = guest->output_used;
 }
 
 void service_guest_ask_ports(struct service_guest *guest)

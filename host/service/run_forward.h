@@ -52,7 +52,8 @@ struct service_forward_events {
 };
 
 /* sockets stay the caller's, which never closes them. definition says the
- * protocol and the targets; both are copied. 0, or -1 with errno. */
+ * protocol and the targets, which are copied, and the secrets, which are not:
+ * definition must outlive the process's last VM. 0, or -1 with errno. */
 int service_forward_create(const struct service_definition *definition,
                            const struct service_sockets *sockets,
                            const struct service_forward_events *events,

@@ -56,10 +56,13 @@ pub fn row_key(state: &State, code: KeyCode, modifiers: KeyModifiers) -> Option<
     }
     if state.native.is_none() {
         if state.vm_panel() && CURRENT != Platform::MacVm {
+            let service = service_selected(state);
             return match (key, control) {
+                ('d', true) if service => Some(RowKey::Hamn("delete")),
                 ('d', false) => Some(RowKey::Detail),
-                ('s', _) if wsl_target(state) => Some(RowKey::Hamn("start")),
-                ('t', _) if wsl_target(state) => Some(RowKey::Hamn("stop")),
+                ('s', _) if service || wsl_target(state) => Some(RowKey::Hamn("start")),
+                ('t', _) if service || wsl_target(state) => Some(RowKey::Hamn("stop")),
+                ('l', _) if service => Some(RowKey::Hamn("logs")),
                 _ => None,
             };
         }
@@ -93,6 +96,10 @@ fn wsl_target(state: &State) -> bool {
     CURRENT == Platform::Wsl && state.selected().is_some_and(|row| row["targetable"] == true)
 }
 
+fn service_selected(state: &State) -> bool {
+    state.vm_panel() && state.selected().is_some_and(|row| is_service(&row))
+}
+
 /// A Hamn profile whose Docker is not ready: `s` starts its VM.
 fn vm_start(state: &State) -> bool {
     state
@@ -103,13 +110,13 @@ fn vm_start(state: &State) -> bool {
         && !is_service(&state.runtime)
 }
 
-/// The keys that act on a service, a VM without Docker. Its settings are in
-/// its definition file, which vm apply reads.
+/// The keys that act on a service, a VM without Docker or a container. Its
+/// settings are in its definition file, which vm apply reads.
 const SERVICE_KEYS: [Hint; 6] = [
     ("s", "start"),
     ("t", "stop"),
     ("l", "logs"),
-    ("x", "new root disk"),
+    ("x", if matches!(CURRENT, Platform::MacVm) { "new root disk" } else { "new container" }),
     ("Ctrl+D", "delete"),
     ("X", "purge"),
 ];
@@ -149,7 +156,7 @@ pub fn hints(state: &State) -> Vec<Hint> {
     } else {
         "start/repair"
     };
-    let service = state.vm_panel() && state.selected().is_some_and(|row| is_service(&row));
+    let service = service_selected(state);
     if state.help {
         return vec![("Esc", "close help"), ("j/k", "scroll"), ("q", "quit")];
     }
@@ -162,13 +169,16 @@ pub fn hints(state: &State) -> Vec<Hint> {
             ("q", "quit"),
         ];
     }
-    if state.vm_panel() && CURRENT != Platform::MacVm {
+    if state.vm_panel() && CURRENT != Platform::MacVm && !service {
         let mut keys = vec![("Esc", "containers")];
         if wsl_target(state) {
             keys.extend([("s", "start"), ("t", "stop")]);
         }
         if state.detail.is_none() && CURRENT == Platform::Wsl {
             keys.extend([("Enter", "detail"), ("/", "filter")]);
+        }
+        if state.detail.is_some() && CURRENT == Platform::LinuxHost {
+            keys.push(("j/k", "scroll"));
         }
         keys.extend([(":", "command"), ("?", "help"), ("q", "quit")]);
         return keys;
@@ -233,7 +243,11 @@ pub fn hints(state: &State) -> Vec<Hint> {
         ];
     }
     if service {
-        let mut keys = vec![("Enter", "detail"), ("A", "VM access")];
+        let mut keys = vec![
+            ("Enter", "detail"),
+            #[cfg(target_os = "macos")]
+            ("A", "VM access"),
+        ];
         keys.extend(SERVICE_KEYS);
         keys.extend([("Esc", "containers"), ("/", "filter"), (":", "command"), ("?", "help"), ("q", "quit")]);
         return keys;
@@ -294,6 +308,8 @@ pub fn hints(state: &State) -> Vec<Hint> {
                 hints.insert(0, ("v", "VM: reset disk"));
             } else if CURRENT == Platform::Wsl {
                 hints.push(("v", "WSL distributions"));
+            } else if CURRENT == Platform::LinuxHost {
+                hints.push(("v", "services"));
             } else if state.hamn_environment() {
                 hints.push(("v", "VM settings"));
             }
@@ -422,7 +438,8 @@ fn section_lines(section: &Section, workspace: Workspace) -> Vec<Line<'static>> 
     )];
     for &(key, label) in section.1 {
         let label = match (CURRENT, key) {
-            (Platform::LinuxHost, "v") | (Platform::Wsl, "Ctrl+Z") => continue,
+            (Platform::Wsl, "Ctrl+Z") => continue,
+            (Platform::LinuxHost, "v") => "services: s starts; t stops; l logs; x new container; X purges",
             (Platform::Wsl, "v") => "WSL distributions: s starts, t stops a WSL 2 distribution",
             (Platform::Wsl, "e") => "WSL distribution, Docker context or kube context",
             (Platform::LinuxHost, "e") => "Docker context or kube context",

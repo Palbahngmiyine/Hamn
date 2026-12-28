@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -156,6 +157,8 @@ struct router {
     volatile int sourced;      /* first requests that claimed an address */
     volatile uint32_t seconds;
     volatile uint8_t host;
+    volatile uint8_t dns;      /* 0: the same as host */
+    volatile uint8_t gateway;  /* network 10.GATEWAY.0.0 has it; 0: none */
 };
 
 static size_t option(uint8_t *at, uint8_t code, const void *value, uint8_t size)
@@ -206,7 +209,9 @@ static void route(struct router *router)
             continue;
         uint32_t seconds = htonl(router->seconds);
         uint8_t type = kind == 1 ? 2 : 5;
-        uint8_t dns[4] = { 10, 77, 0, router->host };
+        uint8_t dns[4] = { 10, 77, 0, router->dns ? router->dns
+                                                  : router->host };
+        const uint8_t gateway[4] = { 10, router->gateway, 0, 1 };
         size_t at = 240;
         packet[0] = 2;
         memcpy(packet + 16, self, 3);
@@ -215,7 +220,8 @@ static void route(struct router *router)
         at += option(packet + at, 54, self, 4);
         at += option(packet + at, 51, &seconds, 4);
         at += option(packet + at, 1, mask, 4);
-        at += option(packet + at, 3, self, 4);
+        if (router->gateway)
+            at += option(packet + at, 3, gateway, 4);
         at += option(packet + at, 6, dns, 4);
         packet[at++] = 255;
         sendto(fd, packet, at, 0, (struct sockaddr *)&all, sizeof(all));
@@ -312,6 +318,7 @@ static void guest_prepare(struct guest *guest, const char *name)
     must(guest->router != MAP_FAILED && pipe2(go, O_CLOEXEC) == 0, "guest");
     guest->router->seconds = 3600;
     guest->router->host = 9;
+    guest->router->gateway = 77;
     guest->go = go[1];
     fflush(NULL);
     guest->pid = (pid_t)syscall(SYS_clone,
@@ -350,8 +357,10 @@ static void guest_go(struct guest *guest)
         return;
     }
     guest->control = accept4(guest->control_listener, NULL, NULL, SOCK_CLOEXEC);
-    CHECK(strcmp(next_line(guest, WAIT_MS),
-                 "{\"type\":\"hello\",\"protocol\":1}") == 0);
+    const char *line;
+    while (!*(line = next_line(guest, WAIT_MS)))
+        ; /* what filled the connection before */
+    CHECK(strcmp(line, "{\"type\":\"hello\",\"protocol\":1}") == 0);
 }
 
 /* Adds one "refused" line up. Returns 0 for any other line. */
@@ -452,6 +461,13 @@ static const char *guest_file(const struct guest *guest, const char *name)
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", guest->directory, name);
     return read_text(path);
+}
+
+static void make_file(const struct guest *guest, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
+    must(write_text(path, "") == 0, path);
 }
 
 static int console_has(const struct guest *guest, const char *text)
@@ -800,6 +816,15 @@ static void test_stop(void)
     EXPECT(&g, READY);
     guest_end(&g);
 
+    guest_prepare(&g, "no room for the first message");
+    make_file(&g, "small-control");
+    make_file(&g, "full-control");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
+    stop(&g, ENDED);
+    guest_end(&g);
+
     guest_prepare(&g, "stop before the configuration");
     guest_go(&g);
     say(&g, "{\"type\":\"stop\"}");
@@ -834,6 +859,17 @@ static void test_failures(void)
         guest_end(&g);
     }
 
+    /* A service whose output nobody reads would stand still one day. */
+    guest_prepare(&g, "the service's output cannot be watched");
+    make_file(&g, "unwatched-pipes");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    const char *said = next_line(&g, WAIT_MS);
+    CHECK(strstr(said, "\"failed\",\"stage\":\"exec\"") &&
+          strstr(said, "watch the service output"));
+    EXPECT(&g, "<end>");
+    guest_end(&g);
+
     guest_run(&g, "a malformed line while the service runs",
               "[\"/svc\",\"echo\",\"8080\"]");
     EXPECT(&g, READY);
@@ -857,6 +893,16 @@ static void test_ready(void)
               "[\"/svc\",\"late\",\"8080\"]");
     EXPECT(&g, READY);
     CHECK(console_has(&g, "other address"));
+    CHECK(echo_works(&g));
+    stop(&g, ENDED);
+    guest_end(&g);
+
+    /* It listens once, so nothing but init itself can lead to another look. */
+    guest_prepare(&g, "the first looks at a service that listens fail");
+    make_file(&g, "failing-probes");
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"shy\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
     CHECK(echo_works(&g));
     stop(&g, ENDED);
     guest_end(&g);
@@ -1032,6 +1078,30 @@ static void test_rights(void)
     guest_end(&g);
 }
 
+/* A number without an entry would run with group 0, and own the disk so. */
+static void test_unreadable_users(void)
+{
+    struct guest g;
+    char path[512];
+    struct stat info;
+    guest_prepare(&g, "the image's users cannot be read");
+    make_file(&g, "unreadable-files");
+    snprintf(path, sizeof(path), "%s/host/image/etc", g.directory);
+    must(mkdir(path, 0755) == 0, path);
+    snprintf(path, sizeof(path), "%s/host/image/etc/passwd", g.directory);
+    must(write_text(path, "app:x:1234:55::/home/app:/bin/sh\n") == 0, path);
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"keep\",\"/store\"]", "1234", "[]", 1000,
+              ",\"dataMount\":\"/store\"");
+    const char *got = next_line(&g, WAIT_MS);
+    CHECK(strstr(got, "\"failed\",\"stage\":\"exec\"") &&
+          strstr(got, "read the image's users"));
+    EXPECT(&g, "<end>");
+    snprintf(path, sizeof(path), "%s/host/data", g.directory);
+    CHECK(stat(path, &info) == 0 && info.st_uid == 0);
+    guest_end(&g);
+}
+
 /* Children of init now, and how many of them only wait to be collected. */
 static int count_children(const struct guest *guest, int *dead)
 {
@@ -1105,6 +1175,66 @@ static void test_lease(void)
     CHECK(strstr(in_guest_network(&g, "ip route show default"),
                  "default via 10.77.0.1 dev eth0"));
     CHECK(echo_works(&g)); /* the relay never used that address */
+    stop(&g, ENDED);
+    guest_end(&g);
+}
+
+/* COMMAND in the guest's network until it says WANT, or in vain. */
+static int comes_to_say(const struct guest *guest, const char *command,
+                        const char *want)
+{
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (now_ms() < deadline) {
+        if (strstr(in_guest_network(guest, command), want))
+            return 1;
+        poll(NULL, 0, 20);
+    }
+    return 0;
+}
+
+static int resolver_comes_to_say(const struct guest *guest, const char *want)
+{
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (now_ms() < deadline) {
+        if (strcmp(guest_file(guest, "files/resolv.conf"), want) == 0)
+            return 1;
+        poll(NULL, 0, 5);
+    }
+    return 0;
+}
+
+/* A renewal that brings something new, which cannot be set at that moment. */
+static void test_failed_renewal(void)
+{
+    struct guest g;
+    guest_prepare(&g, "a route or name server that cannot be set at once");
+    g.router->seconds = 4;
+    guest_go(&g);
+    configure(&g, "[\"/svc\",\"echo\",\"8080\"]", "", "[]", 1000, "");
+    EXPECT(&g, READY);
+    /* The kernel refuses a gateway that no address of the device reaches. */
+    g.router->gateway = 88;
+    int64_t deadline = now_ms() + WAIT_MS;
+    while (!strstr(guest_file(&g, "host/kernel"), "set the network address") &&
+           now_ms() < deadline)
+        poll(NULL, 0, 20);
+    CHECK(strstr(guest_file(&g, "host/kernel"), "set the network address"));
+    in_guest_network(&g, "ip addr add 10.88.0.9/24 dev eth0");
+    CHECK(comes_to_say(&g, "ip route show default",
+                       "default via 10.88.0.1 dev eth0"));
+    /* A lease without a gateway takes the old route away. */
+    g.router->gateway = 0;
+    CHECK(comes_to_say(&g, "ip route show default | grep -q . || echo none",
+                       "none\n"));
+    CHECK(strstr(in_guest_network(&g, "ip -4 addr show dev eth0"),
+                 "10.77.0.9/24"));
+    /* A file system without room does not take the servers. */
+    struct rlimit none = { 0, RLIM_INFINITY }, before;
+    must(prlimit(g.pid, RLIMIT_FSIZE, &none, &before) == 0, "prlimit");
+    g.router->dns = 53;
+    CHECK(resolver_comes_to_say(&g, ""));
+    must(prlimit(g.pid, RLIMIT_FSIZE, &before, NULL) == 0, "prlimit");
+    CHECK(resolver_comes_to_say(&g, "nameserver 10.77.0.53\n"));
     stop(&g, ENDED);
     guest_end(&g);
 }
@@ -1201,6 +1331,27 @@ static void test_hostile_image(void)
               ",\"dataMount\":\"/store/deep\"");
     CHECK(strstr(next_line(&g, WAIT_MS), "\"failed\",\"stage\":\"mount\""));
     guest_end(&g);
+
+    /* The disk would be there, but below the /dev that the service sees: what
+     * it writes would be gone with the VM. */
+    static const char *const covered[] = { "/dev/shm", "/dev", "/proc/data",
+                                           "/sys" };
+    for (size_t i = 0; i < sizeof(covered) / sizeof(covered[0]); i++) {
+        guest_prepare(&g, "a data directory behind a link into /dev or the like");
+        snprintf(path, sizeof(path), "%s/host/image/store", g.directory);
+        must(symlink(covered[i], path) == 0, path);
+        /* As in an image: a link to nowhere is refused earlier. */
+        must(run("mkdir -p %s/host/image%s", g.directory, covered[i]) == 0,
+             "mkdir");
+        guest_go(&g);
+        configure(&g, "[\"/svc\",\"keep\",\"/store\"]", "", "[]", 1000,
+                  ",\"dataMount\":\"/store\"");
+        CHECK(strstr(next_line(&g, WAIT_MS),
+                     "\"failed\",\"stage\":\"mount\""));
+        snprintf(path, sizeof(path), "%s/host/data/kept", g.directory);
+        CHECK(access(path, F_OK) != 0);
+        guest_end(&g);
+    }
 
     guest_prepare(&g, "a link in place of /proc");
     snprintf(path, sizeof(path), "%s/host/image/proc", g.directory);
@@ -1337,13 +1488,6 @@ static int tracked(const struct guest *guest)
                             "cat /proc/sys/net/netfilter/nf_conntrack_count"),
            "%d", &count);
     return count;
-}
-
-static void make_file(const struct guest *guest, const char *name)
-{
-    char path[512];
-    snprintf(path, sizeof(path), "%s/host/%s", guest->directory, name);
-    must(write_text(path, "") == 0, path);
 }
 
 /* The host counts the connections that it learns of; init tells the number of
@@ -1794,8 +1938,10 @@ int main(int argc, char **argv)
     test_filter();
     test_outgoing();
     test_rights();
+    test_unreadable_users();
     test_orphans();
     test_lease();
+    test_failed_renewal();
     test_data();
     test_hostile_image();
     test_targets();

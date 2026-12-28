@@ -390,6 +390,11 @@ int main(int argc, char **argv)
         serve(listen_on(0, INADDR_ANY, port), hold);
     } else if (strcmp(mode, "reset") == 0) {
         serve(listen_on(0, INADDR_ANY, port), reset);
+    } else if (strcmp(mode, "shy") == 0) {
+        /* Resets whoever comes first, and serves everybody else. */
+        int listener = listen_on(0, INADDR_ANY, port);
+        reset(accept(listener, NULL, NULL));
+        serve(listener, echo_after_end);
     } else if (strcmp(mode, "early") == 0) {
         serve(listen_on(0, INADDR_ANY, port), early);
     } else if (strcmp(mode, "deaf") == 0) {

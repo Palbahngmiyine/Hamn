@@ -123,6 +123,8 @@ fn logs_open_at_the_end_without_their_control_characters() {
     select(&mut harness, "127.0.0.1:20001", "asleep");
     until_gone(&mut harness, "shop");
     harness.send(b"l", "the last line");
+    // Without Enter: the logs carry the name of the selected row.
+    harness.until("Profile web");
     assert!(!harness.text().contains("line 0"), "{}", harness.text());
     assert!(!harness.output.windows(4).any(|window| window == b"\x1b]0;"), "a title of the guest reached the terminal");
     // Esc leaves the panel, as from any detail in it.

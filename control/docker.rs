@@ -139,6 +139,9 @@ pub(crate) fn unreached(error: &bollard::errors::Error) -> Option<String> {
     let unreached = match error {
         bollard::errors::Error::SocketNotFoundError(_) => true,
         bollard::errors::Error::HyperLegacyError { err } => err.is_connect() && !timed_out(error),
+        // The transport of services, which macOS has in tests only.
+        #[cfg(any(not(target_os = "macos"), test))]
+        bollard::errors::Error::IOError { .. } => crate::service::transport::unreached(error).is_some(),
         _ => false,
     };
     unreached.then(|| root_cause(error))

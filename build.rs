@@ -108,16 +108,12 @@ fn embed_boot_kit() {
     for name in ["manifest", "kernel", "initrd"] {
         println!("cargo:rerun-if-changed={}", kit.join(name).display());
     }
-    let (_, manifest) =
-        boot_kit::validate(&kit, &sha256).unwrap_or_else(|error| panic!("HAMN_BOOT_KIT_DIR: {error}"));
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("boot-kit");
-    let _ = fs::remove_dir_all(&out);
-    fs::create_dir(&out).expect("cannot create the boot kit output directory");
-    fs::write(out.join("manifest"), manifest).expect("cannot copy the boot kit manifest");
-    fs::copy(kit.join("initrd"), out.join("initrd")).expect("cannot copy the boot kit initrd");
+    let valid = |kit: &Path| boot_kit::validate(kit, &sha256).map(drop);
+    let out = checked_copy(&kit, "boot-kit", &["manifest", "kernel", "initrd"], &valid)
+        .unwrap_or_else(|error| panic!("HAMN_BOOT_KIT_DIR: {error}"));
     // -n leaves out the name and time, so equal kits give equal executables.
     let packed = fs::File::create(out.join("kernel.gz")).expect("cannot create the compressed kernel");
-    let input = fs::File::open(kit.join("kernel")).expect("cannot open the boot kit kernel");
+    let input = fs::File::open(out.join("kernel")).expect("cannot open the boot kit kernel");
     let status = Command::new("/usr/bin/gzip")
         .args(["-n", "-9", "-c"])
         .stdin(input)
@@ -160,14 +156,29 @@ fn embed_helper_kit() {
     for name in &files {
         println!("cargo:rerun-if-changed={}", kit.join(name).display());
     }
-    helper_kit::validate(&kit, &sha256).unwrap_or_else(|error| panic!("HAMN_HELPER_KIT_DIR: {error}"));
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("helper-kit");
-    let _ = fs::remove_dir_all(&out);
-    fs::create_dir(&out).expect("cannot create the helper kit output directory");
-    for name in &files {
-        fs::copy(kit.join(name), out.join(name)).expect("cannot copy the helper kit");
-    }
+    checked_copy(&kit, "helper-kit", &files, &|kit| helper_kit::validate(kit, &sha256))
+        .unwrap_or_else(|error| panic!("HAMN_HELPER_KIT_DIR: {error}"));
     println!("cargo:rustc-cfg=helper_kit");
+}
+
+/// Copies the files of a kit to `OUT_DIR/<name>`, where the build takes them
+/// from. The copy is checked as well: another build can write the kit again
+/// after the first look, which refuses links and what is too large to copy.
+fn checked_copy(
+    kit: &Path,
+    name: &str,
+    files: &[&str],
+    valid: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    valid(kit)?;
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name);
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+    for file in files {
+        fs::copy(kit.join(file), out.join(file)).map_err(|error| format!("cannot copy {file}: {error}"))?;
+    }
+    valid(&out).map_err(|error| format!("it changed while it was copied: {error}"))?;
+    Ok(out)
 }
 
 /// Lowercase hex SHA-256 of a file, by the building system's own tool: the

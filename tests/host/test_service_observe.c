@@ -239,6 +239,16 @@ static const char *shown(const cJSON *value, const char *path)
         }                                                                     \
     } while (0)
 
+/* When config.yaml of name was written, in seconds since 1970. */
+static void defined_at(const char *name, time_t second)
+{
+    char file[128];
+    struct timespec times[2] = { { second, 0 }, { second, 0 } };
+    snprintf(file, sizeof(file), ".hamn/%s/config.yaml", name);
+    REQUIRE(utimensat(AT_FDCWD, at(file), times, 0) == 0);
+}
+
+/* The end of a wake with the definition that is there. */
 static void outcome(const char *name, struct service_outcome outcome)
 {
     char file[64];
@@ -246,6 +256,7 @@ static void outcome(const char *name, struct service_outcome outcome)
     outcome.time_ms = 1797900000000;
     outcome.process = (struct service_process){ 4242, 1797900000, 1 };
     REQUIRE(service_outcome_write(at(file), &outcome, 1) == 0);
+    defined_at(name, 1797900000 - 60);
 }
 
 /* ---- Cases ---- */
@@ -517,11 +528,13 @@ static void a_service_that_lost_its_kind_is_still_one(void)
     REQUIRE(hamn_control_access("broken", NULL, &text) == 2 && !text &&
             hamn_control_access(NULL, NULL, &after) == 0 &&
             strcmp(before, after) == 0);
+    /* A secret can be in its log, and nobody can tell which text it is. */
     REQUIRE(mkdir(at(".hamn/broken/logs"), 0700) == 0);
-    write_file(".hamn/broken/logs/service.log", "last words\n", 0600);
-    REQUIRE(hamn_control_logs("broken", 1, &text) == 0 &&
-            strstr(text, "last words"));
-    hamn_control_free(text);
+    write_file(".hamn/broken/logs/service.log", SECRET_VALUE, 0600);
+    REQUIRE(hamn_control_logs("broken", 1, &text) == 1 && !text &&
+            strstr(log_last_error(), "/.hamn/broken/logs, which is therefore "
+                   "not shown: ") &&
+            !strstr(log_last_error(), SECRET_VALUE));
     hamn_control_free(before);
     hamn_control_free(after);
     REQUIRE(unlink(at(".hamn/broken/logs/service.log")) == 0 &&
@@ -638,6 +651,25 @@ static void a_result_is_told_in_a_sentence(void)
         cJSON_Delete(value);
         cJSON_Delete(list);
     }
+    /* A definition that was applied after the wake may have another port. */
+    static const struct {
+        struct service_outcome outcome;
+        const char *message;
+    } earlier[] = {
+        { { .result = SERVICE_RESULT_READY }, "\"answered on its port\"" },
+        { { .result = SERVICE_RESULT_FAILED,
+            .reason = SERVICE_REASON_NOT_READY, .listening = { 3000 },
+            .listening_count = 1 },
+          "\"waited for its port, but 3000 is open\"" },
+    };
+    for (size_t index = 0; index < 2; index++) {
+        outcome("web", earlier[index].outcome);
+        defined_at("web", 1797900000 + 60);
+        cJSON *changed = query("web");
+        SHOWS(changed, "lastResult.message", earlier[index].message);
+        cJSON_Delete(changed);
+    }
+    outcome("web", cases[sizeof(cases) / sizeof(*cases) - 1].outcome);
     cJSON *value = query("web");
     SHOWS(value, "lastResult.refusal.reasons", "[\"memory\"]");
     SHOWS(value, "lastResult.exitCode", "null");
@@ -745,6 +777,27 @@ static void reading_wakes_nothing_and_changes_nothing(void)
     close(peer);
 }
 
+/* The program of a service prints what it likes, also when it ends for it. */
+static void logs_have_no_value_of_a_secret(void)
+{
+    char *text = NULL;
+    make_service("web", "secretEnv:\n  - \"API_KEY\"\n");
+    REQUIRE(mkdir(at(".hamn/web/logs"), 0700) == 0);
+    write_file(".hamn/web/logs/service.previous.log",
+               "no key " SECRET_VALUE "\nno key canary-of-", 0600);
+    write_file(".hamn/web/logs/service.log", "a-stored-secret, API_KEY\n",
+               0600);
+    REQUIRE(hamn_control_logs("web", 9, &text) == 0 &&
+            strcmp(text, "{\"lines\":[\"no key [redacted]\","
+                   "\"no key [redacted], API_KEY\"],\"truncated\":false,"
+                   "\"profile\":\"web\"}") == 0);
+    hamn_control_free(text);
+    make_service("web", "");
+    REQUIRE(unlink(at(".hamn/web/logs/service.previous.log")) == 0 &&
+            unlink(at(".hamn/web/logs/service.log")) == 0 &&
+            rmdir(at(".hamn/web/logs")) == 0);
+}
+
 static void logs_are_of_services_only(void)
 {
     char *text = NULL;
@@ -791,6 +844,7 @@ int main(void)
         a_result_is_told_in_a_sentence();
         an_unfinished_replacement_is_told();
         reading_wakes_nothing_and_changes_nothing();
+        logs_have_no_value_of_a_secret();
         logs_are_of_services_only();
         exit(0);
     }

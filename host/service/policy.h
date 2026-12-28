@@ -18,6 +18,7 @@ typedef int32_t hamn_policy_status;
 #define HAMN_POLICY_INVALID 1      /* reason, if there is one, names the rule */
 #define HAMN_POLICY_NO_MEMORY 2    /* says nothing about the input */
 #define HAMN_POLICY_NOT_STORABLE 3 /* text too long or not UTF-8 */
+#define HAMN_POLICY_DOCKER_VM 4    /* kind: Profile, which is no service */
 #define HAMN_POLICY_REASON_CAP 2048
 #define HAMN_POLICY_TEXT_CAP 65536 /* bytes of a definition, both forms */
 

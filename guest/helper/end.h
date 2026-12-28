@@ -14,8 +14,8 @@ enum end_status {
 /*
  * Writes "hamn-helper: WHAT" and, unless ERROR is 0, its text as one line to
  * standard error, and ends the process without running anything else. WHAT never
- * holds bytes that came from the host or a connection. With a nonblocking
- * standard error the line is lost rather than waited for.
+ * holds bytes that came from the host or a connection. The line is lost rather
+ * than waited for when standard error has no room.
  */
 _Noreturn void end(enum end_status status, const char *what, int error);
 

@@ -515,7 +515,7 @@ fn an_unreadable_profile_recovers_only_after_its_configuration_is_restored() {
     // A permission failure is a different read failure, not corruption.
     // Root bypasses mode bits; refuse to call that case a pass under root.
     assert_ne!(unsafe { libc::geteuid() }, 0, "permission regression requires an unprivileged user");
-    fs::set_permissions(&config, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         home.refused("repair", &text, &["--yes"], "operationFailed", "cannot read the configuration");
         home.refused("repair", &text, &["--dry-run"], "operationFailed", "cannot read the configuration");

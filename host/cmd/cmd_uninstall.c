@@ -467,13 +467,17 @@ int hamn_control_uninstall(int confirmed)
     /* First: a service whose files are gone would be woken all the same. */
     struct service_list ended;
     int rc = service_control_end_all(&ended);
-    if (rc != 0)
+    if (rc != 0) {
+        /* logerr writes to where log_last_error() is. */
+        char reason[2048];
+        snprintf(reason, sizeof(reason), "%s", log_last_error());
         logerr("cannot safely stop every service; nothing was removed: %s",
-               log_last_error());
-    else if (plan.runtime_exists &&
+               reason);
+    } else if (plan.runtime_exists &&
              (stop_all_profiles(plan.runtime_root, &ended) != 0 ||
-              remove_runtime(plan.runtime_root, &ended) != 0))
+              remove_runtime(plan.runtime_root, &ended) != 0)) {
         rc = 1;
+    }
     service_list_free(&ended);
     if (rc != 0)
         return rc;

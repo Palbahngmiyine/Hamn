@@ -59,7 +59,18 @@ pub fn support(platform: Platform, operation: &str) -> Support {
     }
     let allowed = match platform {
         Platform::MacVm => return Support::Supported,
-        Platform::LinuxHost => matches!(operation, "vm list"),
+        Platform::LinuxHost => matches!(
+            operation,
+            "vm apply"
+                | "vm start"
+                | "vm stop"
+                | "vm status"
+                | "vm list"
+                | "vm logs"
+                | "vm delete"
+                | "vm reset"
+                | "vm schema"
+        ),
         Platform::Wsl => matches!(operation, "vm list" | "vm status" | "vm start" | "vm stop"),
     };
     if allowed {
@@ -126,9 +137,15 @@ mod tests {
     }
 
     #[test]
-    fn linux_host_supports_only_vm_list() {
-        assert_eq!(support(Platform::LinuxHost, "vm list"), Support::Supported);
-        for operation in operations().filter(|op| vm_or_system(op) && *op != "vm list") {
+    fn linux_host_supports_what_a_service_needs() {
+        let allowed = [
+            "vm apply", "vm start", "vm stop", "vm status", "vm list", "vm logs", "vm delete", "vm reset", "vm schema",
+        ];
+        for operation in allowed {
+            assert!(operations().any(|name| name == operation), "{operation} must be in OPERATIONS");
+            assert_eq!(support(Platform::LinuxHost, operation), Support::Supported, "{operation}");
+        }
+        for operation in operations().filter(|op| vm_or_system(op) && !allowed.contains(op)) {
             assert!(
                 matches!(support(Platform::LinuxHost, operation), Support::Unsupported { .. }),
                 "{operation}"
@@ -165,10 +182,10 @@ mod tests {
 
     #[test]
     fn unsupported_failure_names_platform_and_operation() {
-        let failure = unsupported(Platform::LinuxHost, "vm start", "a reason");
+        let failure = unsupported(Platform::LinuxHost, "vm env", "a reason");
         assert_eq!(failure.code, "unsupportedOnPlatform");
         assert!(failure.message.contains("linux-host"), "{}", failure.message);
-        assert!(failure.message.contains("vm start"), "{}", failure.message);
+        assert!(failure.message.contains("vm env"), "{}", failure.message);
     }
 
     #[cfg(target_os = "macos")]

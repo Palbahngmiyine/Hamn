@@ -63,15 +63,20 @@ int installation_invocation(char output[PATH_MAX])
             size_t length = separator ? (size_t)(separator - cursor) :
                 strlen(cursor);
             char directory[PATH_MAX];
-            if (length == 0) {
+            size_t used = 0;
+            /* An empty entry is the working directory, and one that is not
+             * absolute begins there. */
+            if (cursor[0] != '/') {
                 if (!getcwd(directory, sizeof(directory)))
                     return -1;
-            } else if (length < sizeof(directory)) {
-                memcpy(directory, cursor, length);
-                directory[length] = '\0';
-            } else {
-                return -1;
+                used = strlen(directory);
+                if (length > 0 && used + 1 < sizeof(directory))
+                    directory[used++] = '/';
             }
+            if (length >= sizeof(directory) - used)
+                return -1;
+            memcpy(directory + used, cursor, length);
+            directory[used + length] = '\0';
             if (join(output, directory, input) == 0 &&
                 access(output, X_OK) == 0)
                 break;

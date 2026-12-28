@@ -94,15 +94,17 @@ struct console_relay {
     int log_fd;
     const char *log_name;
     int log_failed;
+    struct console_filter filter;
     struct console_scan scan;
     console_panic_fn on_panic;
     console_closed_fn on_closed;
     void *context;
 };
 
-static void relay_write_log(struct console_relay *relay,
-                            const unsigned char *bytes, size_t length)
+static void relay_write_log(void *context, const void *from, size_t length)
 {
+    struct console_relay *relay = context;
+    const unsigned char *bytes = from;
     while (length > 0) {
         ssize_t written = write(relay->log_fd, bytes, length);
         if (written > 0) {
@@ -125,7 +127,11 @@ static void relay_write_log(struct console_relay *relay,
 static void relay_bytes(void *context, const void *bytes, size_t length)
 {
     struct console_relay *relay = context;
-    relay_write_log(relay, bytes, length);
+    if (relay->filter.next)
+        relay->filter.next(relay->filter.self, bytes, length, relay_write_log,
+                           relay);
+    else
+        relay_write_log(relay, bytes, length);
     enum console_panic_stage before = relay->scan.stage;
     enum console_panic_stage after =
         console_scan_feed(&relay->scan, bytes, length);
@@ -139,6 +145,10 @@ static void relay_bytes(void *context, const void *bytes, size_t length)
 static void relay_ended(void *context)
 {
     struct console_relay *relay = context;
+    if (relay->filter.next) {
+        relay->filter.end(relay->filter.self, relay_write_log, relay);
+        relay->filter.free(relay->filter.self);
+    }
     close(relay->log_fd);
     if (relay->on_closed)
         relay->on_closed(relay->context);
@@ -146,6 +156,7 @@ static void relay_ended(void *context)
 }
 
 int console_relay_start(int read_fd, int log_fd, const char *log_name,
+                        const struct console_filter *filter,
                         console_panic_fn on_panic,
                         console_closed_fn on_closed, void *context)
 {
@@ -157,10 +168,14 @@ int console_relay_start(int read_fd, int log_fd, const char *log_name,
             close(read_fd);
         if (log_fd >= 0)
             close(log_fd);
+        if (filter && filter->next)
+            filter->free(filter->self);
         return -1;
     }
     relay->log_fd = log_fd;
     relay->log_name = log_name;
+    if (filter)
+        relay->filter = *filter;
     relay->on_panic = on_panic;
     relay->on_closed = on_closed;
     relay->context = context;
@@ -170,6 +185,8 @@ int console_relay_start(int read_fd, int log_fd, const char *log_name,
                              .bytes = relay_bytes, .ended = relay_ended,
                              .context = relay }) != 0) {
         close(log_fd);
+        if (relay->filter.next)
+            relay->filter.free(relay->filter.self);
         free(relay);
         return -1;
     }

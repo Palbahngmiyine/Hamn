@@ -36,14 +36,24 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/state.h"
+#include "service/control.h"
 #include "service/image.h"
+#include "service/prepare.h"
 #include "util/fs.h"
 #include "util/proc.h"
+
+/* Before the nth call of the named system call from the module this process
+ * stands still until FAKE_VM/go is there. FAKE_VM/stands says that it does. */
+struct place { const char *call; int nth; };
+static struct place stand_at;
+static void stand(void);
 
 /* The nth call of the named system call from the module fails with error. */
 static struct fault { const char *name; int nth, error, fired; } fault;
 static int step_fails(const char *name)
 {
+    if (stand_at.nth && strcmp(stand_at.call, name) == 0 && --stand_at.nth == 0)
+        stand();
     if (!fault.name || strcmp(fault.name, name) != 0 || --fault.nth != 0)
         return 0;
     fault.fired = 1;
@@ -88,6 +98,7 @@ static int fake_fstatfs(int fd, struct statfs *volume)
 #define openat(...) (step_fails("openat") ? -1 : openat(__VA_ARGS__))
 #define renameatx_np(a, b, c, d, f) \
     (step_fails("renameatx_np") ? -1 : renameatx_np(a, b, c, d, f))
+#define flock(fd, how) (step_fails("flock") ? -1 : flock(fd, how))
 #define fclonefileat(s, d, n, f) \
     (step_fails("fclonefileat") ? -1 : no_clone ? (errno = EXDEV, -1) :       \
      fclonefileat(s, d, n, f))
@@ -103,6 +114,7 @@ static int fake_fstatfs(int fd, struct statfs *volume)
 #undef fstatfs
 #undef openat
 #undef renameatx_np
+#undef flock
 #undef fclonefileat
 #undef logmsg
 
@@ -174,11 +186,11 @@ static int play_ssh(int argc, char **argv)
     if (count < 4 || strcmp(words[0], "sudo") || strcmp(words[1], "/bin/bash") ||
         strcmp(words[2], "-c"))
         return 98;
-    int convert = count == 11, inspect = count == 7;
+    int convert = count == 13, inspect = count == 7;
     if (!convert && !inspect && count != 6)
         return 98;
     if (convert)
-        snprintf(line, sizeof(line), "convert [%s] %s\n", words[8], words[9]);
+        snprintf(line, sizeof(line), "convert [%s] %s\n", words[9], words[10]);
     else if (inspect)
         snprintf(line, sizeof(line), "inspect %s\n", words[6]);
     else
@@ -197,8 +209,14 @@ static int play_ssh(int argc, char **argv)
             return 93;
         close(token);
     }
+    if (convert) {
+        vm_path(path, "before");
+        FILE *before = fopen(path, "w");
+        if (!before || fputs(words[6], before) < 0 || fclose(before) != 0)
+            return 92;
+    }
     /* bash must be able to read each script. */
-    for (int i = 3; i < (convert ? 8 : 4); i += 4) {
+    for (int i = 3; i < (convert ? 9 : 4); i += 5) {
         pid_t child = fork();
         if (child == 0) {
             execl("/bin/bash", "bash", "-n", "-c", words[i], (char *)NULL);
@@ -227,7 +245,10 @@ static int play_ssh(int argc, char **argv)
             fputs(line, stderr);
         fclose(file);
     }
-    vm_path(path, "stream");
+    /* What docker says about an image, when it is not the stream. */
+    vm_path(path, "answer");
+    if (!inspect || access(path, F_OK) != 0)
+        vm_path(path, "stream");
     int stream = open(path, O_RDONLY);
     ssize_t n;
     /* In pieces of changing size, so that no boundary is a favourite. */
@@ -288,8 +309,16 @@ static int play_guest_tool(const char *tool, int argc, char **argv)
         close(open(path, O_WRONLY | O_CREAT, 0600));
         guest_wait_gone("gate");
     }
-    if (strcmp(tool, "docker") == 0)
-        return 0; /* there is no container */
+    if (strcmp(tool, "docker") == 0) {
+        /* `containers`, if there is one, is what `docker ps` prints. */
+        if (strcmp(argv[1], "rm") == 0)
+            guest_log("rm ", argv[argc - 1]);
+        guest_path(path, "containers");
+        int list = strcmp(argv[1], "ps") == 0 ? open(path, O_RDONLY) : -1;
+        char text[1024];
+        ssize_t length = list < 0 ? 0 : read(list, text, sizeof(text));
+        return length < 0 || write(1, text, (size_t)length) != length;
+    }
     if (strcmp(tool, "flock") == 0) {
         /* --timeout 0.1 9 */
         for (int i = 0; i < 20; i++) {
@@ -365,11 +394,11 @@ static void vm_script(const void *stream, size_t size, const char *reason,
     vm_drop("log");
 }
 
-static const char *vm_log(void)
+static const char *vm_read(const char *name)
 {
     static char text[4096];
     char path[PATH_MAX];
-    vm_path(path, "log");
+    vm_path(path, name);
     int fd = open(path, O_RDONLY);
     ssize_t n = fd < 0 ? 0 : read(fd, text, sizeof(text) - 1);
     if (fd >= 0)
@@ -377,6 +406,11 @@ static const char *vm_log(void)
     REQUIRE(n >= 0);
     text[n] = '\0';
     return text;
+}
+
+static const char *vm_log(void)
+{
+    return vm_read("log");
 }
 
 /* ---- Disks and their streams ---- */
@@ -625,6 +659,11 @@ static void test_conversion(void)
     REQUIRE(file_is_disk(bundle(ID_A, 1, "disk.raw")));
     REQUIRE(service_image_root_copy(web, "../docker/config.yaml", soon(), name,
                                     error, sizeof(error)) == SERVICE_IMAGE_FAILED);
+    int disks = count_entries(web, "root-");
+    REQUIRE(service_image_root_copy(web, other, service_image_deadline(0), name,
+                                    error, sizeof(error)) ==
+            SERVICE_IMAGE_TIMEOUT);
+    REQUIRE(!name[0] && count_entries(web, "root-") == disks);
     REQUIRE(strcmp(vm_log(), "") == 0);
 
     /* One changed bit is found; the image is then converted again. */
@@ -696,6 +735,28 @@ static void test_damaged_metadata(void)
         service_image_free(&image);
     }
     current = "";
+    clear_cache();
+}
+
+/* A damaged user in the metadata would run the service as another one. The
+ * digest of the disk does not show it, but what Docker says does. */
+static void test_metadata_of_another_user(void)
+{
+    char path[PATH_MAX], text[4096] = "";
+    struct service_image image;
+    vm_script(stream, stream_size, "", 0, 0);
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK);
+    snprintf(path, sizeof(path), "%s", bundle(ID_A, 1, "image.json"));
+    REQUIRE(chmod(path, 0600) == 0);
+    int fd = open(path, O_RDWR);
+    REQUIRE(fd >= 0 && read(fd, text, sizeof(text) - 1) > 0);
+    char *user = strstr(text, "app:app");
+    REQUIRE(user && pwrite(fd, "0000000", 7, user - text) == 7 &&
+            close(fd) == 0);
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK);
+    REQUIRE(service_image_load(ID_A, 1, &image, error, sizeof(error)) ==
+            SERVICE_IMAGE_OK && strcmp(image.user, "app:app") == 0);
+    service_image_free(&image);
     clear_cache();
 }
 
@@ -884,6 +945,14 @@ static void test_interruptions(void)
     vm_script(stream, stream_size, "", 0, 0);
     struct service_image other = fixture;
     memcpy(other.id, ID_B, sizeof(other.id));
+    /* The VM is told which conversion nothing has ended, once. */
+    char killed[17];
+    snprintf(killed, sizeof(killed), "%s", vm_read("token"));
+    REQUIRE(convert(&other) == SERVICE_IMAGE_OK);
+    REQUIRE(killed[0] && strcmp(vm_read("before"), killed) == 0);
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK &&
+            strcmp(vm_read("before"), "") == 0);
+    clear_cache();
     REQUIRE(convert(&other) == SERVICE_IMAGE_OK);
     REQUIRE(count_entries(cache, "service-root-") == 1);
     REQUIRE(file_is_disk(bundle(ID_B, 1, "disk.raw")));
@@ -964,8 +1033,10 @@ static char *guest_script(const char *script)
     return text;
 }
 
-/* Runs script_clean, or with work script_start, for a token. */
-static pid_t guest_start(const char *token, const char *work, const char *gate)
+/* Runs script_clean, or with work script_start, for a token; before is that of
+ * a conversion whose hamn was killed. */
+static pid_t guest_start_after(const char *before, const char *token,
+                               const char *work, const char *gate)
 {
     char *script = guest_script(work ? script_start : script_clean);
     pid_t child = fork();
@@ -974,11 +1045,16 @@ static pid_t guest_start(const char *token, const char *work, const char *gate)
         if (gate)
             setenv("GATE", gate, 1);
         execl("/bin/bash", "bash", "-c", script, "hamn", token,
-              work ? "60" : NULL, "exit", work, (char *)NULL);
+              work ? before : NULL, "60", "exit", work, (char *)NULL);
         _exit(127);
     }
     free(script);
     return child;
+}
+
+static pid_t guest_start(const char *token, const char *work, const char *gate)
+{
+    return guest_start_after("", token, work, gate);
 }
 
 static int guest_has(const char *name)
@@ -1072,9 +1148,58 @@ static void test_scripts(void)
     REQUIRE(guest_logged("run work-c\n") == 1);
     REQUIRE(exit_of(guest_start("c", NULL, NULL)) == 0 && !guest_has("unit"));
     REQUIRE(exit_of(last) == 143);
+    /* Nor does one of a killed hamn that comes late end the next one. */
+    current = "late, of a killed hamn";
+    next = guest_start_after("d", "e", "work-e", NULL);
+    guest_wait_for("unit");
+    guest_file("log", 0);
+    REQUIRE(exit_of(guest_start("d", "work-d", NULL)) != 0);
+    REQUIRE(!guest_logged("stop\n") && !guest_logged("run "));
+    REQUIRE(guest_has("unit") && !guest_has("marks/d"));
+    REQUIRE(exit_of(guest_start("e", NULL, NULL)) == 0 && !guest_has("unit"));
+    REQUIRE(exit_of(next) == 143);
+    /* Nor does the cleanup of one. */
+    current = "late cleanup, of a killed hamn";
+    next = guest_start_after("f", "g", "work-g", NULL);
+    guest_wait_for("unit");
+    guest_file("log", 0);
+    REQUIRE(exit_of(guest_start("f", NULL, NULL)) == 0);
+    REQUIRE(!guest_logged("stop\n") && guest_has("unit"));
+    REQUIRE(exit_of(guest_start("g", NULL, NULL)) == 0 && !guest_has("unit"));
+    REQUIRE(exit_of(next) == 143);
     guest_path(path, "work");
     REQUIRE(!exists(path));
     current = "";
+}
+
+/* A cleanup removes the container of a conversion, and none of the user, also
+ * when it has the label. */
+static void test_containers_of_the_user(void)
+{
+#define LEFT "1ef7000000000000000000000000000000000000000000000000000000000000"
+    static const char containers[] =
+        "user-1 db dev\n"
+        "user-2 db \n"
+        "user-3 db 0123456789abcdef\n"
+        "user-4 hamn-service-image- \n"
+        "user-5 hamn-service-image-0123456789abcdee 0123456789abcdef\n"
+        "user-6 hamn-service-image-x x\n"
+        LEFT " hamn-service-image-0123456789abcdef 0123456789abcdef\n"
+        /* One label with a line of its own that names a container. */
+        "user-7 cache x\n"
+        "db hamn-service-image-0123456789abcdef 0123456789abcdef\n"
+        "user-8 db,web/db 0123456789abcdef";
+    char path[PATH_MAX];
+    guest_path(path, "containers");
+    int fd = open(path, O_WRONLY | O_CREAT, 0600);
+    REQUIRE(fd >= 0 && write(fd, containers, sizeof(containers) - 1) > 0 &&
+            close(fd) == 0);
+    guest_file("log", 0);
+    REQUIRE(exit_of(guest_start("a", NULL, NULL)) == 0);
+    REQUIRE(guest_logged("rm " LEFT "\n") == 1 && guest_logged("rm ") == 1);
+#undef LEFT
+    guest_file("containers", 0);
+    guest_file("marks/a", 0);
 }
 
 /* Hamn leaves 1 GiB free on the Mac: less at any of its checks ends the work
@@ -1378,6 +1503,135 @@ static void test_sweep(void)
     REQUIRE(unlink(bundle(ID_A, 1, "")) == 0);
 }
 
+/* ---- A registration beside the cleaning ---- */
+
+static void stand(void)
+{
+    vm_put("stands", "", 0);
+    wait_for("go");
+}
+
+/* A command of the service name in a process of its own, which stands still at
+ * the given place unless its nth is 0. What it says goes to
+ * FAKE_VM/said-<name>. */
+static pid_t begin(int (*command)(const char *name), const char *name,
+                   struct place where)
+{
+    char path[PATH_MAX], file[32];
+    snprintf(file, sizeof(file), "said-%s", name);
+    vm_put(file, "", 0);
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        vm_path(path, file);
+        int log = open(path, O_WRONLY | O_APPEND);
+        REQUIRE(log >= 0 && dup2(log, STDOUT_FILENO) >= 0 &&
+                dup2(log, STDERR_FILENO) >= 0);
+        stand_at = where;
+        int rc = command(name);
+        /* Not the way through atexit, which is for the main process. */
+        _exit(rc);
+    }
+    return child;
+}
+
+/* Until the command of the service waits for the one that stands still. */
+static void wait_for_waiting(const char *name)
+{
+    char path[PATH_MAX], file[32], text[4096];
+    snprintf(file, sizeof(file), "said-%s", name);
+    vm_path(path, file);
+    uint64_t deadline = soon();
+    for (;;) {
+        int fd = open(path, O_RDONLY);
+        ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
+        REQUIRE(n >= 0 && close(fd) == 0);
+        text[n] = '\0';
+        if (strstr(text, "waiting for another change of a service to finish"))
+            return;
+        REQUIRE(service_image_deadline(0) < deadline);
+        nanosleep(&(struct timespec){ .tv_nsec = 5000000 }, NULL);
+    }
+}
+
+/* The image that the next registration is for. */
+static const char *wanted_id;
+
+static int run_register(const char *name)
+{
+    char path[PATH_MAX], text[512], *result = NULL;
+    snprintf(path, sizeof(path), "%s/%s.yaml", root, name);
+    int length = snprintf(text, sizeof(text), "apiVersion: hamn/v1\n"
+        "kind: Service\nmetadata: {name: %s}\nspec:\n"
+        "  image: {profile: docker, reference: nginx}\n  port: 80\n"
+        "  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n", name);
+    if (fs_write_file_atomic(path, text, (size_t)length, 0600) != 0)
+        return 99;
+    return service_register(&(struct service_apply_request){
+        .profile = name, .path = path, .image_id = wanted_id }, &result);
+}
+
+/* A converted image is in use before a definition names it: from the moment a
+ * registration has found or made it. The cleaning at the end of another
+ * command must not come between. */
+static void test_registration_beside_cleaning(void)
+{
+    static const char answer[] = "{\"id\":\"" ID_A "\",\"os\":\"linux\","
+        "\"architecture\":\"arm64\",\"config\":{\"Entrypoint\":[\"/bin/run\"],"
+        "\"User\":\"app:app\"}}\n";
+    static const struct place nowhere;
+    char config[PATH_MAX];
+    struct service_image other = fixture;
+    memcpy(other.id, ID_B, sizeof(other.id));
+    snprintf(config, sizeof(config), "%s/config.yaml", web);
+    vm_script(stream, stream_size, "", 0, 0);
+    REQUIRE(convert(&other) == SERVICE_IMAGE_OK);
+    wanted_id = ID_B;
+    REQUIRE(exit_of(begin(run_register, "api", nowhere)) == 0);
+    /* Not before: that registration has cleaned as well. */
+    REQUIRE(convert(&fixture) == SERVICE_IMAGE_OK);
+    /* From here on nobody needs the Docker VM. */
+    vm_drop("log");
+
+    /* web has found its image and is about to make its root disk from it. It
+     * holds no lock of the converted images then, and no definition names the
+     * image, so the deletion of api would remove it. */
+    wanted_id = ID_A;
+    pid_t registration = begin(run_register, "web",
+                               (struct place){ "flock", 2 });
+    wait_for("stands");
+    REQUIRE(!exists(config) && count_entries(web, "root-") == 0);
+    pid_t deletion = begin(service_control_delete, "api", nowhere);
+    wait_for_waiting("api");
+    REQUIRE(exists(bundle(ID_A, 1, "")) && exists(bundle(ID_B, 1, "")));
+    vm_put("go", "", 0);
+    REQUIRE(exit_of(registration) == 0 && exit_of(deletion) == 0);
+    /* It has cleaned, but only what was api's. */
+    REQUIRE(!exists(bundle(ID_B, 1, "")) && loads());
+    REQUIRE(exists(config) && count_entries(web, "root-") == 1);
+    REQUIRE(strcmp(vm_log(), "") == 0);
+
+    /* The other way round: the cleaning has found that nobody uses the image,
+     * and api asks for it. It gets a whole one, converted once more. */
+    vm_drop("stands");
+    vm_drop("go");
+    vm_put("answer", answer, strlen(answer));
+    deletion = begin(service_control_delete, "web",
+                     (struct place){ "unlinkat", 1 });
+    wait_for("stands");
+    registration = begin(run_register, "api", nowhere);
+    wait_for_waiting("api");
+    REQUIRE(strcmp(vm_log(), "") == 0);
+    vm_put("go", "", 0);
+    REQUIRE(exit_of(deletion) == 0 && exit_of(registration) == 0);
+    REQUIRE(strcmp(vm_log(), "inspect " ID_A "\nconvert [" ID_A "] 1\n") == 0);
+    REQUIRE(loads() && file_is_disk(bundle(ID_A, 1, "disk.raw")));
+    vm_drop("answer");
+    vm_drop("stands");
+    vm_drop("go");
+    clear_cache();
+}
+
 static enum service_image_status resolve(const char *reference,
                                          struct service_image *image)
 {
@@ -1503,6 +1757,9 @@ int main(int argc, char **argv)
     name = name ? name + 1 : argv[0];
     if (strcmp(name, "ssh") == 0)
         return play_ssh(argc, argv);
+    /* launchd has none of these services. */
+    if (strcmp(name, "launchctl") == 0)
+        return argc > 1 && strcmp(argv[1], "print") == 0 ? 113 : 99;
     for (size_t i = 0; i < sizeof(guest_tools) / sizeof(guest_tools[0]); i++)
         if (strcmp(name, guest_tools[i]) == 0)
             return play_guest_tool(name, argc, argv);
@@ -1524,6 +1781,8 @@ int main(int argc, char **argv)
     snprintf(search, sizeof(search), "%s:/usr/bin:/bin", path);
     snprintf(path, sizeof(path), "%s/bin/ssh", root);
     REQUIRE(symlink(self, path) == 0 && setenv("PATH", search, 1) == 0);
+    snprintf(path, sizeof(path), "%s/bin/launchctl", root);
+    REQUIRE(symlink(self, path) == 0);
     REQUIRE(setenv("HOME", root, 1) == 0);
     snprintf(path, sizeof(path), "%s/guest", root);
     REQUIRE(setenv("GUEST", path, 1) == 0);
@@ -1545,16 +1804,19 @@ int main(int argc, char **argv)
     make_disk();
     test_conversion();
     test_damaged_metadata();
+    test_metadata_of_another_user();
     test_streams();
     test_interruptions();
     test_two_conversions_at_once();
     test_full_volume();
     test_scripts();
+    test_containers_of_the_user();
     test_failed_repairs();
     test_faults(0);
     test_faults(1);
     test_data_disk();
     test_sweep();
+    test_registration_beside_cleaning();
     test_resolve();
     puts("test_service_image: ok");
     return 0;

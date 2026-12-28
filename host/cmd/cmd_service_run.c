@@ -53,15 +53,35 @@ static uint64_t awake_ms(void)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
 }
 
+/* Something else has the name of the log, and launchd opened that: a link, or a
+ * file with another name, perhaps a disk. It loses the name and nothing else. */
+static void replace_log(const char *path)
+{
+    int fd = unlink(path) != 0 ? -1 :
+        open(path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0)
+        fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    dup2(fd, STDOUT_FILENO);
+    dup2(fd, STDERR_FILENO);
+    close(fd);
+}
+
 /* launchd opened the log for this process alone, but the user can run it by
  * hand, and then the output is something else. */
 static void cut_log(const struct service_job *job)
 {
-    struct stat log, output;
+    struct stat log, output, named;
     if (stat(job->log, &log) != 0 || fstat(STDOUT_FILENO, &output) != 0 ||
         log.st_dev != output.st_dev || log.st_ino != output.st_ino ||
         !S_ISREG(log.st_mode))
         return;
+    if (lstat(job->log, &named) != 0 || !S_ISREG(named.st_mode) ||
+        log.st_nlink != 1 || log.st_uid != geteuid()) {
+        replace_log(job->log);
+        return;
+    }
     /* Without O_APPEND the next line would leave a hole before it. */
     for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO; fd++)
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
@@ -135,6 +155,14 @@ static void end_registration(const struct service_job *job)
     vm_lifecycle_lock_release(&lock);
 }
 
+/* Not a link to one: that leads to the files of something else. */
+static int is_folder(const char *dir)
+{
+    struct stat status;
+    return lstat(dir, &status) == 0 && S_ISDIR(status.st_mode) &&
+           status.st_uid == geteuid();
+}
+
 static int is_deleted(const char *dir)
 {
     char path[PROFILE_PATH_CAP + sizeof("/deleted")];
@@ -199,6 +227,11 @@ static int read_service(const char *name, struct service_definition *definition,
         snprintf(definition->dir, sizeof(definition->dir), "%.*s/%s",
                  (int)(sizeof(definition->dir) - PROFILE_NAME_CAP - 2), root,
                  name);
+        if (!is_folder(definition->dir)) {
+            logmsg("service-run: cannot run %s: %s", name, reason);
+            linger_until(awake_ms() + SERVICE_RUN_LINGER_MS);
+            return 0;
+        }
     }
     return !is_deleted(definition->dir);
 }

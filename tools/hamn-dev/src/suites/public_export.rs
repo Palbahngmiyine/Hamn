@@ -16,6 +16,7 @@ pub fn main(filters: &[String]) -> ExitCode {
         "public source export is single-root and remote-free",
         vec![
             case("export_is_one_root_commit_of_the_committed_tree", export_is_one_root_commit_of_the_committed_tree),
+            case("nothing_works_in_the_export_after_it_is_made", nothing_works_in_the_export_after_it_is_made),
             case("existing_destination_is_never_reused", existing_destination_is_never_reused),
             case("destination_must_be_absolute_with_a_real_parent", destination_must_be_absolute_with_a_real_parent),
             case("tracked_desktop_assets_are_refused", tracked_desktop_assets_are_refused),
@@ -68,6 +69,24 @@ fn export_is_one_root_commit_of_the_committed_tree() {
     assert!(!output.join("untracked.txt").exists(), "the export included an untracked file");
     assert_eq!(fs::read_to_string(output.join("README")).unwrap(), "committed\n");
     assert_eq!(fs::metadata(&output).unwrap().permissions().mode() & 0o7777, 0o755);
+}
+
+/// `git commit` starts `git maintenance run --auto --detach`, whatever the
+/// size of the repository, and does not wait for it: it would still move
+/// objects into packs while the caller reads, moves or removes the export.
+fn nothing_works_in_the_export_after_it_is_made() {
+    let (repo, _) = source();
+    let output = repo.scratch("public-hamn");
+    let trace = repo.scratch("git-trace");
+    let environment = [("GIT_TRACE2_EVENT", &*text(&trace))];
+    hamn_dev(&["release", "export-public-source", &text(&output)], repo.root(), &environment).succeeded();
+    let trace = fs::read_to_string(&trace).unwrap();
+    assert!(trace.contains(r#""commit","-qm""#), "the trace has no commit: {trace}");
+    let maintenance: Vec<&str> = trace.lines().filter(|line| line.contains(r#""maintenance","run""#)).collect();
+    assert!(maintenance.is_empty(), "the export started maintenance: {maintenance:#?}");
+    // The setting is of that one call, not of the repository that is given away.
+    let config = fs::read_to_string(output.join(".git/config")).unwrap();
+    assert!(!config.contains("maintenance"), "{config}");
 }
 
 fn existing_destination_is_never_reused() {

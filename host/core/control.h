@@ -83,7 +83,9 @@ int hamn_control_access(const char *profile, const char *path, char **result);
 int hamn_control_is_service(const char *profile);
 /* vm logs: the last `lines` (1 to 10000) lines that a service printed, also
  * when it is stopped or asleep. 0 with *result owning {"profile", "lines",
- * "truncated"} (service/log_tail.h, which says what a line can hold);
+ * "truncated"} (service/log_tail.h, which says what a line can hold), without
+ * the values of secretEnv. They are in the definition, so nothing is shown when
+ * that cannot be read, and the reason names the folder of the log;
  * otherwise *result is NULL, log_last_error() says why, and the value is 2 for
  * invalid arguments and for a Docker profile, and 1 for any other failure.
  * Changes nothing, takes no lock and does not wake the service. */

@@ -159,8 +159,8 @@ enum service_relay_side {
  * slot; when the connection has ended it closes them, gives the slot back and
  * calls ended(context, end) once, on the relay's queue. Returns -1 with errno
  * (EINVAL, ENOTSOCK, ENOMEM, ...) when it cannot; then the caller keeps the
- * descriptors and the slot, and ended is not called. Except after EINVAL both
- * are non-blocking and close-on-exec afterwards.
+ * descriptors and the slot, and ended is not called. After an error each of the
+ * two may or may not have become non-blocking and close-on-exec.
  */
 int service_relay_open(struct service_relay *relay, int client, int server,
                        unsigned sides, struct service_relay_meter *meter,
