@@ -139,7 +139,8 @@ fn end_in_order(stream: &TcpStream) {
 }
 /// Windows reports a reset as the end of both directions and not as an error,
 /// and nothing at all while input waits; but there a reset drops that input, so
-/// that a look at it fails.
+/// that a look at it fails. A client on Windows that closes after its end sends
+/// no reset, whatever its linger: only what is written to it then fails.
 #[cfg(windows)]
 async fn reset_of(stream: &TcpStream) {
     while stream.peek(&mut [0]).await.is_ok() {
@@ -310,7 +311,8 @@ impl Writing {
             tokio::select! { () = arrives => {}, () = reset_of(stream.as_ref()) => {} }
         }
     }
-    /// Drops what was not sent; the peer sees an error, not an end.
+    /// Drops what was not sent; the peer sees an error, not an end. After `end`
+    /// Windows resets nothing: there the peer sees the error when it next sends.
     pub fn reset(mut self) {
         self.ended = false;
     }

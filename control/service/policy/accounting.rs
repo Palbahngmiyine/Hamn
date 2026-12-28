@@ -18,7 +18,8 @@ const MOST_MIB: u64 = 1 << 44;
 /// those that the user renamed count as well.
 #[derive(Clone, Copy, Debug)]
 pub struct Running<'a> {
-    /// Its ID, in full. [`measure`] counts one ID once.
+    /// Its ID, in full, and what tells two engines apart that have containers of
+    /// the same IDs. [`measure`] counts one ID once.
     pub id: &'a str,
     /// `Counted::service`.
     pub service: &'a str,

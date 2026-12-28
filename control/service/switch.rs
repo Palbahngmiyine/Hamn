@@ -404,7 +404,7 @@ async fn open_address(
 ) -> Result<()> {
     let service = Service { store: &context.store, name: &spec.name };
     // What another one has open stays then.
-    opener.can_open(&spec.name, spec.at_login)?;
+    opener.can_open(service, spec.at_login)?;
     for other in openers.of(service, &context.store) {
         if other.kind() != opener.kind() {
             other.close(service).await?;
@@ -745,7 +745,8 @@ async fn too_much_memory(
     spec: &Spec,
     targets: &[Target],
 ) -> Option<String> {
-    if targets.is_empty() {
+    // Only the run itself may start a distribution, after its look at the memory.
+    if targets.is_empty() || wake::distribution_is_off(context).await {
         return None;
     }
     let of = |name: &String| Some(context.store.service(name).ok()?.spec().ok()??.wanted.memory_mib);

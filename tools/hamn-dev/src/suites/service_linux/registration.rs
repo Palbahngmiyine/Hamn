@@ -7,6 +7,7 @@ use super::proxy::At;
 use super::{REPOSITORY, Scenario, When, scenario};
 use serde_json::{Value, json};
 use std::fs;
+use std::net::TcpStream;
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -271,6 +272,9 @@ fn two_homes(lab: &Lab) {
     let helpers = |home: &Home| home.engine.helper_tags(&home.hash().unwrap()).len();
     assert_eq!((helpers(one), helpers(two)), (1, 1));
     let first = one.hash().unwrap();
+    // While it is open, nothing but a command for `one` could end this run.
+    let held = TcpStream::connect(("127.0.0.1", two.port)).expect("the address is open");
+    let start = two.get("/").start();
     one.done("reset");
     one.done("start");
     let (container, volumes) = (two.container(), two.volumes());
@@ -278,9 +282,10 @@ fn two_homes(lab: &Lab) {
     one.done("delete --purge");
     assert_eq!((two.container(), two.volumes()), (container, volumes));
     assert_eq!((one.engine.helper_tags(&first).len(), helpers(two)), (0, 1));
-    assert_eq!((two.get("/").start(), two.get("/stored")), (1, text("two")));
+    assert_eq!((two.get("/").start(), two.get("/stored")), (start, text("two")));
+    drop(held);
     two.sleep_now();
-    assert_eq!(two.get("/").start(), 2);
+    assert_eq!(two.get("/").start(), start + 1);
     assert_eq!(two.engine.tags(&two.hash().unwrap()).len(), 1);
 }
 

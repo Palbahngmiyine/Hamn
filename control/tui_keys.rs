@@ -307,7 +307,7 @@ pub fn hints(state: &State) -> Vec<Hint> {
                 // The one key that helps comes first, so it fits a narrow terminal.
                 hints.insert(0, ("v", "VM: reset disk"));
             } else if CURRENT == Platform::Wsl {
-                hints.push(("v", "WSL distributions"));
+                hints.push(("v", "services, WSL"));
             } else if CURRENT == Platform::LinuxHost {
                 hints.push(("v", "services"));
             } else if state.hamn_environment() {
@@ -440,7 +440,7 @@ fn section_lines(section: &Section, workspace: Workspace) -> Vec<Line<'static>> 
         let label = match (CURRENT, key) {
             (Platform::Wsl, "Ctrl+Z") => continue,
             (Platform::LinuxHost, "v") => "services: s starts; t stops; l logs; x new container; X purges",
-            (Platform::Wsl, "v") => "WSL distributions: s starts, t stops a WSL 2 distribution",
+            (Platform::Wsl, "v") => "services and WSL 2 distributions: s starts; t stops. services: l logs; x new container; X purges",
             (Platform::Wsl, "e") => "WSL distribution, Docker context or kube context",
             (Platform::LinuxHost, "e") => "Docker context or kube context",
             (Platform::LinuxHost | Platform::Wsl, "s") => "shell",

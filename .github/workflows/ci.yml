@@ -204,20 +204,34 @@ jobs:
         run: cargo build --locked -p hamn
       # The Windows-only test matches the first two filters. Require one test
       # unique to each filter too, so none can hide the loss of another. That
-      # of the policy compares its answers with those of macOS. No service runs
-      # on Windows yet, so of the others only that of the modes counts.
-      - name: Run the platform layer, service policy, private file and Windows tests
+      # of the policy compares its answers with those of macOS; that of the
+      # modes belongs to the services that only the other systems have. The
+      # names in the loop are what a service needs of Windows itself.
+      # A test runs a whole command in a thread with 2 MiB of stack, which a
+      # debug build for Windows exceeds; the program has 8 (build.rs).
+      - name: Run the platform layer, service, private file and Windows tests
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/platform-tests.log"
-          cargo test --locked -p hamn -- platform:: windows_ service::policy:: service::modes:: private_files:: 2>&1 | tr -d '\r' | tee "$log"
+          cargo test --locked -p hamn -- platform:: windows_ service:: private_files:: 2>&1 | tr -d '\r' | tee "$log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"
           grep -Fxq 'test platform::windows::tests::windows_ci_runs_windows_tests ... ok' "$log"
           grep -Fxq 'test platform::policy::tests::capabilities_reports_current_platform ... ok' "$log"
           grep -Fxq 'test service::policy::tests::the_reference_output_is_the_same ... ok' "$log"
           grep -Fxq 'test service::modes::tests::each_system_has_its_modes_with_their_arguments ... ok' "$log"
           grep -Fxq 'test private_files::tests::a_lock_excludes_another_process_until_that_ends ... ok' "$log"
+          for name in \
+            address::tests::windows_channel_serves_many_and_has_one_owner \
+            clock::tests::a_session_has_one_name \
+            listener::tests::windows_gives_the_address_to_nobody_else \
+            login::tests::windows_has_the_entry_and_loses_it \
+            resident::tests::process::wake_sleep_stop \
+            wsl::tests::windows_tells_its_memory_and_that_a_distribution_is_not_on; do
+            grep -Fxq "test service::$name ... ok" "$log"
+          done
           grep -Fxq 'test native::tests::windows_rust_spawn_adds_exe_only_to_a_name_without_an_extension ... ok' "$log"
 
   # Every local macOS gate runs exactly once across these shards (see

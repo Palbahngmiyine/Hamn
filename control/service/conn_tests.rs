@@ -30,6 +30,30 @@ async fn all(reading: &mut Reading) -> io::Result<Vec<u8>> {
 fn is_reset<T: std::fmt::Debug>(result: io::Result<T>) {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
 }
+/// Writes until the sockets hold no more. Windows takes a write of any size
+/// whole as long as less than its buffer waits, so that only a later one waits.
+async fn fill(writing: &mut Writing) {
+    let bytes = vec![1; 32 << 20];
+    let most = if cfg!(windows) { 8 } else { 1 };
+    for _ in 0..most {
+        match timeout(SOON, writing.write(&bytes)).await {
+            Ok(written) => written.unwrap(),
+            Err(_) => return,
+        }
+    }
+    panic!("nobody reads, and {most} times 32 MiB were taken");
+}
+/// Windows sends no reset for a socket that is closed after its end, also with a
+/// zero linger. Whoever writes to it is told.
+async fn fails_soon(what: &str, mut write: impl AsyncFnMut() -> io::Result<()>) {
+    let start = Instant::now();
+    let mut taken = 0;
+    while write().await.is_ok() {
+        taken += 1;
+        assert!(start.elapsed() < FIRST_BYTES, "{what}: {taken} writes were taken");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
 
 #[tokio::test]
 async fn each_direction_of_a_client_ends_by_itself() {
@@ -85,7 +109,11 @@ async fn a_client_is_reset_by_everything_but_an_end() {
     drop(reading);
     writing.reset();
     sleep(SOON).await;
-    assert!(client.write_all(b"x").await.is_err());
+    if cfg!(windows) {
+        fails_soon("a client after our end", async || client.write_all(b"x").await).await;
+    } else {
+        assert!(client.write_all(b"x").await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -96,14 +124,26 @@ async fn a_reset_of_the_client_is_seen_without_reading() {
     drop(client);
     timeout(FIRST_BYTES, conn.gone()).await.unwrap();
 
+    // What it has sent is not read yet.
     let (conn, mut client) = tcp().await;
     let (mut reading, _writing) = conn.split();
+    client.write_all(b"unread").await.unwrap();
+    assert!(timeout(SOON, reading.gone()).await.is_err(), "input is no reset");
+    client.set_zero_linger().unwrap();
+    drop(client);
+    timeout(FIRST_BYTES, reading.gone()).await.expect("a reset is seen while input waits");
+
+    let (conn, mut client) = tcp().await;
+    let (mut reading, mut writing) = conn.split();
     client.write_all(b"unread").await.unwrap();
     client.shutdown().await.unwrap();
     assert!(timeout(SOON, reading.gone()).await.is_err(), "an end is no reset");
     client.set_zero_linger().unwrap();
     drop(client);
-    timeout(FIRST_BYTES, reading.gone()).await.unwrap();
+    if cfg!(windows) {
+        fails_soon("we after the end of a client", async || writing.write(b"x").await).await;
+    }
+    timeout(FIRST_BYTES, reading.gone()).await.expect("a reset after an end is seen");
 }
 
 #[tokio::test]
@@ -111,9 +151,7 @@ async fn arrived_waits_for_the_peers_system() {
     let (conn, mut client) = tcp().await;
     let (_reading, mut writing) = conn.split();
     timeout(SOON, writing.arrived()).await.unwrap();
-    // More than both sockets hold.
-    let written = timeout(SOON, writing.write(&vec![1; 32 << 20])).await;
-    assert!(written.is_err());
+    fill(&mut writing).await;
     assert_eq!(timeout(SOON, writing.arrived()).await.is_err(), cfg!(unix));
     let mut buffer = vec![0; 1 << 20];
     while timeout(SOON, client.read(&mut buffer)).await.is_ok() {}
@@ -125,7 +163,7 @@ async fn arrived_waits_for_the_peers_system() {
 async fn nothing_arrives_at_a_client_that_has_reset() {
     let (conn, client) = tcp().await;
     let (mut reading, mut writing) = conn.split();
-    assert!(timeout(SOON, writing.write(&vec![1; 32 << 20])).await.is_err());
+    fill(&mut writing).await;
     client.set_zero_linger().unwrap();
     drop(client);
     timeout(FIRST_BYTES, reading.gone()).await.unwrap();

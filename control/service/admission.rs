@@ -21,6 +21,7 @@ use super::{
     spec::Spec,
     store::{Holdings, LockName, On, Place, Record, Service, Store},
     wake::not_valid,
+    wsl::Windows,
 };
 use crate::{
     model::{Failure, Result},
@@ -132,19 +133,50 @@ pub async fn look_before(
     limits: &policy::Limits,
 ) -> Result<Option<Verdict>> {
     let known = Known::read(service.store)?;
-    let id = described.id.as_str();
+    let which = &Which::new(&described.id, engine.place.as_ref());
     let mut there = known.services.iter().filter_map(|other| other.holdings.as_ref());
-    if !there.any(|there| there.engine_id == id && there.shared_kernel.as_ref() == Some(&known.boot)) {
+    if !there.any(|there| Which::of(there) == *which && there.shared_kernel.as_ref() == Some(&known.boot)) {
         return Ok(None);
     }
     let _one = one_at_a_time(service.store).await?;
     let (own, others) =
-        tokio::join!(running(engine, service.store, &known), ask(engines, service.store, &known, Some(id)));
+        tokio::join!(running(engine, service.store, &known), ask(engines, service.store, &known, Some(which)));
     let (own, _) = own.map_err(|fault| fault.failure("measure the memory of the running services"))?;
     let Some(available_bytes) = available() else { return Ok(None) };
     let total_bytes = described.total_memory_bytes;
-    let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running: &own };
+    let ground = Ground { which, boot_id: &known.boot, total_bytes, available_bytes, windows_bytes: None, running: &own };
     weigh(service, spec, limits, &known, &ground, &others).map(Some)
+}
+/// Whether Windows has the memory of `spec`, before a distribution is started for
+/// it or an image is made (requirement 15.12). Early, and only that: two
+/// services that wake at once can both pass, and `promise` sees both.
+/// `replaced_used_bytes`: what the running container uses that this start
+/// replaces, else `Some(0)`. Linux: always `Ok(Ok(()))`.
+pub fn first_look(
+    windows: &Windows,
+    service: Service<'_>,
+    spec: &Spec,
+    replaced_used_bytes: Option<u64>,
+) -> Result<std::result::Result<(), Value>> {
+    if service.store.system != System::Windows {
+        return Ok(Ok(()));
+    }
+    let pressure =
+        accounting::windows_first_look(windows.available_bytes(), replaced_used_bytes, spec.wanted.memory_mib);
+    let reason = match pressure {
+        Some(accounting::Pressure::Normal) => return Ok(Ok(())),
+        Some(accounting::Pressure::Critical) => "memoryPressure",
+        None => "measurementFailed",
+    };
+    let measured =
+        Measured { total_mib: None, running_mib: None, pressure, left_mib: None, windows_left_mib: None };
+    let known = Known::read(service.store)?;
+    let others = known.services.iter().filter(|other| other.name != service.name);
+    let on = others.filter_map(|other| Some((&other.name, other.on.as_ref().ok()?.as_ref()?)));
+    let rows: Vec<_> = on
+        .map(|(name, on)| Row { name: name.clone(), memory_mib: Some(on.memory_mib.into()), verified: false })
+        .collect();
+    Ok(Err(refusal(service.name, spec, &recorded(service)?.limits, &measured, vec![reason], &rows)))
 }
 async fn one_at_a_time(store: &Store) -> Result<Lock> {
     store.lock(LockName::Admission, Duration::from_secs(60), &CancellationToken::new()).await
@@ -161,9 +193,9 @@ async fn judge(
     limits: &policy::Limits,
 ) -> Result<Verdict> {
     let known = Known::read(service.store)?;
-    let id = site.described.id.as_str();
+    let which = &Which::new(&site.described.id, site.engine.place.as_ref());
     let (own, others) =
-        tokio::join!(running(&site.engine, service.store, &known), ask(engines, service.store, &known, Some(id)));
+        tokio::join!(running(&site.engine, service.store, &known), ask(engines, service.store, &known, Some(which)));
     let (own, _) = own.map_err(|fault| fault.failure("measure the memory of the running services"))?;
     // After what the services use: what one of them takes meanwhile is counted
     // twice then, and in the other order not at all.
@@ -173,10 +205,11 @@ async fn judge(
         probe::machine(&site.engine, service, &site.helper).await?.available_bytes
     };
     let ground = Ground {
-        id,
+        which,
         boot_id: &site.kernel.boot_id,
         total_bytes: site.described.total_memory_bytes,
         available_bytes,
+        windows_bytes: engines.windows.available_bytes(),
         running: &own,
     };
     weigh(service, spec, limits, &known, &ground, &others)
@@ -184,6 +217,30 @@ async fn judge(
 /// `MemAvailable` of this computer.
 fn available() -> Option<u64> {
     accounting::available_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// One engine. Its ID alone does not tell: an imported copy of a distribution has
+/// that of the first, and both can run, with containers of the same IDs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Which {
+    engine_id: String,
+    /// As WSL compares names. `None`: no distribution.
+    distribution: Option<String>,
+}
+impl Which {
+    fn new(engine_id: &str, place: Option<&Place>) -> Self {
+        let distribution = match place {
+            Some(Place::Wsl { distribution, .. }) => Some(distribution.to_ascii_lowercase()),
+            _ => None,
+        };
+        Self { engine_id: engine_id.to_owned(), distribution }
+    }
+    fn of(holdings: &Holdings) -> Self {
+        Self::new(&holdings.engine_id, Some(&holdings.place))
+    }
+    fn on(on: &On) -> Self {
+        Self::new(&on.engine_id, Some(&on.place))
+    }
 }
 
 /// What is recorded of the services of this home.
@@ -215,13 +272,13 @@ impl Known {
     fn on(&self) -> impl Iterator<Item = &On> {
         self.services.iter().filter_map(|service| service.on.as_ref().ok()?.as_ref())
     }
-    /// The recorded engines by their IDs, and the places that lead to each.
-    fn engines(&self) -> BTreeMap<&str, Vec<&Place>> {
+    /// The recorded engines, and the places that lead to each.
+    fn engines(&self) -> BTreeMap<Which, Vec<&Place>> {
         let mut engines = BTreeMap::<_, Vec<_>>::new();
         let holdings = self.services.iter().filter_map(|service| service.holdings.as_ref());
-        let holdings = holdings.map(|holdings| (holdings.engine_id.as_str(), &holdings.place));
-        for (id, place) in holdings.chain(self.on().map(|on| (on.engine_id.as_str(), &on.place))) {
-            let places = engines.entry(id).or_default();
+        let holdings = holdings.map(|holdings| (Which::of(holdings), &holdings.place));
+        for (which, place) in holdings.chain(self.on().map(|on| (Which::on(on), &on.place))) {
+            let places = engines.entry(which).or_default();
             if !places.contains(&place) {
                 places.push(place);
             }
@@ -231,18 +288,19 @@ impl Known {
     /// The kernel of another engine, as its services were switched on. A helper
     /// there could be left behind, where nothing looks for it. An engine of
     /// which this is not known shares the memory of `own`, which can only refuse.
-    fn kernel<'a>(&'a self, engine_id: &str, own: &'a str) -> &'a str {
+    fn kernel<'a>(&'a self, which: &Which, own: &'a str) -> &'a str {
         let mut holdings = self.services.iter().filter_map(|service| service.holdings.as_ref());
-        if holdings.any(|holdings| holdings.engine_id == engine_id && holdings.shared_kernel.is_some()) {
+        if holdings.any(|holdings| Which::of(holdings) == *which && holdings.shared_kernel.is_some()) {
             return &self.boot;
         }
-        let kernels = || self.on().filter(|on| on.engine_id == engine_id).map(|on| on.boot_id.as_str());
+        let kernels = || self.on().filter(|on| Which::on(on) == *which).map(|on| on.boot_id.as_str());
         kernels().find(|kernel| *kernel == own).or(kernels().next()).unwrap_or(own)
     }
 }
 
 /// A running service container, see `accounting::Running`.
 struct Runs {
+    /// With the name of the distribution before it: see `Which`.
     id: String,
     service: String,
     owned: bool,
@@ -264,6 +322,7 @@ impl Runs {
 /// all containers there that run for each of its services, but for those that
 /// look something up and end.
 async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<(Vec<Runs>, Names)> {
+    let within = Which::new("", engine.place.as_ref()).distribution.unwrap_or_default();
     let recorded = |id: &String| {
         let mut holdings = known.services.iter().filter_map(|service| service.holdings.as_ref());
         holdings.any(|holdings| holdings.containers.values().any(|made| made.id == *id))
@@ -272,6 +331,7 @@ async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<(Vec<R
     let counted = listed.iter().filter(|container| container.running).filter_map(|container| {
         Some((container, store.home.counted(&container.name, &container.labels, recorded(&container.id))?))
     });
+    let within = &within;
     let running = counted.map(|(container, what)| async move {
         let used_bytes = engine.used_bytes(&container.id).await?;
         // A service that went to sleep since the list has no memory to read,
@@ -280,7 +340,7 @@ async fn running(engine: &Engine, store: &Store, known: &Known) -> Answer<(Vec<R
             return Ok(None);
         }
         Ok(Some(Runs {
-            id: container.id.clone(),
+            id: format!("{within}/{}", container.id),
             service: what.service,
             owned: what.owned,
             limit_bytes: container.limits.memory.max(0) as u64,
@@ -309,16 +369,16 @@ enum Look {
     Off,
 }
 /// All recorded engines but `except`, side by side, within `OTHER`.
-async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&str>) -> BTreeMap<String, Look> {
-    let recorded = known.engines().into_iter().filter(|(id, _)| Some(*id) != except);
-    let looks = recorded.map(|(id, places)| async move {
+async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&Which>) -> BTreeMap<Which, Look> {
+    let recorded = known.engines().into_iter().filter(|(which, _)| Some(which) != except);
+    let looks = recorded.map(|(which, places)| async move {
         let look = async {
             let mut off = 0;
             for place in &places {
                 match engines.is_off(place).await {
                     Ok(true) => off += 1,
                     Ok(false) if engines.would_start(place).await.is_ok_and(|would| !would) => {
-                        if let Some(answer) = answer(engines, place, id, store, known).await {
+                        if let Some(answer) = answer(engines, place, &which.engine_id, store, known).await {
                             return answer;
                         }
                     }
@@ -328,9 +388,30 @@ async fn ask(engines: &Engines, store: &Store, known: &Known, except: Option<&st
             }
             if off == places.len() { Look::Off } else { Look::Silent }
         };
-        (id.to_owned(), tokio::time::timeout(OTHER, look).await.unwrap_or(Look::Silent))
+        let look = tokio::time::timeout(OTHER, look).await.unwrap_or(Look::Silent);
+        (which, look)
     });
     join_all(looks).await.into_iter().collect()
+}
+/// The recorded engines that are off, by all places that lead to them, of those
+/// that may run something. Asks none.
+async fn off(engines: &Engines, known: &Known) -> BTreeMap<Which, Look> {
+    let is_on = |which: &Which| {
+        let mut on = known.services.iter().filter(|service| !matches!(service.on, Ok(None)));
+        on.any(|service| service.holdings.as_ref().is_none_or(|holdings| Which::of(holdings) == *which))
+    };
+    let looks = known.engines().into_iter().filter(|(which, _)| is_on(which)).map(|(which, places)| async move {
+        let look = async {
+            for place in places {
+                if !matches!(engines.is_off(place).await, Ok(true)) {
+                    return None;
+                }
+            }
+            Some((which, Look::Off))
+        };
+        tokio::time::timeout(OTHER, look).await.ok().flatten()
+    });
+    join_all(looks).await.into_iter().flatten().collect()
 }
 async fn answer(engines: &Engines, place: &Place, id: &str, store: &Store, known: &Known) -> Option<Look> {
     let engine = engines.engine(place).ok()?;
@@ -341,10 +422,12 @@ async fn answer(engines: &Engines, place: &Place, id: &str, store: &Store, known
 
 /// The engine of the service that would start, and the kernel under it.
 struct Ground<'a> {
-    id: &'a str,
+    which: &'a Which,
     boot_id: &'a str,
     total_bytes: u64,
     available_bytes: u64,
+    /// The same of Windows, where services run on that.
+    windows_bytes: Option<u64>,
     running: &'a [Runs],
 }
 /// A member of `runningProfiles`: a service that is in the sum.
@@ -364,16 +447,16 @@ fn weigh(
     limits: &policy::Limits,
     known: &Known,
     ground: &Ground<'_>,
-    others: &BTreeMap<String, Look>,
+    others: &BTreeMap<Which, Look>,
 ) -> Result<Verdict> {
     let own: Vec<_> = ground.running.iter().map(Runs::counted).collect();
     let mut rows: Vec<_> = own.iter().filter(|runs| !(runs.owned && runs.service == service.name)).map(row).collect();
 
     let mut answers = Vec::new();
-    for (id, look) in others.iter().filter(|(id, _)| *id != ground.id) {
+    for (which, look) in others.iter().filter(|(which, _)| *which != ground.which) {
         if let Look::Answers { running, .. } = look {
             let running: Vec<_> = running.iter().map(Runs::counted).collect();
-            let boot_id = known.kernel(id, ground.boot_id);
+            let boot_id = known.kernel(which, ground.boot_id);
             if boot_id == ground.boot_id {
                 rows.extend(running.iter().map(row));
             }
@@ -381,13 +464,17 @@ fn weigh(
         }
     }
 
+    let is_wsl = |holdings: &Option<Holdings>| {
+        holdings.as_ref().is_some_and(|holdings| matches!(holdings.place, Place::Wsl { .. }))
+    };
+    let in_wsl = known.services.iter().any(|one| one.name == service.name && is_wsl(&one.holdings));
     let mut records = Vec::new();
     for other in known.services.iter().filter(|other| other.name != service.name) {
         let on = match &other.on {
             Ok(Some(on)) => on,
             Ok(None) => continue,
             // What this engine runs of it has been counted.
-            Err(_) if other.holdings.as_ref().is_some_and(|holdings| holdings.engine_id == ground.id) => continue,
+            Err(_) if other.holdings.as_ref().is_some_and(|holdings| Which::of(holdings) == *ground.which) => continue,
             Err(failure) => {
                 return Err(Failure {
                     message: format!(
@@ -398,7 +485,13 @@ fn weigh(
                 });
             }
         };
-        if on.engine_id != ground.id && matches!(others.get(&on.engine_id), Some(Look::Silent)) {
+        // All distributions have one kernel, so what ran under another one ended
+        // when WSL did.
+        if in_wsl && matches!(on.place, Place::Wsl { .. }) && on.boot_id != ground.boot_id {
+            continue;
+        }
+        let which = Which::on(on);
+        if which != *ground.which && matches!(others.get(&which), Some(Look::Silent)) {
             records.push(accounting::Record { boot_id: &on.boot_id, memory_mib: on.memory_mib });
             if on.boot_id == ground.boot_id {
                 rows.push(Row { name: other.name.clone(), memory_mib: Some(on.memory_mib.into()), verified: false });
@@ -419,7 +512,7 @@ fn weigh(
     };
     let computer = match service.store.system {
         System::Linux => Computer::Linux,
-        System::Windows => Computer::Windows { available_bytes: None },
+        System::Windows => Computer::Windows { available_bytes: ground.windows_bytes },
     };
     let measured = measure(service.name, spec.wanted.memory_mib, &kernel, Some(&own), &others, computer);
     Ok(decide(service.name, spec, limits, &measured, &rows))
@@ -428,7 +521,6 @@ fn row(running: &Running<'_>) -> Row {
     let limit = Some(running.limit_bytes).filter(|limit| *limit != 0);
     Row { name: running.service.to_owned(), memory_mib: limit.map(|bytes| bytes.div_ceil(1 << 20)), verified: true }
 }
-/// The members of a refusal are those of `refusal_json` in host/core/admission.c.
 fn decide(
     name: &str,
     spec: &Spec,
@@ -436,12 +528,11 @@ fn decide(
     measured: &Measured,
     running: &[Row],
 ) -> Verdict {
-    let pressure = measured.pressure.map(|pressure| match pressure {
-        accounting::Pressure::Normal => (policy::Pressure::Normal, "normal"),
-        accounting::Pressure::Critical => (policy::Pressure::Critical, "critical"),
-    });
     let snapshot = Snapshot {
-        pressure: pressure.map(|(pressure, _)| pressure),
+        pressure: measured.pressure.map(|pressure| match pressure {
+            accounting::Pressure::Normal => policy::Pressure::Normal,
+            accounting::Pressure::Critical => policy::Pressure::Critical,
+        }),
         total_memory_mib: measured.total_mib,
         running_memory_mib: measured.running_mib,
         load: None,
@@ -453,8 +544,20 @@ fn decide(
     if reasons.is_empty() {
         return Ok(Memory { total_mib: measured.total_mib, running_mib: measured.running_mib });
     }
+    Err(refusal(name, spec, limits, measured, reasons, running))
+}
+/// Its members are those of `refusal_json` in host/core/admission.c.
+fn refusal(
+    name: &str,
+    spec: &Spec,
+    limits: &policy::Limits,
+    measured: &Measured,
+    reasons: Vec<&'static str>,
+    running: &[Row],
+) -> Value {
+    let pressure = measured.pressure.map(word);
     let values = json!({
-        "memoryPressure": pressure.map(|(_, word)| word),
+        "memoryPressure": pressure,
         "totalMemoryMiB": measured.total_mib,
         "runningMemoryMiB": measured.running_mib,
         "loadAverage1m": null,
@@ -472,7 +575,7 @@ fn decide(
         .iter()
         .map(|row| json!({"name": row.name, "memoryMiB": row.memory_mib, "verified": row.verified}))
         .collect();
-    Err(json!({
+    json!({
         "admission": "refused",
         "profile": name,
         "request": {"cpus": spec.wanted.cpus, "memoryMiB": spec.wanted.memory_mib},
@@ -486,7 +589,13 @@ fn decide(
             "minBatteryPercent": bounds.min_battery_percent,
         },
         "runningProfiles": running,
-    }))
+    })
+}
+fn word(pressure: accounting::Pressure) -> &'static str {
+    match pressure {
+        accounting::Pressure::Normal => "normal",
+        accounting::Pressure::Critical => "critical",
+    }
 }
 /// A refusal in words, for the message beside it.
 pub fn sentence(refusal: &Value) -> String {
@@ -502,6 +611,10 @@ pub fn sentence(refusal: &Value) -> String {
                 unlimited.join(", ")
             ),
             "measurementFailed" => "its memory cannot be measured".to_owned(),
+            // Only the first look at Windows judges without the engine.
+            "memoryPressure" if measured["totalMemoryMiB"].is_null() => {
+                format!("Windows has less than the {asked} MiB of this service available")
+            }
             "memoryPressure" => {
                 format!("less than the {asked} MiB of this service are available beside what the others may still use")
             }
@@ -543,7 +656,12 @@ pub async fn outlook(engines: &Engines, store: &Store, names: &[String]) -> Outl
             return Outlook { wakes: wakes.collect(), ..Outlook::default() };
         }
     };
-    let looks = ask(engines, store, &known, None).await;
+    let looks = match store.system {
+        System::Linux => ask(engines, store, &known, None).await,
+        // No engine there has the kernel of this computer, and one that is only
+        // asked for nothing would still be started or kept on.
+        System::Windows => off(engines, &known).await,
+    };
     let available_bytes = available();
     let judged = |name: &String| {
         let service = store.service(name).ok()?;
@@ -552,7 +670,7 @@ pub async fn outlook(engines: &Engines, store: &Store, names: &[String]) -> Outl
     };
     let runs = |name: &String| {
         let service = known.services.iter().find(|service| service.name == *name)?;
-        let look = service.holdings.as_ref().and_then(|holdings| looks.get(&holdings.engine_id));
+        let look = service.holdings.as_ref().and_then(|holdings| looks.get(&Which::of(holdings)));
         match look {
             Some(Look::Answers { names, .. }) => Some(names.get(name).cloned().unwrap_or_default()),
             Some(Look::Off) => Some(Vec::new()),
@@ -565,6 +683,7 @@ pub async fn outlook(engines: &Engines, store: &Store, names: &[String]) -> Outl
         running: names.iter().filter_map(|name| Some((name.clone(), runs(name)?))).collect(),
     }
 }
+const ELSEWHERE: &str = "its Docker Engine may run on another kernel, whose memory only a container there can read";
 /// The same for a start of `spec` with `limits` in the recorded engine.
 pub async fn foretell(
     engines: &Engines,
@@ -572,6 +691,10 @@ pub async fn foretell(
     spec: &Spec,
     limits: &policy::Limits,
 ) -> Foretold {
+    // As in `outlook`: no engine there has the kernel of this computer.
+    if service.store.system == System::Windows {
+        return Err(ELSEWHERE.into());
+    }
     let known = Known::read(service.store).map_err(|failure| failure.message)?;
     let looks = ask(engines, service.store, &known, None).await;
     would(service, spec, limits, &known, &looks, available())
@@ -581,21 +704,22 @@ fn would(
     spec: &Spec,
     limits: &policy::Limits,
     known: &Known,
-    looks: &BTreeMap<String, Look>,
+    looks: &BTreeMap<Which, Look>,
     available_bytes: Option<u64>,
 ) -> Foretold {
     let holdings = service.holdings().map_err(|failure| failure.message)?;
     let holdings = holdings.ok_or("nothing is known of its Docker Engine before the registration")?;
     if holdings.shared_kernel.as_ref() != Some(&known.boot) {
         // Also one that was not looked at since this computer started.
-        return Err("its Docker Engine may run on another kernel, whose memory only a container there can read".into());
+        return Err(ELSEWHERE.into());
     }
-    let Some(Look::Answers { total_bytes, running, .. }) = looks.get(&holdings.engine_id) else {
+    let which = Which::of(&holdings);
+    let Some(Look::Answers { total_bytes, running, .. }) = looks.get(&which) else {
         return Err("its Docker Engine is off or did not answer".into());
     };
     let available_bytes = available_bytes.ok_or("the free memory of this computer cannot be read")?;
-    let (total_bytes, id) = (*total_bytes, holdings.engine_id.as_str());
-    let ground = Ground { id, boot_id: &known.boot, total_bytes, available_bytes, running };
+    let (total_bytes, which) = (*total_bytes, &which);
+    let ground = Ground { which, boot_id: &known.boot, total_bytes, available_bytes, windows_bytes: None, running };
     weigh(service, spec, limits, known, &ground, looks).map_err(|failure| failure.message)
 }
 /// The four `HAMN_ADMISSION_*` of this process; `invalidRequest` for one that

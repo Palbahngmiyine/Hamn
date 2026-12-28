@@ -60,7 +60,7 @@ pub async fn plan(
             }
         },
         (Some(named), None) => {
-            let refused = image::absent(named).message;
+            let refused = image::absent(about.engine, named).message;
             warnings.push(format!("vm apply would be refused: {refused}"));
             (true, Some(refused))
         }
@@ -106,7 +106,7 @@ pub async fn plan(
     let mut check = Value::Null;
     if let Some(build) = &source.build {
         let time = CHECK.min(about.until.saturating_duration_since(Instant::now()));
-        check = image::check(about.engine, build, &secrets, time, cancel).await;
+        check = image::check(about.engine, &context.engines.windows, build, &secrets, time, cancel).await;
         if let Some(error) = check["error"]["message"].as_str() {
             warnings.push(format!("the build would fail: {error}"));
         }

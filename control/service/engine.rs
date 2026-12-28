@@ -21,6 +21,7 @@ use super::{
     },
     store::Place,
     transport,
+    wsl::{self, Windows},
 };
 use crate::{
     docker_build::{BUILT, Cli, LABEL},
@@ -111,6 +112,19 @@ impl fmt::Display for Place {
         }
     }
 }
+impl Place {
+    /// `docker` for this engine, as a person types it before its arguments.
+    pub fn docker(&self) -> String {
+        match self {
+            Self::Unix(_) | Self::Pipe(_) => "docker".into(),
+            // The context there can lead elsewhere since.
+            Self::Wsl { distribution, socket } => {
+                let quote = if distribution.contains(' ') { "\"" } else { "" };
+                format!("wsl -d {quote}{distribution}{quote} docker --host unix://{socket}")
+            }
+        }
+    }
+}
 impl fmt::Display for Reach {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the Docker Engine at ")?;
@@ -137,6 +151,8 @@ pub struct Engines {
     /// In place of the Docker CLI. "" is none.
     #[cfg(test)]
     pub program: std::ffi::OsString,
+    /// Tells which distributions are on. No engine on Linux needs it.
+    pub windows: Windows,
 }
 impl Engines {
     /// Connects to nothing. Whether it is the recorded one is `wake::reach`'s.
@@ -153,7 +169,8 @@ impl Engines {
         if let Some(address) =
             self.besides.iter().find(|(other, _)| other == place).map(|(_, address)| *address).or(self.instead)
         {
-            return Ok(Engine { program: self.program.clone(), ..Engine::new(Reach::Tcp(address))? });
+            let place = Some(place.clone());
+            return Ok(Engine { program: self.program.clone(), place, ..Engine::new(Reach::Tcp(address))? });
         }
         let engine = Engine::new(Reach::Place(place.clone()))?;
         #[cfg(test)]
@@ -166,12 +183,7 @@ impl Engines {
     pub async fn is_off(&self, place: &Place) -> crate::model::Result<bool> {
         match place {
             Place::Unix(_) | Place::Pipe(_) => Ok(false),
-            // Nothing registers a service there yet. A guess in either
-            // direction would start the distribution or forget what runs.
-            Place::Wsl { .. } => Err(Failure::new(
-                "unsupportedOnPlatform",
-                "Hamn cannot run services on the Docker Engine of a WSL distribution yet",
-            )),
+            Place::Wsl { distribution, .. } => Ok(!self.windows.is_running(distribution).await?),
         }
     }
     /// Whether a mere question would start it: systemd holds its socket, as
@@ -193,6 +205,9 @@ impl Engines {
 pub struct Engine {
     docker: Docker,
     reach: Reach,
+    /// Where it was recorded, also when a fake engine is there. `None`: one of a
+    /// test that has no place.
+    pub place: Option<Place>,
     patience: Patience,
     /// What goes on in this engine when its caller is dropped. That of
     /// `wake::Context` for an engine from `wake::reach`.
@@ -287,12 +302,22 @@ pub struct Attached {
 }
 
 impl Engine {
+    /// What a user writes in place of `docker` to reach it.
+    pub fn by_hand(&self) -> String {
+        self.place.as_ref().map_or_else(|| "docker".into(), Place::docker)
+    }
     /// Connects to nothing yet.
     pub fn new(reach: Reach) -> crate::model::Result<Self> {
         let docker = transport::client(&reach).map_err(|error| Failure::new("operationFailed", error))?;
+        let place = match &reach {
+            Reach::Place(place) => Some(place.clone()),
+            #[cfg(test)]
+            Reach::Tcp(_) => None,
+        };
         Ok(Self {
             docker,
             reach,
+            place,
             patience: PATIENCE,
             making: TaskTracker::new(),
             #[cfg(test)]
@@ -302,22 +327,51 @@ impl Engine {
     pub fn docker(&self) -> &Docker {
         &self.docker
     }
-    /// The Docker CLI, bound to this engine; `folder` is where it works.
-    pub fn cli(&self, folder: PathBuf) -> crate::model::Result<Cli> {
+    /// The Docker CLI, bound to this engine: that of its distribution, if it is in
+    /// one. `folder` is where it works.
+    pub fn cli(&self, folder: PathBuf) -> Cli {
         let endpoint = match &self.reach {
-            Reach::Place(Place::Wsl { distribution, .. }) => Err(Failure::new(
-                "unsupportedOnPlatform",
-                format!("Hamn cannot build an image in the distribution {distribution} yet"),
-            )),
-            Reach::Place(place) => Ok(place.to_string()),
+            Reach::Place(Place::Wsl { socket, .. }) => format!("unix://{socket}"),
+            Reach::Place(place) => place.to_string(),
             #[cfg(test)]
-            Reach::Tcp(address) => Ok(format!("tcp://{address}")),
+            Reach::Tcp(address) => format!("tcp://{address}"),
         };
+        let (program, before) = match &self.place {
+            Some(Place::Wsl { distribution, .. }) => ("wsl.exe", wsl::docker(distribution, &endpoint)),
+            _ => ("docker", Vec::new()),
+        };
+        let program = program.into();
         #[cfg(test)]
-        let program = self.program.clone();
-        #[cfg(not(test))]
-        let program = "docker".into();
-        Ok(Cli { program, endpoint: endpoint?, folder })
+        let program = if self.program.is_empty() { program } else { self.program.clone() };
+        Cli { program, before, endpoint, folder }
+    }
+
+    /// Until something listens there, for an engine whose distribution was just
+    /// started: that says so before its engine does. Every other reason for no
+    /// connection is final.
+    pub async fn listens(&self, within: Duration) -> Answer<()> {
+        const PAUSE: Duration = Duration::from_millis(500);
+        let end = tokio::time::Instant::now() + within;
+        loop {
+            let left = end.saturating_duration_since(tokio::time::Instant::now());
+            let answer = transport::raw(&self.reach, "/version");
+            let answer = tokio::time::timeout(self.patience.answer.min(left), answer).await;
+            match answer {
+                Ok(Err(error)) => {
+                    let is_early = transport::unreached(&error).is_some_and(|why| why.0.kind() == transport::NOT_ON);
+                    if !is_early || tokio::time::Instant::now() + PAUSE >= end {
+                        return Err(self.fault(&error, Call::Read));
+                    }
+                }
+                // What it says is for `describe`.
+                Ok(Ok(_)) => return Ok(()),
+                Err(_) if tokio::time::Instant::now() >= end => {
+                    return Err(Fault::Unknown(format!("{} did not answer within {} s", self.reach, within.as_secs())));
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
     }
     /// `Refused` for an engine that cannot run services: too old, or one for
     /// other containers.
@@ -649,6 +703,9 @@ impl Engine {
         let engine = &self.reach;
         if let Some(cause) = transport::unreached(error) {
             return Fault::Unreached(format!("cannot reach {engine}: {cause}"));
+        }
+        if let Some(said) = transport::said(error) {
+            return Fault::Unknown(format!("the connection to {engine} broke: {said}"));
         }
         let unreadable = match error {
             // It comes after the head, which has said 200.

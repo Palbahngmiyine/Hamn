@@ -51,6 +51,34 @@ async fn a_bound_address_and_a_channel() {
     Listener::bind(Some(listen), mpsc::channel(1).1).unwrap();
 }
 
+/// The relay of WSL does this with a port that something in a distribution
+/// listens at.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_gives_the_address_to_nobody_else() {
+    let listen = Listen { ipv6: false, port: free_port() };
+    let mut listener = Listener::bind(Some(listen), mpsc::channel(1).1).unwrap();
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    other.set_reuseaddr(true).unwrap();
+    assert!(other.bind(address(listen)).is_err());
+
+    // After connections of which either side was the first to close.
+    let mut first = TcpStream::connect(address(listen)).await.unwrap();
+    let mut second = TcpStream::connect(address(listen)).await.unwrap();
+    talks(accepted(&mut listener).await, &mut first).await;
+    let served = accepted(&mut listener).await;
+    drop(listener);
+    second.shutdown().await.unwrap();
+    drop((served, first, second));
+    let again = async {
+        while Listener::bind(Some(listen), mpsc::channel(1).1).is_err() {
+            tokio::time::sleep(SOON).await;
+        }
+    };
+    // `resident::Host::sync` waits for as long.
+    timeout(Duration::from_secs(3), again).await.expect("the address is free again");
+}
+
 #[tokio::test]
 async fn many_come_at_once_and_none_starves() {
     let listen = Listen { ipv6: false, port: free_port() };

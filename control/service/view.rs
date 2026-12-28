@@ -9,17 +9,18 @@ use super::{
     clock,
     driver::Report,
     engine::Engines,
-    policy::{Definition, Limits, Listen, identity::Object},
+    policy::{Definition, Limits, Listen, identity::Object, system::System},
     spec::Spec,
     store::{End, Holdings, Kind, Outcome, Record, Replacement, Service, Store},
     switch::{self, Started},
     wake::{self, Context},
+    wsl,
 };
 use crate::{
     model::{Failure, Result},
     query_process,
 };
-use futures_util::future::{join, join_all};
+use futures_util::future::{join_all, join3};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -38,8 +39,15 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     // Unreadable: the row says so.
     let connects = read.as_ref().map(|(_, spec)| spec.connects.clone()).unwrap_or_default();
     let targets = join_all(connects.iter().map(|name| target(store, openers, name, until)));
+    // Requirement 15.4. No answer of WSL is nobody's failure here.
+    let beside = async {
+        if store.system != System::Windows {
+            return None;
+        }
+        context.engines.windows.beside(&context.name, until).await.as_ref().map(wsl::beside)
+    };
     let drawn = draw(store, &context.engines, openers, vec![(&context.name, read)], true, until);
-    let (drawn, targets) = join(drawn, targets).await;
+    let (drawn, targets, beside) = join3(drawn, targets, beside).await;
     let Drawn { mut row, spec, report } =
         drawn.into_iter().next().ok_or_else(|| switch::missing(&context.name))?;
     let counts = report.and_then(|report| report.counts);
@@ -89,13 +97,14 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
             told
         }
     };
-    let mut warnings = still_running(&context.name, &row);
+    let mut warnings = still_running(&context.name, &row, store.system);
     // Requirement 14.2. Of an address that is not open the record names who
     // opened it last.
     let is_open = row["state"] != "stopped" && row["state"] != "closed";
     if is_open && row["openedBy"] == json!(Kind::Resident) {
         warnings.push("hamn service-host keeps this address open; when that process ends, no service of this home wakes until the next vm start".into());
     }
+    warnings.extend(beside);
     if let Some(started) = started {
         started.tell_targets(&mut row);
         warnings.extend(started.warnings.iter().cloned());
@@ -104,7 +113,7 @@ pub async fn status(context: &Context, openers: &Openers, started: Option<&Start
     Ok(row)
 }
 /// Requirement 13.11: `left` in words.
-fn still_running(name: &str, row: &Value) -> Vec<String> {
+fn still_running(name: &str, row: &Value, system: System) -> Vec<String> {
     let left = &row["left"];
     let containers = left["containers"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let mut told: Vec<_> = containers
@@ -114,6 +123,8 @@ fn still_running(name: &str, row: &Value) -> Vec<String> {
         let not_checked = format!("whether something of service {name} still runs was not checked");
         told.push(if row["engine"].is_null() {
             format!("{not_checked}: its Docker Engine is not known")
+        } else if system == System::Windows {
+            format!("{not_checked}: hamn does not ask an engine on Windows for this; vm stop --profile {name} ends what runs")
         } else {
             format!("{not_checked}: its Docker Engine did not answer; when it does, vm stop --profile {name} ends what runs")
         });

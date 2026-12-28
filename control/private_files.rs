@@ -640,6 +640,10 @@ pub mod windows_files {
         Ok((info.dwVolumeSerialNumber.into(), index))
     }
 
+    pub fn has_name(file: &File) -> io::Result<bool> {
+        Ok(information(file)?.nNumberOfLinks > 0)
+    }
+
     pub fn owner(file: &File) -> io::Result<Vec<u8>> {
         let mut owner: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -944,12 +948,18 @@ fn open(path: &Path, max_len: u64) -> io::Result<Option<File>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    let file = match windows_files::open(path, windows_files::READ, windows_files::EXISTING, None) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        result => result?,
-    };
-    windows_files::verify_file(&file, &user, max_len)?;
-    Ok(Some(file))
+    loop {
+        let file = match windows_files::open(path, windows_files::READ, windows_files::EXISTING, None) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        // As on Unix: `replace` or `remove` came in between, also while it was
+        // looked at, which asks more than once.
+        match windows_files::verify_file(&file, &user, max_len) {
+            Err(_) if !windows_files::has_name(&file)? => {}
+            verified => return verified.map(|()| Some(file)),
+        }
+    }
 }
 #[cfg(windows)]
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1034,7 +1044,6 @@ mod tests {
 
     /// `vm status` and `vm start` read records that a run replaces meanwhile.
     /// Between opening a file and looking at it, that may have lost its name.
-    #[cfg(unix)]
     #[test]
     fn a_file_that_is_replaced_while_it_is_read_has_its_old_or_its_new_content() {
         let folder = Folder::new("race");
@@ -1043,12 +1052,18 @@ mod tests {
         let over = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                // As `replace` does it, without the waits for the disk.
-                let temp = path.with_file_name("temp");
+                #[cfg(unix)]
+                let put = |bytes: &[u8]| {
+                    // As `replace` does it, without the waits for the disk.
+                    let temp = path.with_file_name("temp");
+                    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?.write_all(bytes)?;
+                    fs::rename(&temp, &path)
+                };
+                #[cfg(windows)]
+                let put = |bytes: &[u8]| replace(&path, bytes);
                 while !over.load(std::sync::atomic::Ordering::Relaxed) {
-                    for bytes in [b"1", b"2"] {
-                        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).unwrap().write_all(bytes).unwrap();
-                        fs::rename(&temp, &path).unwrap();
+                    for bytes in [&b"1"[..], b"2"] {
+                        put(bytes).unwrap();
                     }
                 }
             });

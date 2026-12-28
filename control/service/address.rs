@@ -11,10 +11,17 @@ use crate::{
     model::{Failure, Result},
     platform,
 };
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{future::Future, io, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
+#[cfg(windows)]
+use {
+    super::login,
+    crate::docker_context::pipe::{self, PrivatePipe},
+    tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer},
+};
 
 /// How long a look waits for the process that runs a service.
 const LOOK: Duration = Duration::from_millis(300);
@@ -112,6 +119,62 @@ impl Openers {
         }
         kinds.into_iter().map(opener).collect()
     }
+    /// Of these services, ends the runs of those that this opener holds and has
+    /// none begin again by itself. Gives the names of those that were on, once
+    /// they are off or `within` has passed. A failure: it could not be written
+    /// down, or the process that holds them was not reached. That would go on to
+    /// start them, whatever is written.
+    pub async fn rest(&self, store: &Arc<Store>, mut names: Vec<String>, within: Duration) -> Result<Vec<String>> {
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        #[cfg(test)]
+        let opener = self.instead.clone().unwrap_or(opener);
+        let listed = resident::listed(store)?.open;
+        names.retain(|name| listed.contains_key(name));
+        if names.is_empty() {
+            return Ok(names);
+        }
+        let is_on = async |name: &String| {
+            let status = opener.tell(false, Command::Status { service: name.clone() });
+            match tokio::time::timeout(Duration::from_secs(2), status).await {
+                Ok(Ok(Some(Ok(answer)))) => answer["state"].as_str().is_some_and(|state| !state.is_empty()),
+                // It has not opened it, or there is no process.
+                Ok(Ok(_)) => false,
+                _ => true,
+            }
+        };
+        let on = join_all(names.iter().map(&is_on)).await;
+        resident::change_list(store, |open| {
+            for name in &names {
+                // One that was closed since stays closed.
+                if let Some(entry) = open.get_mut(name) {
+                    entry.do_not_wake = true;
+                }
+            }
+        })
+        .await?;
+        let until = tokio::time::Instant::now() + within;
+        let told = join_all(names.iter().map(|name| opener.tell(false, Command::Sync { service: name.clone() })));
+        let told = tokio::time::timeout_at(until, told).await.map_err(|_| {
+            Failure::new("operationFailed", format!("hamn service-host did not answer in {} s", within.as_secs()))
+        })?;
+        let mut refusal = None;
+        for told in told {
+            // As for a definition that cannot be read, whose run ends all the same.
+            if let Some(Err(failure)) = told? {
+                crate::query_process::report(failure.message.clone());
+                refusal = Some(failure);
+            }
+        }
+        let ended = async {
+            while join_all(names.iter().map(&is_on)).await.contains(&true) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        match (tokio::time::timeout_at(until, ended).await, refusal) {
+            (Err(_), Some(failure)) => Err(failure),
+            _ => Ok(names.into_iter().zip(on).filter_map(|(name, on)| on.then_some(name)).collect()),
+        }
+    }
     /// For `vm list` (requirement 5.6): closes what is open for a service that
     /// is not there. Files only, when there is none.
     pub async fn sweep(&self, store: &Arc<Store>) -> Result<()> {
@@ -135,12 +198,15 @@ impl Opener {
     }
     /// Requirement 14.7: a process that nothing starts at the login opens nothing
     /// then. On Windows the login of the user starts it.
-    pub fn can_open(&self, name: &str, at_login: bool) -> Result<()> {
-        if at_login && cfg!(not(windows)) && matches!(self, Self::Resident(_)) {
-            let why = "atLogin needs a systemd user manager, and none opens addresses for this home";
-            return Err(Failure::new("unsupportedOnPlatform", format!("service {name}: {why}")));
-        }
-        Ok(())
+    pub fn can_open(&self, service: Service<'_>, at_login: bool) -> Result<()> {
+        let why = if at_login && cfg!(not(windows)) && matches!(self, Self::Resident(_)) {
+            "atLogin needs a systemd user manager, and none opens addresses for this home"
+        } else if at_login && !service.store.is_found_at_login() {
+            "atLogin needs the home folder of Windows, and HOME names another one"
+        } else {
+            return Ok(());
+        };
+        Err(Failure::new("unsupportedOnPlatform", format!("service {}: {why}", service.name)))
     }
     /// The address of `spec`, and no other, is open and wakes the service.
     /// Closes first what differs. On failure nothing is left behind.
@@ -150,7 +216,7 @@ impl Opener {
         if let Self::Systemd(manager) = self {
             return manager.open(service, spec).await;
         }
-        self.can_open(service.name, spec.at_login)?;
+        self.can_open(service, spec.at_login)?;
         let name = || service.name.to_owned();
         // The process reads the list and not the command, so that one that
         // starts later opens the same.
@@ -195,13 +261,16 @@ impl Opener {
             return manager.close(service).await;
         }
         self.halt(service).await?;
-        if !resident::listed(service.store)?.open.contains_key(service.name) {
+        // Also one that does not count here and now: it can count again for a
+        // command of the session that it is of.
+        if !service.store.open_list()?.open.contains_key(service.name) {
             return Ok(());
         }
         resident::change_list(service.store, |open| { open.remove(service.name); }).await?;
         self.ask(false, Command::Sync { service: service.name.to_owned() }).await.map(drop)
     }
-    /// Within 300 ms for the run, 2 s for systemd. Reads only.
+    /// Within 300 ms for the run, 2 s for systemd. Reads only. A process that is
+    /// there and was not heard is a failure: whether it is open is not known.
     pub async fn seen(&self, service: Service<'_>, spec: &Spec) -> Result<Seen> {
         if let Self::Systemd(manager) = self {
             return manager.seen(service, spec).await;
@@ -209,15 +278,16 @@ impl Opener {
         if !resident::listed(service.store)?.open.contains_key(service.name) {
             return Ok(Seen::Closed);
         }
-        let status = self.ask(false, Command::Status { service: service.name.to_owned() });
+        let status = self.tell(false, Command::Status { service: service.name.to_owned() });
         Ok(match tokio::time::timeout(LOOK, status).await {
-            Ok(Ok(Some(answer))) => match serde_json::from_value::<Report>(answer) {
+            Ok(Ok(Some(Ok(answer)))) => match serde_json::from_value::<Report>(answer) {
                 Ok(report) if report.state.is_empty() => Seen::Open(Run::Asleep),
                 Ok(report) => Seen::Open(Run::On(report)),
                 Err(_) => Seen::Open(Run::Silent),
             },
             Ok(Ok(None)) => Seen::Lost("hamn service-host has ended, and no connection wakes a service of it".into()),
-            Ok(Err(failure)) => Seen::Lost(failure.message),
+            Ok(Ok(Some(Err(failure)))) => Seen::Lost(failure.message),
+            Ok(Err(failure)) => return Err(failure),
             Err(_) => Seen::Open(Run::Silent),
         })
     }
@@ -231,6 +301,13 @@ impl Opener {
         let mut remarks = vec![format!(
             "the process hamn service-host opens the address of service {name}; when it ends, no connection wakes a service until the next vm start"
         )];
+        if let Self::Resident(client) = self
+            && client.is_tied.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            remarks.push(
+                "Windows did not let hamn service-host start on its own; it can end with the program that ran this command".into(),
+            );
+        }
         let status = self.ask(false, Command::Status { service: name.to_owned() });
         if let Ok(Ok(Some(answer))) = tokio::time::timeout(Duration::from_secs(2), status).await
             && let Ok(report) = serde_json::from_value::<Report>(answer)
@@ -260,15 +337,24 @@ impl Opener {
                 self.close(service).await?;
             }
         }
+        // Of a definition that was changed since, or an open list that was removed.
+        #[cfg(windows)]
+        if login::is_set(store) && login::is_wanted(store, &resident::listed(store)?) == Some(false) {
+            resident::change_list(store, |_| {}).await?;
+        }
         Ok(())
     }
     /// `None`: the resident process does not run. `start`: then it is started.
     async fn ask(&self, start: bool, command: Command) -> Result<Option<Value>> {
+        self.tell(start, command).await?.transpose()
+    }
+    /// The same. The inner failure is an answer, so the command was heard.
+    async fn tell(&self, start: bool, command: Command) -> Result<Option<Result<Value>>> {
         match self {
             Self::Systemd(_) => unreachable!("systemd has no channel"),
-            Self::Resident(client) => client.ask(start, command).await,
+            Self::Resident(client) => client.tell(start, command).await,
             #[cfg(test)]
-            Self::Here(host) => host.command(command).await.map(Some),
+            Self::Here(host) => Ok(Some(host.command(command).await)),
         }
     }
 }
@@ -306,7 +392,7 @@ impl Door {
         tokio::net::UnixStream::connect(path).await
     }
     /// `None`: one of another user, or no descriptor is left for the moment.
-    async fn next(&self) -> Option<tokio::net::UnixStream> {
+    async fn next(&mut self) -> Option<tokio::net::UnixStream> {
         let Ok((stream, _)) = self.0.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             return None;
@@ -316,19 +402,39 @@ impl Door {
         stream.peer_cred().is_ok_and(|peer| peer.uid() == user).then_some(stream)
     }
 }
-/// The pipe is not in this build.
+/// A pipe with one client for each instance. One that waits for the next client is
+/// there at all times: without any, the name would be free for another program.
 #[cfg(windows)]
-pub struct Door(std::convert::Infallible);
+pub struct Door {
+    pipe: PrivatePipe,
+    waits: NamedPipeServer,
+}
 #[cfg(windows)]
 impl Door {
-    pub fn open(_: &Path) -> io::Result<Self> {
-        Err(io::ErrorKind::Unsupported.into())
+    /// `PermissionDenied` while another process has the name.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let (pipe, waits) = PrivatePipe::create_named(path.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_owned())?;
+        Ok(Self { pipe, waits })
     }
-    pub async fn enter(_: &Path) -> io::Result<tokio::io::DuplexStream> {
-        Err(io::ErrorKind::Unsupported.into())
+    /// Any program can make a pipe of this name while no process of ours has it,
+    /// so the owner is looked at before anything is told.
+    pub async fn enter(path: &Path) -> io::Result<NamedPipeClient> {
+        let client = ClientOptions::new().open(path)?;
+        if pipe::is_ours(&client)? {
+            return Ok(client);
+        }
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe is of another user"))
     }
-    async fn next(&self) -> Option<tokio::io::DuplexStream> {
-        match self.0 {}
+    async fn next(&mut self) -> Option<NamedPipeServer> {
+        // It fails for a client that has gone already.
+        if self.waits.connect().await.is_ok()
+            && let Ok(next) = self.pipe.instance(false)
+        {
+            return Some(std::mem::replace(&mut self.waits, next));
+        }
+        let _ = self.waits.disconnect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        None
     }
 }
 /// Answers each command until `shut`, `places` at a time, and returns when the
@@ -344,7 +450,7 @@ pub async fn answers<F>(
     let mut open = tokio::task::JoinSet::new();
     {
         // Closed with this block: nothing new comes in while the last ones end.
-        let entrance = door;
+        let mut entrance = door;
         while !shut.is_cancelled() {
             while open.try_join_next().is_some() {}
             tokio::select! {
@@ -425,6 +531,42 @@ mod tests {
         tokio::join!(told, answer(theirs, async |command| body(command))).0
     }
 
+    /// The pipe of Windows: private, one name for one process, and there for the
+    /// next client while others are served.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_channel_serves_many_and_has_one_owner() {
+        let path = Path::new(r"\\.\pipe\").join(format!("hamn-test-door-{}", std::process::id()));
+        assert_eq!(Door::enter(&path).await.err().unwrap().kind(), io::ErrorKind::NotFound);
+        let door = Door::open(&path).unwrap();
+        assert_eq!(Door::open(&path).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        let shut = CancellationToken::new();
+        let echo = |command| async move { Ok(json!(command)) };
+        let serving = tokio::spawn(answers(door, 64, shut.clone(), echo));
+        // One that says nothing, and one that has gone at once.
+        let silent = Door::enter(&path).await.unwrap();
+        let clients = (0..40).map(async |number| {
+            let command = Command::Status { service: format!("web{number}") };
+            loop {
+                match Door::enter(&path).await {
+                    Ok(stream) => return (ask(stream, &command).await.unwrap(), json!(command)),
+                    // All instances have a client, and the next one is being made.
+                    Err(error) => assert_eq!(error.raw_os_error(), Some(231), "{error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let answered = tokio::time::timeout(Duration::from_secs(20), futures_util::future::join_all(clients));
+        for (answer, asked) in answered.await.unwrap() {
+            assert_eq!(answer, asked);
+        }
+        drop(silent);
+        shut.cancel();
+        tokio::time::timeout(Duration::from_secs(20), serving).await.unwrap().unwrap();
+        assert!(Door::enter(&path).await.is_err());
+        Door::open(&path).unwrap();
+    }
+
     /// Only the socket of a process that has ended is taken away.
     #[cfg(unix)]
     #[tokio::test]
@@ -452,6 +594,21 @@ mod tests {
         assert_eq!(kinds(), [], "before the first start");
         resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
         assert_eq!(kinds(), [Kind::Resident]);
+    }
+
+    /// What a restart or a new login has closed goes from the file as well.
+    #[tokio::test]
+    async fn an_entry_that_does_not_count_is_removed_with_its_service() {
+        let home = TestHome::new("a-stale");
+        home.add("web", TestHome::CONFIG);
+        let store = &home.store;
+        resident::change_list(store, |open| { open.insert("web".into(), Opened::default()); }).await.unwrap();
+        let before = crate::service::store::OpenList { boot: "another".into(), ..store.open_list().unwrap() };
+        store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
+        assert!(resident::listed(store).unwrap().open.is_empty());
+        let opener = Opener::Resident(resident::Client::new(store.clone()));
+        opener.close(store.service("web").unwrap()).await.unwrap();
+        assert!(store.open_list().unwrap().open.is_empty());
     }
 
     /// The list is a file, and one name of it is none that a service can have.

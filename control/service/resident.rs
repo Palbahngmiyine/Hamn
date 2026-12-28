@@ -7,15 +7,18 @@ use super::{
     driver::{self, End, Status},
     engine::Engines,
     listener::Listener,
+    login,
     mesh::Mesh,
     modes,
     objects::{GRACE, Probes},
     policy::{Listen, Listening, MachineLimits},
     spec::Spec,
-    store::{LockName, OpenList, Opened, Store},
+    store::{LockName, OpenList, Opened, Place, Store},
     switch,
     wake::{self, Context},
 };
+#[cfg(windows)]
+use super::wsl;
 use crate::model::{Failure, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -23,9 +26,11 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use tokio::{
     process::Child,
     sync::{Notify, OwnedMutexGuard, mpsc, watch},
@@ -65,37 +70,78 @@ pub enum Poke {
 /// address, and only what has `atLogin` is opened again by a login (requirement
 /// 13.21). A definition that cannot be read closes nothing.
 pub fn listed(store: &Store) -> Result<OpenList> {
+    let mut list = counted(store, false)?;
+    // Without an entry there may be no folder for the lock either.
+    if !list.open.is_empty() {
+        logged_in_again(store, false, &mut list, clock::session())?;
+    }
+    Ok(list)
+}
+/// `begins`: for the process that has just taken `LockName::Host`.
+fn counted(store: &Store, begins: bool) -> Result<OpenList> {
     let mut list = store.open_list()?;
     let boot = clock::boot()
         .map_err(|error| Failure::new("operationFailed", format!("cannot tell when this computer started: {error}")))?;
-    if !is_same_boot(&list.boot, &boot) {
-        list.open.retain(|name, _| opens_at_login(store, name));
+    if !clock::same_boot(&list.boot, &boot) {
+        // While a process holds the addresses, this computer did not restart: on
+        // Windows it is the clock that was set.
+        // Without an entry there may be no folder for the lock either.
+        if !list.open.is_empty() && (begins || store.try_lock(LockName::Host)?.is_some()) {
+            list.open.retain(|name, _| opens_at_login(store, name));
+        }
         list.boot = boot;
     }
     Ok(list)
 }
-fn is_same_boot(one: &str, other: &str) -> bool {
-    // There it is a time in seconds, which moves when the clock is set.
-    if cfg!(windows)
-        && let (Ok(one), Ok(other)) = (one.parse::<i64>(), other.parse::<i64>())
-    {
-        return one.abs_diff(other) <= 60;
-    }
-    one == other
-}
 fn opens_at_login(store: &Store, name: &str) -> bool {
-    match store.service(name).and_then(|service| service.spec()) {
-        Ok(spec) => spec.is_some_and(|spec| spec.at_login),
-        Err(_) => true,
-    }
+    login::opens(store, name).unwrap_or(true)
 }
 /// The only way to write it.
 pub async fn change_list(store: &Store, change: impl FnOnce(&mut BTreeMap<String, Opened>)) -> Result<OpenList> {
+    changed(store, false, change).await
+}
+async fn changed(
+    store: &Store,
+    begins: bool,
+    change: impl FnOnce(&mut BTreeMap<String, Opened>),
+) -> Result<OpenList> {
     let held = store.lock(LockName::OpenList, Duration::from_secs(5), &CancellationToken::new()).await?;
-    let mut list = listed(store)?;
+    let mut list = counted(store, begins)?;
+    logged_in_again(store, begins, &mut list, clock::session())?;
     change(&mut list.open);
+    #[cfg(windows)]
+    let at_login = login::is_wanted(store, &list);
+    // Of the two that a crash can leave, an entry that opens nothing is the
+    // harmless one.
+    #[cfg(windows)]
+    if at_login == Some(true)
+        && let Err(failure) = login::set(store, &std::env::current_exe().unwrap_or_default())
+        // One that is there serves as before, and a `vm stop` does not fail for it.
+        && !login::is_set(store)
+    {
+        return Err(failure);
+    }
     store.set_open_list(&list, &held)?;
+    #[cfg(windows)]
+    if at_login == Some(false) {
+        login::clear(store);
+    }
     Ok(list)
+}
+/// Windows ends the process with the session of the user, and a new login is as
+/// a restart (requirement 13.21). Only looked at while there is no process:
+/// commands also come from other sessions, as those of ssh are. `begins`: as in
+/// `counted`.
+fn logged_in_again(store: &Store, begins: bool, list: &mut OpenList, session: Option<String>) -> Result<()> {
+    let Some(session) = session.filter(|now| list.session.as_ref() != Some(now)) else { return Ok(()) };
+    if !begins && store.try_lock(LockName::Host)?.is_none() {
+        return Ok(());
+    }
+    if list.session.is_some() {
+        list.open.retain(|name, _| opens_at_login(store, name));
+    }
+    list.session = Some(session);
+    Ok(())
 }
 
 /// The process itself. Also used in a test, without the process.
@@ -167,7 +213,10 @@ impl Host {
         }
     }
     async fn turn(&self, name: &str) -> Result<OwnedMutexGuard<()>> {
-        self.store.service(name)?;
+        // One that is open is closed whatever became of its folder.
+        if !self.open.lock().unwrap().contains_key(name) {
+            self.store.service(name)?;
+        }
         let turn = self.turns.lock().unwrap().entry(name.to_owned()).or_default().clone();
         Ok(turn.lock_owned().await)
     }
@@ -197,20 +246,32 @@ impl Host {
             self.close(name).await;
             return Ok(());
         };
+        // Whatever became of its definition: a run that went on would turn the
+        // distribution on again.
+        if entry.do_not_wake && let Ok(poke) = self.of(name, |open| open.poke.clone()) {
+            let _ = poke.send(Poke::Rest);
+        }
         let spec = self.store.service(name)?.spec()?.ok_or_else(|| switch::missing(name))?;
         let is_so = |open: &Open| open.listen == spec.listen && open.never_sleeps == (spec.idle_ms == 0);
-        let poke = self.of(name, |open| is_so(open).then(|| open.poke.clone())).ok().flatten();
-        if let Some(poke) = poke {
-            if entry.do_not_wake {
-                let _ = poke.send(Poke::Rest);
-            }
+        if self.of(name, is_so).unwrap_or(false) {
             return Ok(());
         }
         self.close(name).await;
         if self.ending.is_cancelled() {
             return Err(Failure::new("operationFailed", "hamn service-host was told to end; repeat the command"));
         }
-        let opened = self.opened(name, &spec, false);
+        #[allow(unused_mut, reason = "Windows only")]
+        let mut opened = self.opened(name, &spec, false);
+        // An exclusive address can be opened again when the last connection of
+        // the listener before is gone, which is after its end.
+        #[cfg(windows)]
+        for _ in 0..30 {
+            if opened.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+            opened = self.opened(name, &spec, false);
+        }
         let told = opened.as_ref().map(drop).map_err(Failure::clone);
         self.open.lock().unwrap().insert(name.to_owned(), opened);
         told
@@ -242,16 +303,39 @@ impl Host {
     /// and what still runs of it is ended all the same.
     async fn open_again(self: &Arc<Self>, name: String) {
         let Ok(turn) = self.turn(&name).await else { return };
-        let spec = self.store.service(&name).and_then(|service| service.spec()?.ok_or_else(|| switch::missing(&name)));
-        let opened = spec.and_then(|spec| self.opened(&name, &spec, true));
-        let is_open = opened.is_ok();
-        self.open.lock().unwrap().insert(name.clone(), opened);
-        if !is_open {
-            let context = self.context(&name);
+        if !self.takes(&name) {
+            let host = self.clone();
             tokio::spawn(async move {
-                cleaned(&context).await;
+                let _ = cleaned(&host.context(&name)).await;
                 drop(turn);
+                host.take_later(&name).await;
             });
+        }
+    }
+    /// In its turn. Whether what an earlier process had open is open now.
+    fn takes(self: &Arc<Self>, name: &str) -> bool {
+        let spec = self.store.service(name).and_then(|service| service.spec()?.ok_or_else(|| switch::missing(name)));
+        let opened = spec.and_then(|spec| self.opened(name, &spec, true));
+        let is_open = opened.is_ok();
+        self.open.lock().unwrap().insert(name.to_owned(), opened);
+        is_open
+    }
+    /// The address can be busy for as long as the last connection of the process
+    /// before is, or another program has it for a while.
+    async fn take_later(self: Arc<Self>, name: &str) {
+        for _ in 0..BUSY.as_secs() {
+            tokio::select! {
+                () = self.ending.cancelled() => return,
+                () = sleep(Duration::from_secs(1)) => {}
+            }
+            let Ok(_turn) = self.turn(name).await else { return };
+            // A command has opened or closed it since.
+            let still_fails = matches!(self.open.lock().unwrap().get(name), Some(Err(_)));
+            // A command that was killed can have closed it in the list only.
+            let is_closed = listed(&self.store).is_ok_and(|list| !list.open.contains_key(name));
+            if self.ending.is_cancelled() || !still_fails || is_closed || self.takes(name) {
+                return;
+            }
         }
     }
     /// Opens what the open list has, with `login` only what has `atLogin`, and
@@ -266,9 +350,18 @@ impl Host {
         let path = channel(&self.store);
         let failed =
             |error| Failure::new("operationFailed", format!("cannot open the channel {}: {error}", path.display()));
-        let door = Door::open(&path).map_err(failed)?;
-        let list = change_list(&self.store, |open| open.retain(|name, _| !login || opens_at_login(&self.store, name)));
-        for name in list.await?.open.into_keys() {
+        let until = Instant::now() + Duration::from_secs(2);
+        let door = loop {
+            match Door::open(&path) {
+                // A process that was killed can lose its lock before its pipe.
+                Err(error) if cfg!(windows) && is_denied(&error) && Instant::now() < until => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                door => break door.map_err(failed)?,
+            }
+        };
+        let opens = |name: &String| !login || opens_at_login(&self.store, name);
+        for name in changed(&self.store, true, |open| open.retain(|name, _| opens(name))).await?.open.into_keys() {
             self.open_again(name).await;
         }
         let shut = CancellationToken::new();
@@ -307,6 +400,7 @@ impl Host {
         let _ = answers.await;
         // What a command was about to open.
         self.close_all().await;
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&path);
         drop(life);
         drop(list);
@@ -316,6 +410,9 @@ impl Host {
 
 /// While something of an earlier run may be left, how often it is looked for.
 const AGAIN: Duration = Duration::from_secs(10);
+/// How long an address that an earlier process had is tried again. Windows can
+/// keep that of a closed connection for minutes.
+const BUSY: Duration = Duration::from_secs(240);
 
 /// The life of one open service: a run for each connection, wake or, without
 /// idleSeconds, at once. `left`: an earlier process had it open, so what may
@@ -333,12 +430,16 @@ async fn keep(
     mut left: bool,
 ) {
     let mut again = never_sleeps;
+    let mut looks_again = false;
     loop {
         if left {
             // Who waits for a start must not take it for one that sleeps: the
             // service has its time to stop.
             status.send_replace(Status { state: "stopping", ..Status::default() });
-            left = !cleaned(&context).await;
+            (left, looks_again) = match cleaned(&context).await {
+                Ok(()) => (false, false),
+                Err(failure) => (true, !would_keep_on(&context, &failure)),
+            };
         }
         status.send_replace(Status::default());
         if stop.is_cancelled() {
@@ -356,7 +457,7 @@ async fn keep(
                 () = stop.cancelled() => return,
                 _ = listener.next(Listening::Watch) => wakes(&host.store, &context.name).await,
                 Some(poke) = pokes.recv() => if matches!(poke, Poke::Rest) { continue },
-                () = sleep(AGAIN), if left => continue,
+                () = sleep(AGAIN), if looks_again => continue,
             }
         }
         again = never_sleeps;
@@ -373,22 +474,26 @@ async fn keep(
     }
 }
 /// What systemd has `service-clean` do between two runs, whether the service is
-/// to be closed or not: `vm stop` waits for it. Whether nothing is left.
-async fn cleaned(context: &Context) -> bool {
+/// to be closed or not: `vm stop` waits for it. `Err`: something may be left.
+async fn cleaned(context: &Context) -> Result<()> {
     let cleaned = async {
         context.making.close();
         context.making.wait().await;
         wake::clean(context, GRACE, Duration::from_secs(15), Probes::Leave).await
     };
-    let failure = match timeout(Duration::from_secs(60), cleaned).await {
-        Ok(Ok(())) => return true,
-        Ok(Err(failure)) => failure.message,
-        Err(_) => "the engine took more than 60 s".into(),
-    };
-    // An engine can repeat what it was given.
-    let failure = switch::without_secrets(context.service(), &failure);
-    eprintln!("hamn: clean up service {}: {failure}", context.name);
-    false
+    let cleaned = timeout(Duration::from_secs(60), cleaned).await;
+    cleaned
+        .unwrap_or_else(|_| Err(Failure::new("operationFailed", "the engine took more than 60 s")))
+        // An engine can repeat what it was given.
+        .map_err(|failure| Failure { message: switch::without_secrets(context.service(), &failure.message), ..failure })
+        .inspect_err(|failure| eprintln!("hamn: clean up service {}: {}", context.name, failure.message))
+}
+/// Whether to look again and again would keep a distribution on for nothing
+/// (requirement 15.3): the engine of the service is not there. A distribution in
+/// which a container of ours still runs is on for that.
+fn would_keep_on(context: &Context, failure: &Failure) -> bool {
+    matches!(failure.code.as_str(), "dockerUnreachable" | "conflict")
+        && matches!(context.service().place(), Ok(Some(Place::Wsl { .. })))
 }
 /// `do_not_wake` of the open list.
 fn rests(store: &Store, name: &str) -> bool {
@@ -409,7 +514,13 @@ async fn wakes(store: &Store, name: &str) {
     }
 }
 
-fn channel(store: &Store) -> PathBuf {
+fn is_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
+pub fn channel(store: &Store) -> PathBuf {
+    if cfg!(windows) {
+        return format!(r"\\.\pipe\hamn-{}-service-host", store.home).into();
+    }
     store.root.join(".service-host.sock")
 }
 /// How long a process that runs has to take a command.
@@ -421,15 +532,22 @@ pub struct Client {
     store: Arc<Store>,
     /// Which is started as `service-host`.
     pub program: PathBuf,
+    /// Windows let it start only as a part of the program that runs this
+    /// command, and may end the two together.
+    pub is_tied: Arc<AtomicBool>,
 }
 impl Client {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, program: std::env::current_exe().unwrap_or_default() }
+        Self { store, program: std::env::current_exe().unwrap_or_default(), is_tied: Arc::default() }
     }
     /// `None`: no process runs for this home, so none of its addresses is open.
     /// `start`: then one is started. One that runs and does not answer is a
     /// failure. A process that ends just now is waited for.
     pub async fn ask(&self, start: bool, command: Command) -> Result<Option<Value>> {
+        self.tell(start, command).await?.transpose()
+    }
+    /// The same. The inner failure is an answer, so the command was heard.
+    pub async fn tell(&self, start: bool, command: Command) -> Result<Option<Result<Value>>> {
         let failed = |why: String| Failure::new("operationFailed", format!("hamn service-host {why}"));
         let path = channel(&self.store);
         let within = match command {
@@ -441,7 +559,7 @@ impl Client {
         loop {
             let error = match Door::enter(&path).await {
                 Ok(stream) => match timeout(within, exchange(stream, &command)).await {
-                    Ok(Ok(answer)) => return answer.map(Some),
+                    Ok(Ok(answer)) => return Ok(Some(answer)),
                     Ok(Err(error)) => {
                         (broken, until) = (broken + 1, Instant::now() + REACH);
                         error
@@ -496,7 +614,37 @@ impl Client {
     }
     #[cfg(windows)]
     fn spawn(&self) -> std::result::Result<Child, String> {
-        Err("cannot be started on Windows by this build".into())
+        use std::process::Stdio;
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+            System::{
+                Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+                Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
+            },
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // A child gets every handle that can be inherited, such as the pipe of
+            // a script that waits for its end.
+            // SAFETY: an invalid handle is refused, and leaves nothing changed.
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+        let folder = wsl::plain(&self.store.root).ok_or("cannot be started: the path of the home is no Unicode")?;
+        let start = |flags| {
+            let mut command = tokio::process::Command::new(&self.program);
+            command.arg("service-host").current_dir(&folder);
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            // Not DETACHED_PROCESS: each wsl.exe that it starts would open a window.
+            command.creation_flags(flags | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).spawn()
+        };
+        let started = start(CREATE_BREAKAWAY_FROM_JOB).or_else(|error| {
+            if !is_denied(&error) {
+                return Err(error);
+            }
+            let started = start(0)?;
+            self.is_tied.store(true, Ordering::Relaxed);
+            Ok(started)
+        });
+        started.map_err(|error| format!("cannot be started: {error}"))
     }
 }
 
@@ -507,9 +655,39 @@ pub fn service_host(login: bool) -> i32 {
     #[cfg(unix)]
     alone();
     modes::finish(async {
+        #[cfg(windows)]
+        if login {
+            return after_login(&Arc::new(Store::open()?)).await;
+        }
         let host = Host::new(Arc::new(Store::open()?), Engines::default(), driver::LIMITS);
         Ok(if host.serve(login, modes::told_to_stop()?).await? { 0 } else { 3 })
     })
+}
+/// The program of a Run key gets a window that stays for as long as it runs, so
+/// it leaves the work to a process without one.
+#[cfg(windows)]
+async fn after_login(store: &Arc<Store>) -> Result<i32> {
+    if !starts_for_login(store).await? {
+        return Ok(3);
+    }
+    Client::new(store.clone()).spawn().map_err(|why| Failure::new("operationFailed", format!("service-host {why}")))?;
+    Ok(0)
+}
+/// Leaves in the open list what a login opens; `false` when a process runs
+/// already, whose services they are.
+async fn starts_for_login(store: &Store) -> Result<bool> {
+    let mut is_free = Ok(false);
+    change_list(store, |open| {
+        // Under the lock of the list: a process that began before it was given
+        // has what the list says. Where the session is known, `change_list` has
+        // left what a login opens, and what is there besides was opened since.
+        is_free = store.try_lock(LockName::Host).map(|held| held.is_some());
+        if matches!(is_free, Ok(true)) && clock::session().is_none() {
+            open.retain(|name, _| opens_at_login(store, name));
+        }
+    })
+    .await?;
+    is_free
 }
 /// Before anything of this process is open: closes what the command had that
 /// started it, such as the pipe of a script that waits for its end. All services

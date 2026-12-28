@@ -16,7 +16,8 @@ pub enum Platform {
     MacVm,
     /// Linux: containers on the host kernel; Hamn manages no VM.
     LinuxHost,
-    /// Windows: WSL 2 distributions the user already installed.
+    /// Windows: containers of a Docker Engine, and the WSL 2 distributions
+    /// that the user already installed.
     Wsl,
 }
 
@@ -59,7 +60,7 @@ pub fn support(platform: Platform, operation: &str) -> Support {
     }
     let allowed = match platform {
         Platform::MacVm => return Support::Supported,
-        Platform::LinuxHost => matches!(
+        Platform::LinuxHost | Platform::Wsl => matches!(
             operation,
             "vm apply"
                 | "vm start"
@@ -71,7 +72,6 @@ pub fn support(platform: Platform, operation: &str) -> Support {
                 | "vm reset"
                 | "vm schema"
         ),
-        Platform::Wsl => matches!(operation, "vm list" | "vm status" | "vm start" | "vm stop"),
     };
     if allowed {
         return Support::Supported;
@@ -81,7 +81,7 @@ pub fn support(platform: Platform, operation: &str) -> Support {
         (Platform::LinuxHost, _) => {
             "Hamn manages no VM on Linux; containers run on the host's Docker Engine"
         }
-        _ => "on Windows Hamn only lists, starts and stops existing WSL 2 distributions",
+        _ => "on Windows Hamn runs services in containers, and lists, starts and stops existing WSL 2 distributions",
     };
     Support::Unsupported { reason }
 }
@@ -154,13 +154,15 @@ mod tests {
     }
 
     #[test]
-    fn wsl_supports_list_status_start_stop() {
-        let allowed = ["vm list", "vm status", "vm start", "vm stop"];
+    fn wsl_supports_what_a_service_needs() {
+        let allowed = [
+            "vm apply", "vm start", "vm stop", "vm status", "vm list", "vm logs", "vm delete", "vm reset", "vm schema",
+        ];
         for operation in allowed {
             assert_eq!(support(Platform::Wsl, operation), Support::Supported, "{operation}");
         }
         let refused: Vec<_> = operations().filter(|op| vm_or_system(op) && !allowed.contains(op)).collect();
-        for operation in ["vm create", "vm configure", "vm env"] {
+        for operation in ["vm create", "vm configure", "vm env", "vm access", "system upgrade"] {
             assert!(refused.contains(&operation), "{operation} must be in OPERATIONS");
         }
         for operation in refused {

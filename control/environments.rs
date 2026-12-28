@@ -16,7 +16,8 @@ pub async fn containers(config: Option<&str>) -> Result<Value> {
     let mut rows = Vec::new();
     match profiles {
         // Preserve WSL row identities when opening the distribution list.
-        Ok(Value::Array(distros)) if CURRENT == Platform::Wsl => rows.extend(distros),
+        // A service is no environment.
+        Ok(Value::Array(distros)) if CURRENT == Platform::Wsl => rows.extend(distros.into_iter().filter(|row| !is_service(row))),
         Ok(Value::Array(profiles)) => for mut profile in profiles.into_iter().filter(|row| !is_service(row)) { profile["environmentKind"] = "hamn".into(); rows.push(profile); },
         Err(error) if CURRENT == Platform::Wsl => rows.push(json!({"name":"WSL distributions unavailable", "reason":error.message, "disabled":true})),
         Err(error) => rows.push(json!({"name":"Hamn profiles unavailable", "reason":error.message, "disabled":true})),

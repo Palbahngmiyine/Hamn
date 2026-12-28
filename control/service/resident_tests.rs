@@ -29,7 +29,7 @@ async fn a_restart_of_the_computer_leaves_what_a_login_opens() {
     };
     change_list(store, all).await.unwrap();
     assert_eq!(open_ones(store), ["broken", "login", "web"]);
-    assert!(is_same_boot(&listed(store).unwrap().boot, &clock::boot().unwrap()));
+    assert!(clock::same_boot(&listed(store).unwrap().boot, &clock::boot().unwrap()));
 
     let before = OpenList { boot: "another".into(), ..listed(store).unwrap() };
     store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
@@ -37,6 +37,138 @@ async fn a_restart_of_the_computer_leaves_what_a_login_opens() {
     // As the first `vm start` afterwards.
     let list = change_list(store, |open| { open.insert(named("db"), Opened::default()); }).await.unwrap();
     assert_eq!(list.open.into_keys().collect::<Vec<_>>(), ["broken", "db", "login"]);
+}
+
+/// On Windows the text of a boot moves with the clock, and nothing has ended.
+#[tokio::test]
+async fn a_clock_that_is_set_closes_nothing() {
+    let home = TestHome::new("r-clock");
+    let store = &home.store;
+    home.add("login", &TestHome::CONFIG.replace("cpus: 1\n", "cpus: 1\natLogin: true\n"));
+    let all = |open: &mut BTreeMap<String, Opened>| {
+        open.extend(["web", "login"].map(|name| (named(name), Opened::default())));
+    };
+    change_list(store, all).await.unwrap();
+    let moved = || {
+        let list = OpenList { boot: "another".into(), ..store.open_list().unwrap() };
+        store.set_open_list(&list, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
+    };
+    moved();
+    let process = store.try_lock(LockName::Host).unwrap().unwrap();
+    assert_eq!(open_ones(store), ["login", "web"]);
+    // The next command does not write it down as a restart either.
+    change_list(store, |_| ()).await.unwrap();
+    drop(process);
+    assert_eq!(open_ones(store), ["login", "web"]);
+
+    // The process begins after a restart, and holds the lock already.
+    moved();
+    let stop = CancellationToken::new();
+    let host = Host::new(store.clone(), Engines::default(), driver::LIMITS);
+    let process = tokio::spawn(host.serve(false, stop.clone()));
+    until("it has begun", async || store.open_list().unwrap().boot != "another").await;
+    assert_eq!(open_ones(store), ["login"]);
+    stop.cancel();
+    assert!(process.await.unwrap().unwrap());
+}
+
+/// Requirement 15.3: each question to the engine is a program in the
+/// distribution, which keeps it on.
+#[tokio::test]
+async fn a_distribution_is_not_kept_on_to_look_for_its_engine() {
+    let (bench, wsl) = Bench::in_wsl("r-dockerd").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.start("web").await.unwrap();
+    drop(client(web).await.unwrap());
+    // `systemctl stop docker`, while the distribution goes on.
+    bench.engine.off(false);
+    until("given up", async || bench.is_asleep("web").await).await;
+    sleep(Duration::from_secs(1)).await;
+    until("asleep", async || bench.is_asleep("web").await).await;
+    let asked = || wsl.asked.lock().unwrap().len();
+    let before = asked();
+    sleep(AGAIN + Duration::from_secs(1)).await;
+    assert_eq!(asked(), before);
+
+    let row = crate::service::view::status(&bench.context("web"), &bench.openers, None).await.unwrap();
+    assert_eq!(row["left"]["error"], "notChecked", "{row}");
+    assert!(row["warnings"].to_string().contains("hamn does not ask an engine on Windows for this"), "{row}");
+    // What comes next ends what was left.
+    bench.engine.on();
+    client(web).await.unwrap();
+    assert_eq!(bench.container("web").1.len(), 2);
+}
+
+/// Requirement 13.21: Windows ends the process with the session of the user.
+#[tokio::test]
+async fn a_new_login_leaves_what_a_login_opens() {
+    let home = TestHome::new("r-session");
+    home.add("web", TestHome::CONFIG);
+    home.add("login", &TestHome::CONFIG.replace("cpus: 1\n", "cpus: 1\natLogin: true\n"));
+    home.add("broken", "no definition");
+    let store = &home.store;
+    let mut list = OpenList::default();
+    list.open.extend(["web", "login", "broken"].map(|name| (named(name), Opened::default())));
+    let comes = |list: &mut OpenList, session: Option<&str>| {
+        logged_in_again(store, false, list, session.map(named)).unwrap();
+        (list.open.keys().cloned().collect::<Vec<_>>().join(" "), list.session.clone())
+    };
+    let all = "broken login web";
+    // One of a version that wrote none, the same again, and one that is not known.
+    for session in [Some("1-20"), Some("1-20"), None] {
+        assert_eq!(comes(&mut list, session), (named(all), Some(named("1-20"))));
+    }
+    // A command over ssh, while the process holds the addresses.
+    let process = store.try_lock(LockName::Host).unwrap().unwrap();
+    assert_eq!(comes(&mut list, Some("0-0")), (named(all), Some(named("1-20"))));
+    drop(process);
+    // The number of the session is used again.
+    assert_eq!(comes(&mut list, Some("1-30")), (named("broken login"), Some(named("1-30"))));
+
+    // The process of the new session has the lock itself when it begins.
+    list.open.insert(named("web"), Opened::default());
+    let _process = store.try_lock(LockName::Host).unwrap().unwrap();
+    logged_in_again(store, true, &mut list, Some(named("1-40"))).unwrap();
+    assert_eq!(list.open.into_keys().collect::<Vec<_>>(), ["broken", "login"]);
+}
+
+/// `service-host --login` on Windows.
+#[tokio::test]
+async fn a_login_takes_nothing_from_a_process_that_runs() {
+    let home = TestHome::new("r-prune");
+    home.add("web", TestHome::CONFIG);
+    home.add("login", &TestHome::CONFIG.replace("cpus: 1\n", "cpus: 1\natLogin: true\n"));
+    let store = &home.store;
+    let all = |open: &mut BTreeMap<String, Opened>| {
+        open.extend(["web", "login"].map(|name| (named(name), Opened::default())));
+    };
+    change_list(store, all).await.unwrap();
+    let process = store.try_lock(LockName::Host).unwrap().unwrap();
+    assert!(!starts_for_login(store).await.unwrap());
+    assert_eq!(open_ones(store), ["login", "web"]);
+    drop(process);
+    // Of the login before, where a login has a name.
+    let before = OpenList { session: clock::session().map(|_| named("another")), ..store.open_list().unwrap() };
+    store.set_open_list(&before, &store.try_lock(LockName::OpenList).unwrap().unwrap()).unwrap();
+    assert!(starts_for_login(store).await.unwrap());
+    assert_eq!(open_ones(store), ["login"]);
+}
+
+/// The user starts a service while Windows starts what the login opens.
+#[tokio::test]
+async fn a_login_takes_nothing_from_a_process_that_begins_beside_it() {
+    let home = TestHome::new("r-beside");
+    home.add("web", TestHome::CONFIG);
+    let store = &home.store;
+    change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+    let held = store.try_lock(LockName::OpenList).unwrap().unwrap();
+    let login = starts_for_login(store);
+    tokio::pin!(login);
+    assert!(futures_util::poll!(&mut login).is_pending(), "it waits for the list");
+    let _process = store.try_lock(LockName::Host).unwrap().unwrap();
+    drop(held);
+    assert!(!login.await.unwrap());
+    assert_eq!(open_ones(store), ["web"]);
 }
 
 /// `vm stop` of one command and `vm start` of another: the address is closed
@@ -99,6 +231,52 @@ async fn a_task_that_broke_is_not_open_and_the_next_start_opens_it() {
     client(web).await.unwrap();
 }
 
+/// On Windows the name of the folder decides whether it is one of a service.
+#[tokio::test]
+async fn an_open_service_is_closed_also_when_its_folder_is_renamed() {
+    let (bench, _wsl) = Bench::in_wsl("r-renamed").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    bench.open("web").await;
+    let folder = bench.store.service("web").unwrap().dir();
+    std::fs::rename(&folder, folder.with_file_name("WEB")).unwrap();
+    assert!(bench.store.service("web").is_err());
+    bench.host.command(Command::Halt { service: named("web") }).await.unwrap();
+    assert!(client(web).await.is_err());
+}
+
+/// Requirement 12.13.
+#[tokio::test]
+async fn a_failed_clean_up_says_no_secret() {
+    let bench = Bench::new("r-cleaned").await;
+    bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let service = bench.store.service("web").unwrap();
+    let config = std::fs::read_to_string(service.dir().join("config.yaml")).unwrap();
+    let config = config.replace("cpus: 1", "cpus: 1\nsecretEnv: [KEY]");
+    service.set_config(&config.replace("  rootDisk", "  secrets: {KEY: \"hunter2\"}\n  rootDisk")).unwrap();
+    bench.engine.fail("GET /", 1, When::Before, How::Status(500, "no hunter2 today"));
+    let failure = cleaned(&bench.context("web")).await.unwrap_err();
+    assert!(failure.message.contains("today") && !failure.message.contains("hunter2"), "{}", failure.message);
+}
+
+/// The address was busy, and the command that closed the service was killed
+/// before it said so.
+#[tokio::test]
+async fn a_closed_service_is_not_opened_later() {
+    let bench = Bench::new("r-later").await;
+    let web = bench.add("web", &bench.app, "idleSeconds: 60").await;
+    let is_open = async || {
+        let busy = Err(Failure::new("operationFailed", "busy"));
+        bench.host.open.lock().unwrap().insert(named("web"), busy);
+        bench.host.clone().take_later("web").await;
+        client(web).await.is_ok()
+    };
+    // Another one keeps the process.
+    change_list(&bench.store, |open| { open.insert(named("db"), Opened::default()); }).await.unwrap();
+    assert!(!is_open().await);
+    change_list(&bench.store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+    assert!(is_open().await);
+}
+
 /// Requirement 5.6.
 #[tokio::test]
 async fn a_list_closes_what_has_no_service() {
@@ -121,13 +299,11 @@ async fn a_list_closes_what_has_no_service() {
 /// Through the socket, whose Windows half is not there yet. A process of its own
 /// is a runtime of its own here, and a runtime that is dropped is a process that
 /// is killed.
-#[cfg(unix)]
 mod process {
     use super::*;
     use crate::service::{
         address::{Opener, Openers},
-        fake_engine::{App, FakeEngine},
-        systemd::tests::Fake,
+        fake_engine::App,
         view,
     };
     use tokio::runtime::Runtime;
@@ -173,12 +349,17 @@ mod process {
     fn runs(store: &Store) -> bool {
         store.try_lock(LockName::Host).unwrap().is_none()
     }
+    #[cfg(unix)]
+    const NOTHING_OPEN: &str = "/usr/bin/true";
+    /// It reads commands, of which there are none.
+    #[cfg(windows)]
+    const NOTHING_OPEN: &str = r"C:\Windows\System32\cmd.exe";
     /// The commands of this bench ask a process. The one that they start ends at
     /// once with 0, as one does that finds nothing open.
     async fn bench(label: &str, ready_ms: u64) -> Bench {
         let mut bench = Bench::within(label, ready_ms).await;
         let mut client = Client::new(bench.store.clone());
-        client.program = "/usr/bin/true".into();
+        client.program = NOTHING_OPEN.into();
         bench.openers = Openers { instead: Some(Opener::Resident(client)) };
         bench
     }
@@ -205,6 +386,8 @@ mod process {
         assert!(client(web).await.is_err() && bench.busy().is_empty() && open_ones(&bench.store).is_empty());
         assert_eq!(state(&bench, "web").await.0, "stopped");
         until("the process has ended", async || !runs(&bench.store)).await;
+        assert!(Door::enter(&channel(&bench.store)).await.is_err());
+        #[cfg(unix)]
         assert!(!channel(&bench.store).exists());
     }
 
@@ -229,6 +412,30 @@ mod process {
         bench.start("web").await.unwrap();
         client(web).await.unwrap();
         assert_eq!(state(&bench, "web").await.0, "running");
+    }
+
+    /// It may hold the address, and `vm start` does not open a closed one then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_that_answers_nothing_is_not_one_that_has_ended() {
+        use crate::service::address::Run;
+        let home = TestHome::new("r-deaf");
+        home.add("web", TestHome::CONFIG);
+        let store = &home.store;
+        change_list(store, |open| { open.insert(named("web"), Opened::default()); }).await.unwrap();
+        let _life = store.try_lock(LockName::Host).unwrap().unwrap();
+        let door = tokio::net::UnixListener::bind(channel(store)).unwrap();
+        let process = tokio::spawn(async move {
+            loop {
+                drop(door.accept().await);
+            }
+        });
+        let service = store.service("web").unwrap();
+        let opener = Opener::Resident(Client::new(store.clone()));
+        let seen = opener.seen(service, &service.spec().unwrap().unwrap()).await;
+        process.abort();
+        // A busy computer is still asking when the time of a look is over.
+        assert!(matches!(seen, Err(_) | Ok(Seen::Open(Run::Silent))));
     }
 
     /// Row 17-13.
@@ -276,7 +483,7 @@ mod process {
         let (stop, broken) = (CancellationToken::new(), Command::Status { service: named("broken") });
         let process = tokio::spawn(host.serve(true, stop.clone()));
         let mut client = Client::new(store.clone());
-        client.program = "/usr/bin/true".into();
+        client.program = NOTHING_OPEN.into();
         client.ask(true, Command::Status { service: named("login") }).await.unwrap().unwrap();
         client.ask(true, broken).await.unwrap_err();
         assert_eq!(open_ones(store), ["broken", "login"]);
@@ -319,6 +526,26 @@ mod process {
         let _process = Process::begin(&bench);
         ends_without_a_connection(&bench).await;
         assert_eq!(state(&bench, "web").await.0, "closed");
+
+        let (bench, _) = left_behind("r-unread", App::default()).await;
+        bench.store.service("web").unwrap().set_config("no definition").unwrap();
+        let _process = Process::begin(&bench);
+        until("off", async || bench.busy().is_empty() && !bench.promised("web")).await;
+    }
+
+    /// Another program, or the last connection of the process before, has it for
+    /// a while.
+    #[tokio::test]
+    async fn opens_an_address_that_was_busy() {
+        let (bench, web) = left_behind("r-busy", App::default()).await;
+        let taken = std::net::TcpListener::bind(web).unwrap();
+        let _process = Process::begin(&bench);
+        until("it was tried", async || state(&bench, "web").await.1.contains("cannot open the address")).await;
+        drop(taken);
+        until("open", async || state(&bench, "web").await.0 == "asleep").await;
+        client(web).await.unwrap();
+        bench.stop("web").await.unwrap();
+        assert!(client(web).await.is_err());
     }
 
     /// Both went off together, and the engine comes back with the container.
@@ -359,7 +586,12 @@ mod process {
             }
             let row = view::status(&bench.context("web"), &bench.openers, None).await.unwrap();
             assert_eq!(row["state"], "closed");
-            let told = if engine_is_on { name.as_str() } else { "was not checked" };
+            // On Windows no engine is asked, on or off: `admission::outlook`.
+            let told = match engine_is_on {
+                _ if cfg!(windows) => "not ask an engine on Windows for this; vm stop --profile web ends what runs",
+                true => name.as_str(),
+                false => "was not checked",
+            };
             assert!(row["warnings"].to_string().contains(told), "{row}");
             assert!(!row["warnings"].to_string().contains("keeps this address open"), "{row}");
         }
@@ -429,7 +661,7 @@ mod process {
         let host = Host::new(store.clone(), Engines::default(), driver::LIMITS);
         let process = tokio::spawn(host.serve(false, CancellationToken::new()));
         let mut client = Client::new(store.clone());
-        client.program = "/usr/bin/true".into();
+        client.program = NOTHING_OPEN.into();
         assert_eq!(client.ask(true, last).await.is_ok(), is_done);
         change_list(store, |open| open.clear()).await.unwrap();
         assert!(timeout(AGAIN + Duration::from_secs(10), process).await.expect("it stays").unwrap().unwrap());
@@ -481,6 +713,7 @@ mod process {
     /// `web` runs in this process and connects to `db`, and since its start there
     /// is a systemd user manager. A `vm start` leaves `web` where it is, so `db` has
     /// to stay too: neither kind reaches a service of the other.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_service_that_runs_keeps_its_targets_beside_it() {
         let mut bench = bench("r-pair", driver::LIMITS.ready_ms).await;
@@ -489,7 +722,7 @@ mod process {
         let _process = Process::begin(&bench);
         bench.start("web").await.unwrap();
         let mut clients = [client(web).await.unwrap(), client(db).await.unwrap()];
-        let systemd = Fake::new("r-pair-units", TestHome::CONFIG);
+        let systemd = crate::service::systemd::tests::Fake::new("r-pair-units", TestHome::CONFIG);
         bench.openers = Openers { instead: Some(Opener::Systemd(systemd.manager.clone())) };
 
         let started = bench.start("web").await.unwrap();
@@ -529,6 +762,7 @@ mod process {
 
     /// A folder in which no socket can be made is named, and no process is started
     /// or waited for.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_home_with_a_long_path_is_told() {
         let home = TestHome::new("r-long");
@@ -538,7 +772,7 @@ mod process {
         let store = Arc::new(Store { root, home: home.store.home.clone(), system: home.store.system });
         let client = Client::new(store.clone());
         assert!(client.ask(false, Command::Halt { service: named("web") }).await.unwrap().is_none());
-        let host = Host::new(store, FakeEngine::start().await.engines(), driver::LIMITS);
+        let host = Host::new(store, crate::service::fake_engine::FakeEngine::start().await.engines(), driver::LIMITS);
         let failure = host.serve(false, CancellationToken::new()).await.unwrap_err();
         assert!(failure.message.contains(".service-host.sock"), "{}", failure.message);
         let begun = Instant::now();

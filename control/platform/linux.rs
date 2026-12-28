@@ -4,14 +4,14 @@
 //! policy table are those of a service, which is a container here, and go to
 //! `service::commands`, which refuses any other.
 
-use super::CURRENT;
+use super::{CURRENT, has_home};
 use crate::{
     model::{Request, Result},
     service::{address::Openers, commands::dispatch, engine::Engines},
     stream::Events,
 };
 use serde_json::Value;
-use std::{ffi::OsStr, io, path::Path};
+use std::ffi::OsStr;
 use tokio_util::sync::CancellationToken;
 
 /// A question. The caller drops it at the end of its time.
@@ -28,14 +28,6 @@ pub(super) async fn call_control(
         return Ok(Value::Array(Vec::new()));
     }
     dispatch(&Engines::default(), &Openers::default(), request, cancel, events.cloned()).await
-}
-
-/// Without a home folder, as in some containers, there can be no service, and
-/// a list of them is empty rather than a failure.
-fn has_home(home: Option<&OsStr>) -> bool {
-    home.map(Path::new).is_some_and(|home| {
-        home.is_absolute() && !matches!(home.metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
-    })
 }
 
 /// `DOCKER_HOST` when set and non-empty, else the default socket.

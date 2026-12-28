@@ -69,6 +69,14 @@ pub fn same_boot(one: &str, other: &str) -> bool {
         _ => one == other,
     }
 }
+/// Another text after each login of the user, where the end of the session is
+/// that of its processes: on Windows. `None`: elsewhere, or not known.
+pub fn session() -> Option<String> {
+    #[cfg(windows)]
+    return windows::session();
+    #[cfg(unix)]
+    None
+}
 #[cfg(target_os = "macos")]
 fn macos_boot() -> io::Result<String> {
     let mut text = [0u8; 64];
@@ -113,6 +121,39 @@ mod windows {
         }
         // Both count 100 ns.
         Time { elapsed_ms: elapsed / 10_000, awake_ms: awake / 10_000 }
+    }
+
+    /// The number of the session and the time of its login: numbers are used
+    /// again. The LUID of the token would not do, since a terminal with the
+    /// rights of an administrator has another one.
+    pub fn session() -> Option<String> {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOW, WTSQuerySessionInformationW,
+            WTSSessionInfo,
+        };
+        let (mut info, mut bytes) = (null_mut(), 0);
+        // SAFETY: both are valid for the write.
+        let is_known = unsafe {
+            WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfo,
+                &mut info,
+                &mut bytes,
+            )
+        } != 0;
+        if !is_known || info.is_null() {
+            return None;
+        }
+        let text = (bytes as usize >= size_of::<WTSINFOW>()).then(|| {
+            // SAFETY: it has the size of a WTSINFOW, which is what was asked for.
+            let info = unsafe { info.cast::<WTSINFOW>().read_unaligned() };
+            format!("{}-{}", info.SessionId, info.LogonTime)
+        });
+        // SAFETY: it was given by the call above, and is freed once.
+        unsafe { WTSFreeMemory(info.cast()) };
+        text
     }
 }
 
@@ -173,6 +214,12 @@ mod tests {
         ] {
             assert_eq!(same_boot(one, other), same, "{one} {other}");
         }
+    }
+
+    #[test]
+    fn a_session_has_one_name() {
+        assert_eq!(session(), session());
+        assert_eq!(session().is_some(), cfg!(windows));
     }
 
     #[test]

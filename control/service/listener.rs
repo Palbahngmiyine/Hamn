@@ -106,6 +106,10 @@ impl Listener {
             // On Windows it would let another process take the address.
             #[cfg(unix)]
             socket.set_reuseaddr(true)?;
+            // Without it another process takes the address with SO_REUSEADDR, as
+            // the relay of WSL for what listens in a distribution.
+            #[cfg(windows)]
+            exclusive(&socket)?;
             socket.bind(address)?;
             let listener = socket.listen(BACKLOG)?;
             #[cfg(unix)]
@@ -168,7 +172,8 @@ impl Listener {
             tokio::select! { biased; next = client => next, next = service => next }
         }
     }
-    /// Now, without waiting: asks the kernel, not tokio's memory of it.
+    /// Now, without waiting: asks the kernel, not tokio's memory of it. On Windows
+    /// it has only that: one that it misses waits in the queue for the next run.
     pub fn has_waiting(&mut self) -> bool {
         if self.held.is_some() {
             return true;
@@ -180,9 +185,12 @@ impl Listener {
         #[cfg(windows)]
         if let Some(client) = &self.client {
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            if let std::task::Poll::Ready(Ok((stream, _))) = client.poll_accept(&mut context) {
-                self.held = Conn::client(stream).ok().map(Incoming::Client);
-                return self.held.is_some();
+            while let std::task::Poll::Ready(Ok((stream, _))) = client.poll_accept(&mut context) {
+                // One that has gone already is not the last that waits.
+                if let Ok(conn) = Conn::client(stream) {
+                    self.held = Some(Incoming::Client(conn));
+                    return true;
+                }
             }
         }
         match &mut self.mesh {
@@ -194,6 +202,18 @@ impl Listener {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn exclusive(socket: &tokio::net::TcpSocket) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
+    let socket = std::os::windows::io::AsRawSocket::as_raw_socket(socket) as usize;
+    let on = 1i32;
+    // SAFETY: an open socket, and `on` has the size that is given.
+    let status = unsafe {
+        setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&raw const on).cast(), size_of_val(&on) as i32)
+    };
+    if status == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(unix)]

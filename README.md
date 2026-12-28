@@ -59,6 +59,9 @@ For TUI browsing, install the Docker CLI or kubectl for the view you use.
   `vm stop` with `--profile <distribution>`. Start and stop require WSL 2
   and `--yes`. Each start leaves a `sleep` process in the distribution.
   Stop terminates all its processes, including unrelated workloads.
+  A name that a registered service has, whatever the case of its letters, means the
+  service in these commands. `vm list` shows a distribution with the same name
+  with `targetable: false`; use `wsl.exe` for it.
 
 `hamn --headless docker containers list` uses `DOCKER_HOST`, falling back
 to `unix:///var/run/docker.sock` on Linux or `npipe:////./pipe/docker_engine`

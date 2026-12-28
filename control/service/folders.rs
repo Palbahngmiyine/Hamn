@@ -76,20 +76,25 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
     crate::private_files::windows_files::identity(path)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{policy::Host, store::TestHome};
+    use crate::service::{policy::Host, store::TestHome, wsl};
+
+    const HERE: (Host, System) =
+        if cfg!(windows) { (Host::Windows, System::Windows) } else { (Host::Posix, System::Linux) };
 
     fn definition(image: &str) -> Definition {
         let text = format!(
             "apiVersion: hamn/v1\nkind: Service\nmetadata: {{name: web}}\nspec:\n  image: {{profile: default, {image}}}\n  \
              port: 80\n  cpus: 1\n  memoryMiB: 128\n  rootGiB: 1\n"
         );
-        Definition::parse(Host::Posix, text.as_bytes()).unwrap()
+        Definition::parse(HERE.0, text.as_bytes()).unwrap()
     }
 
-    /// The cases that the C test reads too, on files of this computer.
+    /// The cases that the C test reads too, on files of this computer. On Windows
+    /// the paths in them are also joined to a base that begins with `\\?\`, and
+    /// those with a link are left out: a user of Windows may not make one.
     #[test]
     fn judges_the_shared_cases_like_the_c_core() {
         let made = TestHome::new("folders");
@@ -97,25 +102,36 @@ mod tests {
         let resolved = |file: &str, context: &str, dockerfile: &str| -> Result<(PathBuf, PathBuf)> {
             let dockerfile = if dockerfile == "-" { String::new() } else { format!(", dockerfile: {dockerfile:?}") };
             let mut definition = definition(&format!("build: {{context: {context:?}{dockerfile}}}"));
-            resolve(&mut definition, home.join(file).parent().unwrap(), Some(&home), System::Linux)?;
+            resolve(&mut definition, home.join(file).parent().unwrap(), Some(&home), HERE.1)?;
             let build = crate::service::spec::source(&definition).build.unwrap();
             Ok((build.context, build.dockerfile))
         };
-        let mut cases = 0;
+        let stored = |path: &str| {
+            let path = home.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            PathBuf::from(wsl::plain(&path).unwrap())
+        };
+        let (mut cases, mut links) = (0, Vec::new());
         for line in include_str!("../../tests/host/service_folders.txt").lines() {
             let words: Vec<_> = line.split(' ').collect();
+            let is_link = |path: &&str| path.split('/').any(|name| links.contains(&name));
             match words[..] {
                 [""] | ["#", ..] => {}
+                ["link", path, _] if cfg!(windows) => links.extend(path.rsplit('/').next()),
+                ["takes" | "refuses", ..] if words[1..4].iter().any(is_link) => {}
                 ["folder", path] => fs::create_dir(home.join(path)).unwrap(),
                 ["file", path] => fs::write(home.join(path), "FROM scratch\n").unwrap(),
+                #[cfg(unix)]
                 ["link", path, target] => std::os::unix::fs::symlink(target, home.join(path)).unwrap(),
                 ["takes", file, context, dockerfile, stored_context, stored_dockerfile] => {
-                    let expected = (home.join(stored_context), home.join(stored_dockerfile));
-                    assert_eq!(resolved(file, context, dockerfile).unwrap(), expected, "{line}");
+                    let expected = (stored(stored_context), stored(stored_dockerfile));
+                    let taken = resolved(file, context, dockerfile).unwrap_or_else(|failure| panic!("{line}: {}", failure.message));
+                    assert_eq!(taken, expected, "{line}");
                     cases += 1;
                 }
                 ["refuses", file, context, dockerfile, ..] => {
                     let why = words[4..].join(" ");
+                    // Windows says it in the language of the user.
+                    let why = if cfg!(windows) && why == "No such file" { "(os error 2)".into() } else { why };
                     let refused = resolved(file, context, dockerfile).expect_err(line);
                     assert_eq!(refused.code, "invalidRequest", "{line}");
                     assert!(!why.is_empty() && refused.message.contains(&why), "{line}: {}", refused.message);
@@ -124,9 +140,9 @@ mod tests {
                 _ => panic!("{line}"),
             }
         }
-        assert!(cases > 20, "{cases}");
+        assert!(cases > if cfg!(windows) { 15 } else { 20 }, "{cases}");
         // Without a build there is no folder to look at.
-        resolve(&mut definition("reference: a"), Path::new("/no/such/folder"), None, System::Linux).unwrap();
+        resolve(&mut definition("reference: a"), Path::new("/no/such/folder"), None, HERE.1).unwrap();
     }
 
     /// As through a bind mount: the paths differ and the folder is the same.
@@ -136,7 +152,8 @@ mod tests {
         let (home, other) = (test.path.join("home"), test.path.join("other"));
         fs::create_dir(&home).unwrap();
         fs::create_dir(&other).unwrap();
-        let again = test.path.join("again");
+        let again = if cfg!(windows) { test.path.join("HOME") } else { test.path.join("again") };
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&home, &again).unwrap();
         for (folder, held) in [(&home, true), (&again, true), (&test.path, true), (&other, false)] {
             assert_eq!(holds(folder, Some(&home)), held, "{}", folder.display());
